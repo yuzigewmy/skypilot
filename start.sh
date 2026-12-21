@@ -88,6 +88,10 @@ else
 fi
 
 if [[ "${1:-}" != "--gateway-only" ]]; then
-  echo "==> Launching SkyPilot.app..."
-  open "${APP_BUNDLE}"
+  TARGET_APP="${APP_BUNDLE}"
+  if [[ -d "/Applications/SkyPilot.app" ]]; then
+    TARGET_APP="/Applications/SkyPilot.app"
+  fi
+  echo "==> Launching ${TARGET_APP}..."
+  open "${TARGET_APP}"
 fi

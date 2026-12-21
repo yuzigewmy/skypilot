@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Combine
 import CoreGraphics
 import Foundation
@@ -266,6 +267,7 @@ public final class SessionCoordinator: ObservableObject {
     private var activeTransport: (any SessionWebSocketTransport)?
     private var isSessionActive: Bool = false
     private var eventLoopTask: Task<Void, Never>?
+    private var permissionRecoveryTask: Task<Void, Never>?
     private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
 
     private var outboundQueue: [ClientEnvelope] = []
@@ -446,6 +448,52 @@ public final class SessionCoordinator: ObservableObject {
             if isSessionActive && lastSessionErrorMessage == nil {
                 self.statusMessage = "Screen Recording permission required"
                 self.launcherPanel.updateStatusText(statusMessage)
+                if installHardwareEventTap {
+                    startLivePermissionRecoveryLoop(
+                        continuation: continuation,
+                        interruptionCallback: interruptionCallback
+                    )
+                }
+            }
+        }
+    }
+
+    private func startLivePermissionRecoveryLoop(
+        continuation: AsyncStream<CoordinatorEvent>.Continuation,
+        interruptionCallback: @escaping @Sendable (InterruptionScope) -> Void
+    ) {
+        permissionRecoveryTask?.cancel()
+        permissionRecoveryTask = Task { @MainActor [weak self] in
+            var eventTapInstalled = false
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1_500), clock: .continuous)
+                guard let self, self.isSessionActive else { return }
+
+                if !eventTapInstalled && AXIsProcessTrusted() {
+                    eventTapInstalled = self.inputMonitor.start(onHumanInterruption: interruptionCallback)
+                }
+
+                guard CGPreflightScreenCaptureAccess() else { continue }
+                let syncState = self.currentExcludedSyncState()
+                self.lastExcludedSyncState = syncState
+                do {
+                    try await self.screenCapturer.start(
+                        excludedWindowIDs: syncState.windowIDs,
+                        maxWidthPx: 1152,
+                        fps: 3.0,
+                        jpegQuality: 0.68,
+                        onFrame: { frame in
+                            continuation.yield(.capturedFrame(frame))
+                        }
+                    )
+                    if self.isSessionActive && self.lastSessionErrorMessage == nil {
+                        self.statusMessage = "Ready · ⌥Space to toggle"
+                        self.launcherPanel.updateStatusText(self.statusMessage)
+                    }
+                    return
+                } catch {
+                    continue
+                }
             }
         }
     }
@@ -477,6 +525,9 @@ public final class SessionCoordinator: ObservableObject {
         stopMicrophoneCapture(sendAudioEnd: false)
         voiceEngine.flushPlaybackImmediately()
         inputMonitor.stop()
+
+        permissionRecoveryTask?.cancel()
+        permissionRecoveryTask = nil
 
         eventContinuation?.finish()
         eventContinuation = nil
@@ -991,6 +1042,22 @@ public final class SessionCoordinator: ObservableObject {
                         axSnapshot: nil
                     )
                 )
+                return
+            }
+
+            if installHardwareEventTap && !AXIsProcessTrusted() {
+                let promptKey = "AXTrustedCheckOptionPrompt" as CFString
+                let options = [promptKey: kCFBooleanTrue!] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+                sendOutboundAsync(
+                    .commandResult(
+                        commandId: payload.commandId,
+                        status: .error,
+                        detail: "macOS Accessibility permission is required in System Settings -> Privacy & Security -> Accessibility for /Applications/SkyPilot.app",
+                        axSnapshot: nil
+                    )
+                )
+                launcherPanel.updateStatusText("Accessibility permission required (/Applications/SkyPilot.app)")
                 return
             }
 

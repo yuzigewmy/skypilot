@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import Foundation
 import Metal
 import SkyPilotCapture
@@ -20,6 +22,8 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.requestMissingPermissionsIfNeeded()
+
         let sessionCoordinator = SessionCoordinator()
         self.coordinator = sessionCoordinator
 
@@ -157,6 +161,14 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         gatewayURLItem.target = self
         menu.addItem(gatewayURLItem)
 
+        let permissionsItem = NSMenuItem(
+            title: "Request macOS Permissions…",
+            action: #selector(handleRequestPermissions),
+            keyEquivalent: ""
+        )
+        permissionsItem.target = self
+        menu.addItem(permissionsItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
@@ -285,6 +297,31 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
+    @objc private func handleRequestPermissions() {
+        Self.requestMissingPermissionsIfNeeded(forceOpenSettingsIfDenied: true)
+    }
+
+    nonisolated static func requestMissingPermissionsIfNeeded(forceOpenSettingsIfDenied: Bool = false) {
+        let screenGranted = CGPreflightScreenCaptureAccess()
+        if !screenGranted {
+            _ = CGRequestScreenCaptureAccess()
+        }
+        let axGranted = AXIsProcessTrusted()
+        if !axGranted {
+            let promptKey = "AXTrustedCheckOptionPrompt" as CFString
+            let options = [promptKey: kCFBooleanTrue!] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+        if forceOpenSettingsIfDenied && (!screenGranted || !axGranted) {
+            let pane = !screenGranted
+                ? "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                : "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            if let url = URL(string: pane) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
     @objc private func handleQuit() {
         NSApplication.shared.terminate(nil)
     }
@@ -312,6 +349,14 @@ struct SkyPilotMain {
             fflush(stdout)
             fflush(stderr)
             exit(code)
+        }
+
+        if args.contains("--check-permissions") {
+            let screen = CGPreflightScreenCaptureAccess()
+            let ax = AXIsProcessTrusted()
+            print("SkyPilot permissions: screen=\(screen) accessibility=\(ax)")
+            fflush(stdout)
+            exit((screen && ax) ? 0 : 2)
         }
 
         MainActor.assumeIsolated {

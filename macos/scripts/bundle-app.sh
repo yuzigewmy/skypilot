@@ -9,6 +9,8 @@ cd "${MACOS_ROOT}"
 APP_NAME="SkyPilot"
 BUILD_ROOT="${MACOS_ROOT}/build"
 APP_BUNDLE="${BUILD_ROOT}/${APP_NAME}.app"
+INSTALLED_APP="/Applications/${APP_NAME}.app"
+BUNDLE_ID="dev.skypilot.mac"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
@@ -25,6 +27,18 @@ BUILT_BINARY="${BIN_DIR}/SkyPilotApp"
 if [[ ! -x "${BUILT_BINARY}" ]]; then
     echo "error: expected release binary not found at ${BUILT_BINARY}" >&2
     exit 1
+fi
+
+extract_cdhash() {
+    local target_app="$1"
+    if [[ -d "${target_app}" ]]; then
+        codesign -dvvv "${target_app}" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}' || true
+    fi
+}
+
+PREV_CDHASH="$(extract_cdhash "${INSTALLED_APP}")"
+if [[ -z "${PREV_CDHASH}" ]]; then
+    PREV_CDHASH="$(extract_cdhash "${APP_BUNDLE}")"
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."
@@ -51,5 +65,22 @@ codesign \
 
 echo "==> Verifying code signature..."
 codesign --verify --deep --strict "${APP_BUNDLE}"
+
+NEW_CDHASH="$(extract_cdhash "${APP_BUNDLE}")"
+
+if [[ -w "/Applications" ]]; then
+    echo "==> Installing ${INSTALLED_APP}..."
+    rm -rf "${INSTALLED_APP}"
+    cp -R "${APP_BUNDLE}" "${INSTALLED_APP}"
+fi
+
+# When using ad-hoc signing (-), macOS TCC pins permissions to the exact binary CDHash.
+# Toggling an old switch in System Settings will NOT update a stale CDHash in TCC.db,
+# so reset stale TCC records whenever the ad-hoc CDHash changes to allow a clean prompt.
+if [[ "${SIGN_IDENTITY}" == "-" && -n "${PREV_CDHASH}" && "${PREV_CDHASH}" != "${NEW_CDHASH}" ]]; then
+    echo "==> Ad-hoc CDHash changed (${PREV_CDHASH} -> ${NEW_CDHASH}); resetting stale TCC entries for ${BUNDLE_ID}..."
+    tccutil reset ScreenCapture "${BUNDLE_ID}" >/dev/null 2>&1 || true
+    tccutil reset Accessibility "${BUNDLE_ID}" >/dev/null 2>&1 || true
+fi
 
 echo "==> Packaged and verified: ${APP_BUNDLE}"
