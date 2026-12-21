@@ -24,6 +24,8 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     public static let captureSampleRate: Double = 16_000.0
     public static let captureChunkSamples: Int = 1_600 // 100ms @ 16kHz (3200 bytes)
     public static let playbackSampleRate: Double = 24_000.0
+    /// Acoustic room-reverb + CoreAudio HAL output/input tap tail after the final TTS buffer plays out.
+    public static let echoSuppressionTailSeconds: TimeInterval = 0.36
 
     private final class CaptureConverterInputState: @unchecked Sendable {
         var didProvideBuffer = false
@@ -46,6 +48,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     private var captureTapInstalled = false
     private var envelopeFFT = SpeechEnvelopeFFT()
     private var pendingCaptureSamples: [Int16] = []
+    private var wasSuppressingCaptureForEcho = false
 
     // Dedicated playback engine owned exclusively by `playbackQueue` (never touches `captureLock` or `@MainActor`).
     private let playbackEngine = AVAudioEngine()
@@ -54,6 +57,9 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     private var playerNodeAttached = false
     private var pendingPlaybackCarryByte: UInt8?
     private var playbackGeneration: UInt64 = 0
+    private var activePlaybackBuffers: Int = 0
+    private var scheduledPlaybackEndUptime: TimeInterval = -.infinity
+    private var echoTailDeadlineUptime: TimeInterval = -.infinity
 
     public init() {
         self.playbackFormat = AVAudioFormat(
@@ -95,6 +101,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         envelopeFFT.reset()
         pendingCaptureSamples.removeAll(keepingCapacity: true)
         pendingCaptureSamples.reserveCapacity(Self.captureChunkSamples * 2)
+        wasSuppressingCaptureForEcho = false
         captureLock.unlock()
 
         let tapBufferSize: AVAudioFrameCount = 2_048
@@ -129,6 +136,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         captureTapInstalled = false
         pendingCaptureSamples.removeAll(keepingCapacity: false)
         envelopeFFT.reset()
+        wasSuppressingCaptureForEcho = false
         captureLock.unlock()
 
         if let activeEngine {
@@ -216,12 +224,32 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         return combined
     }
 
+    public func isEchoSuppressionActive(
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        playbackGenerationLock.lock()
+        defer { playbackGenerationLock.unlock() }
+        if activePlaybackBuffers > 0 &&
+            nowUptime < scheduledPlaybackEndUptime + Self.echoSuppressionTailSeconds + 0.5
+        {
+            return true
+        }
+        return nowUptime < echoTailDeadlineUptime
+    }
+
     public func enqueuePlaybackPCM24(_ pcm24Data: Data) {
         guard !pcm24Data.isEmpty else { return }
 
         let expectedGeneration: UInt64 = {
             playbackGenerationLock.lock()
             defer { playbackGenerationLock.unlock() }
+            let now = ProcessInfo.processInfo.systemUptime
+            let estimatedSeconds = Double(pcm24Data.count / 2) / Self.playbackSampleRate
+            scheduledPlaybackEndUptime = max(now, scheduledPlaybackEndUptime) + estimatedSeconds
+            echoTailDeadlineUptime = max(
+                echoTailDeadlineUptime,
+                scheduledPlaybackEndUptime + Self.echoSuppressionTailSeconds
+            )
             return playbackGeneration
         }()
 
@@ -251,7 +279,32 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
                 return
             }
 
-            self.playerNode.scheduleBuffer(buffer, completionHandler: nil)
+            let shouldSchedule: Bool = {
+                self.playbackGenerationLock.lock()
+                defer { self.playbackGenerationLock.unlock() }
+                guard self.playbackGeneration == expectedGeneration else {
+                    return false
+                }
+                self.activePlaybackBuffers += 1
+                return true
+            }()
+            guard shouldSchedule else { return }
+
+            self.playerNode.scheduleBuffer(
+                buffer,
+                completionCallbackType: .dataPlayedBack
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.playbackGenerationLock.lock()
+                defer { self.playbackGenerationLock.unlock() }
+                guard self.playbackGeneration == expectedGeneration else { return }
+                self.activePlaybackBuffers = max(0, self.activePlaybackBuffers - 1)
+                if self.activePlaybackBuffers == 0 {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.scheduledPlaybackEndUptime = -.infinity
+                    self.echoTailDeadlineUptime = now + Self.echoSuppressionTailSeconds
+                }
+            }
             if !self.playerNode.isPlaying {
                 self.playerNode.play()
             }
@@ -261,6 +314,9 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     public func flushPlaybackImmediately() {
         playbackGenerationLock.lock()
         playbackGeneration &+= 1
+        activePlaybackBuffers = 0
+        scheduledPlaybackEndUptime = -.infinity
+        echoTailDeadlineUptime = ProcessInfo.processInfo.systemUptime + 0.08
         playbackGenerationLock.unlock()
 
         playbackQueue.async { [weak self] in
@@ -279,6 +335,9 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
 
         playbackGenerationLock.lock()
         playbackGeneration &+= 1
+        activePlaybackBuffers = 0
+        scheduledPlaybackEndUptime = -.infinity
+        echoTailDeadlineUptime = -.infinity
         playbackGenerationLock.unlock()
 
         let engine = playbackEngine
@@ -360,6 +419,24 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         targetFormat: AVAudioFormat,
         onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void
     ) {
+        if isEchoSuppressionActive() {
+            var shouldEmitZeroLevel = false
+            captureLock.lock()
+            if captureTapInstalled {
+                pendingCaptureSamples.removeAll(keepingCapacity: true)
+                envelopeFFT.reset()
+                if !wasSuppressingCaptureForEcho {
+                    wasSuppressingCaptureForEcho = true
+                    shouldEmitZeroLevel = true
+                }
+            }
+            captureLock.unlock()
+            if shouldEmitZeroLevel {
+                onPCM16Chunk(Data(), 0.0)
+            }
+            return
+        }
+
         let newSamples = Self.convertHardwareBufferToPCM16Samples(
             inputBuffer,
             converter: converter,
@@ -374,6 +451,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             captureLock.unlock()
             return
         }
+        wasSuppressingCaptureForEcho = false
         pendingCaptureSamples.append(contentsOf: newSamples)
 
         while pendingCaptureSamples.count >= Self.captureChunkSamples {

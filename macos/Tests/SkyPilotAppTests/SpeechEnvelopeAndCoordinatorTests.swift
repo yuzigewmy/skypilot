@@ -480,6 +480,30 @@ struct SpeechEnvelopeFFTTests {
         combined.append(out3)
         #expect(combined == fullBytes)
     }
+
+    @Test("VoiceAudioEngine suppresses speaker echo across TTS playback duration + acoustic tail and releases promptly on flush")
+    func echoSuppressionWindowDuringPlaybackAndFlush() {
+        let engine = VoiceAudioEngine()
+        let t0 = ProcessInfo.processInfo.systemUptime
+        #expect(engine.isEchoSuppressionActive(nowUptime: t0) == false)
+
+        // Enqueue 0.5s of 24kHz 16-bit mono PCM (12,000 samples = 24,000 bytes).
+        let halfSecondPCM = Data(count: 24_000)
+        engine.enqueuePlaybackPCM24(halfSecondPCM)
+
+        let tStart = ProcessInfo.processInfo.systemUptime
+        // Must suppress immediately across the 0.5s playback window + 0.36s room-reverb tail.
+        #expect(engine.isEchoSuppressionActive(nowUptime: tStart + 0.10) == true)
+        #expect(engine.isEchoSuppressionActive(nowUptime: tStart + 0.70) == true)
+        // Must automatically reopen capture once playback + tail + safety bound elapses.
+        #expect(engine.isEchoSuppressionActive(nowUptime: tStart + 1.50) == false)
+
+        // Immediate stop/Escape flush shortens cooldown to 80ms instead of waiting out full queued TTS.
+        engine.flushPlaybackImmediately()
+        let tFlushed = ProcessInfo.processInfo.systemUptime
+        #expect(engine.isEchoSuppressionActive(nowUptime: tFlushed + 0.20) == false)
+        engine.shutdown()
+    }
 }
 
 // MARK: - 2. BlossomOrbView Metal Shader & LauncherPanel UI Smoke Tests
