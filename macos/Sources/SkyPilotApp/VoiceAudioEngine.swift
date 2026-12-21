@@ -34,7 +34,12 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         }
     }
 
-    private let lock = NSLock()
+    private let captureLock = NSLock()
+    private let playbackGenerationLock = NSLock()
+    private let playbackQueue = DispatchQueue(
+        label: "dev.skypilot.mac.voice.playback",
+        qos: .userInteractive
+    )
 
     // Dedicated capture engine so muting/unmuting mic never glitches assistant playback.
     private var captureEngine: AVAudioEngine?
@@ -42,12 +47,13 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     private var envelopeFFT = SpeechEnvelopeFFT()
     private var pendingCaptureSamples: [Int16] = []
 
-    // Dedicated playback engine with AVAudioPlayerNode attached to mainMixerNode.
+    // Dedicated playback engine owned exclusively by `playbackQueue` (never touches `captureLock` or `@MainActor`).
     private let playbackEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let playbackFormat: AVAudioFormat
     private var playerNodeAttached = false
     private var pendingPlaybackCarryByte: UInt8?
+    private var playbackGeneration: UInt64 = 0
 
     public init() {
         self.playbackFormat = AVAudioFormat(
@@ -85,11 +91,11 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             throw VoiceAudioEngineError.converterCreationFailed
         }
 
-        lock.lock()
+        captureLock.lock()
         envelopeFFT.reset()
         pendingCaptureSamples.removeAll(keepingCapacity: true)
         pendingCaptureSamples.reserveCapacity(Self.captureChunkSamples * 2)
-        lock.unlock()
+        captureLock.unlock()
 
         let tapBufferSize: AVAudioFrameCount = 2_048
         inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hwFormat) { [weak self] buffer, _ in
@@ -109,21 +115,21 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             throw error
         }
 
-        lock.lock()
+        captureLock.lock()
         self.captureEngine = engine
         self.captureTapInstalled = true
-        lock.unlock()
+        captureLock.unlock()
     }
 
     public func stopCapture() {
-        lock.lock()
+        captureLock.lock()
         let activeEngine = captureEngine
         let hadTap = captureTapInstalled
         captureEngine = nil
         captureTapInstalled = false
         pendingCaptureSamples.removeAll(keepingCapacity: false)
         envelopeFFT.reset()
-        lock.unlock()
+        captureLock.unlock()
 
         if let activeEngine {
             if hadTap {
@@ -213,59 +219,83 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     public func enqueuePlaybackPCM24(_ pcm24Data: Data) {
         guard !pcm24Data.isEmpty else { return }
 
-        lock.lock()
-        defer { lock.unlock() }
+        let expectedGeneration: UInt64 = {
+            playbackGenerationLock.lock()
+            defer { playbackGenerationLock.unlock() }
+            return playbackGeneration
+        }()
 
-        let evenPCMData = Self.consumeEvenPCMBytes(
-            incoming: pcm24Data,
-            carryByte: &pendingPlaybackCarryByte
-        )
-        guard let buffer = Self.decodePCM24Int16ToFloatBuffer(evenPCMData, format: playbackFormat) else {
-            return
-        }
+        playbackQueue.async { [weak self] in
+            guard let self else { return }
+            let currentGen: UInt64 = {
+                self.playbackGenerationLock.lock()
+                defer { self.playbackGenerationLock.unlock() }
+                return self.playbackGeneration
+            }()
+            guard currentGen == expectedGeneration else { return }
 
-        do {
-            try ensurePlaybackEngineRunningLocked()
-        } catch {
-            return
-        }
+            let evenPCMData = Self.consumeEvenPCMBytes(
+                incoming: pcm24Data,
+                carryByte: &self.pendingPlaybackCarryByte
+            )
+            guard let buffer = Self.decodePCM24Int16ToFloatBuffer(
+                evenPCMData,
+                format: self.playbackFormat
+            ) else {
+                return
+            }
 
-        playerNode.scheduleBuffer(buffer, completionHandler: nil)
-        if !playerNode.isPlaying {
-            playerNode.play()
+            do {
+                try self.ensurePlaybackEngineRunningOnQueue()
+            } catch {
+                return
+            }
+
+            self.playerNode.scheduleBuffer(buffer, completionHandler: nil)
+            if !self.playerNode.isPlaying {
+                self.playerNode.play()
+            }
         }
     }
 
     public func flushPlaybackImmediately() {
-        lock.lock()
-        defer { lock.unlock() }
+        playbackGenerationLock.lock()
+        playbackGeneration &+= 1
+        playbackGenerationLock.unlock()
 
-        pendingPlaybackCarryByte = nil
-        guard playerNodeAttached, playbackEngine.isRunning else {
-            return
+        playbackQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingPlaybackCarryByte = nil
+            guard self.playerNodeAttached, self.playbackEngine.isRunning else {
+                return
+            }
+            self.playerNode.stop()
+            self.playerNode.reset()
         }
-        playerNode.stop()
-        playerNode.reset()
     }
 
     public func shutdown() {
         stopCapture()
 
-        lock.lock()
-        pendingPlaybackCarryByte = nil
-        if playerNodeAttached && playbackEngine.isRunning {
-            playerNode.stop()
-            playerNode.reset()
+        playbackGenerationLock.lock()
+        playbackGeneration &+= 1
+        playbackGenerationLock.unlock()
+
+        let engine = playbackEngine
+        let node = playerNode
+        playbackQueue.async { [weak self] in
+            self?.pendingPlaybackCarryByte = nil
+            if engine.isRunning {
+                node.stop()
+                node.reset()
+                engine.stop()
+            }
         }
-        if playbackEngine.isRunning {
-            playbackEngine.stop()
-        }
-        lock.unlock()
     }
 
     // MARK: - Private Helpers
 
-    private func ensurePlaybackEngineRunningLocked() throws {
+    private func ensurePlaybackEngineRunningOnQueue() throws {
         if !playerNodeAttached {
             playbackEngine.attach(playerNode)
             playbackEngine.connect(
@@ -276,11 +306,6 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             playerNodeAttached = true
         }
         if !playbackEngine.isRunning {
-            playbackEngine.connect(
-                playerNode,
-                to: playbackEngine.mainMixerNode,
-                format: playbackFormat
-            )
             playbackEngine.prepare()
             try playbackEngine.start()
         }
@@ -344,9 +369,9 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
 
         var emittedChunks: [(Data, Float)] = []
 
-        lock.lock()
+        captureLock.lock()
         guard captureTapInstalled else {
-            lock.unlock()
+            captureLock.unlock()
             return
         }
         pendingCaptureSamples.append(contentsOf: newSamples)
@@ -359,7 +384,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             let pcmData = Self.encodeLittleEndianPCM16(chunkSlice)
             emittedChunks.append((pcmData, level))
         }
-        lock.unlock()
+        captureLock.unlock()
 
         for (data, level) in emittedChunks {
             onPCM16Chunk(data, level)
