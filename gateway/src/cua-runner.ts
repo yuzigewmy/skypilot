@@ -1,9 +1,7 @@
 import crypto from "node:crypto";
 import { GoogleGenAI, type Interactions } from "@google/genai";
-import {
-  CausalFrameFence,
-  type RecordedFrame,
-} from "./frame-fence.js";
+import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
   type CommandResultEnvelope,
   type DesktopAction,
@@ -256,6 +254,9 @@ const DESTRUCTIVE_ACTION_KINDS = new Set<DesktopAction["kind"]>([
   "hotkey",
 ]);
 
+const HARMLESS_SEARCH_SUBMIT_PATTERN =
+  /\bsubmit(?:ting)?\s+(?:the\s+|a\s+)?(?:search|query)\b/gi;
+
 export function isHighRiskIntent(
   action: DesktopAction,
   intent?: string,
@@ -265,6 +266,10 @@ export function isHighRiskIntent(
   }
 
   const normalizedIntent = typeof intent === "string" ? intent.trim() : "";
+  const sanitizedIntentForRisk = normalizedIntent.replace(
+    HARMLESS_SEARCH_SUBMIT_PATTERN,
+    "run search",
+  );
 
   if (action.kind === "hotkey") {
     const lowerKeys = action.keys.map((k) => k.trim().toLowerCase());
@@ -299,7 +304,10 @@ export function isHighRiskIntent(
     };
   }
 
-  if (normalizedIntent.length > 0 && HIGH_RISK_KEYWORD_PATTERN.test(normalizedIntent)) {
+  if (
+    sanitizedIntentForRisk.length > 0 &&
+    HIGH_RISK_KEYWORD_PATTERN.test(sanitizedIntentForRisk)
+  ) {
     return {
       highRisk: true,
       summary: normalizedIntent,
@@ -405,13 +413,31 @@ function mapCuaCallToDesktopActionsInner(
   const safetyDecision = parseSafetyDecision(args.safety_decision);
   const maxWaitMs = options.maxWaitMs ?? 10_000;
 
-  const pointFromArgs = (defaultX = 500, defaultY = 500): NormalizedPoint =>
-    args.point && typeof args.point === "object"
-      ? clampNormalizedPoint(args.point, defaultX, defaultY)
-      : {
-          x: clampNormalizedCoord(args.x, defaultX),
-          y: clampNormalizedCoord(args.y, defaultY),
-        };
+  const pointFromArgs = (defaultX = 500, defaultY = 500): NormalizedPoint => {
+    if (
+      args.point &&
+      typeof args.point === "object" &&
+      !Array.isArray(args.point)
+    ) {
+      return clampNormalizedPoint(args.point, defaultX, defaultY);
+    }
+    if (Array.isArray(args.point) && args.point.length >= 2) {
+      return {
+        x: clampNormalizedCoord(args.point[0], defaultX),
+        y: clampNormalizedCoord(args.point[1], defaultY),
+      };
+    }
+    if (Array.isArray(args.x) && args.x.length >= 2 && args.y === undefined) {
+      return {
+        x: clampNormalizedCoord(args.x[0], defaultX),
+        y: clampNormalizedCoord(args.x[1], defaultY),
+      };
+    }
+    return {
+      x: clampNormalizedCoord(args.x, defaultX),
+      y: clampNormalizedCoord(args.y, defaultY),
+    };
+  };
 
   switch (name) {
     case "click":
@@ -864,6 +890,45 @@ export class CuaRunner {
               stepsExecuted,
               skippedStaleCount,
             };
+          }
+
+          if (call.name === "open_application_or_url") {
+            const appName =
+              typeof call.args.appName === "string" ? call.args.appName.trim() : "";
+            const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
+            const intent =
+              typeof call.args.intent === "string" ? call.args.intent.trim() : undefined;
+            try {
+              if (url.length > 0) {
+                await launchMacUrl(url, appName || undefined);
+              } else if (appName.length > 0) {
+                await launchMacApplication(appName);
+              } else {
+                throw new Error("Provide appName and/or url.");
+              }
+              await new Promise((r) => setTimeout(r, 450));
+              stepsExecuted += 1;
+              lastExecutedIntent = intent ?? lastExecutedIntent;
+              terminalDoneRequested = call.args.done === true;
+              functionResults.push({
+                callId: call.id,
+                name: call.name,
+                result: { status: "ok" },
+              });
+            } catch (err) {
+              allCallsSucceeded = false;
+              terminalDoneRequested = false;
+              functionResults.push({
+                callId: call.id,
+                name: call.name,
+                isError: true,
+                result: {
+                  status: "error",
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              });
+            }
+            continue;
           }
 
           const mapped = mapCuaCallToDesktopActions(call.name, call.args, {

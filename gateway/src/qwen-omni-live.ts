@@ -479,7 +479,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   }
 
   public sendVideoFrame(jpegBase64: string, _mimeType = "image/jpeg"): void {
-    if (!this.isOpen() || !this.ws || jpegBase64.length === 0) {
+    if (
+      !this.isOpen() ||
+      !this.ws ||
+      jpegBase64.length === 0 ||
+      this.responseInProgress
+    ) {
       return;
     }
     if (Buffer.byteLength(jpegBase64, "utf8") > MAX_QWEN_IMAGE_BASE64_BYTES) {

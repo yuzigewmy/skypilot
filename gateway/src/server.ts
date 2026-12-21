@@ -13,6 +13,7 @@ import {
   type CuaModelAdapter,
 } from "./cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
   Gemini4LiveAdapter,
   LiveSessionSupervisor,
@@ -292,6 +293,7 @@ class GatewaySessionConnection {
   private lastLiveStatus: InteractionStatus = "IDLE";
   private activeAutomationToken: symbol | null = null;
   private activeAutomationGoal: string | undefined;
+  private readonly recentTrace: Array<Record<string, unknown>> = [];
 
   public constructor(params: {
     ws: WebSocket;
@@ -420,7 +422,79 @@ class GatewaySessionConnection {
     await this.supervisor.close();
   }
 
+  private pushTrace(entry: Record<string, unknown>): void {
+    this.recentTrace.push({ ts: Date.now(), ...entry });
+    if (this.recentTrace.length > 30) {
+      this.recentTrace.shift();
+    }
+  }
+
+  public getDebugSnapshot(): Record<string, unknown> {
+    const latest = this.fence.latestFrame();
+    return {
+      started: this.started,
+      closed: this.closed,
+      interactionStatus:
+        this.activeAutomationGoal !== undefined
+          ? "IN_PROGRESS"
+          : this.lastLiveStatus,
+      activeTask: this.activeAutomationGoal ?? null,
+      latestFrame: latest
+        ? {
+            frameId: latest.frameId,
+            displayGeneration: latest.displayGeneration,
+            widthPx: latest.widthPx,
+            heightPx: latest.heightPx,
+            captureNtpMs: latest.captureNtpMs,
+          }
+        : null,
+      pendingCommands: this.pendingCommands.size,
+      pendingConfirms: this.pendingConfirms.size,
+      activeToolCalls: this.activeToolCalls.size,
+      recentTrace: this.recentTrace,
+    };
+  }
+
+  public async injectUserPrompt(rawText: string): Promise<void> {
+    const trimmed = rawText.trim();
+    if (!this.started || this.closed || trimmed.length === 0) {
+      throw new Error("No active started SkyPilot session.");
+    }
+    this.pushTrace({ kind: "injected_prompt", text: trimmed });
+    this.sendEnvelope({
+      type: "voice.transcript",
+      role: "user",
+      text: trimmed,
+      final: true,
+    });
+    await this.supervisor.sendText(trimmed);
+  }
+
   private sendEnvelope(envelope: ServerEnvelope): void {
+    if (envelope.type !== "voice.audio") {
+      if (envelope.type === "command.dispatch") {
+        this.pushTrace({
+          kind: "command.dispatch",
+          commandId: envelope.commandId,
+          op: envelope.op,
+          actionKind: envelope.action.kind,
+          action: envelope.action,
+          intent: envelope.intent,
+        });
+      } else if (envelope.type === "voice.transcript" && envelope.final) {
+        this.pushTrace({
+          kind: "voice.transcript",
+          role: envelope.role,
+          text: envelope.text,
+        });
+      } else if (envelope.type === "session.error") {
+        this.pushTrace({
+          kind: "session.error",
+          code: envelope.code,
+          message: envelope.message,
+        });
+      }
+    }
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
       return;
     }
@@ -585,6 +659,12 @@ class GatewaySessionConnection {
       }
 
       case "command.result": {
+        this.pushTrace({
+          kind: "command.result",
+          commandId: msg.commandId,
+          status: msg.status,
+          ...(msg.detail ? { detail: msg.detail } : {}),
+        });
         const pending = this.pendingCommands.get(msg.commandId);
         if (pending) {
           this.pendingCommands.delete(msg.commandId);
@@ -817,6 +897,50 @@ class GatewaySessionConnection {
       !this.closed && !toolEntry.cancelledByServer;
 
     try {
+      if (call.name === "open_application_or_url") {
+        const appName =
+          typeof call.args.appName === "string" ? call.args.appName.trim() : "";
+        const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
+        this.pushTrace({
+          kind: "native.open",
+          ...(appName ? { appName } : {}),
+          ...(url ? { url } : {}),
+        });
+        try {
+          if (url.length > 0) {
+            await launchMacUrl(url, appName || undefined);
+          } else if (appName.length > 0) {
+            await launchMacApplication(appName);
+          } else {
+            throw new Error("Provide appName and/or url.");
+          }
+          await new Promise((r) => setTimeout(r, 450));
+          if (canSendToolResponse()) {
+            await this.supervisor.sendToolResponse([
+              {
+                id: call.id,
+                name: call.name,
+                response: { status: "ok" },
+              },
+            ]);
+          }
+        } catch (err) {
+          if (canSendToolResponse()) {
+            await this.supervisor.sendToolResponse([
+              {
+                id: call.id,
+                name: call.name,
+                response: {
+                  status: "error",
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              },
+            ]);
+          }
+        }
+        return;
+      }
+
       if (call.name === "run_desktop_automation") {
         const goal =
           typeof call.args.goal === "string" && call.args.goal.trim().length > 0
@@ -1263,6 +1387,81 @@ export function createGatewayServer(
         "Content-Length": Buffer.byteLength(payload),
       });
       res.end(payload);
+      return;
+    }
+
+    const remoteAddr = req.socket.remoteAddress ?? "";
+    const isLoopback =
+      remoteAddr === "127.0.0.1" ||
+      remoteAddr === "::1" ||
+      remoteAddr === "::ffff:127.0.0.1";
+
+    if (isLoopback && method === "GET" && pathname === "/v1/session/status") {
+      const payload = JSON.stringify({
+        ok: true,
+        sessions: [...activeConnections].map((c) => c.getDebugSnapshot()),
+      });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": Buffer.byteLength(payload),
+      });
+      res.end(payload);
+      return;
+    }
+
+    if (isLoopback && method === "POST" && pathname === "/v1/session/prompt") {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      req.on("data", (chunk: Buffer) => {
+        totalBytes += chunk.length;
+        if (totalBytes <= 64 * 1024) {
+          chunks.push(chunk);
+        }
+      });
+      req.on("end", () => {
+        void (async () => {
+          try {
+            const body = JSON.parse(
+              Buffer.concat(chunks).toString("utf8"),
+            ) as { text?: unknown };
+            const text = typeof body.text === "string" ? body.text.trim() : "";
+            const target = [...activeConnections].find(
+              (c) => (c.getDebugSnapshot().started as boolean) === true,
+            );
+            if (!target || text.length === 0) {
+              const errPayload = JSON.stringify({
+                ok: false,
+                error: !target
+                  ? "No active SkyPilot macOS session connected"
+                  : "Missing non-empty text field",
+              });
+              res.writeHead(target ? 400 : 503, {
+                "Content-Type": "application/json; charset=utf-8",
+                "Content-Length": Buffer.byteLength(errPayload),
+              });
+              res.end(errPayload);
+              return;
+            }
+            await target.injectUserPrompt(text);
+            const okPayload = JSON.stringify({ ok: true });
+            res.writeHead(200, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Content-Length": Buffer.byteLength(okPayload),
+            });
+            res.end(okPayload);
+          } catch (err) {
+            const errPayload = JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            res.writeHead(500, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Content-Length": Buffer.byteLength(errPayload),
+            });
+            res.end(errPayload);
+          }
+        })();
+      });
       return;
     }
 

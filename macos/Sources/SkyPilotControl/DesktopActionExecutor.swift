@@ -67,7 +67,11 @@ public protocol EventPostingBackend: Sendable {
 /// `.privateState` `CGEventSource` so ambient or prior modifier flags never leak into mouse/scroll events.
 public final class CGEventPostingBackend: EventPostingBackend, Sendable {
     private struct EventSourceState: @unchecked Sendable {
-        let source: CGEventSource? = CGEventSource(stateID: .privateState)
+        let source: CGEventSource? = {
+            let src = CGEventSource(stateID: .privateState)
+            src?.localEventsSuppressionInterval = 0.0
+            return src
+        }()
     }
 
     private static let maxUTF16ChunkSize = 20
@@ -754,6 +758,19 @@ public actor DesktopActionExecutor {
 
         let parkedCursor = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
 
+        if sleepBetweenFrames {
+            inputMonitor?.expectCursorWarp(to: target)
+            backend.warpPhysicalCursor(to: target, reassociate: true)
+            backend.postMouseEvent(
+                kind: .move,
+                button: button,
+                at: target,
+                clickState: 1,
+                userData: kSkyPilotSyntheticEventTag
+            )
+            try await performCancellableWait(milliseconds: 14, generation: generation)
+        }
+
         await cursorUpdater(target, 0.0, true)
         for clickIndex in 1...max(1, clickCount) {
             try pressMouseButton(
@@ -762,13 +779,23 @@ public actor DesktopActionExecutor {
                 clickState: Int64(clickIndex),
                 generation: generation
             )
+            if sleepBetweenFrames {
+                try await performCancellableWait(milliseconds: 28, generation: generation)
+            }
             releaseMouseButton(
                 button,
                 at: target,
                 clickState: Int64(clickIndex)
             )
+            if sleepBetweenFrames && clickIndex < max(1, clickCount) {
+                try await performCancellableWait(milliseconds: 24, generation: generation)
+            }
         }
         await cursorUpdater(target, 0.0, false)
+
+        if sleepBetweenFrames {
+            try? await performCancellableWait(milliseconds: 22, generation: generation)
+        }
 
         if preserveUserCursor, let parkedCursor, isStillActive(generation: generation) {
             restoreParkedPhysicalCursor(parkedCursor)

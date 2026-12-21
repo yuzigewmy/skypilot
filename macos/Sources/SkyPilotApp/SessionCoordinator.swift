@@ -1200,6 +1200,9 @@ public final class SessionCoordinator: ObservableObject {
         action: DesktopAction,
         in display: DisplayGeometry
     ) async {
+        if launcherPanel.isKeyWindow {
+            launcherPanel.makeFirstResponder(nil)
+        }
         ensureCursorPanelVisible()
 
         let status: CommandResultStatus

@@ -285,6 +285,30 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "open_application_or_url",
+      description:
+        "Launch or activate a macOS application (e.g. 'Safari', 'Google Chrome', 'Calculator') and/or open an http(s) URL directly without hunting for an auto-hidden Dock.",
+      parameters: {
+        type: "object",
+        properties: {
+          appName: {
+            type: "string",
+            description: "Optional macOS app name (e.g. 'Safari', 'Google Chrome').",
+          },
+          url: {
+            type: "string",
+            description: "Optional http:// or https:// URL to open.",
+          },
+          intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
+        },
+        required: ["intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "take_screenshot",
       description: "Request a fresh macOS desktop screenshot without performing any input action.",
       parameters: {

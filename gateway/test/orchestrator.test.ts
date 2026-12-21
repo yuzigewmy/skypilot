@@ -229,6 +229,7 @@ describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
       "show_screen_label",
       "clear_screen_annotations",
       "inspect_active_window",
+      "open_application_or_url",
       "run_desktop_automation",
     ]);
 

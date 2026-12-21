@@ -179,6 +179,25 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "open_application_or_url",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Directly launch or bring a macOS application (e.g. 'Safari', 'Google Chrome', 'Calculator', 'Notes') to the foreground and/or open an http(s) URL, even when the Dock is auto-hidden or another app is full-screen.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        appName: {
+          type: Type.STRING,
+          description: "Optional macOS application name such as 'Safari' or 'Google Chrome'.",
+        },
+        url: {
+          type: Type.STRING,
+          description: "Optional http:// or https:// URL to open.",
+        },
+      },
+    },
+  },
+  {
     name: "run_desktop_automation",
     behavior: Behavior.NON_BLOCKING,
     description:
@@ -202,12 +221,19 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
 ];
 
 export function clampNormalizedCoord(value: unknown, fallback = 500): number {
-  const numeric =
-    typeof value === "number"
-      ? value
-      : typeof value === "string" && value.trim().length > 0
-        ? Number(value)
-        : Number.NaN;
+  let numeric = Number.NaN;
+  if (typeof value === "number") {
+    numeric = value;
+  } else if (typeof value === "string" && value.trim().length > 0) {
+    numeric = Number(value);
+  } else if (Array.isArray(value) && value.length > 0) {
+    const nums = value.map((v) => Number(v)).filter((n) => Number.isFinite(n));
+    if (nums.length >= 2) {
+      numeric = (nums[0]! + nums[1]!) / 2;
+    } else if (nums.length === 1) {
+      numeric = nums[0]!;
+    }
+  }
   const base = Number.isFinite(numeric)
     ? numeric
     : Number.isFinite(fallback)
