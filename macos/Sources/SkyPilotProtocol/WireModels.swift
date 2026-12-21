@@ -1,0 +1,1117 @@
+import Foundation
+
+// MARK: - Normalized Geometry & Display Metadata
+
+public struct NormalizedPoint: Codable, Sendable, Equatable, Hashable {
+    public let x: Int
+    public let y: Int
+
+    public init(x: Int, y: Int) {
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct NormalizedRect: Codable, Sendable, Equatable, Hashable {
+    public let x1: Int
+    public let y1: Int
+    public let x2: Int
+    public let y2: Int
+
+    public init(x1: Int, y1: Int, x2: Int, y2: Int) {
+        self.x1 = x1
+        self.y1 = y1
+        self.x2 = x2
+        self.y2 = y2
+    }
+}
+
+public struct DisplayGeometry: Codable, Sendable, Equatable, Hashable {
+    public let id: UInt32
+    public let originX: Double
+    public let originY: Double
+    public let widthPoints: Double
+    public let heightPoints: Double
+    public let scaleFactor: Double
+
+    /// Programmatic initializer kept unchecked so `CoordinateMapper` unit tests and callers
+    /// can exercise degenerate or non-finite display geometries safely.
+    public init(
+        id: UInt32,
+        originX: Double = 0.0,
+        originY: Double = 0.0,
+        widthPoints: Double,
+        heightPoints: Double,
+        scaleFactor: Double
+    ) {
+        self.id = id
+        self.originX = originX
+        self.originY = originY
+        self.widthPoints = widthPoints
+        self.heightPoints = heightPoints
+        self.scaleFactor = scaleFactor
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case originX
+        case originY
+        case widthPoints
+        case heightPoints
+        case scaleFactor
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UInt32.self, forKey: .id)
+        let originX = try container.decodeIfPresent(Double.self, forKey: .originX) ?? 0.0
+        let originY = try container.decodeIfPresent(Double.self, forKey: .originY) ?? 0.0
+        let widthPoints = try container.decode(Double.self, forKey: .widthPoints)
+        let heightPoints = try container.decode(Double.self, forKey: .heightPoints)
+        let scaleFactor = try container.decode(Double.self, forKey: .scaleFactor)
+
+        guard originX.isFinite else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .originX,
+                in: container,
+                debugDescription: "DisplayGeometry.originX must be finite"
+            )
+        }
+        guard originY.isFinite else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .originY,
+                in: container,
+                debugDescription: "DisplayGeometry.originY must be finite"
+            )
+        }
+        guard widthPoints.isFinite, widthPoints > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .widthPoints,
+                in: container,
+                debugDescription: "DisplayGeometry.widthPoints must be finite and positive"
+            )
+        }
+        guard heightPoints.isFinite, heightPoints > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .heightPoints,
+                in: container,
+                debugDescription: "DisplayGeometry.heightPoints must be finite and positive"
+            )
+        }
+        guard scaleFactor.isFinite, scaleFactor > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .scaleFactor,
+                in: container,
+                debugDescription: "DisplayGeometry.scaleFactor must be finite and positive"
+            )
+        }
+
+        self.id = id
+        self.originX = originX
+        self.originY = originY
+        self.widthPoints = widthPoints
+        self.heightPoints = heightPoints
+        self.scaleFactor = scaleFactor
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(originX, forKey: .originX)
+        try container.encode(originY, forKey: .originY)
+        try container.encode(widthPoints, forKey: .widthPoints)
+        try container.encode(heightPoints, forKey: .heightPoints)
+        try container.encode(scaleFactor, forKey: .scaleFactor)
+    }
+}
+
+// MARK: - Protocol Enumerations
+
+public enum InterruptionScope: String, Codable, Sendable, Equatable, Hashable {
+    case pointer
+    case keyboard
+    case click
+    case escape
+}
+
+public enum CommandResultStatus: String, Codable, Sendable, Equatable, Hashable {
+    case ok
+    case skippedStale = "skipped_stale"
+    case blockedSafety = "blocked_safety"
+    case cancelledByUser = "cancelled_by_user"
+    case error
+}
+
+public enum DispatchOperation: String, Codable, Sendable, Equatable, Hashable {
+    case begin
+    case delta
+    case ready
+    case cancelled
+}
+
+public enum InteractionStatus: String, Codable, Sendable, Equatable, Hashable {
+    case inProgress = "IN_PROGRESS"
+    case idle = "IDLE"
+}
+
+public enum TranscriptRole: String, Codable, Sendable, Equatable, Hashable {
+    case user
+    case assistant
+}
+
+public enum MovementPreset: String, Codable, Sendable, Equatable, Hashable {
+    case deliberate
+    case balanced
+    case fast
+}
+
+public enum MouseButton: String, Codable, Sendable, Equatable, Hashable {
+    case left
+    case right
+    case middle
+}
+
+public enum InkTool: String, Codable, Sendable, Equatable, Hashable {
+    case pen
+    case highlighter
+    case eraser
+}
+
+public enum AnnotationShapeKind: String, Codable, Sendable, Equatable, Hashable {
+    case circle
+    case box
+    case arrow
+    case line
+    case polyline
+}
+
+// MARK: - DesktopAction (16 Discriminated Kinds)
+
+public enum DesktopActionKind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case move
+    case click
+    case doubleClick = "double_click"
+    case rightClick = "right_click"
+    case drag
+    case scroll
+    case type
+    case hotkey
+    case wait
+    case inspect
+    case confirm
+    case ink
+    case shape
+    case platter
+    case label
+    case clearAnnotations = "clear_annotations"
+}
+
+public enum DesktopAction: Codable, Sendable, Equatable {
+    case move(point: NormalizedPoint, preset: MovementPreset? = nil)
+    case click(point: NormalizedPoint, button: MouseButton = .left)
+    case doubleClick(point: NormalizedPoint)
+    case rightClick(point: NormalizedPoint)
+    case drag(
+        from: NormalizedPoint,
+        to: NormalizedPoint,
+        waypoints: [NormalizedPoint]? = nil
+    )
+    case scroll(point: NormalizedPoint, deltaX: Int, deltaY: Int)
+    case type(
+        text: String,
+        point: NormalizedPoint? = nil,
+        pressEnter: Bool = false,
+        clearFirst: Bool = false
+    )
+    case hotkey(keys: [String])
+    case wait(milliseconds: Int)
+    case inspect
+    case confirm(
+        confirmId: String,
+        point: NormalizedPoint,
+        title: String,
+        timeoutMs: Int
+    )
+    case ink(
+        id: String? = nil,
+        tool: InkTool = .pen,
+        points: [NormalizedPoint],
+        colorHex: String? = nil,
+        lineWidth: Double? = nil
+    )
+    case shape(
+        id: String? = nil,
+        shape: AnnotationShapeKind,
+        rect: NormalizedRect? = nil,
+        points: [NormalizedPoint]? = nil,
+        colorHex: String? = nil,
+        fillHex: String? = nil,
+        lineWidth: Double? = nil
+    )
+    case platter(
+        id: String? = nil,
+        rect: NormalizedRect,
+        title: String = "",
+        body: String,
+        tintHex: String? = nil,
+        cornerRadius: Double? = nil
+    )
+    case label(
+        id: String? = nil,
+        point: NormalizedPoint,
+        text: String,
+        style: String? = nil,
+        colorHex: String? = nil,
+        emphasized: Bool? = nil
+    )
+    case clearAnnotations(targetId: String? = nil)
+
+    public var kind: DesktopActionKind {
+        switch self {
+        case .move: return .move
+        case .click: return .click
+        case .doubleClick: return .doubleClick
+        case .rightClick: return .rightClick
+        case .drag: return .drag
+        case .scroll: return .scroll
+        case .type: return .type
+        case .hotkey: return .hotkey
+        case .wait: return .wait
+        case .inspect: return .inspect
+        case .confirm: return .confirm
+        case .ink: return .ink
+        case .shape: return .shape
+        case .platter: return .platter
+        case .label: return .label
+        case .clearAnnotations: return .clearAnnotations
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case point
+        case preset
+        case button
+        case from
+        case to
+        case waypoints
+        case deltaX
+        case deltaY
+        case text
+        case pressEnter
+        case clearFirst
+        case keys
+        case milliseconds
+        case confirmId
+        case title
+        case timeoutMs
+        case id
+        case tool
+        case points
+        case colorHex
+        case lineWidth
+        case shape
+        case rect
+        case fillHex
+        case body
+        case tintHex
+        case cornerRadius
+        case style
+        case emphasized
+        case targetId
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(DesktopActionKind.self, forKey: .kind)
+
+        switch kind {
+        case .move:
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            let preset = try container.decodeIfPresent(MovementPreset.self, forKey: .preset)
+            self = .move(point: point, preset: preset)
+
+        case .click:
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            let button = try container.decodeIfPresent(MouseButton.self, forKey: .button) ?? .left
+            self = .click(point: point, button: button)
+
+        case .doubleClick:
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            self = .doubleClick(point: point)
+
+        case .rightClick:
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            self = .rightClick(point: point)
+
+        case .drag:
+            let from = try container.decode(NormalizedPoint.self, forKey: .from)
+            let to = try container.decode(NormalizedPoint.self, forKey: .to)
+            let waypoints = try container.decodeIfPresent([NormalizedPoint].self, forKey: .waypoints)
+            self = .drag(from: from, to: to, waypoints: waypoints)
+
+        case .scroll:
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            let deltaX = try container.decode(Int.self, forKey: .deltaX)
+            let deltaY = try container.decode(Int.self, forKey: .deltaY)
+            self = .scroll(point: point, deltaX: deltaX, deltaY: deltaY)
+
+        case .type:
+            let text = try container.decode(String.self, forKey: .text)
+            let point = try container.decodeIfPresent(NormalizedPoint.self, forKey: .point)
+            let pressEnter = try container.decodeIfPresent(Bool.self, forKey: .pressEnter) ?? false
+            let clearFirst = try container.decodeIfPresent(Bool.self, forKey: .clearFirst) ?? false
+            self = .type(text: text, point: point, pressEnter: pressEnter, clearFirst: clearFirst)
+
+        case .hotkey:
+            let keys = try container.decode([String].self, forKey: .keys)
+            guard !keys.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .keys,
+                    in: container,
+                    debugDescription: "hotkey action requires at least one key"
+                )
+            }
+            self = .hotkey(keys: keys)
+
+        case .wait:
+            let milliseconds = try container.decode(Int.self, forKey: .milliseconds)
+            guard milliseconds >= 0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .milliseconds,
+                    in: container,
+                    debugDescription: "wait milliseconds must be non-negative"
+                )
+            }
+            self = .wait(milliseconds: milliseconds)
+
+        case .inspect:
+            self = .inspect
+
+        case .confirm:
+            let confirmId = try container.decode(String.self, forKey: .confirmId)
+            guard !confirmId.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .confirmId,
+                    in: container,
+                    debugDescription: "confirmId must be non-empty"
+                )
+            }
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            let title = try container.decode(String.self, forKey: .title)
+            let timeoutMs = try container.decode(Int.self, forKey: .timeoutMs)
+            guard timeoutMs > 0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .timeoutMs,
+                    in: container,
+                    debugDescription: "confirm timeoutMs must be positive"
+                )
+            }
+            self = .confirm(
+                confirmId: confirmId,
+                point: point,
+                title: title,
+                timeoutMs: timeoutMs
+            )
+
+        case .ink:
+            let id = try container.decodeIfPresent(String.self, forKey: .id)
+            let tool = try container.decode(InkTool.self, forKey: .tool)
+            let points = try container.decode([NormalizedPoint].self, forKey: .points)
+            guard !points.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .points,
+                    in: container,
+                    debugDescription: "ink action requires at least one point"
+                )
+            }
+            let colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
+            let lineWidth = try container.decodeIfPresent(Double.self, forKey: .lineWidth)
+            if let lineWidth {
+                guard lineWidth.isFinite, lineWidth > 0 else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .lineWidth,
+                        in: container,
+                        debugDescription: "ink lineWidth must be finite and positive"
+                    )
+                }
+            }
+            self = .ink(id: id, tool: tool, points: points, colorHex: colorHex, lineWidth: lineWidth)
+
+        case .shape:
+            let id = try container.decodeIfPresent(String.self, forKey: .id)
+            let shape = try container.decode(AnnotationShapeKind.self, forKey: .shape)
+            let rect = try container.decodeIfPresent(NormalizedRect.self, forKey: .rect)
+            let points = try container.decodeIfPresent([NormalizedPoint].self, forKey: .points)
+            if let points {
+                guard points.count >= 2 else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .points,
+                        in: container,
+                        debugDescription: "shape points must contain at least 2 points"
+                    )
+                }
+            }
+            if shape == .polyline {
+                guard points != nil || rect != nil else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .points,
+                        in: container,
+                        debugDescription: "polyline shape requires either points or rect"
+                    )
+                }
+            } else {
+                guard rect != nil else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .rect,
+                        in: container,
+                        debugDescription: "\(shape.rawValue) shape requires rect"
+                    )
+                }
+            }
+            let colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
+            let fillHex = try container.decodeIfPresent(String.self, forKey: .fillHex)
+            let lineWidth = try container.decodeIfPresent(Double.self, forKey: .lineWidth)
+            if let lineWidth {
+                guard lineWidth.isFinite, lineWidth > 0 else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .lineWidth,
+                        in: container,
+                        debugDescription: "shape lineWidth must be finite and positive"
+                    )
+                }
+            }
+            self = .shape(
+                id: id,
+                shape: shape,
+                rect: rect,
+                points: points,
+                colorHex: colorHex,
+                fillHex: fillHex,
+                lineWidth: lineWidth
+            )
+
+        case .platter:
+            let id = try container.decodeIfPresent(String.self, forKey: .id)
+            let rect = try container.decode(NormalizedRect.self, forKey: .rect)
+            let title = try container.decode(String.self, forKey: .title)
+            let body = try container.decode(String.self, forKey: .body)
+            let tintHex = try container.decodeIfPresent(String.self, forKey: .tintHex)
+            let cornerRadius = try container.decodeIfPresent(Double.self, forKey: .cornerRadius)
+            if let cornerRadius {
+                guard cornerRadius.isFinite, cornerRadius >= 0 else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .cornerRadius,
+                        in: container,
+                        debugDescription: "platter cornerRadius must be finite and non-negative"
+                    )
+                }
+            }
+            self = .platter(
+                id: id,
+                rect: rect,
+                title: title,
+                body: body,
+                tintHex: tintHex,
+                cornerRadius: cornerRadius
+            )
+
+        case .label:
+            let id = try container.decodeIfPresent(String.self, forKey: .id)
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            let text = try container.decode(String.self, forKey: .text)
+            let style = try container.decodeIfPresent(String.self, forKey: .style)
+            let colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
+            let emphasized = try container.decodeIfPresent(Bool.self, forKey: .emphasized)
+            self = .label(
+                id: id,
+                point: point,
+                text: text,
+                style: style,
+                colorHex: colorHex,
+                emphasized: emphasized
+            )
+
+        case .clearAnnotations:
+            let targetId = try container.decodeIfPresent(String.self, forKey: .targetId)
+            self = .clearAnnotations(targetId: targetId)
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind, forKey: .kind)
+
+        switch self {
+        case let .move(point, preset):
+            try container.encode(point, forKey: .point)
+            try container.encodeIfPresent(preset, forKey: .preset)
+
+        case let .click(point, button):
+            try container.encode(point, forKey: .point)
+            try container.encode(button, forKey: .button)
+
+        case let .doubleClick(point):
+            try container.encode(point, forKey: .point)
+
+        case let .rightClick(point):
+            try container.encode(point, forKey: .point)
+
+        case let .drag(from, to, waypoints):
+            try container.encode(from, forKey: .from)
+            try container.encode(to, forKey: .to)
+            try container.encodeIfPresent(waypoints, forKey: .waypoints)
+
+        case let .scroll(point, deltaX, deltaY):
+            try container.encode(point, forKey: .point)
+            try container.encode(deltaX, forKey: .deltaX)
+            try container.encode(deltaY, forKey: .deltaY)
+
+        case let .type(text, point, pressEnter, clearFirst):
+            try container.encodeIfPresent(point, forKey: .point)
+            try container.encode(text, forKey: .text)
+            try container.encode(pressEnter, forKey: .pressEnter)
+            try container.encode(clearFirst, forKey: .clearFirst)
+
+        case let .hotkey(keys):
+            try container.encode(keys, forKey: .keys)
+
+        case let .wait(milliseconds):
+            try container.encode(milliseconds, forKey: .milliseconds)
+
+        case .inspect:
+            break
+
+        case let .confirm(confirmId, point, title, timeoutMs):
+            try container.encode(confirmId, forKey: .confirmId)
+            try container.encode(point, forKey: .point)
+            try container.encode(title, forKey: .title)
+            try container.encode(timeoutMs, forKey: .timeoutMs)
+
+        case let .ink(id, tool, points, colorHex, lineWidth):
+            try container.encodeIfPresent(id, forKey: .id)
+            try container.encode(tool, forKey: .tool)
+            try container.encode(points, forKey: .points)
+            try container.encodeIfPresent(colorHex, forKey: .colorHex)
+            try container.encodeIfPresent(lineWidth, forKey: .lineWidth)
+
+        case let .shape(id, shape, rect, points, colorHex, fillHex, lineWidth):
+            try container.encodeIfPresent(id, forKey: .id)
+            try container.encode(shape, forKey: .shape)
+            try container.encodeIfPresent(rect, forKey: .rect)
+            try container.encodeIfPresent(points, forKey: .points)
+            try container.encodeIfPresent(colorHex, forKey: .colorHex)
+            try container.encodeIfPresent(fillHex, forKey: .fillHex)
+            try container.encodeIfPresent(lineWidth, forKey: .lineWidth)
+
+        case let .platter(id, rect, title, body, tintHex, cornerRadius):
+            try container.encodeIfPresent(id, forKey: .id)
+            try container.encode(rect, forKey: .rect)
+            try container.encode(title, forKey: .title)
+            try container.encode(body, forKey: .body)
+            try container.encodeIfPresent(tintHex, forKey: .tintHex)
+            try container.encodeIfPresent(cornerRadius, forKey: .cornerRadius)
+
+        case let .label(id, point, text, style, colorHex, emphasized):
+            try container.encodeIfPresent(id, forKey: .id)
+            try container.encode(point, forKey: .point)
+            try container.encode(text, forKey: .text)
+            try container.encodeIfPresent(style, forKey: .style)
+            try container.encodeIfPresent(colorHex, forKey: .colorHex)
+            try container.encodeIfPresent(emphasized, forKey: .emphasized)
+
+        case let .clearAnnotations(targetId):
+            try container.encodeIfPresent(targetId, forKey: .targetId)
+        }
+    }
+}
+
+// MARK: - Client -> Gateway Envelope
+
+public enum ClientEnvelope: Codable, Sendable, Equatable {
+    case sessionStart(
+        sessionId: String,
+        display: DisplayGeometry,
+        customInstructions: String? = nil,
+        voiceName: String? = nil
+    )
+    case mediaAudio(pcm16Base64: String, sampleRate: Int = 16_000)
+    case mediaAudioEnd
+    case mediaFrame(
+        frameId: Int,
+        captureNtpMs: Int64,
+        displayGeneration: Int,
+        widthPx: Int,
+        heightPx: Int,
+        jpegBase64: String
+    )
+    case inputText(text: String)
+    case inputNack(
+        revision: Int,
+        scope: InterruptionScope,
+        observedAtNtpMs: Int64,
+        latestValidFrameId: Int
+    )
+    case commandResult(
+        commandId: String,
+        status: CommandResultStatus,
+        detail: String? = nil,
+        axSnapshot: String? = nil
+    )
+    case confirmDecision(confirmId: String, approved: Bool)
+
+    private enum MessageType: String, Codable {
+        case sessionStart = "session.start"
+        case mediaAudio = "media.audio"
+        case mediaAudioEnd = "media.audio_end"
+        case mediaFrame = "media.frame"
+        case inputText = "input.text"
+        case inputNack = "input.nack"
+        case commandResult = "command.result"
+        case confirmDecision = "confirm.decision"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case sessionId
+        case display
+        case customInstructions
+        case voiceName
+        case pcm16Base64
+        case sampleRate
+        case frameId
+        case captureNtpMs
+        case displayGeneration
+        case widthPx
+        case heightPx
+        case jpegBase64
+        case text
+        case revision
+        case scope
+        case observedAtNtpMs
+        case latestValidFrameId
+        case commandId
+        case status
+        case detail
+        case axSnapshot
+        case confirmId
+        case approved
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let messageType = try container.decode(MessageType.self, forKey: .type)
+
+        switch messageType {
+        case .sessionStart:
+            let sessionId = try container.decode(String.self, forKey: .sessionId)
+            guard !sessionId.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .sessionId,
+                    in: container,
+                    debugDescription: "sessionId must be non-empty"
+                )
+            }
+            let display = try container.decode(DisplayGeometry.self, forKey: .display)
+            guard display.originX.isFinite,
+                  display.originY.isFinite,
+                  display.widthPoints.isFinite, display.widthPoints > 0,
+                  display.heightPoints.isFinite, display.heightPoints > 0,
+                  display.scaleFactor.isFinite, display.scaleFactor > 0
+            else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .display,
+                    in: container,
+                    debugDescription: "session.start display geometry must have positive finite dimensions"
+                )
+            }
+            self = .sessionStart(
+                sessionId: sessionId,
+                display: display,
+                customInstructions: try container.decodeIfPresent(String.self, forKey: .customInstructions),
+                voiceName: try container.decodeIfPresent(String.self, forKey: .voiceName)
+            )
+
+        case .mediaAudio:
+            let pcm16Base64 = try container.decode(String.self, forKey: .pcm16Base64)
+            let sampleRate = try container.decode(Int.self, forKey: .sampleRate)
+            guard !pcm16Base64.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .pcm16Base64,
+                    in: container,
+                    debugDescription: "pcm16Base64 must be non-empty"
+                )
+            }
+            guard sampleRate == 16_000 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .sampleRate,
+                    in: container,
+                    debugDescription: "media.audio sampleRate must be 16000"
+                )
+            }
+            self = .mediaAudio(pcm16Base64: pcm16Base64, sampleRate: sampleRate)
+
+        case .mediaAudioEnd:
+            self = .mediaAudioEnd
+
+        case .mediaFrame:
+            let frameId = try container.decode(Int.self, forKey: .frameId)
+            let captureNtpMs = try container.decode(Int64.self, forKey: .captureNtpMs)
+            let displayGeneration = try container.decode(Int.self, forKey: .displayGeneration)
+            let widthPx = try container.decode(Int.self, forKey: .widthPx)
+            let heightPx = try container.decode(Int.self, forKey: .heightPx)
+            let jpegBase64 = try container.decode(String.self, forKey: .jpegBase64)
+            guard frameId >= 1,
+                  captureNtpMs >= 0,
+                  displayGeneration >= 1,
+                  widthPx >= 1,
+                  heightPx >= 1,
+                  !jpegBase64.isEmpty
+            else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .frameId,
+                    in: container,
+                    debugDescription: "media.frame metadata violates positive/non-negative wire bounds"
+                )
+            }
+            self = .mediaFrame(
+                frameId: frameId,
+                captureNtpMs: captureNtpMs,
+                displayGeneration: displayGeneration,
+                widthPx: widthPx,
+                heightPx: heightPx,
+                jpegBase64: jpegBase64
+            )
+
+        case .inputText:
+            let text = try container.decode(String.self, forKey: .text)
+            guard !text.isEmpty, text.count <= 8_192 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .text,
+                    in: container,
+                    debugDescription: "input.text must contain 1...8192 characters"
+                )
+            }
+            self = .inputText(text: text)
+
+        case .inputNack:
+            let revision = try container.decode(Int.self, forKey: .revision)
+            let scope = try container.decode(InterruptionScope.self, forKey: .scope)
+            let observedAtNtpMs = try container.decode(Int64.self, forKey: .observedAtNtpMs)
+            let latestValidFrameId = try container.decode(Int.self, forKey: .latestValidFrameId)
+            guard revision >= 1, observedAtNtpMs >= 0, latestValidFrameId >= 0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .revision,
+                    in: container,
+                    debugDescription: "input.nack fields violate positive/non-negative wire bounds"
+                )
+            }
+            self = .inputNack(
+                revision: revision,
+                scope: scope,
+                observedAtNtpMs: observedAtNtpMs,
+                latestValidFrameId: latestValidFrameId
+            )
+
+        case .commandResult:
+            let commandId = try container.decode(String.self, forKey: .commandId)
+            guard !commandId.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .commandId,
+                    in: container,
+                    debugDescription: "commandId must be non-empty"
+                )
+            }
+            self = .commandResult(
+                commandId: commandId,
+                status: try container.decode(CommandResultStatus.self, forKey: .status),
+                detail: try container.decodeIfPresent(String.self, forKey: .detail),
+                axSnapshot: try container.decodeIfPresent(String.self, forKey: .axSnapshot)
+            )
+
+        case .confirmDecision:
+            let confirmId = try container.decode(String.self, forKey: .confirmId)
+            guard !confirmId.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .confirmId,
+                    in: container,
+                    debugDescription: "confirmId must be non-empty"
+                )
+            }
+            self = .confirmDecision(
+                confirmId: confirmId,
+                approved: try container.decode(Bool.self, forKey: .approved)
+            )
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+
+        switch self {
+        case let .sessionStart(sessionId, display, customInstructions, voiceName):
+            try container.encode(MessageType.sessionStart, forKey: .type)
+            try container.encode(sessionId, forKey: .sessionId)
+            try container.encode(display, forKey: .display)
+            try container.encodeIfPresent(customInstructions, forKey: .customInstructions)
+            try container.encodeIfPresent(voiceName, forKey: .voiceName)
+
+        case let .mediaAudio(pcm16Base64, sampleRate):
+            try container.encode(MessageType.mediaAudio, forKey: .type)
+            try container.encode(pcm16Base64, forKey: .pcm16Base64)
+            try container.encode(sampleRate, forKey: .sampleRate)
+
+        case .mediaAudioEnd:
+            try container.encode(MessageType.mediaAudioEnd, forKey: .type)
+
+        case let .mediaFrame(frameId, captureNtpMs, displayGeneration, widthPx, heightPx, jpegBase64):
+            try container.encode(MessageType.mediaFrame, forKey: .type)
+            try container.encode(frameId, forKey: .frameId)
+            try container.encode(captureNtpMs, forKey: .captureNtpMs)
+            try container.encode(displayGeneration, forKey: .displayGeneration)
+            try container.encode(widthPx, forKey: .widthPx)
+            try container.encode(heightPx, forKey: .heightPx)
+            try container.encode(jpegBase64, forKey: .jpegBase64)
+
+        case let .inputText(text):
+            try container.encode(MessageType.inputText, forKey: .type)
+            try container.encode(text, forKey: .text)
+
+        case let .inputNack(revision, scope, observedAtNtpMs, latestValidFrameId):
+            try container.encode(MessageType.inputNack, forKey: .type)
+            try container.encode(revision, forKey: .revision)
+            try container.encode(scope, forKey: .scope)
+            try container.encode(observedAtNtpMs, forKey: .observedAtNtpMs)
+            try container.encode(latestValidFrameId, forKey: .latestValidFrameId)
+
+        case let .commandResult(commandId, status, detail, axSnapshot):
+            try container.encode(MessageType.commandResult, forKey: .type)
+            try container.encode(commandId, forKey: .commandId)
+            try container.encode(status, forKey: .status)
+            try container.encodeIfPresent(detail, forKey: .detail)
+            try container.encodeIfPresent(axSnapshot, forKey: .axSnapshot)
+
+        case let .confirmDecision(confirmId, approved):
+            try container.encode(MessageType.confirmDecision, forKey: .type)
+            try container.encode(confirmId, forKey: .confirmId)
+            try container.encode(approved, forKey: .approved)
+        }
+    }
+}
+
+// MARK: - Gateway -> Client Command Dispatch & Envelope
+
+public struct CommandDispatchPayload: Codable, Sendable, Equatable {
+    public let commandId: String
+    public let basisFrameId: Int
+    public let basisCaptureNtpMs: Int64
+    public let displayGeneration: Int
+    public let op: DispatchOperation
+    public let intent: String?
+    public let action: DesktopAction
+
+    public init(
+        commandId: String,
+        basisFrameId: Int,
+        basisCaptureNtpMs: Int64,
+        displayGeneration: Int,
+        op: DispatchOperation,
+        intent: String? = nil,
+        action: DesktopAction
+    ) {
+        self.commandId = commandId
+        self.basisFrameId = basisFrameId
+        self.basisCaptureNtpMs = basisCaptureNtpMs
+        self.displayGeneration = displayGeneration
+        self.op = op
+        self.intent = intent
+        self.action = action
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case commandId
+        case basisFrameId
+        case basisCaptureNtpMs
+        case displayGeneration
+        case op
+        case intent
+        case action
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let commandId = try container.decode(String.self, forKey: .commandId)
+        let basisFrameId = try container.decode(Int.self, forKey: .basisFrameId)
+        let basisCaptureNtpMs = try container.decode(Int64.self, forKey: .basisCaptureNtpMs)
+        let displayGeneration = try container.decode(Int.self, forKey: .displayGeneration)
+
+        guard !commandId.isEmpty,
+              basisFrameId >= 0,
+              basisCaptureNtpMs >= 0,
+              displayGeneration >= 0
+        else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .commandId,
+                in: container,
+                debugDescription: "command.dispatch header violates wire invariants"
+            )
+        }
+
+        self.commandId = commandId
+        self.basisFrameId = basisFrameId
+        self.basisCaptureNtpMs = basisCaptureNtpMs
+        self.displayGeneration = displayGeneration
+        self.op = try container.decode(DispatchOperation.self, forKey: .op)
+        self.intent = try container.decodeIfPresent(String.self, forKey: .intent)
+        self.action = try container.decode(DesktopAction.self, forKey: .action)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(commandId, forKey: .commandId)
+        try container.encode(basisFrameId, forKey: .basisFrameId)
+        try container.encode(basisCaptureNtpMs, forKey: .basisCaptureNtpMs)
+        try container.encode(displayGeneration, forKey: .displayGeneration)
+        try container.encode(op, forKey: .op)
+        try container.encodeIfPresent(intent, forKey: .intent)
+        try container.encode(action, forKey: .action)
+    }
+}
+
+public enum ServerEnvelope: Codable, Sendable, Equatable {
+    case sessionReady(sessionId: String, modelLive: String, modelCua: String)
+    case voiceAudio(pcm24Base64: String)
+    case voiceTranscript(role: TranscriptRole, text: String, `final`: Bool)
+    case voiceInterrupted
+    case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil)
+    case commandDispatch(CommandDispatchPayload)
+    case sessionError(code: String, message: String)
+
+    private enum MessageType: String, Codable {
+        case sessionReady = "session.ready"
+        case voiceAudio = "voice.audio"
+        case voiceTranscript = "voice.transcript"
+        case voiceInterrupted = "voice.interrupted"
+        case sessionStatus = "session.status"
+        case commandDispatch = "command.dispatch"
+        case sessionError = "session.error"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case sessionId
+        case modelLive
+        case modelCua
+        case pcm24Base64
+        case role
+        case text
+        case `final`
+        case interactionStatus
+        case activeTask
+        case code
+        case message
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let messageType = try container.decode(MessageType.self, forKey: .type)
+
+        switch messageType {
+        case .sessionReady:
+            let sessionId = try container.decode(String.self, forKey: .sessionId)
+            let modelLive = try container.decode(String.self, forKey: .modelLive)
+            let modelCua = try container.decode(String.self, forKey: .modelCua)
+            guard !sessionId.isEmpty, !modelLive.isEmpty, !modelCua.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .sessionId,
+                    in: container,
+                    debugDescription: "session.ready identifiers must be non-empty"
+                )
+            }
+            self = .sessionReady(sessionId: sessionId, modelLive: modelLive, modelCua: modelCua)
+
+        case .voiceAudio:
+            let pcm24Base64 = try container.decode(String.self, forKey: .pcm24Base64)
+            guard !pcm24Base64.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .pcm24Base64,
+                    in: container,
+                    debugDescription: "voice.audio pcm24Base64 must be non-empty"
+                )
+            }
+            self = .voiceAudio(pcm24Base64: pcm24Base64)
+
+        case .voiceTranscript:
+            self = .voiceTranscript(
+                role: try container.decode(TranscriptRole.self, forKey: .role),
+                text: try container.decode(String.self, forKey: .text),
+                final: try container.decode(Bool.self, forKey: .final)
+            )
+
+        case .voiceInterrupted:
+            self = .voiceInterrupted
+
+        case .sessionStatus:
+            self = .sessionStatus(
+                interactionStatus: try container.decode(InteractionStatus.self, forKey: .interactionStatus),
+                activeTask: try container.decodeIfPresent(String.self, forKey: .activeTask)
+            )
+
+        case .commandDispatch:
+            self = .commandDispatch(try CommandDispatchPayload(from: decoder))
+
+        case .sessionError:
+            let code = try container.decode(String.self, forKey: .code)
+            guard !code.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .code,
+                    in: container,
+                    debugDescription: "session.error code must be non-empty"
+                )
+            }
+            self = .sessionError(
+                code: code,
+                message: try container.decode(String.self, forKey: .message)
+            )
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+
+        switch self {
+        case let .sessionReady(sessionId, modelLive, modelCua):
+            try container.encode(MessageType.sessionReady, forKey: .type)
+            try container.encode(sessionId, forKey: .sessionId)
+            try container.encode(modelLive, forKey: .modelLive)
+            try container.encode(modelCua, forKey: .modelCua)
+
+        case let .voiceAudio(pcm24Base64):
+            try container.encode(MessageType.voiceAudio, forKey: .type)
+            try container.encode(pcm24Base64, forKey: .pcm24Base64)
+
+        case let .voiceTranscript(role, text, isFinal):
+            try container.encode(MessageType.voiceTranscript, forKey: .type)
+            try container.encode(role, forKey: .role)
+            try container.encode(text, forKey: .text)
+            try container.encode(isFinal, forKey: .final)
+
+        case .voiceInterrupted:
+            try container.encode(MessageType.voiceInterrupted, forKey: .type)
+
+        case let .sessionStatus(interactionStatus, activeTask):
+            try container.encode(MessageType.sessionStatus, forKey: .type)
+            try container.encode(interactionStatus, forKey: .interactionStatus)
+            try container.encodeIfPresent(activeTask, forKey: .activeTask)
+
+        case let .commandDispatch(payload):
+            try container.encode(MessageType.commandDispatch, forKey: .type)
+            try payload.encode(to: encoder)
+
+        case let .sessionError(code, message):
+            try container.encode(MessageType.sessionError, forKey: .type)
+            try container.encode(code, forKey: .code)
+            try container.encode(message, forKey: .message)
+        }
+    }
+}
