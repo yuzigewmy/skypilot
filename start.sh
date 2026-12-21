@@ -7,6 +7,9 @@ MACOS_DIR="${ROOT_DIR}/macos"
 APP_BUNDLE="${MACOS_DIR}/build/SkyPilot.app"
 PID_FILE="${GATEWAY_DIR}/.gateway.pid"
 LOG_FILE="${GATEWAY_DIR}/gateway.log"
+LAUNCH_AGENT_LABEL="dev.skypilot.gateway"
+LAUNCH_AGENT_PLIST="${HOME}/Library/LaunchAgents/${LAUNCH_AGENT_LABEL}.plist"
+GUI_DOMAIN="gui/$(id -u)"
 
 # Ensure Node 24+ from mise / Homebrew is on PATH even when invoked from Finder or non-login shells.
 for candidate in \
@@ -28,6 +31,7 @@ if [[ -f "${GATEWAY_DIR}/.env" ]]; then
 fi
 
 stop_all() {
+  launchctl bootout "${GUI_DOMAIN}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
   if [[ -f "${PID_FILE}" ]]; then
     OLD_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
     if [[ -n "${OLD_PID}" ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
@@ -36,7 +40,7 @@ stop_all() {
     fi
     rm -f "${PID_FILE}"
   fi
-  osascript -e 'tell application id "dev.skypilot.mac" to quit' >/dev/null 2>&1 || true
+  pkill -x SkyPilot >/dev/null 2>&1 || osascript -e 'tell application id "dev.skypilot.mac" to quit' >/dev/null 2>&1 || true
 }
 
 if [[ "${1:-}" == "--stop" ]]; then
@@ -63,12 +67,38 @@ fi
 if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
   echo "==> [3/3] SkyPilot Gateway already healthy on http://127.0.0.1:${PORT}"
 else
-  echo "==> [3/3] Starting SkyPilot Gateway on http://127.0.0.1:${PORT}..."
-  (
-    cd "${GATEWAY_DIR}"
-    nohup npm start >"${LOG_FILE}" 2>&1 &
-    echo $! >"${PID_FILE}"
-  )
+  echo "==> [3/3] Starting SkyPilot Gateway LaunchAgent on http://127.0.0.1:${PORT}..."
+  NODE_BIN="$(command -v node)"
+  mkdir -p "${HOME}/Library/LaunchAgents"
+  cat >"${LAUNCH_AGENT_PLIST}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${NODE_BIN}</string>
+        <string>--env-file-if-exists=.env</string>
+        <string>dist/server.js</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>${GATEWAY_DIR}</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>${LOG_FILE}</string>
+    <key>StandardErrorPath</key>
+    <string>${LOG_FILE}</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "${GUI_DOMAIN}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
+  launchctl bootstrap "${GUI_DOMAIN}" "${LAUNCH_AGENT_PLIST}"
+  launchctl kickstart -k "${GUI_DOMAIN}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
 
   READY=0
   for _ in {1..30}; do
