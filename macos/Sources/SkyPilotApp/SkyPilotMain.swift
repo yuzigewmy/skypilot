@@ -1,12 +1,316 @@
+import AppKit
 import Foundation
-import SkyPilotProtocol
+import Metal
 import SkyPilotCapture
 import SkyPilotControl
 import SkyPilotOverlay
+import SkyPilotProtocol
+
+@MainActor
+final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private var coordinator: SessionCoordinator?
+    private let hotKeyMonitor = GlobalHotKeyMonitor()
+
+    private var connectMenuItem: NSMenuItem?
+    private var micMenuItem: NSMenuItem?
+    private var isTerminating = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let sessionCoordinator = SessionCoordinator()
+        self.coordinator = sessionCoordinator
+
+        setupStatusBarMenu()
+
+        _ = hotKeyMonitor.start(
+            onToggleLauncher: { [weak sessionCoordinator] in
+                Task { @MainActor in
+                    sessionCoordinator?.toggleLauncher()
+                }
+            },
+            onEmergencyStop: { [weak sessionCoordinator] in
+                Task { @MainActor in
+                    sessionCoordinator?.emergencyStop()
+                }
+            }
+        )
+
+        sessionCoordinator.showLauncher()
+
+        let autoConnect = ProcessInfo.processInfo.environment["SKYPILOT_AUTO_CONNECT"] ?? "1"
+        if autoConnect != "0" {
+            Task { @MainActor [weak self, weak sessionCoordinator] in
+                guard let sessionCoordinator else { return }
+                try? await sessionCoordinator.startSession()
+                self?.refreshMenuTitles()
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        hotKeyMonitor.stop()
+        guard let activeCoordinator = coordinator else {
+            return .terminateNow
+        }
+        guard !isTerminating else {
+            return .terminateLater
+        }
+        isTerminating = true
+        self.coordinator = nil
+
+        var didReply = false
+        let finishTermination: @MainActor () -> Void = {
+            guard !didReply else { return }
+            didReply = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+
+        Task { @MainActor in
+            await activeCoordinator.shutdown()
+            finishTermination()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500), clock: .continuous)
+            finishTermination()
+        }
+
+        return .terminateLater
+    }
+
+    // MARK: - Menu Bar Status Item
+
+    private func setupStatusBarMenu() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            if let icon = NSImage(
+                systemSymbolName: "sparkles",
+                accessibilityDescription: "SkyPilot"
+            ) {
+                icon.isTemplate = true
+                button.image = icon
+            } else {
+                button.title = "SkyPilot"
+            }
+            button.toolTip = "SkyPilot AI Co-Pilot"
+        }
+
+        let menu = NSMenu(title: "SkyPilot")
+
+        let toggleLauncherItem = NSMenuItem(
+            title: "Toggle Launcher",
+            action: #selector(handleToggleLauncher),
+            keyEquivalent: " "
+        )
+        toggleLauncherItem.keyEquivalentModifierMask = [.option]
+        toggleLauncherItem.target = self
+        menu.addItem(toggleLauncherItem)
+
+        let connectItem = NSMenuItem(
+            title: "Connect to Gateway",
+            action: #selector(handleToggleConnection),
+            keyEquivalent: ""
+        )
+        connectItem.target = self
+        menu.addItem(connectItem)
+        self.connectMenuItem = connectItem
+
+        let micItem = NSMenuItem(
+            title: "Start Microphone",
+            action: #selector(handleToggleMicrophone),
+            keyEquivalent: ""
+        )
+        micItem.target = self
+        menu.addItem(micItem)
+        self.micMenuItem = micItem
+
+        menu.addItem(.separator())
+
+        let clearItem = NSMenuItem(
+            title: "Clear Screen Annotations",
+            action: #selector(handleClearAnnotations),
+            keyEquivalent: ""
+        )
+        clearItem.target = self
+        menu.addItem(clearItem)
+
+        let stopItem = NSMenuItem(
+            title: "Emergency Stop",
+            action: #selector(handleEmergencyStop),
+            keyEquivalent: "."
+        )
+        stopItem.keyEquivalentModifierMask = [.command, .shift]
+        stopItem.target = self
+        menu.addItem(stopItem)
+
+        let gatewayURLItem = NSMenuItem(
+            title: "Configure Gateway URL…",
+            action: #selector(handleConfigureGatewayURL),
+            keyEquivalent: ","
+        )
+        gatewayURLItem.keyEquivalentModifierMask = [.command]
+        gatewayURLItem.target = self
+        menu.addItem(gatewayURLItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "Quit SkyPilot",
+            action: #selector(handleQuit),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        item.menu = menu
+        self.statusItem = item
+    }
+
+    private func refreshMenuTitles() {
+        guard let coordinator else { return }
+        connectMenuItem?.title = coordinator.isConnected ? "Disconnect Gateway" : "Connect to Gateway"
+        micMenuItem?.title = coordinator.isMicrophoneActive ? "Mute Microphone" : "Start Microphone"
+    }
+
+    @objc private func handleToggleLauncher() {
+        coordinator?.toggleLauncher()
+    }
+
+    @objc private func handleToggleConnection() {
+        guard let coordinator else { return }
+        Task { @MainActor [weak self] in
+            if coordinator.isConnected {
+                await coordinator.stopSession()
+            } else {
+                try? await coordinator.startSession()
+            }
+            self?.refreshMenuTitles()
+        }
+    }
+
+    @objc private func handleToggleMicrophone() {
+        coordinator?.toggleMicrophone()
+        refreshMenuTitles()
+    }
+
+    @objc private func handleClearAnnotations() {
+        guard let coordinator else { return }
+        coordinator.annotationOverlay.apply(
+            .clearAnnotations(targetId: nil),
+            in: coordinator.currentDisplayGeometry
+        )
+    }
+
+    @objc private func handleEmergencyStop() {
+        coordinator?.emergencyStop()
+        refreshMenuTitles()
+    }
+
+    @objc private func handleConfigureGatewayURL() {
+        guard let coordinator else { return }
+        let alert = NSAlert()
+        alert.messageText = "SkyPilot Gateway URL"
+        alert.informativeText = "Enter the WebSocket session endpoint (e.g. ws://127.0.0.1:8787/v1/session):"
+        alert.addButton(withTitle: "Save & Reconnect")
+        alert.addButton(withTitle: "Cancel")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        input.stringValue = coordinator.gatewayURL.absoluteString
+        alert.accessoryView = input
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let candidate = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let url = URL(string: candidate), url.scheme != nil {
+                coordinator.gatewayURL = url
+                Task { @MainActor [weak self] in
+                    try? await coordinator.startSession()
+                    self?.refreshMenuTitles()
+                }
+            }
+        }
+    }
+
+    @objc private func handleQuit() {
+        NSApplication.shared.terminate(nil)
+    }
+}
 
 @main
 struct SkyPilotMain {
+    static let appVersion = "0.1.0"
+    static let expectedBundleID = "dev.skypilot.mac"
+
     static func main() {
-        // Entry point implemented in Task 7.
+        let args = CommandLine.arguments
+
+        if args.contains("--version") {
+            let bundleID = Bundle.main.bundleIdentifier ?? expectedBundleID
+            let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+                ?? appVersion
+            print("SkyPilot \(version) (\(bundleID))")
+            fflush(stdout)
+            exit(0)
+        }
+
+        if args.contains("--self-check") {
+            let code = runSelfCheck()
+            fflush(stdout)
+            fflush(stderr)
+            exit(code)
+        }
+
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let delegate = SkyPilotAppDelegate()
+            app.delegate = delegate
+            app.setActivationPolicy(.accessory)
+            withExtendedLifetime(delegate) {
+                app.run()
+            }
+        }
+    }
+
+    private static func runSelfCheck() -> Int32 {
+        let bundleID = Bundle.main.bundleIdentifier ?? expectedBundleID
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            ?? appVersion
+
+        // 1. Verify SpeechEnvelopeFFT DSP pipeline.
+        var fft = SpeechEnvelopeFFT()
+        let silence = fft.processPCM16([Int16](repeating: 0, count: 1600))
+        let toneSamples: [Int16] = (0..<1600).map { i in
+            Int16((sin(2.0 * Double.pi * 440.0 * Double(i) / 16_000.0) * 12_000.0).rounded())
+        }
+        let speech = fft.processPCM16(toneSamples)
+        guard silence == 0.0, speech.isFinite, speech > 0.35, speech <= 1.0 else {
+            fputs("SkyPilot self-check FAILED: SpeechEnvelopeFFT out of bounds (silence=\(silence), speech=\(speech))\n", stderr)
+            return 1
+        }
+
+        // 2. Verify Metal device & BlossomOrb shader compilation.
+        var metalDeviceName = "unavailable"
+        var shaderSourceKind = "none"
+        if let device = MTLCreateSystemDefaultDevice() {
+            metalDeviceName = device.name
+            do {
+                let compiled = try BlossomOrbView.compileShaderLibrary(device: device, bundle: .main)
+                guard compiled.library.makeFunction(name: "blossomOrbVertex") != nil,
+                      compiled.library.makeFunction(name: "blossomOrbFragment") != nil
+                else {
+                    fputs("SkyPilot self-check FAILED: Missing Metal entrypoints in BlossomOrb shader\n", stderr)
+                    return 1
+                }
+                shaderSourceKind = compiled.usedBundleResource ? "bundle" : "embedded"
+            } catch {
+                fputs("SkyPilot self-check FAILED: Metal shader compilation error: \(error)\n", stderr)
+                return 1
+            }
+        }
+
+        print(
+            "SkyPilot self-check OK: version=\(version) bundle=\(bundleID) metal=\"\(metalDeviceName)\" shader=\(shaderSourceKind) fft=\(String(format: "%.3f", speech))"
+        )
+        return 0
     }
 }

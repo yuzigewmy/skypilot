@@ -1,0 +1,378 @@
+@preconcurrency import AVFoundation
+import Foundation
+
+public enum VoiceAudioEngineError: Error, Sendable, Equatable {
+    case invalidInputFormat
+    case converterCreationFailed
+}
+
+/// Injectable full-duplex audio interface for 16kHz PCM16 mic capture and 24kHz PCM16 barge-in playback.
+public protocol VoiceAudioControlling: AnyObject, Sendable {
+    func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws
+    func stopCapture()
+    func enqueuePlaybackPCM24(_ pcm24Data: Data)
+    func flushPlaybackImmediately()
+    func shutdown()
+}
+
+/// Production `AVAudioEngine` pipeline:
+/// - Captures hardware microphone input, resamples to `16kHz` 16-bit little-endian mono PCM chunks
+///   (`1600` samples = `3200` bytes = `100ms`), computes `SpeechEnvelopeFFT`, and emits `(pcmData, level)`.
+/// - Plays `24kHz` 16-bit little-endian mono PCM (`Gemini 4 Live` output) via `AVAudioPlayerNode` attached
+///   to `mainMixerNode`, supporting instant thread-safe queue flush on `voice.interrupted` or `Escape`.
+public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable {
+    public static let captureSampleRate: Double = 16_000.0
+    public static let captureChunkSamples: Int = 1_600 // 100ms @ 16kHz (3200 bytes)
+    public static let playbackSampleRate: Double = 24_000.0
+
+    private final class CaptureConverterInputState: @unchecked Sendable {
+        var didProvideBuffer = false
+        let buffer: AVAudioPCMBuffer
+
+        init(buffer: AVAudioPCMBuffer) {
+            self.buffer = buffer
+        }
+    }
+
+    private let lock = NSLock()
+
+    // Dedicated capture engine so muting/unmuting mic never glitches assistant playback.
+    private var captureEngine: AVAudioEngine?
+    private var captureTapInstalled = false
+    private var envelopeFFT = SpeechEnvelopeFFT()
+    private var pendingCaptureSamples: [Int16] = []
+
+    // Dedicated playback engine with AVAudioPlayerNode attached to mainMixerNode.
+    private let playbackEngine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private let playbackFormat: AVAudioFormat
+    private var playerNodeAttached = false
+    private var pendingPlaybackCarryByte: UInt8?
+
+    public init() {
+        self.playbackFormat = AVAudioFormat(
+            standardFormatWithSampleRate: Self.playbackSampleRate,
+            channels: 1
+        )!
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    // MARK: - 16kHz PCM16 Capture
+
+    public func startCapture(
+        onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void
+    ) throws {
+        stopCapture()
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            throw VoiceAudioEngineError.invalidInputFormat
+        }
+
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: Self.captureSampleRate,
+            channels: 1,
+            interleaved: true
+        ),
+        let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
+        else {
+            throw VoiceAudioEngineError.converterCreationFailed
+        }
+
+        lock.lock()
+        envelopeFFT.reset()
+        pendingCaptureSamples.removeAll(keepingCapacity: true)
+        pendingCaptureSamples.reserveCapacity(Self.captureChunkSamples * 2)
+        lock.unlock()
+
+        let tapBufferSize: AVAudioFrameCount = 2_048
+        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hwFormat) { [weak self] buffer, _ in
+            self?.processCapturedHardwareBuffer(
+                buffer,
+                converter: converter,
+                targetFormat: targetFormat,
+                onPCM16Chunk: onPCM16Chunk
+            )
+        }
+
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            throw error
+        }
+
+        lock.lock()
+        self.captureEngine = engine
+        self.captureTapInstalled = true
+        lock.unlock()
+    }
+
+    public func stopCapture() {
+        lock.lock()
+        let activeEngine = captureEngine
+        let hadTap = captureTapInstalled
+        captureEngine = nil
+        captureTapInstalled = false
+        pendingCaptureSamples.removeAll(keepingCapacity: false)
+        envelopeFFT.reset()
+        lock.unlock()
+
+        if let activeEngine {
+            if hadTap {
+                activeEngine.inputNode.removeTap(onBus: 0)
+            }
+            activeEngine.stop()
+        }
+    }
+
+    // MARK: - 24kHz PCM16 Playback & Instant Barge-In Flush
+
+    /// Pure conversion helper: decodes `24kHz` 16-bit little-endian mono PCM `Data` into a `24kHz`
+    /// `Float32` mono `AVAudioPCMBuffer` suitable for `AVAudioPlayerNode`.
+    public static func decodePCM24Int16ToFloatBuffer(
+        _ pcm24Data: Data,
+        format: AVAudioFormat? = nil
+    ) -> AVAudioPCMBuffer? {
+        let sampleCount = pcm24Data.count / 2
+        guard sampleCount > 0 else {
+            return nil
+        }
+
+        guard let resolvedFormat = format ?? AVAudioFormat(
+            standardFormatWithSampleRate: playbackSampleRate,
+            channels: 1
+        ),
+        let pcmBuffer = AVAudioPCMBuffer(
+            pcmFormat: resolvedFormat,
+            frameCapacity: AVAudioFrameCount(sampleCount)
+        ),
+        let floatChannel = pcmBuffer.floatChannelData?[0]
+        else {
+            return nil
+        }
+
+        pcmBuffer.frameLength = AVAudioFrameCount(sampleCount)
+        let invScale: Float = 1.0 / 32_768.0
+
+        pcm24Data.withUnsafeBytes { rawBuffer in
+            guard let bytes = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return
+            }
+            for i in 0..<sampleCount {
+                let low = UInt16(bytes[i * 2])
+                let high = UInt16(bytes[i * 2 + 1]) << 8
+                let sample = Int16(bitPattern: low | high)
+                floatChannel[i] = max(-1.0, min(1.0, Float(sample) * invScale))
+            }
+        }
+
+        return pcmBuffer
+    }
+
+    /// Reassembles even-byte 16-bit PCM frames across arbitrarily split network chunks by carrying
+    /// any trailing odd byte into the next invocation.
+    public static func consumeEvenPCMBytes(
+        incoming: Data,
+        carryByte: inout UInt8?
+    ) -> Data {
+        if incoming.isEmpty {
+            return Data()
+        }
+
+        var combined: Data
+        if let carry = carryByte {
+            combined = Data(capacity: 1 + incoming.count)
+            combined.append(carry)
+            combined.append(incoming)
+            carryByte = nil
+        } else {
+            combined = incoming
+        }
+
+        if combined.count < 2 {
+            carryByte = combined.first
+            return Data()
+        }
+
+        if !combined.count.isMultiple(of: 2) {
+            carryByte = combined.last
+            return combined.subdata(in: 0..<(combined.count - 1))
+        }
+
+        return combined
+    }
+
+    public func enqueuePlaybackPCM24(_ pcm24Data: Data) {
+        guard !pcm24Data.isEmpty else { return }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let evenPCMData = Self.consumeEvenPCMBytes(
+            incoming: pcm24Data,
+            carryByte: &pendingPlaybackCarryByte
+        )
+        guard let buffer = Self.decodePCM24Int16ToFloatBuffer(evenPCMData, format: playbackFormat) else {
+            return
+        }
+
+        do {
+            try ensurePlaybackEngineRunningLocked()
+        } catch {
+            return
+        }
+
+        playerNode.scheduleBuffer(buffer, completionHandler: nil)
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+    }
+
+    public func flushPlaybackImmediately() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        pendingPlaybackCarryByte = nil
+        guard playerNodeAttached, playbackEngine.isRunning else {
+            return
+        }
+        playerNode.stop()
+        playerNode.reset()
+    }
+
+    public func shutdown() {
+        stopCapture()
+
+        lock.lock()
+        pendingPlaybackCarryByte = nil
+        if playerNodeAttached && playbackEngine.isRunning {
+            playerNode.stop()
+            playerNode.reset()
+        }
+        if playbackEngine.isRunning {
+            playbackEngine.stop()
+        }
+        lock.unlock()
+    }
+
+    // MARK: - Private Helpers
+
+    private func ensurePlaybackEngineRunningLocked() throws {
+        if !playerNodeAttached {
+            playbackEngine.attach(playerNode)
+            playbackEngine.connect(
+                playerNode,
+                to: playbackEngine.mainMixerNode,
+                format: playbackFormat
+            )
+            playerNodeAttached = true
+        }
+        if !playbackEngine.isRunning {
+            playbackEngine.connect(
+                playerNode,
+                to: playbackEngine.mainMixerNode,
+                format: playbackFormat
+            )
+            playbackEngine.prepare()
+            try playbackEngine.start()
+        }
+    }
+
+    /// Converts an arbitrary hardware `AVAudioPCMBuffer` (e.g., 44.1kHz/48kHz mono or stereo Float32)
+    /// into 16kHz mono `Int16` samples using the supplied `AVAudioConverter`.
+    public static func convertHardwareBufferToPCM16Samples(
+        _ inputBuffer: AVAudioPCMBuffer,
+        converter: AVAudioConverter,
+        targetFormat: AVAudioFormat
+    ) -> [Int16] {
+        let inFrames = inputBuffer.frameLength
+        guard inFrames > 0 else { return [] }
+
+        let ratio = Self.captureSampleRate / max(1.0, inputBuffer.format.sampleRate)
+        let estimatedOutFrames = AVAudioFrameCount(ceil(Double(inFrames) * ratio) + 32)
+        guard let convertedBuffer = AVAudioPCMBuffer(
+            pcmFormat: targetFormat,
+            frameCapacity: max(64, estimatedOutFrames)
+        ) else {
+            return []
+        }
+
+        let inputState = CaptureConverterInputState(buffer: inputBuffer)
+        var conversionError: NSError?
+        let status = converter.convert(to: convertedBuffer, error: &conversionError) { _, outStatus in
+            if inputState.didProvideBuffer {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            inputState.didProvideBuffer = true
+            outStatus.pointee = .haveData
+            return inputState.buffer
+        }
+
+        guard conversionError == nil,
+              status == .haveData || status == .inputRanDry,
+              convertedBuffer.frameLength > 0,
+              let int16Ptr = convertedBuffer.int16ChannelData?[0]
+        else {
+            return []
+        }
+
+        let count = Int(convertedBuffer.frameLength)
+        return Array(UnsafeBufferPointer(start: int16Ptr, count: count))
+    }
+
+    private func processCapturedHardwareBuffer(
+        _ inputBuffer: AVAudioPCMBuffer,
+        converter: AVAudioConverter,
+        targetFormat: AVAudioFormat,
+        onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void
+    ) {
+        let newSamples = Self.convertHardwareBufferToPCM16Samples(
+            inputBuffer,
+            converter: converter,
+            targetFormat: targetFormat
+        )
+        guard !newSamples.isEmpty else { return }
+
+        var emittedChunks: [(Data, Float)] = []
+
+        lock.lock()
+        guard captureTapInstalled else {
+            lock.unlock()
+            return
+        }
+        pendingCaptureSamples.append(contentsOf: newSamples)
+
+        while pendingCaptureSamples.count >= Self.captureChunkSamples {
+            let chunkSlice = Array(pendingCaptureSamples.prefix(Self.captureChunkSamples))
+            pendingCaptureSamples.removeFirst(Self.captureChunkSamples)
+
+            let level = envelopeFFT.processPCM16(chunkSlice)
+            let pcmData = Self.encodeLittleEndianPCM16(chunkSlice)
+            emittedChunks.append((pcmData, level))
+        }
+        lock.unlock()
+
+        for (data, level) in emittedChunks {
+            onPCM16Chunk(data, level)
+        }
+    }
+
+    public static func encodeLittleEndianPCM16(_ samples: [Int16]) -> Data {
+        var data = Data(capacity: samples.count * 2)
+        for sample in samples {
+            let bits = UInt16(bitPattern: sample)
+            data.append(UInt8(truncatingIfNeeded: bits & 0x00FF))
+            data.append(UInt8(truncatingIfNeeded: (bits >> 8) & 0x00FF))
+        }
+        return data
+    }
+}

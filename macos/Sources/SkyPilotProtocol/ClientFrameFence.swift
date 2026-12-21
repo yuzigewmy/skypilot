@@ -15,6 +15,15 @@ public actor ClientFrameFence {
 
     public init() {}
 
+    public func reset() {
+        latestCapturedFrameId = 0
+        currentDisplayGeneration = 0
+        currentGenerationMinFrameId = 1
+        interruptionRevision = 0
+        minimumValidFrameId = 1
+        lastEscapeMinimumFrameId = 0
+    }
+
     public func recordCapturedFrame(frameId: Int, displayGeneration: Int) {
         guard frameId >= 1,
               displayGeneration >= 1,

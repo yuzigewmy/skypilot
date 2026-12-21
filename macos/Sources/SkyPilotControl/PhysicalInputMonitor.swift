@@ -84,7 +84,12 @@ private func physicalInputEventTapCallback(
     switch type {
     case .keyDown:
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        _ = monitor.recordKeyDownEvent(userData: userData, keyCode: keyCode, now: now)
+        _ = monitor.recordKeyDownEvent(
+            userData: userData,
+            keyCode: keyCode,
+            flags: event.flags,
+            now: now
+        )
 
     case .flagsChanged:
         _ = monitor.recordObservedEvent(
@@ -94,11 +99,39 @@ private func physicalInputEventTapCallback(
             now: now
         )
 
-    case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-        _ = monitor.recordObservedEvent(
+    case .leftMouseDown:
+        _ = monitor.recordMouseClickEvent(
             userData: userData,
-            scope: .click,
-            deltaPoints: 10.0,
+            button: .left,
+            isDown: true,
+            location: event.location,
+            now: now
+        )
+
+    case .leftMouseUp:
+        _ = monitor.recordMouseClickEvent(
+            userData: userData,
+            button: .left,
+            isDown: false,
+            location: event.location,
+            now: now
+        )
+
+    case .rightMouseDown:
+        _ = monitor.recordMouseClickEvent(
+            userData: userData,
+            button: .right,
+            isDown: true,
+            location: event.location,
+            now: now
+        )
+
+    case .otherMouseDown:
+        _ = monitor.recordMouseClickEvent(
+            userData: userData,
+            button: .middle,
+            isDown: true,
+            location: event.location,
             now: now
         )
 
@@ -147,7 +180,14 @@ private func physicalInputEventTapCallback(
 /// `CFRunLoop` thread, filtering out SkyPilot's own `0x534B5944`-tagged synthetic events and
 /// short-lived `CGWarpMouseCursorPosition` parked-pointer restoration moves.
 public final class PhysicalInputMonitor: @unchecked Sendable {
+    public static let tabKeyCode: Int64 = 48
     public static let escapeKeyCode: Int64 = 53
+    private static let confirmPillHitTolerancePoints: CGFloat = 4.0
+
+    private struct ConfirmationGate: Sendable {
+        var isActive: Bool = false
+        var pillScreenFrame: CGRect?
+    }
 
     private struct ExpectedCursorWarp: Sendable {
         let targetPoint: CGPoint
@@ -167,6 +207,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         var quietUntil: TimeInterval = -.infinity
         var onHumanInterruption: (@Sendable (InterruptionScope) -> Void)?
         var expectedWarp: ExpectedCursorWarp?
+        var confirmationGate = ConfirmationGate()
         var nextSessionID: UInt64 = 0
         var session = TapSessionHandle()
     }
@@ -199,6 +240,33 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     public func setInterruptionHandler(_ handler: (@Sendable (InterruptionScope) -> Void)?) {
         state.withLock { $0.onHumanInterruption = handler }
+    }
+
+    /// Configures the active `ConfirmPill` interaction gate so unmodified `Tab`, pointer movement
+    /// toward the pill, and left-clicks inside `pillScreenFrame` (expanded by `4pt`) do not trigger
+    /// self-sabotaging `input.nack`s or quiet periods while the user approves/cancels a confirmation.
+    public func setConfirmationGate(isActive: Bool, pillScreenFrame: CGRect?) {
+        let sanitizedFrame: CGRect? = {
+            guard isActive,
+                  let rect = pillScreenFrame,
+                  rect.origin.x.isFinite,
+                  rect.origin.y.isFinite,
+                  rect.size.width.isFinite,
+                  rect.size.height.isFinite,
+                  rect.size.width > 0,
+                  rect.size.height > 0
+            else {
+                return nil
+            }
+            return rect
+        }()
+
+        state.withLock { state in
+            state.confirmationGate = ConfirmationGate(
+                isActive: isActive,
+                pillScreenFrame: sanitizedFrame
+            )
+        }
     }
 
     /// Registers an expected untagged `.mouseMoved` landing near `targetPoint` caused by
@@ -240,7 +308,10 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
         let safeNow = now.isFinite ? now : ProcessInfo.processInfo.systemUptime
 
-        let suppressedByExpectedWarp = state.withLock { state -> Bool in
+        let suppressedByGateOrExpectedWarp = state.withLock { state -> Bool in
+            if state.confirmationGate.isActive {
+                return true
+            }
             guard let warp = state.expectedWarp else {
                 return false
             }
@@ -258,7 +329,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             return distanceToTarget <= warp.tolerancePoints
         }
 
-        if suppressedByExpectedWarp {
+        if suppressedByGateOrExpectedWarp {
             return false
         }
 
@@ -303,11 +374,69 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     }
 
     @discardableResult
+    public func recordMouseClickEvent(
+        userData: Int64,
+        button: MouseButton = .left,
+        isDown: Bool = true,
+        location: CGPoint,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        if Self.isSyntheticSkyPilotEvent(userData: userData) {
+            return false
+        }
+        guard isDown else {
+            return false
+        }
+
+        if button == .left, location.x.isFinite, location.y.isFinite {
+            let insideActiveConfirmPill = state.withLock { state -> Bool in
+                guard state.confirmationGate.isActive,
+                      let pillFrame = state.confirmationGate.pillScreenFrame
+                else {
+                    return false
+                }
+                return pillFrame
+                    .insetBy(
+                        dx: -Self.confirmPillHitTolerancePoints,
+                        dy: -Self.confirmPillHitTolerancePoints
+                    )
+                    .contains(location)
+            }
+            if insideActiveConfirmPill {
+                return false
+            }
+        }
+
+        return recordObservedEvent(
+            userData: userData,
+            scope: .click,
+            deltaPoints: 10.0,
+            now: now
+        )
+    }
+
+    @discardableResult
     public func recordKeyDownEvent(
         userData: Int64,
         keyCode: Int64,
+        flags: CGEventFlags = [],
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
+        if Self.isSyntheticSkyPilotEvent(userData: userData) {
+            return false
+        }
+        if keyCode == Self.tabKeyCode {
+            let blockingModifiers: CGEventFlags = [
+                .maskCommand,
+                .maskAlternate,
+                .maskControl,
+                .maskShift
+            ]
+            if flags.intersection(blockingModifiers).isEmpty,
+               state.withLock({ $0.confirmationGate.isActive }) {
+                return false
+            }
+        }
         let scope = Self.scopeForKeyCode(keyCode)
         return recordObservedEvent(userData: userData, scope: scope, deltaPoints: 10.0, now: now)
     }
@@ -337,6 +466,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         let watchedTypes: [CGEventType] = [
             .mouseMoved,
             .leftMouseDown,
+            .leftMouseUp,
             .rightMouseDown,
             .otherMouseDown,
             .leftMouseDragged,
@@ -475,6 +605,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     private func stopLocked() {
         let oldSession = state.withLock { state -> TapSessionHandle in
+            state.confirmationGate = ConfirmationGate()
             var current = state.session
             current.isStopped = true
             state.session = TapSessionHandle(

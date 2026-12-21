@@ -1,0 +1,1143 @@
+import AppKit
+import Combine
+import CoreGraphics
+import Foundation
+import os
+import SkyPilotCapture
+import SkyPilotControl
+import SkyPilotOverlay
+import SkyPilotProtocol
+
+// MARK: - Injectable Transport & Subsystem Protocols
+
+public protocol SessionWebSocketTransport: AnyObject, Sendable {
+    func connect(
+        url: URL,
+        onReceive: @escaping @Sendable (ServerEnvelope) -> Void,
+        onDisconnect: @escaping @Sendable ((any Error)?) -> Void
+    ) async throws
+    func send(_ envelope: ClientEnvelope) async throws
+    func disconnect() async
+}
+
+public protocol DesktopActionExecuting: AnyObject, Sendable {
+    func execute(
+        _ action: DesktopAction,
+        in display: DisplayGeometry,
+        cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
+    ) async throws
+    func emergencyReleaseAllHeldInputs()
+}
+
+extension DesktopActionExecutor: DesktopActionExecuting {}
+
+public protocol ScreenCapturing: AnyObject, Sendable {
+    func start(
+        excludedWindowIDs: Set<CGWindowID>,
+        maxWidthPx: Int,
+        fps: Double,
+        jpegQuality: Double,
+        onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
+    ) async throws
+    func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async
+    func captureNow() async -> CapturedScreenFrame?
+    func stop() async
+}
+
+extension ScreenStreamCapturer: ScreenCapturing {}
+
+public protocol SafetyEvaluating: Sendable {
+    func evaluate(action: DesktopAction, in display: DisplayGeometry) -> SafetyDecision
+}
+
+public struct LiveSafetyEvaluator: SafetyEvaluating {
+    public init() {}
+
+    public func evaluate(action: DesktopAction, in display: DisplayGeometry) -> SafetyDecision {
+        SafetyGuard.evaluateLive(action: action, in: display)
+    }
+}
+
+public struct ClosureSafetyEvaluator: SafetyEvaluating {
+    private let closure: @Sendable (DesktopAction, DisplayGeometry) -> SafetyDecision
+
+    public init(_ closure: @escaping @Sendable (DesktopAction, DisplayGeometry) -> SafetyDecision) {
+        self.closure = closure
+    }
+
+    public func evaluate(action: DesktopAction, in display: DisplayGeometry) -> SafetyDecision {
+        closure(action, display)
+    }
+}
+
+// MARK: - Production URLSession WebSocket Transport
+
+public enum WebSocketTransportError: Error, Sendable {
+    case notConnected
+    case encodingFailed
+}
+
+/// Production WebSocket transport backed by `URLSessionWebSocketTask` (`maximumMessageSize = 8 MiB`).
+public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unchecked Sendable {
+    public static let maxMessageSizeBytes: Int = 8 * 1024 * 1024
+
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var receiveLoopTask: Task<Void, Never>?
+    private var isClosingIntentionally = false
+
+    public init() {}
+
+    deinit {
+        receiveLoopTask?.cancel()
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        session?.invalidateAndCancel()
+    }
+
+    public func connect(
+        url: URL,
+        onReceive: @escaping @Sendable (ServerEnvelope) -> Void,
+        onDisconnect: @escaping @Sendable ((any Error)?) -> Void
+    ) async throws {
+        await disconnect()
+
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        let urlSession = URLSession(configuration: config)
+        let task = urlSession.webSocketTask(with: url)
+        task.maximumMessageSize = Self.maxMessageSizeBytes
+
+        lock.withLock {
+            self.session = urlSession
+            self.webSocketTask = task
+            self.isClosingIntentionally = false
+        }
+
+        task.resume()
+
+        let loopTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let decoder = JSONDecoder()
+            while !Task.isCancelled {
+                do {
+                    let message = try await task.receive()
+                    let payloadData: Data?
+                    switch message {
+                    case let .string(text):
+                        payloadData = text.data(using: .utf8)
+                    case let .data(binary):
+                        payloadData = binary
+                    @unknown default:
+                        payloadData = nil
+                    }
+
+                    if let payloadData,
+                       let envelope = try? decoder.decode(ServerEnvelope.self, from: payloadData) {
+                        onReceive(envelope)
+                    }
+                } catch {
+                    guard let self else { return }
+                    let (intentional, activeSession): (Bool, URLSession?) = {
+                        self.lock.lock()
+                        defer { self.lock.unlock() }
+                        let wasIntentional = self.isClosingIntentionally
+                        let currentSession: URLSession?
+                        if self.webSocketTask === task {
+                            currentSession = self.session
+                            self.webSocketTask = nil
+                            self.receiveLoopTask = nil
+                            self.session = nil
+                        } else {
+                            currentSession = nil
+                        }
+                        return (wasIntentional, currentSession)
+                    }()
+                    activeSession?.invalidateAndCancel()
+                    if !intentional {
+                        onDisconnect(error)
+                    }
+                    return
+                }
+            }
+        }
+
+        lock.withLock {
+            self.receiveLoopTask = loopTask
+        }
+    }
+
+    public func send(_ envelope: ClientEnvelope) async throws {
+        let task: URLSessionWebSocketTask? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return webSocketTask
+        }()
+        guard let task else {
+            throw WebSocketTransportError.notConnected
+        }
+
+        let encoder = JSONEncoder()
+        let data = try encoder.encode(envelope)
+        guard let jsonText = String(data: data, encoding: .utf8) else {
+            throw WebSocketTransportError.encodingFailed
+        }
+        try await task.send(.string(jsonText))
+    }
+
+    public func disconnect() async {
+        let (task, loop, urlSession): (URLSessionWebSocketTask?, Task<Void, Never>?, URLSession?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            isClosingIntentionally = true
+            let t = webSocketTask
+            let l = receiveLoopTask
+            let s = session
+            webSocketTask = nil
+            receiveLoopTask = nil
+            session = nil
+            return (t, l, s)
+        }()
+
+        loop?.cancel()
+        task?.cancel(with: .normalClosure, reason: nil)
+        urlSession?.invalidateAndCancel()
+    }
+}
+
+// MARK: - Session Coordinator
+
+/// Orchestrates the closed-loop SkyPilot runtime across:
+/// - Gateway WebSocket (`/v1/session`)
+/// - Self-excluding `ScreenStreamCapturer` (`LauncherPanel`, `AgentCursorPanel`, `DesktopAnnotationOverlay`)
+/// - Full-duplex `VoiceAudioEngine` (16kHz PCM16 mic + `SpeechEnvelopeFFT` -> `BlossomOrbView` + 24kHz barge-in flush)
+/// - `< 15ms` `PhysicalInputMonitor` emergency release + `ClientFrameFence` `input.nack` causal gating
+/// - `SafetyGuard` live context protection + `AgentCursorPanel` `ConfirmPill` + `DesktopActionExecutor`
+@MainActor
+public final class SessionCoordinator: ObservableObject {
+    public static let defaultGatewayURL = URL(string: "ws://127.0.0.1:8787/v1/session")!
+    private static let defaultLocalConfirmTimeoutMs: Int = 15_000
+
+    private enum CoordinatorEvent: Sendable {
+        case capturedFrame(CapturedScreenFrame)
+        case humanInterruption(InterruptionScope, observedAtNtpMs: Int64)
+        case serverEnvelope(ServerEnvelope)
+        case transportDisconnected(String?)
+    }
+
+    private struct ExcludedWindowSyncState: Equatable {
+        var windowIDs: Set<CGWindowID> = []
+        var visibleWindowIDs: Set<CGWindowID> = []
+    }
+
+    @Published public var gatewayURL: URL
+    @Published public private(set) var isConnected: Bool = false
+    @Published public private(set) var isMicrophoneActive: Bool = false
+    @Published public private(set) var interactionStatus: InteractionStatus = .idle
+    @Published public private(set) var activeTaskDescription: String?
+    @Published public private(set) var latestTranscript: String = ""
+    @Published public private(set) var statusMessage: String = "Disconnected"
+    @Published public private(set) var currentDisplayGeometry: DisplayGeometry
+    @Published public private(set) var currentDisplayGeneration: Int = 0
+
+    public var customInstructions: String?
+    public var voiceName: String?
+
+    public let launcherPanel: LauncherPanel
+    public let cursorPanel: AgentCursorPanel
+    public let annotationOverlay: DesktopAnnotationOverlay
+    public let frameFence: ClientFrameFence
+
+    private let transportFactory: @Sendable () -> any SessionWebSocketTransport
+    private let voiceEngine: any VoiceAudioControlling
+    private let actionExecutor: any DesktopActionExecuting
+    private let screenCapturer: any ScreenCapturing
+    private let inputMonitor: PhysicalInputMonitor
+    private let safetyEvaluator: any SafetyEvaluating
+    private let axInspector: @Sendable (String?) -> String
+    private let installHardwareEventTap: Bool
+    private let localConfirmTimeoutMs: Int
+
+    private var activeTransport: (any SessionWebSocketTransport)?
+    private var isSessionActive: Bool = false
+    private var eventLoopTask: Task<Void, Never>?
+    private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
+
+    private var outboundQueue: [ClientEnvelope] = []
+    private var outboundDrainTask: Task<Void, Never>?
+
+    private var lastRecordedFrameId: Int = 0
+    private var lastExcludedSyncState = ExcludedWindowSyncState()
+    private var lastAXTreeBaseline: String?
+    private var lastEscapeInterruptionUptime: TimeInterval = -.infinity
+    private let lastInterruptionScopeLock = OSAllocatedUnfairLock<InterruptionScope?>(initialState: nil)
+    private var inFlightCommandTasks: [String: Task<Void, Never>] = [:]
+    private var cancelledByServerCommandIDs: Set<String> = []
+
+    public init(
+        gatewayURL: URL? = nil,
+        initialDisplayGeometry: DisplayGeometry? = nil,
+        launcherPanel: LauncherPanel? = nil,
+        cursorPanel: AgentCursorPanel? = nil,
+        annotationOverlay: DesktopAnnotationOverlay? = nil,
+        frameFence: ClientFrameFence = ClientFrameFence(),
+        transportFactory: @escaping @Sendable () -> any SessionWebSocketTransport = {
+            URLSessionWebSocketTransport()
+        },
+        voiceEngine: any VoiceAudioControlling = VoiceAudioEngine(),
+        actionExecutor: (any DesktopActionExecuting)? = nil,
+        screenCapturer: any ScreenCapturing = ScreenStreamCapturer(),
+        inputMonitor: PhysicalInputMonitor = PhysicalInputMonitor(),
+        safetyEvaluator: any SafetyEvaluating = LiveSafetyEvaluator(),
+        axInspector: @escaping @Sendable (String?) -> String = { previousSnapshot in
+            AXWindowInspector.inspectFrontmostApplication(previousSnapshot: previousSnapshot)
+        },
+        installHardwareEventTap: Bool = true,
+        localConfirmTimeoutMs: Int = 15_000
+    ) {
+        let resolvedURL = gatewayURL ?? Self.resolveConfiguredGatewayURL()
+        let resolvedGeometry = initialDisplayGeometry ?? Self.resolveMainDisplayGeometry()
+
+        self.gatewayURL = resolvedURL
+        self.currentDisplayGeometry = resolvedGeometry
+        self.launcherPanel = launcherPanel ?? LauncherPanel()
+        self.cursorPanel = cursorPanel ?? AgentCursorPanel()
+        self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay()
+        self.frameFence = frameFence
+        self.transportFactory = transportFactory
+        self.voiceEngine = voiceEngine
+        self.inputMonitor = inputMonitor
+        self.actionExecutor = actionExecutor ?? DesktopActionExecutor(inputMonitor: inputMonitor)
+        self.screenCapturer = screenCapturer
+        self.safetyEvaluator = safetyEvaluator
+        self.axInspector = axInspector
+        self.installHardwareEventTap = installHardwareEventTap
+        self.localConfirmTimeoutMs = max(500, localConfirmTimeoutMs)
+
+        wireLauncherCallbacks()
+    }
+
+    // MARK: - Session Lifecycle
+
+    public func startSession() async throws {
+        await stopSession()
+
+        await frameFence.reset()
+        currentDisplayGeneration = 0
+        annotationOverlay.attachToDisplay(currentDisplayGeometry)
+        lastRecordedFrameId = 0
+        lastAXTreeBaseline = nil
+        lastEscapeInterruptionUptime = -.infinity
+        lastInterruptionScopeLock.withLock { $0 = nil }
+        cancelledByServerCommandIDs.removeAll()
+        inputMonitor.setConfirmationGate(isActive: false, pillScreenFrame: nil)
+
+        let (stream, continuation) = AsyncStream<CoordinatorEvent>.makeStream()
+        self.eventContinuation = continuation
+        self.isSessionActive = true
+
+        self.eventLoopTask = Task { @MainActor [weak self] in
+            for await event in stream {
+                guard let self, self.isSessionActive else { break }
+                await self.processEvent(event)
+            }
+        }
+
+        // Wire <15ms physical human input interruption before connecting / executing actions.
+        let executor = self.actionExecutor
+        let voice = self.voiceEngine
+        let scopeLock = self.lastInterruptionScopeLock
+        let interruptionCallback: @Sendable (InterruptionScope) -> Void = { scope in
+            scopeLock.withLock { $0 = scope }
+            // 1. Immediate hardware release (< 2ms) before hopping actors.
+            executor.emergencyReleaseAllHeldInputs()
+            if scope == .escape {
+                voice.flushPlaybackImmediately()
+            }
+            let observedMs = Self.currentNtpMilliseconds()
+            continuation.yield(.humanInterruption(scope, observedAtNtpMs: observedMs))
+        }
+
+        if installHardwareEventTap {
+            if !inputMonitor.start(onHumanInterruption: interruptionCallback) {
+                inputMonitor.setInterruptionHandler(interruptionCallback)
+            }
+        } else {
+            inputMonitor.setInterruptionHandler(interruptionCallback)
+        }
+
+        let transport = transportFactory()
+        self.activeTransport = transport
+        self.statusMessage = "Connecting…"
+        self.launcherPanel.updateStatusText(statusMessage)
+
+        do {
+            try await transport.connect(
+                url: gatewayURL,
+                onReceive: { envelope in
+                    continuation.yield(.serverEnvelope(envelope))
+                },
+                onDisconnect: { error in
+                    continuation.yield(.transportDisconnected(error?.localizedDescription))
+                }
+            )
+
+            let sessionId = "sess_\(UUID().uuidString.lowercased())"
+            try await transport.send(
+                .sessionStart(
+                    sessionId: sessionId,
+                    display: currentDisplayGeometry,
+                    customInstructions: customInstructions,
+                    voiceName: voiceName
+                )
+            )
+            self.isConnected = true
+            self.statusMessage = "Connected"
+            self.launcherPanel.updateStatusText("Connected · Ready")
+        } catch {
+            await stopSession()
+            throw error
+        }
+
+        let initialSyncState = currentExcludedSyncState()
+        self.lastExcludedSyncState = initialSyncState
+
+        do {
+            try await screenCapturer.start(
+                excludedWindowIDs: initialSyncState.windowIDs,
+                maxWidthPx: 1440,
+                fps: 2.0,
+                jpegQuality: 0.72,
+                onFrame: { frame in
+                    continuation.yield(.capturedFrame(frame))
+                }
+            )
+        } catch {
+            // Keep WebSocket session alive (voice & text prompts remain operational even before TCC Screen Recording is granted).
+            self.statusMessage = "Screen Recording permission required"
+            self.launcherPanel.updateStatusText(statusMessage)
+        }
+    }
+
+    public func stopSession() async {
+        let hadActiveResources = isSessionActive || activeTransport != nil || isMicrophoneActive
+        isSessionActive = false
+        guard hadActiveResources else {
+            return
+        }
+
+        await teardownActiveSessionResources(
+            finalStatusMessage: "Disconnected",
+            cancelEventLoop: true
+        )
+    }
+
+    private func teardownActiveSessionResources(
+        finalStatusMessage: String,
+        cancelEventLoop: Bool
+    ) async {
+        isSessionActive = false
+        cancelAllInFlightCommandTasks()
+        actionExecutor.emergencyReleaseAllHeldInputs()
+        cursorPanel.resolveActiveConfirmation(approved: false)
+        inputMonitor.setConfirmationGate(isActive: false, pillScreenFrame: nil)
+
+        stopMicrophoneCapture(sendAudioEnd: false)
+        voiceEngine.flushPlaybackImmediately()
+        inputMonitor.stop()
+
+        eventContinuation?.finish()
+        eventContinuation = nil
+        if cancelEventLoop {
+            eventLoopTask?.cancel()
+            eventLoopTask = nil
+        }
+
+        outboundDrainTask?.cancel()
+        outboundDrainTask = nil
+        outboundQueue.removeAll()
+        cancelledByServerCommandIDs.removeAll()
+
+        await screenCapturer.stop()
+
+        if let transport = activeTransport {
+            activeTransport = nil
+            await transport.disconnect()
+        }
+
+        isConnected = false
+        interactionStatus = .idle
+        activeTaskDescription = nil
+        lastExcludedSyncState = ExcludedWindowSyncState()
+        launcherPanel.updateSpeechAndInteraction(speechLevel: 0.0, status: .idle)
+        statusMessage = finalStatusMessage
+        launcherPanel.updateStatusText(finalStatusMessage)
+    }
+
+    public func shutdown() async {
+        await stopSession()
+        voiceEngine.shutdown()
+        launcherPanel.close()
+        cursorPanel.close()
+        annotationOverlay.close()
+    }
+
+    // MARK: - User Controls (Launcher, Prompt, Microphone, Emergency Stop)
+
+    public func toggleLauncher() {
+        launcherPanel.toggleLauncher()
+        refreshExcludedWindowsIfNeeded()
+    }
+
+    public func showLauncher() {
+        launcherPanel.showLauncher(focusPrompt: true)
+        refreshExcludedWindowsIfNeeded()
+    }
+
+    public func submitTextPrompt(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let clamped = trimmed.count > 8_192 ? String(trimmed.prefix(8_192)) : trimmed
+        launcherPanel.updateStatusText("You: \(clamped)")
+        sendOutboundAsync(.inputText(text: clamped))
+    }
+
+    public func toggleMicrophone() {
+        if isMicrophoneActive {
+            stopMicrophoneCapture(sendAudioEnd: true)
+        } else {
+            do {
+                try startMicrophoneCapture()
+            } catch {
+                statusMessage = "Microphone unavailable: \(error.localizedDescription)"
+                launcherPanel.updateStatusText(statusMessage)
+            }
+        }
+    }
+
+    public func startMicrophoneCapture() throws {
+        guard !isMicrophoneActive else { return }
+        try voiceEngine.startCapture { [weak self] pcm16Data, level in
+            let base64 = pcm16Data.base64EncodedString()
+            Task { @MainActor [weak self] in
+                guard let self, self.isMicrophoneActive else { return }
+                self.launcherPanel.orbView.speechLevel = level
+                if self.isSessionActive && !base64.isEmpty {
+                    self.sendOutboundAsync(.mediaAudio(pcm16Base64: base64, sampleRate: 16_000))
+                }
+            }
+        }
+        isMicrophoneActive = true
+        launcherPanel.updateMicrophoneState(isActive: true)
+        launcherPanel.updateStatusText("Listening…")
+    }
+
+    public func stopMicrophoneCapture(sendAudioEnd: Bool = true) {
+        let wasActive = isMicrophoneActive
+        voiceEngine.stopCapture()
+        isMicrophoneActive = false
+        launcherPanel.updateMicrophoneState(isActive: false)
+        if wasActive && sendAudioEnd && isSessionActive {
+            sendOutboundAsync(.mediaAudioEnd)
+        }
+    }
+
+    public func emergencyStop() {
+        lastInterruptionScopeLock.withLock { $0 = .escape }
+        actionExecutor.emergencyReleaseAllHeldInputs()
+        voiceEngine.flushPlaybackImmediately()
+        cancelAllInFlightCommandTasks()
+        cursorPanel.resolveActiveConfirmation(approved: false)
+        syncConfirmationGateWithCursorPanel()
+        annotationOverlay.apply(.clearAnnotations(targetId: nil), in: currentDisplayGeometry)
+
+        if isSessionActive {
+            eventContinuation?.yield(
+                .humanInterruption(.escape, observedAtNtpMs: Self.currentNtpMilliseconds())
+            )
+        }
+        launcherPanel.updateStatusText("Stopped")
+    }
+
+    // MARK: - Self-Excluding Window ID Management
+
+    public func currentExcludedWindowIDs() -> Set<CGWindowID> {
+        currentExcludedSyncState().windowIDs
+    }
+
+    private func currentExcludedSyncState() -> ExcludedWindowSyncState {
+        var ids = Set<CGWindowID>()
+        var visibleIDs = Set<CGWindowID>()
+
+        for panel in [launcherPanel, cursorPanel, annotationOverlay] as [NSPanel] {
+            if panel.windowNumber > 0 {
+                let wid = CGWindowID(panel.windowNumber)
+                ids.insert(wid)
+                if panel.isVisible {
+                    visibleIDs.insert(wid)
+                }
+            }
+        }
+        return ExcludedWindowSyncState(windowIDs: ids, visibleWindowIDs: visibleIDs)
+    }
+
+    public func refreshExcludedWindowsIfNeeded() {
+        let currentState = currentExcludedSyncState()
+        guard currentState != lastExcludedSyncState else {
+            return
+        }
+        lastExcludedSyncState = currentState
+        guard isSessionActive else {
+            return
+        }
+        let capturer = self.screenCapturer
+        let windowIDs = currentState.windowIDs
+        Task {
+            await capturer.updateExcludedWindows(windowIDs)
+        }
+    }
+
+    private func syncConfirmationGateWithCursorPanel() {
+        if cursorPanel.activeConfirmationID != nil,
+           let pillFrame = cursorPanel.activeConfirmPillScreenFrame {
+            inputMonitor.setConfirmationGate(isActive: true, pillScreenFrame: pillFrame)
+        } else {
+            inputMonitor.setConfirmationGate(isActive: false, pillScreenFrame: nil)
+        }
+    }
+
+    // MARK: - Ordered Coordinator Event Processing
+
+    private func processEvent(_ event: CoordinatorEvent) async {
+        switch event {
+        case let .capturedFrame(frame):
+            await handleCapturedFrame(frame)
+
+        case let .humanInterruption(scope, observedAtNtpMs):
+            await handleHumanInterruption(scope: scope, observedAtNtpMs: observedAtNtpMs)
+
+        case let .serverEnvelope(envelope):
+            await handleServerEnvelope(envelope)
+
+        case let .transportDisconnected(reason):
+            let message = reason.map { "Disconnected: \($0)" } ?? "Disconnected"
+            await teardownActiveSessionResources(
+                finalStatusMessage: message,
+                cancelEventLoop: false
+            )
+            eventLoopTask = nil
+        }
+    }
+
+    private func handleCapturedFrame(_ frame: CapturedScreenFrame) async {
+        guard isSessionActive,
+              frame.frameId > lastRecordedFrameId,
+              frame.displayGeneration >= 1,
+              frame.widthPx >= 1,
+              frame.heightPx >= 1,
+              !frame.jpegData.isEmpty
+        else {
+            return
+        }
+
+        lastRecordedFrameId = frame.frameId
+        if currentDisplayGeometry != frame.geometry {
+            currentDisplayGeometry = frame.geometry
+            annotationOverlay.attachToDisplay(frame.geometry)
+        }
+        currentDisplayGeneration = frame.displayGeneration
+
+        await frameFence.recordCapturedFrame(
+            frameId: frame.frameId,
+            displayGeneration: frame.displayGeneration
+        )
+
+        sendOutboundAsync(
+            .mediaFrame(
+                frameId: frame.frameId,
+                captureNtpMs: max(0, frame.captureNtpMs),
+                displayGeneration: frame.displayGeneration,
+                widthPx: frame.widthPx,
+                heightPx: frame.heightPx,
+                jpegBase64: frame.jpegData.base64EncodedString()
+            )
+        )
+    }
+
+    private func handleHumanInterruption(
+        scope: InterruptionScope,
+        observedAtNtpMs: Int64
+    ) async {
+        lastInterruptionScopeLock.withLock { $0 = scope }
+        cancelAllInFlightCommandTasks()
+
+        if scope == .escape {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if nowUptime - lastEscapeInterruptionUptime <= 0.5 {
+                annotationOverlay.apply(.clearAnnotations(targetId: nil), in: currentDisplayGeometry)
+            }
+            lastEscapeInterruptionUptime = nowUptime
+
+            voiceEngine.flushPlaybackImmediately()
+            cursorPanel.resolveActiveConfirmation(approved: false)
+            syncConfirmationGateWithCursorPanel()
+        }
+
+        let fenceState = await frameFence.recordUserInterruption(scope: scope)
+        sendOutboundAsync(
+            .inputNack(
+                revision: fenceState.revision,
+                scope: scope,
+                observedAtNtpMs: max(0, observedAtNtpMs),
+                latestValidFrameId: fenceState.minimumValidFrameId
+            )
+        )
+
+        // Opportunistically capture a fresh post-interruption frame if available.
+        let capturer = self.screenCapturer
+        let continuation = self.eventContinuation
+        Task.detached {
+            if let fresh = await capturer.captureNow() {
+                continuation?.yield(.capturedFrame(fresh))
+            }
+        }
+    }
+
+    private func handleServerEnvelope(_ envelope: ServerEnvelope) async {
+        switch envelope {
+        case let .sessionReady(_, modelLive, _):
+            isConnected = true
+            statusMessage = "Connected (\(modelLive))"
+            launcherPanel.updateStatusText(statusMessage)
+
+        case let .voiceAudio(pcm24Base64):
+            if let pcmData = Data(base64Encoded: pcm24Base64), !pcmData.isEmpty {
+                voiceEngine.enqueuePlaybackPCM24(pcmData)
+            }
+
+        case let .voiceTranscript(role, text, _):
+            latestTranscript = text
+            let prefix = (role == .user) ? "You: " : "SkyPilot: "
+            launcherPanel.updateStatusText(prefix + text)
+
+        case .voiceInterrupted:
+            voiceEngine.flushPlaybackImmediately()
+
+        case let .sessionStatus(status, activeTask):
+            interactionStatus = status
+            activeTaskDescription = activeTask
+            launcherPanel.orbView.interactionStatus = status
+            if let activeTask, !activeTask.isEmpty {
+                launcherPanel.updateStatusText("Working: \(activeTask)")
+            } else if status == .idle {
+                launcherPanel.updateStatusText("Ready · ⌥Space to toggle")
+            }
+
+        case let .commandDispatch(payload):
+            await handleCommandDispatch(payload)
+
+        case let .sessionError(code, message):
+            statusMessage = "Error (\(code)): \(message)"
+            launcherPanel.updateStatusText(statusMessage)
+        }
+    }
+
+    private func handleCommandDispatch(_ payload: CommandDispatchPayload) async {
+        // 1. Server cancellation handling.
+        if payload.op == .cancelled {
+            if case let .confirm(confirmId, _, _, _) = payload.action {
+                cursorPanel.cancelConfirmation(confirmId: confirmId)
+                syncConfirmationGateWithCursorPanel()
+            }
+            if let runningTask = inFlightCommandTasks.removeValue(forKey: payload.commandId) {
+                cancelledByServerCommandIDs.insert(payload.commandId)
+                runningTask.cancel()
+                actionExecutor.emergencyReleaseAllHeldInputs()
+                cursorPanel.resolveConfirmation(
+                    confirmId: "local_\(payload.commandId)",
+                    approved: false
+                )
+                syncConfirmationGateWithCursorPanel()
+            }
+            return
+        }
+
+        // 2. Client causal frame fence check.
+        let fenceDecision = await frameFence.evaluate(
+            dispatch: payload,
+            currentDisplayGeneration: currentDisplayGeneration
+        )
+        if fenceDecision == .rejectStale {
+            sendOutboundAsync(
+                .commandResult(
+                    commandId: payload.commandId,
+                    status: .skippedStale,
+                    detail: "Skipped stale frame command",
+                    axSnapshot: nil
+                )
+            )
+            return
+        }
+
+        // 3. Action-specific execution.
+        switch payload.action {
+        case let .confirm(confirmId, point, title, timeoutMs):
+            guard payload.op == .ready else { return }
+            ensureCursorPanelVisible()
+            let anchorCG = CoordinateMapper.toScreenPoint(point, in: currentDisplayGeometry)
+            cursorPanel.presentConfirmation(
+                confirmId: confirmId,
+                cgPoint: anchorCG,
+                title: title,
+                timeoutMs: timeoutMs
+            ) { [weak self] approved in
+                guard let self else { return }
+                self.syncConfirmationGateWithCursorPanel()
+                self.sendOutboundAsync(
+                    .confirmDecision(confirmId: confirmId, approved: approved)
+                )
+            }
+            syncConfirmationGateWithCursorPanel()
+
+        case .inspect:
+            guard payload.op == .ready else { return }
+            let commandId = payload.commandId
+            let baseline = self.lastAXTreeBaseline
+            let inspector = self.axInspector
+
+            let inspectTask = Task { @MainActor [weak self] in
+                let snapshot = await Task.detached(priority: .userInitiated) {
+                    inspector(baseline)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.inFlightCommandTasks.removeValue(forKey: commandId)
+                if snapshot.hasPrefix("TREE:\n") {
+                    self.lastAXTreeBaseline = snapshot
+                }
+                self.sendOutboundAsync(
+                    .commandResult(
+                        commandId: commandId,
+                        status: .ok,
+                        detail: nil,
+                        axSnapshot: snapshot
+                    )
+                )
+            }
+            inFlightCommandTasks[commandId] = inspectTask
+
+        case .ink, .shape, .platter, .label, .clearAnnotations:
+            ensureAnnotationOverlayVisible(for: payload.action)
+            annotationOverlay.apply(payload.action, in: currentDisplayGeometry)
+            if payload.op == .ready {
+                sendOutboundAsync(
+                    .commandResult(
+                        commandId: payload.commandId,
+                        status: .ok,
+                        detail: nil,
+                        axSnapshot: nil
+                    )
+                )
+            }
+
+        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .wait:
+            guard payload.op == .ready else { return }
+
+            if inputMonitor.isInQuietPeriod() {
+                sendOutboundAsync(
+                    .commandResult(
+                        commandId: payload.commandId,
+                        status: .skippedStale,
+                        detail: "User input quiet period active",
+                        axSnapshot: nil
+                    )
+                )
+                return
+            }
+
+            let displaySnapshot = currentDisplayGeometry
+            let safetyDecision = safetyEvaluator.evaluate(
+                action: payload.action,
+                in: displaySnapshot
+            )
+
+            switch safetyDecision {
+            case let .block(reason):
+                sendOutboundAsync(
+                    .commandResult(
+                        commandId: payload.commandId,
+                        status: .blockedSafety,
+                        detail: reason,
+                        axSnapshot: nil
+                    )
+                )
+
+            case let .requireConfirm(reason):
+                let commandId = payload.commandId
+                let action = payload.action
+                let confirmTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let approved = await self.awaitLocalSafetyConfirmation(
+                        commandId: commandId,
+                        action: action,
+                        reason: reason,
+                        in: displaySnapshot
+                    )
+                    if self.cancelledByServerCommandIDs.remove(commandId) != nil {
+                        self.inFlightCommandTasks.removeValue(forKey: commandId)
+                        return
+                    }
+                    guard !Task.isCancelled else {
+                        self.inFlightCommandTasks.removeValue(forKey: commandId)
+                        let (status, detail) = self.resolveInterruptionCommandStatus()
+                        self.sendOutboundAsync(
+                            .commandResult(
+                                commandId: commandId,
+                                status: status,
+                                detail: detail,
+                                axSnapshot: nil
+                            )
+                        )
+                        return
+                    }
+                    if !approved {
+                        self.inFlightCommandTasks.removeValue(forKey: commandId)
+                        self.sendOutboundAsync(
+                            .commandResult(
+                                commandId: commandId,
+                                status: .cancelledByUser,
+                                detail: "Declined local confirmation: \(reason)",
+                                axSnapshot: nil
+                            )
+                        )
+                        return
+                    }
+                    await self.runMutatingControlAction(
+                        commandId: commandId,
+                        action: action,
+                        in: displaySnapshot
+                    )
+                }
+                inFlightCommandTasks[commandId] = confirmTask
+
+            case .allow:
+                let commandId = payload.commandId
+                let action = payload.action
+                let execTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.runMutatingControlAction(
+                        commandId: commandId,
+                        action: action,
+                        in: displaySnapshot
+                    )
+                }
+                inFlightCommandTasks[commandId] = execTask
+            }
+        }
+    }
+
+    // MARK: - Control Action Execution & Local Confirmation Helpers
+
+    private func awaitLocalSafetyConfirmation(
+        commandId: String,
+        action: DesktopAction,
+        reason: String,
+        in display: DisplayGeometry
+    ) async -> Bool {
+        ensureCursorPanelVisible()
+        let fallbackCenter = CGPoint(
+            x: display.originX + display.widthPoints * 0.5,
+            y: display.originY + display.heightPoints * 0.5
+        )
+        let anchorPoint = SafetyGuard.targetScreenPoints(for: action, in: display).first
+            ?? (cursorPanel.currentCursorCGPoint == .zero ? fallbackCenter : cursorPanel.currentCursorCGPoint)
+        let localConfirmId = "local_\(commandId)"
+        let timeoutMs = self.localConfirmTimeoutMs
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                cursorPanel.presentConfirmation(
+                    confirmId: localConfirmId,
+                    cgPoint: anchorPoint,
+                    title: reason,
+                    timeoutMs: timeoutMs
+                ) { [weak self] approved in
+                    self?.syncConfirmationGateWithCursorPanel()
+                    continuation.resume(returning: approved)
+                }
+                syncConfirmationGateWithCursorPanel()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cursorPanel.resolveConfirmation(confirmId: localConfirmId, approved: false)
+                self.syncConfirmationGateWithCursorPanel()
+            }
+        }
+    }
+
+    private func resolveInterruptionCommandStatus() -> (CommandResultStatus, String) {
+        let lastScope = lastInterruptionScopeLock.withLock { $0 }
+        switch lastScope {
+        case .pointer, .keyboard, .click:
+            return (.skippedStale, "Interrupted by user \(lastScope!.rawValue) input; awaiting fresh frame")
+        case .escape, nil:
+            return (.cancelledByUser, "Interrupted by user input")
+        }
+    }
+
+    private func runMutatingControlAction(
+        commandId: String,
+        action: DesktopAction,
+        in display: DisplayGeometry
+    ) async {
+        ensureCursorPanelVisible()
+
+        let status: CommandResultStatus
+        let detail: String?
+
+        do {
+            try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
+                guard let self else { return }
+                self.cursorPanel.updateCursor(
+                    cgPoint: point,
+                    angleDegrees: angle,
+                    isPressed: isPressed
+                )
+            }
+            if Task.isCancelled {
+                (status, detail) = resolveInterruptionCommandStatus()
+            } else {
+                status = .ok
+                detail = nil
+            }
+        } catch DesktopActionExecutorError.cancelledByInterruption {
+            (status, detail) = resolveInterruptionCommandStatus()
+        } catch is CancellationError {
+            (status, detail) = resolveInterruptionCommandStatus()
+        } catch {
+            status = .error
+            detail = String(describing: error)
+        }
+
+        inFlightCommandTasks.removeValue(forKey: commandId)
+        if cancelledByServerCommandIDs.remove(commandId) != nil {
+            return
+        }
+        guard isSessionActive else { return }
+        sendOutboundAsync(
+            .commandResult(
+                commandId: commandId,
+                status: status,
+                detail: detail,
+                axSnapshot: nil
+            )
+        )
+    }
+
+    private func cancelAllInFlightCommandTasks() {
+        let tasks = inFlightCommandTasks
+        inFlightCommandTasks.removeAll()
+        for (commandId, task) in tasks {
+            task.cancel()
+            cursorPanel.resolveConfirmation(
+                confirmId: "local_\(commandId)",
+                approved: false
+            )
+        }
+        syncConfirmationGateWithCursorPanel()
+    }
+
+    // MARK: - Outbound FIFO Serialization & Panel Visibility
+
+    private func sendOutboundAsync(_ envelope: ClientEnvelope) {
+        guard isSessionActive, activeTransport != nil else { return }
+        outboundQueue.append(envelope)
+        ensureOutboundDrainRunning()
+    }
+
+    private func ensureOutboundDrainRunning() {
+        guard outboundDrainTask == nil else { return }
+        outboundDrainTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.outboundDrainTask = nil }
+            while !Task.isCancelled, !self.outboundQueue.isEmpty {
+                let next = self.outboundQueue.removeFirst()
+                guard let transport = self.activeTransport else {
+                    self.outboundQueue.removeAll()
+                    break
+                }
+                try? await transport.send(next)
+            }
+        }
+    }
+
+    private func ensureCursorPanelVisible() {
+        if !cursorPanel.isVisible {
+            cursorPanel.orderFrontRegardless()
+            refreshExcludedWindowsIfNeeded()
+        }
+    }
+
+    private func ensureAnnotationOverlayVisible(for action: DesktopAction) {
+        if case .clearAnnotations = action {
+            return
+        }
+        if !annotationOverlay.isVisible {
+            annotationOverlay.attachToDisplay(currentDisplayGeometry)
+            annotationOverlay.orderFrontRegardless()
+            refreshExcludedWindowsIfNeeded()
+        }
+    }
+
+    private func wireLauncherCallbacks() {
+        launcherPanel.onSubmitPrompt = { [weak self] text in
+            self?.submitTextPrompt(text)
+        }
+        launcherPanel.onToggleMicrophone = { [weak self] in
+            self?.toggleMicrophone()
+        }
+        launcherPanel.onEmergencyStop = { [weak self] in
+            self?.emergencyStop()
+        }
+        launcherPanel.onWindowVisibilityChanged = { [weak self] in
+            self?.refreshExcludedWindowsIfNeeded()
+        }
+    }
+
+    // MARK: - Configuration & Display Helpers
+
+    public static func resolveConfiguredGatewayURL() -> URL {
+        if let raw = ProcessInfo.processInfo.environment["SKYPILOT_GATEWAY_URL"],
+           let parsed = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           parsed.scheme != nil {
+            return parsed
+        }
+        return defaultGatewayURL
+    }
+
+    public static func resolveMainDisplayGeometry() -> DisplayGeometry {
+        let mainID = CGMainDisplayID()
+        let bounds = CGDisplayBounds(mainID)
+        let widthPoints = (bounds.width.isFinite && bounds.width > 0) ? Double(bounds.width) : 1440.0
+        let heightPoints = (bounds.height.isFinite && bounds.height > 0) ? Double(bounds.height) : 900.0
+        let originX = bounds.origin.x.isFinite ? Double(bounds.origin.x) : 0.0
+        let originY = bounds.origin.y.isFinite ? Double(bounds.origin.y) : 0.0
+
+        var scaleFactor = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+        if !scaleFactor.isFinite || scaleFactor <= 0 {
+            scaleFactor = 2.0
+        }
+
+        return DisplayGeometry(
+            id: mainID,
+            originX: originX,
+            originY: originY,
+            widthPoints: widthPoints,
+            heightPoints: heightPoints,
+            scaleFactor: scaleFactor
+        )
+    }
+
+    nonisolated private static func currentNtpMilliseconds() -> Int64 {
+        Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    }
+}

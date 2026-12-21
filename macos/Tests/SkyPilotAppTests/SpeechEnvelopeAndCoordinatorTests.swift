@@ -1,0 +1,1560 @@
+import AppKit
+import AVFoundation
+import CoreGraphics
+import Foundation
+import Metal
+import Testing
+@testable import SkyPilotApp
+import SkyPilotCapture
+import SkyPilotControl
+import SkyPilotOverlay
+import SkyPilotProtocol
+
+// MARK: - Test Doubles
+
+final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _connectedURL: URL?
+    private var _sentEnvelopes: [ClientEnvelope] = []
+    private var _isConnected = false
+    private var onReceiveHandler: (@Sendable (ServerEnvelope) -> Void)?
+    private var onDisconnectHandler: (@Sendable ((any Error)?) -> Void)?
+
+    var connectedURL: URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _connectedURL
+    }
+
+    var isConnected: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isConnected
+    }
+
+    var sentEnvelopes: [ClientEnvelope] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _sentEnvelopes
+    }
+
+    func connect(
+        url: URL,
+        onReceive: @escaping @Sendable (ServerEnvelope) -> Void,
+        onDisconnect: @escaping @Sendable ((any Error)?) -> Void
+    ) async throws {
+        lock.withLock {
+            _connectedURL = url
+            _isConnected = true
+            onReceiveHandler = onReceive
+            onDisconnectHandler = onDisconnect
+        }
+    }
+
+    func send(_ envelope: ClientEnvelope) async throws {
+        lock.withLock {
+            _sentEnvelopes.append(envelope)
+        }
+    }
+
+    func disconnect() async {
+        lock.withLock {
+            _isConnected = false
+            onReceiveHandler = nil
+            onDisconnectHandler = nil
+        }
+    }
+
+    func simulateServerEnvelope(_ envelope: ServerEnvelope) {
+        lock.lock()
+        let handler = onReceiveHandler
+        lock.unlock()
+        handler?(envelope)
+    }
+
+    func simulateUnexpectedDisconnect(_ error: (any Error)? = nil) {
+        lock.lock()
+        _isConnected = false
+        let handler = onDisconnectHandler
+        lock.unlock()
+        handler?(error)
+    }
+
+    func waitForSentCount(_ count: Int, timeoutMs: Int = 1500) async -> [ClientEnvelope] {
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while ContinuousClock.now < deadline {
+            let snapshot = sentEnvelopes
+            if snapshot.count >= count {
+                return snapshot
+            }
+            try? await Task.sleep(for: .milliseconds(10), clock: .continuous)
+        }
+        return sentEnvelopes
+    }
+}
+
+final class MockVoiceAudioController: VoiceAudioControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isCapturing = false
+    private var _enqueuedPlaybackChunks: [Data] = []
+    private var _flushCount = 0
+    private var _shutdownCount = 0
+    private var chunkHandler: (@Sendable (Data, Float) -> Void)?
+
+    var isCapturing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isCapturing
+    }
+
+    var enqueuedPlaybackChunks: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _enqueuedPlaybackChunks
+    }
+
+    var flushCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _flushCount
+    }
+
+    var shutdownCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _shutdownCount
+    }
+
+    func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {
+        lock.lock()
+        _isCapturing = true
+        chunkHandler = onPCM16Chunk
+        lock.unlock()
+    }
+
+    func stopCapture() {
+        lock.lock()
+        _isCapturing = false
+        chunkHandler = nil
+        lock.unlock()
+    }
+
+    func enqueuePlaybackPCM24(_ pcm24Data: Data) {
+        lock.lock()
+        _enqueuedPlaybackChunks.append(pcm24Data)
+        lock.unlock()
+    }
+
+    func flushPlaybackImmediately() {
+        lock.lock()
+        _flushCount += 1
+        _enqueuedPlaybackChunks.removeAll()
+        lock.unlock()
+    }
+
+    func shutdown() {
+        lock.lock()
+        _isCapturing = false
+        chunkHandler = nil
+        _shutdownCount += 1
+        lock.unlock()
+    }
+
+    func simulateCapturedChunk(_ data: Data, level: Float) {
+        lock.lock()
+        let handler = chunkHandler
+        lock.unlock()
+        handler?(data, level)
+    }
+}
+
+final class MockDesktopActionExecutor: DesktopActionExecuting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _executedActions: [DesktopAction] = []
+    private var _emergencyReleaseCount = 0
+    var nextError: (any Error)?
+    var artificialDelayMs: Int = 0
+
+    var executedActions: [DesktopAction] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _executedActions
+    }
+
+    var emergencyReleaseCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _emergencyReleaseCount
+    }
+
+    func execute(
+        _ action: DesktopAction,
+        in display: DisplayGeometry,
+        cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
+    ) async throws {
+        let injectedError: (any Error)? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let err = nextError
+            nextError = nil
+            return err
+        }()
+        if let injectedError {
+            throw injectedError
+        }
+
+        let delayMs = lock.withLock { artificialDelayMs }
+        if delayMs > 0 {
+            try await Task.sleep(for: .milliseconds(delayMs), clock: .continuous)
+        }
+
+        if let point = SafetyGuard.targetScreenPoints(for: action, in: display).first {
+            await cursorUpdater(point, 12.0, true)
+            await cursorUpdater(point, 0.0, false)
+        }
+
+        lock.withLock {
+            _executedActions.append(action)
+        }
+    }
+
+    func emergencyReleaseAllHeldInputs() {
+        lock.lock()
+        _emergencyReleaseCount += 1
+        lock.unlock()
+    }
+}
+
+final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isStarted = false
+    private var _excludedWindowIDs: Set<CGWindowID> = []
+    private var _excludedHistory: [Set<CGWindowID>] = []
+    private var frameHandler: (@Sendable (CapturedScreenFrame) -> Void)?
+    var stubbedCaptureNowFrame: CapturedScreenFrame?
+
+    var isStarted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isStarted
+    }
+
+    var excludedWindowIDs: Set<CGWindowID> {
+        lock.lock()
+        defer { lock.unlock() }
+        return _excludedWindowIDs
+    }
+
+    var excludedHistory: [Set<CGWindowID>] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _excludedHistory
+    }
+
+    func start(
+        excludedWindowIDs: Set<CGWindowID>,
+        maxWidthPx: Int,
+        fps: Double,
+        jpegQuality: Double,
+        onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
+    ) async throws {
+        lock.withLock {
+            _isStarted = true
+            _excludedWindowIDs = excludedWindowIDs
+            _excludedHistory.append(excludedWindowIDs)
+            frameHandler = onFrame
+        }
+    }
+
+    func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {
+        lock.withLock {
+            _excludedWindowIDs = windowIDs
+            _excludedHistory.append(windowIDs)
+        }
+    }
+
+    func captureNow() async -> CapturedScreenFrame? {
+        lock.withLock {
+            stubbedCaptureNowFrame
+        }
+    }
+
+    func stop() async {
+        lock.withLock {
+            _isStarted = false
+            frameHandler = nil
+        }
+    }
+
+    func emitFrame(_ frame: CapturedScreenFrame) {
+        lock.lock()
+        let handler = frameHandler
+        lock.unlock()
+        handler?(frame)
+    }
+}
+
+// MARK: - 1. SpeechEnvelopeFFT & VoiceAudioEngine Buffer Tests
+
+@Suite("SpeechEnvelopeFFT & Audio Conversion")
+struct SpeechEnvelopeFFTTests {
+    @Test("Returns 0.0 on silence and handles empty/short/extreme buffers safely")
+    func silenceAndEdgeCaseSafety() {
+        var fft = SpeechEnvelopeFFT()
+
+        let emptyLevel = fft.processPCM16([Int16]())
+        #expect(emptyLevel == 0.0)
+        #expect(emptyLevel.isFinite)
+
+        let emptyDataLevel = fft.processPCM16(Data())
+        #expect(emptyDataLevel == 0.0)
+
+        let silence = [Int16](repeating: 0, count: 1600)
+        let silenceLevel = fft.processPCM16(silence)
+        #expect(silenceLevel == 0.0)
+
+        // Single-sample and odd-byte Data buffers must never trap or emit NaN/Inf.
+        let singleSampleLevel = fft.processPCM16([Int16(12_000)])
+        #expect(singleSampleLevel.isFinite)
+        #expect(singleSampleLevel >= 0.0 && singleSampleLevel <= 1.0)
+
+        let oddBytes = Data([0x00, 0x40, 0xFF])
+        let oddDataLevel = fft.processPCM16(oddBytes)
+        #expect(oddDataLevel.isFinite)
+        #expect(oddDataLevel >= 0.0 && oddDataLevel <= 1.0)
+
+        // Extreme Int16.min (-32768) alternating rail must clamp cleanly into 0.0...1.0.
+        let extreme = (0..<1024).map { $0.isMultiple(of: 2) ? Int16.min : Int16.max }
+        let extremeLevel = fft.processPCM16(extreme)
+        #expect(extremeLevel.isFinite)
+        #expect(extremeLevel >= 0.0 && extremeLevel <= 1.0)
+    }
+
+    @Test("Rises > 0.35 on 440Hz speech-band sine wave and decays smoothly across silent hops")
+    func speechBandSineWaveAndSmoothDecay() {
+        var fft = SpeechEnvelopeFFT()
+        let sampleRate = 16_000.0
+        let frequency = 440.0
+        let count = 1600 // 100ms chunk at 16kHz
+
+        let toneSamples: [Int16] = (0..<count).map { idx in
+            let t = Double(idx) / sampleRate
+            let value = sin(2.0 * Double.pi * frequency * t) * 12_000.0
+            return Int16(value.rounded())
+        }
+
+        let activeLevel = fft.processPCM16(toneSamples)
+        #expect(activeLevel.isFinite)
+        #expect(activeLevel > 0.35)
+        #expect(activeLevel <= 1.0)
+
+        // Verify Data overload produces identical finite behavior on little-endian PCM16 bytes.
+        var fftFromData = SpeechEnvelopeFFT()
+        var pcmBytes = Data(capacity: count * 2)
+        for sample in toneSamples {
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { pcmBytes.append(contentsOf: $0) }
+        }
+        let dataLevel = fftFromData.processPCM16(pcmBytes)
+        #expect(abs(dataLevel - activeLevel) < 1e-4)
+
+        // Subsequent silent hops must decay smoothly and monotonically toward 0.0.
+        let silence = [Int16](repeating: 0, count: count)
+        let decay1 = fft.processPCM16(silence)
+        let decay2 = fft.processPCM16(silence)
+        let decay3 = fft.processPCM16(silence)
+
+        #expect(decay1 < activeLevel)
+        #expect(decay1 > 0.0)
+        #expect(decay2 < decay1)
+        #expect(decay3 < decay2)
+
+        var finalLevel = decay3
+        for _ in 0..<30 {
+            finalLevel = fft.processPCM16(silence)
+        }
+        #expect(finalLevel == 0.0)
+    }
+
+    @Test("VoiceAudioEngine decodes 24kHz Int16 PCM Data into Float32 AVAudioPCMBuffer")
+    func decodePCM24ToFloatBuffer() throws {
+        #expect(VoiceAudioEngine.decodePCM24Int16ToFloatBuffer(Data()) == nil)
+        #expect(VoiceAudioEngine.decodePCM24Int16ToFloatBuffer(Data([0x12])) == nil)
+
+        let rawSamples: [Int16] = [0, 16_384, -16_384, 32_767, -32_768]
+        var data = Data(capacity: rawSamples.count * 2)
+        for sample in rawSamples {
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        let buffer = try #require(VoiceAudioEngine.decodePCM24Int16ToFloatBuffer(data))
+        #expect(buffer.format.sampleRate == 24_000)
+        #expect(buffer.format.channelCount == 1)
+        #expect(buffer.frameLength == AVAudioFrameCount(rawSamples.count))
+
+        let channel = try #require(buffer.floatChannelData?[0])
+        #expect(abs(channel[0] - 0.0) < 1e-5)
+        #expect(abs(channel[1] - 0.5) < 1e-4)
+        #expect(abs(channel[2] - (-0.5)) < 1e-4)
+        #expect(channel[3] > 0.99 && channel[3] <= 1.0)
+        #expect(abs(channel[4] - (-1.0)) < 1e-5)
+    }
+
+    @Test("VoiceAudioEngine resamples 48kHz stereo Float32 hardware buffers to 16kHz mono Int16")
+    func resampleStereo48kToMono16kPCM16() throws {
+        let hwFormat = try #require(
+            AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)
+        )
+        let targetFormat = try #require(
+            AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
+                sampleRate: 16_000,
+                channels: 1,
+                interleaved: true
+            )
+        )
+        let converter = try #require(AVAudioConverter(from: hwFormat, to: targetFormat))
+
+        let inFrameCount: AVAudioFrameCount = 4_800 // 100ms @ 48kHz
+        let inputBuffer = try #require(
+            AVAudioPCMBuffer(pcmFormat: hwFormat, frameCapacity: inFrameCount)
+        )
+        inputBuffer.frameLength = inFrameCount
+        let left = try #require(inputBuffer.floatChannelData?[0])
+        let right = try #require(inputBuffer.floatChannelData?[1])
+        for i in 0..<Int(inFrameCount) {
+            let sample = Float(sin(2.0 * Double.pi * 440.0 * Double(i) / 48_000.0) * 0.45)
+            left[i] = sample
+            right[i] = sample
+        }
+
+        // First hop primes AVAudioConverter's polyphase FIR group delay (~240 samples); subsequent hops yield full 1600 samples.
+        let convertedSamples = VoiceAudioEngine.convertHardwareBufferToPCM16Samples(
+            inputBuffer,
+            converter: converter,
+            targetFormat: targetFormat
+        )
+        #expect(convertedSamples.count >= 1_200)
+
+        let secondHopSamples = VoiceAudioEngine.convertHardwareBufferToPCM16Samples(
+            inputBuffer,
+            converter: converter,
+            targetFormat: targetFormat
+        )
+        #expect(secondHopSamples.count >= 1_600)
+        #expect(convertedSamples.count + secondHopSamples.count >= 2_900)
+
+        var fft = SpeechEnvelopeFFT()
+        let level = fft.processPCM16(secondHopSamples)
+        #expect(level > 0.35)
+    }
+
+    @Test("VoiceAudioEngine carries trailing odd byte across streamed PCM24 chunks without endianness corruption")
+    func oddByteStreamingCarry() throws {
+        let expectedSamples: [Int16] = [12_345, -23_456, 7_890]
+        let fullBytes = VoiceAudioEngine.encodeLittleEndianPCM16(expectedSamples)
+        #expect(fullBytes.count == 6)
+
+        // Split 6 bytes into odd-boundary chunks: 3 bytes, 1 byte, 2 bytes.
+        let chunk1 = fullBytes.subdata(in: 0..<3)
+        let chunk2 = fullBytes.subdata(in: 3..<4)
+        let chunk3 = fullBytes.subdata(in: 4..<6)
+
+        var carry: UInt8?
+        let out1 = VoiceAudioEngine.consumeEvenPCMBytes(incoming: chunk1, carryByte: &carry)
+        #expect(out1.count == 2)
+        #expect(carry != nil)
+
+        let out2 = VoiceAudioEngine.consumeEvenPCMBytes(incoming: chunk2, carryByte: &carry)
+        #expect(out2.count == 2)
+        #expect(carry == nil)
+
+        let out3 = VoiceAudioEngine.consumeEvenPCMBytes(incoming: chunk3, carryByte: &carry)
+        #expect(out3.count == 2)
+        #expect(carry == nil)
+
+        var combined = Data()
+        combined.append(out1)
+        combined.append(out2)
+        combined.append(out3)
+        #expect(combined == fullBytes)
+    }
+}
+
+// MARK: - 2. BlossomOrbView Metal Shader & LauncherPanel UI Smoke Tests
+
+@Suite("BlossomOrbView & LauncherPanel")
+struct BlossomOrbAndLauncherTests {
+    @Test("BlossomOrbView compiles embedded and Resources/BlossomOrb.metal shaders and pauses CADisplayLink off-window")
+    @MainActor
+    func blossomOrbShaderCompilationAndDisplayLinkLifecycle() throws {
+        // Verify Metal <-> Swift uniform alignment parity (time@0, speechLevel@4, workingAmount@8, resolution@16, stride=24).
+        #expect(MemoryLayout<BlossomOrbUniforms>.offset(of: \.time) == 0)
+        #expect(MemoryLayout<BlossomOrbUniforms>.offset(of: \.speechLevel) == 4)
+        #expect(MemoryLayout<BlossomOrbUniforms>.offset(of: \.workingAmount) == 8)
+        #expect(MemoryLayout<BlossomOrbUniforms>.offset(of: \.resolution) == 16)
+        #expect(MemoryLayout<BlossomOrbUniforms>.stride == 24)
+
+        let orbView = BlossomOrbView(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+        #expect(orbView.layer is CAMetalLayer)
+
+        if let device = MTLCreateSystemDefaultDevice() {
+            #expect(orbView.isShaderCompiled)
+
+            // Also verify the standalone Resources/BlossomOrb.metal file compiles cleanly on Metal.
+            let metalFileURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // SkyPilotAppTests
+                .deletingLastPathComponent() // Tests
+                .deletingLastPathComponent() // macos
+                .appendingPathComponent("Resources/BlossomOrb.metal")
+            let diskSource = try String(contentsOf: metalFileURL, encoding: .utf8)
+            let library = try device.makeLibrary(source: diskSource, options: nil)
+            #expect(library.makeFunction(name: "blossomOrbVertex") != nil)
+            #expect(library.makeFunction(name: "blossomOrbFragment") != nil)
+        }
+
+        // Detached from window -> display link must be paused/inactive (zero 120Hz leak).
+        #expect(orbView.isDisplayLinkPaused)
+
+        orbView.speechLevel = 0.72
+        orbView.interactionStatus = .inProgress
+        orbView.renderFrame(at: 1.25)
+
+        let hostWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 80, height: 80),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.contentView?.addSubview(orbView)
+        #expect(!orbView.isDisplayLinkPaused)
+
+        orbView.isHidden = true
+        #expect(orbView.isDisplayLinkPaused)
+
+        orbView.isHidden = false
+        #expect(!orbView.isDisplayLinkPaused)
+
+        orbView.removeFromSuperview()
+        #expect(orbView.isDisplayLinkPaused)
+    }
+
+    @Test("LauncherPanel configures non-activating keyable glass capsule and excludes itself from capture")
+    @MainActor
+    func launcherPanelConfigurationAndTextSubmission() {
+        let launcher = LauncherPanel()
+        defer { launcher.close() }
+
+        #expect(launcher.styleMask.contains(.nonactivatingPanel))
+        #expect(launcher.sharingType == .none)
+        #expect(launcher.canBecomeKey)
+        #expect(!launcher.canBecomeMain)
+        #expect(!launcher.isOpaque)
+
+        var submittedPrompts: [String] = []
+        launcher.onSubmitPrompt = { text in
+            submittedPrompts.append(text)
+        }
+
+        launcher.promptTextField.stringValue = "   Circle the Export button   "
+        launcher.submitCurrentPrompt()
+
+        #expect(submittedPrompts == ["Circle the Export button"])
+        #expect(launcher.promptTextField.stringValue.isEmpty)
+
+        // Verify showLauncher() unpauses BlossomOrbView display link and hideLauncher() pauses it (no 120Hz leak).
+        launcher.showLauncher(focusPrompt: false)
+        #expect(!launcher.orbView.isDisplayLinkPaused)
+
+        launcher.hideLauncher()
+        #expect(launcher.orbView.isDisplayLinkPaused)
+
+        launcher.showLauncher(focusPrompt: false)
+        #expect(!launcher.orbView.isDisplayLinkPaused)
+    }
+
+    @Test("GlobalHotKeyMonitor routes Option+Space and Cmd+Shift+. hotkey IDs and unregisters cleanly")
+    func globalHotKeyMonitorRoutingAndCleanup() {
+        let monitor = GlobalHotKeyMonitor()
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var toggles = 0
+            var stops = 0
+        }
+        let counts = CounterBox()
+
+        _ = monitor.start(
+            onToggleLauncher: {
+                counts.toggles += 1
+            },
+            onEmergencyStop: {
+                counts.stops += 1
+            }
+        )
+
+        #expect(!monitor.dispatchHotKey(signature: 0x1111_2222, id: GlobalHotKeyMonitor.toggleLauncherHotKeyID))
+        #expect(monitor.dispatchHotKey(signature: GlobalHotKeyMonitor.hotKeySignature, id: GlobalHotKeyMonitor.toggleLauncherHotKeyID))
+        #expect(monitor.dispatchHotKey(signature: GlobalHotKeyMonitor.hotKeySignature, id: GlobalHotKeyMonitor.emergencyStopHotKeyID))
+        #expect(!monitor.dispatchHotKey(signature: GlobalHotKeyMonitor.hotKeySignature, id: 999))
+        #expect(counts.toggles == 1)
+        #expect(counts.stops == 1)
+
+        monitor.stop()
+        #expect(!monitor.isRunning)
+        #expect(!monitor.dispatchHotKey(signature: GlobalHotKeyMonitor.hotKeySignature, id: GlobalHotKeyMonitor.toggleLauncherHotKeyID))
+    }
+}
+
+// MARK: - 3. SessionCoordinator Closed-Loop Integration Tests
+
+@Suite("SessionCoordinator Closed-Loop")
+struct SessionCoordinatorClosedLoopTests {
+    private static let sampleDisplay = DisplayGeometry(
+        id: 1,
+        originX: 0,
+        originY: 0,
+        widthPoints: 1440,
+        heightPoints: 900,
+        scaleFactor: 2.0
+    )
+
+    @MainActor
+    private func makeHarness(
+        quietConfig: QuietPeriodConfiguration = QuietPeriodConfiguration(
+            pointerSeconds: 0.05,
+            keyboardSeconds: 0.05,
+            clickSeconds: 0.05,
+            escapeSeconds: 0.05
+        ),
+        safetyDecisionProvider: @escaping @Sendable (DesktopAction, DisplayGeometry) -> SafetyDecision = { _, _ in .allow },
+        axInspector: @escaping @Sendable (String?) -> String = { prev in
+            if prev == nil {
+                return "TREE:\nAXWindow \"Finder\"\n  AXButton \"Export\""
+            }
+            return "DIFF:\n+   AXButton \"Done\""
+        }
+    ) -> (
+        coordinator: SessionCoordinator,
+        transport: MockWebSocketTransport,
+        voice: MockVoiceAudioController,
+        executor: MockDesktopActionExecutor,
+        capturer: MockScreenCapturer,
+        inputMonitor: PhysicalInputMonitor
+    ) {
+        let transport = MockWebSocketTransport()
+        let voice = MockVoiceAudioController()
+        let executor = MockDesktopActionExecutor()
+        let capturer = MockScreenCapturer()
+        let inputMonitor = PhysicalInputMonitor(configuration: quietConfig)
+
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { transport },
+            voiceEngine: voice,
+            actionExecutor: executor,
+            screenCapturer: capturer,
+            inputMonitor: inputMonitor,
+            safetyEvaluator: ClosureSafetyEvaluator(safetyDecisionProvider),
+            axInspector: axInspector,
+            installHardwareEventTap: false
+        )
+
+        return (coordinator, transport, voice, executor, capturer, inputMonitor)
+    }
+
+    @Test("Session handshake, frame forwarding, voice playback, and voice.interrupted flush")
+    @MainActor
+    func handshakeFrameForwardingAndVoiceInterruption() async throws {
+        let h = makeHarness()
+        defer { Task { @MainActor in await h.coordinator.stopSession() } }
+
+        try await h.coordinator.startSession()
+        #expect(h.transport.connectedURL?.absoluteString == "ws://127.0.0.1:8787/v1/session")
+        #expect(h.capturer.isStarted)
+
+        let initialSent = await h.transport.waitForSentCount(1)
+        #expect(initialSent.count == 1)
+        guard case let .sessionStart(sessionId, display, _, _) = initialSent[0] else {
+            Issue.record("Expected session.start as first client envelope")
+            return
+        }
+        #expect(!sessionId.isEmpty)
+        #expect(display == Self.sampleDisplay)
+
+        // Emit a captured screen frame -> forwarded as media.frame.
+        let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let frame1 = CapturedScreenFrame(
+            frameId: 1,
+            captureNtpMs: 1_700_000_000_100,
+            displayGeneration: 1,
+            geometry: Self.sampleDisplay,
+            widthPx: 1440,
+            heightPx: 900,
+            jpegData: jpegBytes
+        )
+        h.capturer.emitFrame(frame1)
+
+        let afterFrame = await h.transport.waitForSentCount(2)
+        #expect(afterFrame.count >= 2)
+        #expect(
+            afterFrame[1] == .mediaFrame(
+                frameId: 1,
+                captureNtpMs: 1_700_000_000_100,
+                displayGeneration: 1,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegBase64: jpegBytes.base64EncodedString()
+            )
+        )
+
+        // Server sends session.ready, voice.audio, then voice.interrupted.
+        h.transport.simulateServerEnvelope(
+            .sessionReady(sessionId: sessionId, modelLive: "gemini-4-live", modelCua: "gemini-4-hydrogen")
+        )
+        let samplePCM24 = Data([0x10, 0x20, 0x30, 0x40])
+        h.transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: samplePCM24.base64EncodedString()))
+
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        #expect(h.voice.enqueuedPlaybackChunks == [samplePCM24])
+
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        #expect(h.voice.flushCount == 1)
+        #expect(h.voice.enqueuedPlaybackChunks.isEmpty)
+    }
+
+    @Test("Co-pilot platter + ink dispatches update DesktopAnnotationOverlay and emit command.result(.ok)")
+    @MainActor
+    func copilotPlatterAndInkAnnotations() async throws {
+        let h = makeHarness()
+        defer { Task { @MainActor in await h.coordinator.stopSession() } }
+
+        try await h.coordinator.startSession()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 5,
+                captureNtpMs: 1_700_000_005_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        let platterDispatch = CommandDispatchPayload(
+            commandId: "cmd_platter_1",
+            basisFrameId: 5,
+            basisCaptureNtpMs: 1_700_000_005_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .platter(
+                id: "plat_1",
+                rect: NormalizedRect(x1: 100, y1: 100, x2: 380, y2: 240),
+                title: "Export Guide",
+                body: "Click [[sf:square.and.arrow.up]] in the top toolbar"
+            )
+        )
+        let inkDispatch = CommandDispatchPayload(
+            commandId: "cmd_ink_1",
+            basisFrameId: 5,
+            basisCaptureNtpMs: 1_700_000_005_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .ink(
+                id: "ink_1",
+                tool: .pen,
+                points: [
+                    NormalizedPoint(x: 400, y: 120),
+                    NormalizedPoint(x: 450, y: 140),
+                    NormalizedPoint(x: 420, y: 180)
+                ],
+                colorHex: "#24A8FF",
+                lineWidth: 4.0
+            )
+        )
+
+        h.transport.simulateServerEnvelope(.commandDispatch(platterDispatch))
+        h.transport.simulateServerEnvelope(.commandDispatch(inkDispatch))
+
+        let sent = await h.transport.waitForSentCount(4)
+        #expect(h.coordinator.annotationOverlay.activeAnnotationCount == 2)
+        #expect(h.coordinator.annotationOverlay.activeAnnotationIDs == ["plat_1", "ink_1"])
+        #expect(
+            sent.contains(
+                .commandResult(commandId: "cmd_platter_1", status: .ok, detail: nil, axSnapshot: nil)
+            )
+        )
+        #expect(
+            sent.contains(
+                .commandResult(commandId: "cmd_ink_1", status: .ok, detail: nil, axSnapshot: nil)
+            )
+        )
+    }
+
+    @Test("Human interruption synchronously releases held inputs, sends input.nack, and rejects pre-interruption click as skipped_stale")
+    @MainActor
+    func humanInterruptionAndStaleCommandRejection() async throws {
+        let h = makeHarness(
+            quietConfig: QuietPeriodConfiguration(
+                pointerSeconds: 0.01,
+                keyboardSeconds: 0.01,
+                clickSeconds: 0.01,
+                escapeSeconds: 0.01
+            )
+        )
+        defer { Task { @MainActor in await h.coordinator.stopSession() } }
+
+        try await h.coordinator.startSession()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 10,
+                captureNtpMs: 1_700_000_010_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        // Simulate genuine physical pointer move (userData == 0).
+        let triggered = h.inputMonitor.recordObservedEvent(
+            userData: 0,
+            scope: .pointer,
+            deltaPoints: 32.0
+        )
+        #expect(triggered)
+        // Emergency release MUST happen synchronously inside the callback.
+        #expect(h.executor.emergencyReleaseCount == 1)
+
+        // Immediately dispatch a pre-interruption click stamped with basisFrameId = 10.
+        let staleClick = CommandDispatchPayload(
+            commandId: "cmd_stale_click",
+            basisFrameId: 10,
+            basisCaptureNtpMs: 1_700_000_010_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .click(point: NormalizedPoint(x: 500, y: 500), button: .left)
+        )
+        h.transport.simulateServerEnvelope(.commandDispatch(staleClick))
+
+        let sent = await h.transport.waitForSentCount(4)
+        #expect(h.executor.executedActions.isEmpty)
+
+        // Verify input.nack(revision: 1, scope: .pointer, latestValidFrameId: 11) was sent.
+        let hasExpectedNack = sent.contains { env in
+            if case let .inputNack(revision, scope, _, latestValidFrameId) = env {
+                return revision == 1 && scope == .pointer && latestValidFrameId == 11
+            }
+            return false
+        }
+        #expect(hasExpectedNack)
+
+        // Verify stale click was rejected with skipped_stale.
+        let hasSkippedStale = sent.contains { env in
+            if case let .commandResult(commandId, status, _, _) = env {
+                return commandId == "cmd_stale_click" && status == .skippedStale
+            }
+            return false
+        }
+        #expect(hasSkippedStale)
+
+        // Wait past the 10ms quiet period, emit fresh post-NACK frame 11, and verify fresh click executes.
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 11,
+                captureNtpMs: 1_700_000_011_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(5)
+
+        let freshClick = CommandDispatchPayload(
+            commandId: "cmd_fresh_click",
+            basisFrameId: 11,
+            basisCaptureNtpMs: 1_700_000_011_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .click(point: NormalizedPoint(x: 500, y: 500), button: .left)
+        )
+        h.transport.simulateServerEnvelope(.commandDispatch(freshClick))
+
+        let afterFresh = await h.transport.waitForSentCount(6)
+        #expect(h.executor.executedActions == [.click(point: NormalizedPoint(x: 500, y: 500), button: .left)])
+        #expect(
+            afterFresh.contains(
+                .commandResult(commandId: "cmd_fresh_click", status: .ok, detail: nil, axSnapshot: nil)
+            )
+        )
+    }
+
+    @Test("Confirm dispatch presents pill, emits confirm.decision on approval/Escape, and dismisses silently on op: .cancelled")
+    @MainActor
+    func confirmDispatchApprovalEscapeAndServerCancellation() async throws {
+        let h = makeHarness()
+        defer { Task { @MainActor in await h.coordinator.stopSession() } }
+
+        try await h.coordinator.startSession()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 20,
+                captureNtpMs: 1_700_000_020_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        // 1. Confirm dispatch -> Approve -> confirm.decision(approved: true)
+        let confirm1 = CommandDispatchPayload(
+            commandId: "cmd_confirm_1",
+            basisFrameId: 20,
+            basisCaptureNtpMs: 1_700_000_020_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .confirm(
+                confirmId: "cfm_approve",
+                point: NormalizedPoint(x: 600, y: 400),
+                title: "Send email?",
+                timeoutMs: 10_000
+            )
+        )
+        h.transport.simulateServerEnvelope(.commandDispatch(confirm1))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_approve")
+
+        h.coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+        let afterApprove = await h.transport.waitForSentCount(3)
+        #expect(afterApprove.contains(.confirmDecision(confirmId: "cfm_approve", approved: true)))
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+
+        // 2. Confirm dispatch -> op: .cancelled from gateway -> dismisses pill without duplicate confirm.decision
+        let confirm2Ready = CommandDispatchPayload(
+            commandId: "cmd_confirm_2",
+            basisFrameId: 20,
+            basisCaptureNtpMs: 1_700_000_020_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .confirm(
+                confirmId: "cfm_cancel_by_server",
+                point: NormalizedPoint(x: 600, y: 400),
+                title: "Delete file?",
+                timeoutMs: 10_000
+            )
+        )
+        h.transport.simulateServerEnvelope(.commandDispatch(confirm2Ready))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_cancel_by_server")
+
+        let confirm2Cancelled = CommandDispatchPayload(
+            commandId: "cmd_confirm_2",
+            basisFrameId: 20,
+            basisCaptureNtpMs: 1_700_000_020_000,
+            displayGeneration: 1,
+            op: .cancelled,
+            action: confirm2Ready.action
+        )
+        h.transport.simulateServerEnvelope(.commandDispatch(confirm2Cancelled))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+        let decisionsForCancelled = h.transport.sentEnvelopes.filter {
+            if case let .confirmDecision(cid, _) = $0 { return cid == "cfm_cancel_by_server" }
+            return false
+        }
+        #expect(decisionsForCancelled.isEmpty)
+
+        // 3. Confirm dispatch -> Physical Escape key -> flushes audio, resolves confirm false, and sends input.nack(.escape)
+        let confirm3 = CommandDispatchPayload(
+            commandId: "cmd_confirm_3",
+            basisFrameId: 20,
+            basisCaptureNtpMs: 1_700_000_020_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .confirm(
+                confirmId: "cfm_escape",
+                point: NormalizedPoint(x: 600, y: 400),
+                title: "Format disk?",
+                timeoutMs: 10_000
+            )
+        )
+        h.transport.simulateServerEnvelope(.commandDispatch(confirm3))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_escape")
+
+        _ = h.inputMonitor.recordKeyDownEvent(
+            userData: 0,
+            keyCode: PhysicalInputMonitor.escapeKeyCode
+        )
+        let afterEscape = await h.transport.waitForSentCount(5)
+        #expect(h.voice.flushCount >= 1)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+        #expect(afterEscape.contains(.confirmDecision(confirmId: "cfm_escape", approved: false)))
+        let hasEscapeNack = afterEscape.contains {
+            if case let .inputNack(_, scope, _, _) = $0 { return scope == .escape }
+            return false
+        }
+        #expect(hasEscapeNack)
+    }
+
+    @Test("Inspect updates baseline only on TREE: prefix and SafetyGuard blocks sensitive context")
+    @MainActor
+    func inspectBaselineAndSafetyBlock() async throws {
+        final class BaselineRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var seenBaselines: [String?] = []
+
+            func inspect(_ previous: String?) -> String {
+                lock.lock()
+                seenBaselines.append(previous)
+                let callIndex = seenBaselines.count
+                lock.unlock()
+
+                if callIndex == 1 {
+                    return "TREE:\nAXWindow \"Safari\"\n  AXButton \"Share\""
+                } else {
+                    return "DIFF:\n+   AXStaticText \"Copied\""
+                }
+            }
+        }
+
+        let recorder = BaselineRecorder()
+        let h = makeHarness(
+            safetyDecisionProvider: { action, _ in
+                if case .type = action {
+                    return .block(reason: "macOS Secure Input is active")
+                }
+                return .allow
+            },
+            axInspector: { recorder.inspect($0) }
+        )
+        defer { Task { @MainActor in await h.coordinator.stopSession() } }
+
+        try await h.coordinator.startSession()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 3,
+                captureNtpMs: 1_700_000_003_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        // First inspect -> nil baseline -> returns TREE:... (saved as baseline)
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_inspect_1",
+                    basisFrameId: 3,
+                    basisCaptureNtpMs: 1_700_000_003_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .inspect
+                )
+            )
+        )
+        _ = await h.transport.waitForSentCount(3)
+
+        // Second inspect -> receives TREE: baseline -> returns DIFF:... (must NOT overwrite TREE: baseline!)
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_inspect_2",
+                    basisFrameId: 3,
+                    basisCaptureNtpMs: 1_700_000_003_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .inspect
+                )
+            )
+        )
+        _ = await h.transport.waitForSentCount(4)
+
+        // Third inspect -> must still receive the original TREE: baseline, NOT DIFF:!
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_inspect_3",
+                    basisFrameId: 3,
+                    basisCaptureNtpMs: 1_700_000_003_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .inspect
+                )
+            )
+        )
+        _ = await h.transport.waitForSentCount(5)
+
+        #expect(recorder.seenBaselines.count == 3)
+        #expect(recorder.seenBaselines[0] == nil)
+        #expect(recorder.seenBaselines[1]?.hasPrefix("TREE:\n") == true)
+        #expect(recorder.seenBaselines[2] == recorder.seenBaselines[1])
+
+        // Blocked safety action -> replies blocked_safety without calling actionExecutor.
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_blocked_type",
+                    basisFrameId: 3,
+                    basisCaptureNtpMs: 1_700_000_003_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .type(text: "hunter2", point: nil, pressEnter: true, clearFirst: false)
+                )
+            )
+        )
+        let afterBlock = await h.transport.waitForSentCount(6)
+        #expect(h.executor.executedActions.isEmpty)
+        #expect(
+            afterBlock.contains(
+                .commandResult(
+                    commandId: "cmd_blocked_type",
+                    status: .blockedSafety,
+                    detail: "macOS Secure Input is active",
+                    axSnapshot: nil
+                )
+            )
+        )
+    }
+
+    @Test("Local requireConfirm gate, microphone PCM16 streaming, text prompt input, and dynamic excludedWindowIDs sync")
+    @MainActor
+    func localSafetyConfirmVoiceStreamingAndExcludedWindowsSync() async throws {
+        let h = makeHarness(
+            safetyDecisionProvider: { action, _ in
+                if case .hotkey = action {
+                    return .requireConfirm(reason: "Destructive hotkey: Cmd+Q")
+                }
+                return .allow
+            }
+        )
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+
+        try await h.coordinator.startSession()
+        h.coordinator.showLauncher()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 30,
+                captureNtpMs: 1_700_000_030_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        // Prompt submission from LauncherPanel emits input.text while session is live.
+        h.coordinator.launcherPanel.promptTextField.stringValue = "Summarize this window"
+        h.coordinator.launcherPanel.submitCurrentPrompt()
+        let afterPrompt = await h.transport.waitForSentCount(3)
+        #expect(afterPrompt.contains(.inputText(text: "Summarize this window")))
+
+        // Microphone capture forwards 16kHz PCM16 chunks -> media.audio, and mute sends media.audio_end.
+        try h.coordinator.startMicrophoneCapture()
+        #expect(h.coordinator.isMicrophoneActive)
+        let micChunk = Data(repeating: 0x2A, count: 3_200)
+        h.voice.simulateCapturedChunk(micChunk, level: 0.64)
+        let afterAudio = await h.transport.waitForSentCount(4)
+        #expect(
+            afterAudio.contains(
+                .mediaAudio(pcm16Base64: micChunk.base64EncodedString(), sampleRate: 16_000)
+            )
+        )
+        #expect(abs(h.coordinator.launcherPanel.orbView.speechLevel - 0.64) < 1e-4)
+
+        h.coordinator.stopMicrophoneCapture(sendAudioEnd: true)
+        let afterAudioEnd = await h.transport.waitForSentCount(5)
+        #expect(afterAudioEnd.contains(.mediaAudioEnd))
+
+        // Local requireConfirm declined -> cancelled_by_user without executing action.
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_hotkey_decline",
+                    basisFrameId: 30,
+                    basisCaptureNtpMs: 1_700_000_030_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .hotkey(keys: ["Command", "Q"])
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_hotkey_decline")
+        h.coordinator.cursorPanel.resolveActiveConfirmation(approved: false)
+
+        let afterDecline = await h.transport.waitForSentCount(6)
+        #expect(h.executor.executedActions.isEmpty)
+        let hasDeclineResult = afterDecline.contains {
+            if case let .commandResult(cid, status, _, _) = $0 {
+                return cid == "cmd_hotkey_decline" && status == .cancelledByUser
+            }
+            return false
+        }
+        #expect(hasDeclineResult)
+
+        // Local requireConfirm approved -> executes action and sends command.result(.ok).
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_hotkey_approve",
+                    basisFrameId: 30,
+                    basisCaptureNtpMs: 1_700_000_030_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .hotkey(keys: ["Command", "Q"])
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_hotkey_approve")
+        h.coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+
+        let afterLocalApprove = await h.transport.waitForSentCount(7)
+        #expect(h.executor.executedActions == [.hotkey(keys: ["Command", "Q"])])
+        #expect(
+            afterLocalApprove.contains(
+                .commandResult(commandId: "cmd_hotkey_approve", status: .ok, detail: nil, axSnapshot: nil)
+            )
+        )
+
+        // Excluded window IDs include any visible SkyPilot panel window numbers.
+        let expectedExcluded = h.coordinator.currentExcludedWindowIDs()
+        if !expectedExcluded.isEmpty {
+            try await Task.sleep(for: .milliseconds(20), clock: .continuous)
+            #expect(h.capturer.excludedWindowIDs == expectedExcluded)
+        }
+    }
+
+    @Test("ConfirmPill gates PhysicalInputMonitor so pointer movement, pill clicks, and unmodified Tab do not self-sabotage")
+    @MainActor
+    func confirmPillPhysicalInputGatePreventsSelfSabotage() async throws {
+        let h = makeHarness(
+            quietConfig: QuietPeriodConfiguration(
+                pointerSeconds: 5.0,
+                keyboardSeconds: 5.0,
+                clickSeconds: 5.0,
+                escapeSeconds: 5.0
+            ),
+            safetyDecisionProvider: { action, _ in
+                if case .hotkey = action {
+                    return .requireConfirm(reason: "Destructive hotkey: Cmd+Q")
+                }
+                return .allow
+            }
+        )
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+
+        try await h.coordinator.startSession()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 40,
+                captureNtpMs: 1_700_000_040_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        // Dispatch a requireConfirm action -> presents local ConfirmPill and activates confirmationGate.
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_confirm_gate",
+                    basisFrameId: 40,
+                    basisCaptureNtpMs: 1_700_000_040_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .hotkey(keys: ["Command", "Q"])
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_confirm_gate")
+        let pillRect = try #require(h.coordinator.cursorPanel.activeConfirmPillScreenFrame)
+        let pillCenter = CGPoint(x: pillRect.midX, y: pillRect.midY)
+
+        // 1. User moves physical mouse across screen toward the ConfirmPill -> suppressed!
+        let moveTriggered = h.inputMonitor.recordPointerMoveEvent(
+            userData: 0,
+            location: pillCenter,
+            deltaPoints: 80.0
+        )
+        #expect(!moveTriggered)
+        #expect(!h.inputMonitor.isInQuietPeriod())
+
+        // 2. User clicks left mouse inside ConfirmPill (including 3pt edge tolerance) -> suppressed!
+        let nearEdgePoint = CGPoint(x: pillRect.maxX + 3.0, y: pillRect.midY)
+        let pillClickTriggered = h.inputMonitor.recordMouseClickEvent(
+            userData: 0,
+            button: .left,
+            isDown: true,
+            location: nearEdgePoint
+        )
+        #expect(!pillClickTriggered)
+        #expect(!h.inputMonitor.isInQuietPeriod())
+
+        // 3. User presses unmodified Tab (keyCode 48) -> suppressed!
+        let tabTriggered = h.inputMonitor.recordKeyDownEvent(
+            userData: 0,
+            keyCode: 48,
+            flags: []
+        )
+        #expect(!tabTriggered)
+        #expect(!h.inputMonitor.isInQuietPeriod())
+
+        // Approve confirmation -> action executes immediately (no quiet period, no input.nack)!
+        h.coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+        let sentAfterApprove = await h.transport.waitForSentCount(3)
+
+        let anyNacks = sentAfterApprove.contains {
+            if case .inputNack = $0 { return true }
+            return false
+        }
+        #expect(!anyNacks)
+        #expect(h.executor.executedActions == [.hotkey(keys: ["Command", "Q"])])
+        #expect(
+            sentAfterApprove.contains(
+                .commandResult(commandId: "cmd_confirm_gate", status: .ok, detail: nil, axSnapshot: nil)
+            )
+        )
+
+        // 4. Verify negative gate boundaries directly: while gate is active, modified Cmd+Tab,
+        //    clicks outside pillScreenFrame (+4pt), and Esc MUST still fire human interruption!
+        final class ScopeRecorder: @unchecked Sendable {
+            var scopes: [InterruptionScope] = []
+        }
+        let isolatedMonitor = PhysicalInputMonitor()
+        let recorded = ScopeRecorder()
+        isolatedMonitor.setInterruptionHandler { scope in
+            recorded.scopes.append(scope)
+        }
+        isolatedMonitor.setConfirmationGate(isActive: true, pillScreenFrame: pillRect)
+        #expect(!isolatedMonitor.recordKeyDownEvent(userData: 0, keyCode: 48, flags: []))
+        #expect(isolatedMonitor.recordKeyDownEvent(userData: 0, keyCode: 48, flags: .maskCommand))
+        #expect(
+            isolatedMonitor.recordMouseClickEvent(
+                userData: 0,
+                button: .left,
+                isDown: true,
+                location: CGPoint(x: pillRect.maxX + 20.0, y: pillRect.midY)
+            )
+        )
+        #expect(isolatedMonitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode))
+        #expect(recorded.scopes == [.keyboard, .click, .escape])
+
+        // 5. After confirmation resolves on coordinator, gate is cleared: moving pointer triggers NACK again.
+        let postGateMove = h.inputMonitor.recordPointerMoveEvent(
+            userData: 0,
+            location: CGPoint(x: 100, y: 100),
+            deltaPoints: 50.0
+        )
+        #expect(postGateMove)
+        let sentAfterMove = await h.transport.waitForSentCount(4)
+        let hasPostGateNack = sentAfterMove.contains {
+            if case .inputNack = $0 { return true }
+            return false
+        }
+        #expect(hasPostGateNack)
+    }
+
+    @Test("Cancelling local requireConfirm resolves CheckedContinuation cleanly, double-Esc clears annotations, mid-flight pointer interruption yields skipped_stale, and reconnect resets ClientFrameFence")
+    @MainActor
+    func cancellationContinuationSafetyDoubleEscAndReconnectReset() async throws {
+        let h = makeHarness(
+            quietConfig: QuietPeriodConfiguration(
+                pointerSeconds: 0.01,
+                keyboardSeconds: 0.01,
+                clickSeconds: 0.01,
+                escapeSeconds: 0.01
+            ),
+            safetyDecisionProvider: { action, _ in
+                if case .hotkey = action {
+                    return .requireConfirm(reason: "Destructive hotkey: Cmd+Q")
+                }
+                return .allow
+            }
+        )
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+
+        try await h.coordinator.startSession()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 50,
+                captureNtpMs: 1_700_000_050_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        // 1. Present local requireConfirm then cancel via op: .cancelled -> resolves CheckedContinuation cleanly.
+        let localConfirmCmd = CommandDispatchPayload(
+            commandId: "cmd_local_cancel",
+            basisFrameId: 50,
+            basisCaptureNtpMs: 1_700_000_050_000,
+            displayGeneration: 1,
+            op: .ready,
+            action: .hotkey(keys: ["Command", "Q"])
+        )
+        h.transport.simulateServerEnvelope(.commandDispatch(localConfirmCmd))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_local_cancel")
+
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_local_cancel",
+                    basisFrameId: 50,
+                    basisCaptureNtpMs: 1_700_000_050_000,
+                    displayGeneration: 1,
+                    op: .cancelled,
+                    action: localConfirmCmd.action
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+
+        // 2. Draw an annotation, then trigger double-Escape within 500ms -> clears DesktopAnnotationOverlay!
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_box_1",
+                    basisFrameId: 50,
+                    basisCaptureNtpMs: 1_700_000_050_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .shape(
+                        id: "box_1",
+                        shape: .box,
+                        rect: NormalizedRect(x1: 200, y1: 200, x2: 400, y2: 400)
+                    )
+                )
+            )
+        )
+        _ = await h.transport.waitForSentCount(3)
+        #expect(h.coordinator.annotationOverlay.activeAnnotationCount == 1)
+
+        _ = h.inputMonitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode)
+        _ = h.inputMonitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode)
+        _ = await h.transport.waitForSentCount(5)
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.annotationOverlay.activeAnnotationCount == 0)
+
+        // 3. Mid-flight pointer interruption on an executing action reports .skippedStale (not .cancelledByUser).
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 51,
+                captureNtpMs: 1_700_000_051_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(6)
+
+        h.executor.artificialDelayMs = 150
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_midflight_drag",
+                    basisFrameId: 51,
+                    basisCaptureNtpMs: 1_700_000_051_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .click(point: NormalizedPoint(x: 300, y: 300), button: .left)
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        _ = h.inputMonitor.recordObservedEvent(userData: 0, scope: .pointer, deltaPoints: 40.0)
+        h.executor.artificialDelayMs = 0
+
+        let afterMidFlight = await h.transport.waitForSentCount(8)
+        let midFlightSkippedStale = afterMidFlight.contains {
+            if case let .commandResult(cid, status, _, _) = $0 {
+                return cid == "cmd_midflight_drag" && status == .skippedStale
+            }
+            return false
+        }
+        #expect(midFlightSkippedStale)
+
+        // 4. Unexpected WebSocket disconnect tears down capture/inputs while keeping "Disconnected: ..." status,
+        //    and subsequent startSession() resets ClientFrameFence so frameId = 1 works cleanly!
+        struct DummyDisconnectError: LocalizedError {
+            var errorDescription: String? { "Socket closed by peer" }
+        }
+        let releasesBeforeDisconnect = h.executor.emergencyReleaseCount
+        h.transport.simulateUnexpectedDisconnect(DummyDisconnectError())
+        try await Task.sleep(for: .milliseconds(40), clock: .continuous)
+
+        #expect(!h.coordinator.isConnected)
+        #expect(!h.capturer.isStarted)
+        #expect(h.executor.emergencyReleaseCount > releasesBeforeDisconnect)
+        #expect(h.coordinator.statusMessage.hasPrefix("Disconnected:"))
+
+        // Reconnect and emit frameId = 1 on the new session -> must be accepted and allow click(basisFrameId: 1).
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        try await h.coordinator.startSession()
+        let countBeforeFrame1 = h.transport.sentEnvelopes.count
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 1,
+                captureNtpMs: 1_700_000_100_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(countBeforeFrame1 + 1)
+
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_reconnected_click",
+                    basisFrameId: 1,
+                    basisCaptureNtpMs: 1_700_000_100_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .click(point: NormalizedPoint(x: 250, y: 250), button: .left)
+                )
+            )
+        )
+        let afterReconnectClick = await h.transport.waitForSentCount(countBeforeFrame1 + 2)
+        #expect(
+            afterReconnectClick.contains(
+                .commandResult(commandId: "cmd_reconnected_click", status: .ok, detail: nil, axSnapshot: nil)
+            )
+        )
+    }
+}

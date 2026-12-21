@@ -269,6 +269,15 @@ public final class AgentCursorPanel: NSPanel {
         updatePanelGeometryLayout(primaryScreenHeight: prevScreenHeight)
     }
 
+    /// Resolves the active confirmation ONLY if `activeConfirmation?.confirmId == confirmId`,
+    /// invoking `onDecision(approved)` deterministically once.
+    public func resolveConfirmation(confirmId: String, approved: Bool) {
+        guard let active = activeConfirmation, active.confirmId == confirmId else {
+            return
+        }
+        resolveActiveConfirmation(approved: approved)
+    }
+
     /// Resolves the currently active confirmation (`Tab` / Allow = `true`, `Esc` / Cancel = `false`)
     /// idempotently once, cancelling the pending timeout `Task`, removing key monitors, and restoring click-through mode.
     public func resolveActiveConfirmation(approved: Bool) {
