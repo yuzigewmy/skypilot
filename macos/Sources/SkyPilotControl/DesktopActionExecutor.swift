@@ -590,12 +590,13 @@ public actor DesktopActionExecutor {
                 cursorUpdater: cursorUpdater
             )
 
-        case let .click(point, button):
+        case let .click(point, button, clickCount):
             let target = CoordinateMapper.toScreenPoint(point, in: display)
+            let resolvedCount = min(3, max(1, clickCount ?? 1))
             try await performClickSequence(
                 at: target,
                 button: button,
-                clickCount: 1,
+                clickCount: resolvedCount,
                 generation: executionGeneration,
                 cursorUpdater: cursorUpdater
             )
@@ -644,6 +645,8 @@ public actor DesktopActionExecutor {
             )
             try ensureActive(generation: executionGeneration)
             let parked = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
+            inputMonitor?.expectCursorWarp(to: target)
+            backend.warpPhysicalCursor(to: target, reassociate: !preserveUserCursor)
             let clampedDX = Int32(clamping: deltaX)
             let clampedDY = Int32(clamping: deltaY)
             backend.postScrollEvent(

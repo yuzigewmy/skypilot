@@ -208,7 +208,7 @@ public enum DesktopActionKind: String, Codable, Sendable, Equatable, Hashable, C
 
 public enum DesktopAction: Codable, Sendable, Equatable {
     case move(point: NormalizedPoint, preset: MovementPreset? = nil)
-    case click(point: NormalizedPoint, button: MouseButton = .left)
+    case click(point: NormalizedPoint, button: MouseButton = .left, clickCount: Int? = nil)
     case doubleClick(point: NormalizedPoint)
     case rightClick(point: NormalizedPoint)
     case drag(
@@ -292,6 +292,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case point
         case preset
         case button
+        case clickCount
         case from
         case to
         case waypoints
@@ -334,7 +335,17 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case .click:
             let point = try container.decode(NormalizedPoint.self, forKey: .point)
             let button = try container.decodeIfPresent(MouseButton.self, forKey: .button) ?? .left
-            self = .click(point: point, button: button)
+            let clickCount = try container.decodeIfPresent(Int.self, forKey: .clickCount)
+            if let clickCount {
+                guard (1...3).contains(clickCount) else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .clickCount,
+                        in: container,
+                        debugDescription: "click clickCount must be between 1 and 3"
+                    )
+                }
+            }
+            self = .click(point: point, button: button, clickCount: clickCount)
 
         case .doubleClick:
             let point = try container.decode(NormalizedPoint.self, forKey: .point)
@@ -547,9 +558,10 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             try container.encode(point, forKey: .point)
             try container.encodeIfPresent(preset, forKey: .preset)
 
-        case let .click(point, button):
+        case let .click(point, button, clickCount):
             try container.encode(point, forKey: .point)
             try container.encode(button, forKey: .button)
+            try container.encodeIfPresent(clickCount, forKey: .clickCount)
 
         case let .doubleClick(point):
             try container.encode(point, forKey: .point)
@@ -659,6 +671,30 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         axSnapshot: String? = nil
     )
     case confirmDecision(confirmId: String, approved: Bool)
+
+    /// Truncates `text` strictly along Swift `Character` boundaries so `result.utf16.count <= maxUTF16Units`
+    /// (matching JavaScript / Zod `.max(8192)` UTF-16 string length validation without splitting astral emojis).
+    public static func truncateInputTextToUTF16Limit(
+        _ text: String,
+        maxUTF16Units: Int = 8_192
+    ) -> String {
+        let limit = max(0, maxUTF16Units)
+        if text.utf16.count <= limit {
+            return text
+        }
+        var output = ""
+        output.reserveCapacity(min(text.utf8.count, limit))
+        var usedUnits = 0
+        for ch in text {
+            let chUnits = ch.utf16.count
+            if usedUnits + chUnits > limit {
+                break
+            }
+            output.append(ch)
+            usedUnits += chUnits
+        }
+        return output
+    }
 
     private enum MessageType: String, Codable {
         case sessionStart = "session.start"
@@ -785,11 +821,11 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
 
         case .inputText:
             let text = try container.decode(String.self, forKey: .text)
-            guard !text.isEmpty, text.count <= 8_192 else {
+            guard !text.isEmpty, text.utf16.count <= 8_192 else {
                 throw DecodingError.dataCorruptedError(
                     forKey: .text,
                     in: container,
-                    debugDescription: "input.text must contain 1...8192 characters"
+                    debugDescription: "input.text must contain 1...8192 UTF-16 code units"
                 )
             }
             self = .inputText(text: text)
@@ -908,6 +944,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
     public let displayGeneration: Int
     public let op: DispatchOperation
     public let intent: String?
+    public let userConfirmed: Bool?
     public let action: DesktopAction
 
     public init(
@@ -917,6 +954,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         displayGeneration: Int,
         op: DispatchOperation,
         intent: String? = nil,
+        userConfirmed: Bool? = nil,
         action: DesktopAction
     ) {
         self.commandId = commandId
@@ -925,6 +963,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.displayGeneration = displayGeneration
         self.op = op
         self.intent = intent
+        self.userConfirmed = userConfirmed
         self.action = action
     }
 
@@ -935,6 +974,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         case displayGeneration
         case op
         case intent
+        case userConfirmed
         case action
     }
 
@@ -963,6 +1003,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.displayGeneration = displayGeneration
         self.op = try container.decode(DispatchOperation.self, forKey: .op)
         self.intent = try container.decodeIfPresent(String.self, forKey: .intent)
+        self.userConfirmed = try container.decodeIfPresent(Bool.self, forKey: .userConfirmed)
         self.action = try container.decode(DesktopAction.self, forKey: .action)
     }
 
@@ -974,6 +1015,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         try container.encode(displayGeneration, forKey: .displayGeneration)
         try container.encode(op, forKey: .op)
         try container.encodeIfPresent(intent, forKey: .intent)
+        try container.encodeIfPresent(userConfirmed, forKey: .userConfirmed)
         try container.encode(action, forKey: .action)
     }
 }

@@ -81,6 +81,7 @@ interface PendingCommandEntry {
   displayGeneration: number;
   action: DesktopAction;
   intent?: string;
+  userConfirmed?: boolean;
   resolve: (result: CommandResultEnvelope) => void;
   timer: NodeJS.Timeout;
 }
@@ -105,11 +106,17 @@ interface ActiveToolCallEntry {
 class GatewaySessionConnection {
   private readonly ws: WebSocket;
   private readonly supervisor: LiveSessionSupervisor;
-  private readonly cuaAdapter: CuaModelAdapter;
+  private readonly createCuaAdapter: () => CuaModelAdapter;
+  private cuaAdapter: CuaModelAdapter | null = null;
   private readonly fence = new CausalFrameFence();
-  private readonly cuaRunner: CuaRunner;
+  private cuaRunner: CuaRunner | null = null;
   private readonly liveFrameMinIntervalMs: number;
   private readonly commandTimeoutMs: number;
+  private readonly cuaFreshFrameTimeoutMs?: number;
+  private readonly cuaPostActionFrameWaitMs?: number;
+  private readonly confirmTimeoutMs?: number;
+  private readonly requireGeminiApiKey: boolean;
+  private readonly configuredApiKey?: string;
 
   private readonly pendingCommands = new Map<string, PendingCommandEntry>();
   private readonly pendingConfirms = new Map<string, PendingConfirmEntry>();
@@ -126,7 +133,9 @@ class GatewaySessionConnection {
   public constructor(params: {
     ws: WebSocket;
     liveFactory: () => LiveModelAdapter;
-    cuaAdapter: CuaModelAdapter;
+    cuaFactory: () => CuaModelAdapter;
+    requireGeminiApiKey: boolean;
+    configuredApiKey?: string;
     idleTimeoutMs: number;
     liveFrameMinIntervalMs: number;
     cuaFreshFrameTimeoutMs?: number;
@@ -135,9 +144,14 @@ class GatewaySessionConnection {
     commandTimeoutMs: number;
   }) {
     this.ws = params.ws;
-    this.cuaAdapter = params.cuaAdapter;
+    this.createCuaAdapter = params.cuaFactory;
+    this.requireGeminiApiKey = params.requireGeminiApiKey;
+    this.configuredApiKey = params.configuredApiKey;
     this.liveFrameMinIntervalMs = params.liveFrameMinIntervalMs;
     this.commandTimeoutMs = params.commandTimeoutMs;
+    this.cuaFreshFrameTimeoutMs = params.cuaFreshFrameTimeoutMs;
+    this.cuaPostActionFrameWaitMs = params.cuaPostActionFrameWaitMs;
+    this.confirmTimeoutMs = params.confirmTimeoutMs;
 
     this.supervisor = new LiveSessionSupervisor({
       liveFactory: params.liveFactory,
@@ -145,42 +159,57 @@ class GatewaySessionConnection {
       isBusy: () =>
         this.activeToolCalls.size > 0 || this.activeAutomationToken !== null,
     });
+  }
 
-    this.cuaRunner = new CuaRunner({
-      adapter: this.cuaAdapter,
-      fence: this.fence,
-      freshFrameTimeoutMs: params.cuaFreshFrameTimeoutMs,
-      postActionFrameWaitMs: params.cuaPostActionFrameWaitMs,
-      confirmTimeoutMs: params.confirmTimeoutMs,
-      commandTimeoutMs: params.commandTimeoutMs,
-      callbacks: {
-        dispatchAndAwaitResult: async ({ basisFrame, action, intent, signal }) =>
-          await this.dispatchActionAndAwaitResult({
-            basisFrameId: basisFrame.frameId,
-            basisCaptureNtpMs: basisFrame.captureNtpMs,
-            displayGeneration: basisFrame.displayGeneration,
+  private ensureCuaRunner(): { adapter: CuaModelAdapter; runner: CuaRunner } {
+    if (!this.cuaAdapter) {
+      this.cuaAdapter = this.createCuaAdapter();
+    }
+    if (!this.cuaRunner) {
+      this.cuaRunner = new CuaRunner({
+        adapter: this.cuaAdapter,
+        fence: this.fence,
+        freshFrameTimeoutMs: this.cuaFreshFrameTimeoutMs,
+        postActionFrameWaitMs: this.cuaPostActionFrameWaitMs,
+        confirmTimeoutMs: this.confirmTimeoutMs,
+        commandTimeoutMs: this.commandTimeoutMs,
+        callbacks: {
+          dispatchAndAwaitResult: async ({
+            basisFrame,
             action,
             intent,
+            userConfirmed,
             signal,
-          }),
-        dispatchConfirmAndAwaitDecision: async ({
-          basisFrame,
-          confirmId,
-          point,
-          title,
-          timeoutMs,
-          signal,
-        }) =>
-          await this.dispatchConfirmAndAwaitDecision({
+          }) =>
+            await this.dispatchActionAndAwaitResult({
+              basisFrameId: basisFrame.frameId,
+              basisCaptureNtpMs: basisFrame.captureNtpMs,
+              displayGeneration: basisFrame.displayGeneration,
+              action,
+              intent,
+              userConfirmed,
+              signal,
+            }),
+          dispatchConfirmAndAwaitDecision: async ({
             basisFrame,
             confirmId,
             point,
             title,
             timeoutMs,
             signal,
-          }),
-      },
-    });
+          }) =>
+            await this.dispatchConfirmAndAwaitDecision({
+              basisFrame,
+              confirmId,
+              point,
+              title,
+              timeoutMs,
+              signal,
+            }),
+        },
+      });
+    }
+    return { adapter: this.cuaAdapter, runner: this.cuaRunner };
   }
 
   public attach(): void {
@@ -206,7 +235,7 @@ class GatewaySessionConnection {
     }
     this.activeToolCalls.clear();
 
-    this.cuaRunner.abortActive("teardown");
+    this.cuaRunner?.abortActive("teardown");
 
     for (const [, entry] of this.pendingConfirms) {
       clearTimeout(entry.timer);
@@ -335,7 +364,7 @@ class GatewaySessionConnection {
         ) {
           this.invalidateStalePendingDispatches({ isEscapeNack: false });
         }
-        this.cuaRunner.notifyFrameRecorded(frame);
+        this.cuaRunner?.notifyFrameRecorded(frame);
 
         // Throttle frames forwarded upstream to gemini-4-live (max 1 fps by default).
         const now = Date.now();
@@ -388,7 +417,7 @@ class GatewaySessionConnection {
         this.invalidateStalePendingDispatches({
           isEscapeNack: msg.scope === "escape",
         });
-        this.cuaRunner.notifyNack(msg);
+        this.cuaRunner?.notifyNack(msg);
         break;
       }
 
@@ -486,6 +515,7 @@ class GatewaySessionConnection {
           displayGeneration: pending.displayGeneration,
           op: "cancelled",
           ...(pending.intent ? { intent: pending.intent } : {}),
+          ...(pending.userConfirmed ? { userConfirmed: true } : {}),
           action: pending.action,
         });
         pending.resolve({
@@ -499,7 +529,31 @@ class GatewaySessionConnection {
   }
 
   private async handleSessionStart(msg: SessionStartEnvelope): Promise<void> {
+    if (this.requireGeminiApiKey) {
+      const resolvedKey = (
+        this.configuredApiKey ??
+        process.env.GEMINI_API_KEY ??
+        process.env.GOOGLE_API_KEY ??
+        ""
+      ).trim();
+      if (resolvedKey.length === 0) {
+        this.sendEnvelope({
+          type: "session.error",
+          code: "MISSING_API_KEY",
+          message: "GEMINI_API_KEY environment variable is not set.",
+        });
+        try {
+          this.ws.close(1008, "Missing GEMINI_API_KEY");
+        } catch {
+          // Ignore close errors.
+        }
+        await this.teardown();
+        return;
+      }
+    }
+
     try {
+      const { adapter: cuaAdapter } = this.ensureCuaRunner();
       await this.supervisor.start({
         customInstructions: msg.customInstructions,
         voiceName: msg.voiceName,
@@ -571,11 +625,16 @@ class GatewaySessionConnection {
         type: "session.ready",
         sessionId: msg.sessionId,
         modelLive: this.supervisor.modelName,
-        modelCua: this.cuaAdapter.modelName,
+        modelCua: cuaAdapter.modelName,
       });
     } catch (error) {
       this.reportUpstreamError("LIVE_CONNECT_FAILED", error);
-      await this.supervisor.close();
+      try {
+        this.ws.close(1011, "Live connect failed");
+      } catch {
+        // Ignore close errors.
+      }
+      await this.teardown();
     }
   }
 
@@ -612,7 +671,8 @@ class GatewaySessionConnection {
         });
 
         try {
-          const outcome = await this.cuaRunner.run({
+          const { runner } = this.ensureCuaRunner();
+          const outcome = await runner.run({
             goal,
             maxSteps,
             signal: toolEntry.controller.signal,
@@ -764,6 +824,7 @@ class GatewaySessionConnection {
     displayGeneration: number;
     action: DesktopAction;
     intent?: string;
+    userConfirmed?: boolean;
     signal?: AbortSignal;
   }): Promise<CommandResultEnvelope> {
     const commandId = `cmd_${crypto.randomUUID()}`;
@@ -793,6 +854,7 @@ class GatewaySessionConnection {
             displayGeneration: params.displayGeneration,
             op: "cancelled",
             ...(params.intent ? { intent: params.intent } : {}),
+            ...(params.userConfirmed ? { userConfirmed: true } : {}),
             action: params.action,
           });
           resolve({
@@ -805,13 +867,28 @@ class GatewaySessionConnection {
       };
 
       const timer = setTimeout(() => {
+        const entry = this.pendingCommands.get(commandId);
+        if (!entry) {
+          return;
+        }
         this.pendingCommands.delete(commandId);
         cleanupAbort();
+        this.sendEnvelope({
+          type: "command.dispatch",
+          commandId,
+          basisFrameId: params.basisFrameId,
+          basisCaptureNtpMs: params.basisCaptureNtpMs,
+          displayGeneration: params.displayGeneration,
+          op: "cancelled",
+          ...(params.intent ? { intent: params.intent } : {}),
+          ...(params.userConfirmed ? { userConfirmed: true } : {}),
+          action: params.action,
+        });
         resolve({
           type: "command.result",
           commandId,
           status: "error",
-          detail: `Timed out waiting for client command.result (${this.commandTimeoutMs}ms)`,
+          detail: `Command timed out waiting for client result (${this.commandTimeoutMs}ms)`,
         });
       }, this.commandTimeoutMs);
       timer.unref?.();
@@ -823,6 +900,7 @@ class GatewaySessionConnection {
         displayGeneration: params.displayGeneration,
         action: params.action,
         intent: params.intent,
+        userConfirmed: params.userConfirmed,
         resolve: (res) => {
           cleanupAbort();
           resolve(res);
@@ -840,6 +918,7 @@ class GatewaySessionConnection {
         displayGeneration: params.displayGeneration,
         op: "ready",
         ...(params.intent ? { intent: params.intent } : {}),
+        ...(params.userConfirmed ? { userConfirmed: true } : {}),
         action: params.action,
       });
     });
@@ -954,13 +1033,18 @@ export function createGatewayServer(
   const commandTimeoutMs = opts.commandTimeoutMs ?? 15000;
   const maxPayload = opts.maxPayloadBytes ?? SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES;
 
+  const usesDefaultLiveAdapter = opts.liveFactory === undefined;
+
   // Disable internal adapter idle timer (idleTimeoutMs: 0) when supervised by LiveSessionSupervisor
   // so there is only ONE authoritative idle watchdog per session.
   const liveFactory =
     opts.liveFactory ??
     (() =>
       new Gemini4LiveAdapter({
-        apiKey: opts.apiKey,
+        apiKey:
+          opts.apiKey ??
+          process.env.GEMINI_API_KEY ??
+          process.env.GOOGLE_API_KEY,
         idleTimeoutMs: 0,
       }));
 
@@ -969,7 +1053,10 @@ export function createGatewayServer(
     (opts.cuaFactory
       ? opts.cuaFactory()
       : new Gemini4HydrogenCuaAdapter({
-          apiKey: opts.apiKey,
+          apiKey:
+            opts.apiKey ??
+            process.env.GEMINI_API_KEY ??
+            process.env.GOOGLE_API_KEY,
         }));
 
   const server = http.createServer((req, res) => {
@@ -1036,7 +1123,9 @@ export function createGatewayServer(
     const sessionConn = new GatewaySessionConnection({
       ws,
       liveFactory,
-      cuaAdapter: resolveCuaAdapter(),
+      cuaFactory: resolveCuaAdapter,
+      requireGeminiApiKey: usesDefaultLiveAdapter,
+      configuredApiKey: opts.apiKey,
       idleTimeoutMs,
       liveFrameMinIntervalMs,
       cuaFreshFrameTimeoutMs: opts.cuaFreshFrameTimeoutMs,

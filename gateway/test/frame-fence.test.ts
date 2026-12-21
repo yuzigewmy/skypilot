@@ -90,7 +90,10 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
   it("validates all 16 DesktopActionSchema variants and classifies isMutatingAction accurately", () => {
     const validActions: Array<{ action: DesktopAction; mutating: boolean }> = [
       { action: { kind: "move", point: { x: 100, y: 200 }, preset: "balanced" }, mutating: true },
-      { action: { kind: "click", point: { x: 500, y: 500 }, button: "left" }, mutating: true },
+      {
+        action: { kind: "click", point: { x: 500, y: 500 }, button: "left", clickCount: 3 },
+        mutating: true,
+      },
       { action: { kind: "double_click", point: { x: 250, y: 250 } }, mutating: true },
       { action: { kind: "right_click", point: { x: 750, y: 750 } }, mutating: true },
       {
@@ -204,6 +207,20 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
         point: { x: 1050, y: 50 },
       }).success,
     ).toBe(false);
+    expect(
+      DesktopActionSchema.safeParse({
+        kind: "click",
+        point: { x: 500, y: 500 },
+        clickCount: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      DesktopActionSchema.safeParse({
+        kind: "click",
+        point: { x: 500, y: 500 },
+        clickCount: 4,
+      }).success,
+    ).toBe(false);
   });
 
   it("validates all ClientEnvelopeSchema and ServerEnvelopeSchema message types", () => {
@@ -294,7 +311,8 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
         displayGeneration: 1,
         op: "ready",
         intent: "Click Export button",
-        action: { kind: "click", point: { x: 820, y: 120 }, button: "left" },
+        userConfirmed: true,
+        action: { kind: "click", point: { x: 820, y: 120 }, button: "left", clickCount: 1 },
       },
       { type: "session.error", code: "UPSTREAM_CLOSED", message: "Live stream ended" },
     ];

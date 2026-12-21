@@ -197,7 +197,10 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         guard !trimmed.isEmpty else {
             return
         }
-        let clamped = trimmed.count > 8_192 ? String(trimmed.prefix(8_192)) : trimmed
+        let clamped = ClientEnvelope.truncateInputTextToUTF16Limit(trimmed)
+        guard !clamped.isEmpty else {
+            return
+        }
         promptTextField.stringValue = ""
         onSubmitPrompt?(clamped)
     }

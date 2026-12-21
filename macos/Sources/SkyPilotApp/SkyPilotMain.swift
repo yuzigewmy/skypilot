@@ -7,13 +7,16 @@ import SkyPilotOverlay
 import SkyPilotProtocol
 
 @MainActor
-final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate {
+final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let startupRetryBackoffsMs: [Int] = [500, 1_500, 3_000]
+
     private var statusItem: NSStatusItem?
     private var coordinator: SessionCoordinator?
     private let hotKeyMonitor = GlobalHotKeyMonitor()
 
     private var connectMenuItem: NSMenuItem?
     private var micMenuItem: NSMenuItem?
+    private var startupConnectTask: Task<Void, Never>?
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -39,15 +42,16 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate {
 
         let autoConnect = ProcessInfo.processInfo.environment["SKYPILOT_AUTO_CONNECT"] ?? "1"
         if autoConnect != "0" {
-            Task { @MainActor [weak self, weak sessionCoordinator] in
-                guard let sessionCoordinator else { return }
-                try? await sessionCoordinator.startSession()
-                self?.refreshMenuTitles()
+            startupConnectTask = Task { @MainActor [weak self, weak sessionCoordinator] in
+                guard let self, let sessionCoordinator else { return }
+                await self.connectWithStartupBackoff(coordinator: sessionCoordinator)
             }
         }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        startupConnectTask?.cancel()
+        startupConnectTask = nil
         hotKeyMonitor.stop()
         guard let activeCoordinator = coordinator else {
             return .terminateNow
@@ -96,6 +100,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu(title: "SkyPilot")
+        menu.delegate = self
 
         let toggleLauncherItem = NSMenuItem(
             title: "Toggle Launcher",
@@ -167,10 +172,57 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = item
     }
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshMenuTitles()
+    }
+
     private func refreshMenuTitles() {
         guard let coordinator else { return }
-        connectMenuItem?.title = coordinator.isConnected ? "Disconnect Gateway" : "Connect to Gateway"
+        let activeOrConnected = coordinator.isConnected || coordinator.hasActiveSession
+        connectMenuItem?.title = activeOrConnected ? "Disconnect Gateway" : "Connect to Gateway"
         micMenuItem?.title = coordinator.isMicrophoneActive ? "Mute Microphone" : "Start Microphone"
+    }
+
+    private func connectWithStartupBackoff(coordinator: SessionCoordinator) async {
+        for attempt in 0...Self.startupRetryBackoffsMs.count {
+            guard !Task.isCancelled, !isTerminating else { return }
+            do {
+                try await coordinator.startSession()
+                refreshMenuTitles()
+                return
+            } catch {
+                refreshMenuTitles()
+                guard attempt < Self.startupRetryBackoffsMs.count,
+                      Self.isTransientGatewayBootError(error)
+                else {
+                    return
+                }
+                let delayMs = Self.startupRetryBackoffsMs[attempt]
+                try? await Task.sleep(for: .milliseconds(delayMs), clock: .continuous)
+            }
+        }
+    }
+
+    private static func isTransientGatewayBootError(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorCannotConnectToHost,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorTimedOut:
+                return true
+            default:
+                break
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ECONNREFUSED) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ECONNREFUSED) {
+            return true
+        }
+        return false
     }
 
     @objc private func handleToggleLauncher() {
@@ -178,9 +230,11 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleToggleConnection() {
+        startupConnectTask?.cancel()
+        startupConnectTask = nil
         guard let coordinator else { return }
         Task { @MainActor [weak self] in
-            if coordinator.isConnected {
+            if coordinator.isConnected || coordinator.hasActiveSession {
                 await coordinator.stopSession()
             } else {
                 try? await coordinator.startSession()

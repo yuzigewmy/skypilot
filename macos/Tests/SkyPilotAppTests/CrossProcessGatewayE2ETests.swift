@@ -1,0 +1,383 @@
+import AppKit
+import Foundation
+import os
+import SkyPilotCapture
+import SkyPilotControl
+import SkyPilotOverlay
+import SkyPilotProtocol
+import Testing
+@testable import SkyPilotApp
+
+// MARK: - Live Cross-Process Node.js Gateway <-> Swift SessionCoordinator E2E Test
+
+private final class E2EScreenCapturer: ScreenCapturing, Sendable {
+    private let handler = OSAllocatedUnfairLock<(@Sendable (CapturedScreenFrame) -> Void)?>(initialState: nil)
+
+    func start(
+        excludedWindowIDs: Set<CGWindowID>,
+        maxWidthPx: Int,
+        fps: Double,
+        jpegQuality: Double,
+        onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
+    ) async throws {
+        handler.withLock { $0 = onFrame }
+    }
+
+    func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {}
+
+    func captureNow() async -> CapturedScreenFrame? { nil }
+
+    func stop() async {
+        handler.withLock { $0 = nil }
+    }
+
+    func emitFrame(frameId: Int, displayGeneration: Int, geometry: DisplayGeometry) {
+        let cb = handler.withLock { $0 }
+        // Minimal valid JPEG SOI/EOI bytes
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        cb?(
+            CapturedScreenFrame(
+                frameId: frameId,
+                captureNtpMs: Int64(Date().timeIntervalSince1970 * 1000),
+                displayGeneration: displayGeneration,
+                geometry: geometry,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: jpeg
+            )
+        )
+    }
+}
+
+private final class E2EActionExecutor: DesktopActionExecuting, @unchecked Sendable {
+    let executed = OSAllocatedUnfairLock<[DesktopAction]>(initialState: [])
+
+    func execute(
+        _ action: DesktopAction,
+        in display: DisplayGeometry,
+        cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
+    ) async throws {
+        executed.withLock { $0.append(action) }
+        await cursorUpdater(CGPoint(x: 420, y: 300), 0.0, false)
+    }
+
+    func emergencyReleaseAllHeldInputs() {}
+}
+
+private final class E2EVoiceEngine: VoiceAudioControlling, @unchecked Sendable {
+    func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {}
+    func stopCapture() {}
+    func enqueuePlaybackPCM24(_ pcm24Data: Data) {}
+    func flushPlaybackImmediately() {}
+    func shutdown() {}
+}
+
+private func findNodeExecutable() -> String? {
+    let candidates = [
+        ProcessInfo.processInfo.environment["NODE_BINARY"],
+        "/Users/kerinol/.local/share/mise/installs/node/24.20.0/bin/node",
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+    ].compactMap { $0 }
+
+    for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        return path
+    }
+    return nil
+}
+
+@Suite("Live Cross-Process Node Gateway <-> Swift URLSessionWebSocketTransport E2E")
+struct CrossProcessGatewayE2ETests {
+    @Test("Real TCP WebSocket handshake, MISSING_API_KEY error preservation, co-pilot platter/circle rendering, and userConfirmed high-risk triple-click without double ConfirmPill")
+    @MainActor
+    func liveCrossProcessRoundTrip() async throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SkyPilotAppTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+        let repoRoot = packageRoot.deletingLastPathComponent()
+        let gatewayDistServer = repoRoot.appendingPathComponent("gateway/dist/server.js")
+
+        guard let nodePath = findNodeExecutable(),
+              FileManager.default.fileExists(atPath: gatewayDistServer.path)
+        else {
+            Issue.record("Node executable or built gateway/dist/server.js missing at \(gatewayDistServer.path)")
+            return
+        }
+
+        let harnessScript = """
+        import { createGatewayServer } from \(String(reflecting: gatewayDistServer.path));
+
+        // 1. Keyless server to test MISSING_API_KEY over real TCP WS
+        delete process.env.GEMINI_API_KEY;
+        delete process.env.GOOGLE_API_KEY;
+        const noKeyServer = createGatewayServer({ host: "127.0.0.1", port: 0 });
+        const noKeyPort = await noKeyServer.ready;
+
+        // 2. Scripted dual-engine server exercising Live co-pilot tools + CUA high-risk confirm + triple_click
+        const e2eServer = createGatewayServer({
+          host: "127.0.0.1",
+          port: 0,
+          cuaPostActionFrameWaitMs: 30,
+          liveFactory: () => {
+            let open = false;
+            let cbs = {};
+            return {
+              modelName: "gemini-4-live",
+              isOpen: () => open,
+              async connect(opts) {
+                open = true;
+                cbs = opts.callbacks ?? {};
+                cbs.onReady?.();
+              },
+              sendAudio() {},
+              sendAudioEnd() {},
+              sendVideoFrame() {},
+              sendText(text) {
+                if (text.includes("Guide")) {
+                  cbs.onInteractionStatus?.("IN_PROGRESS");
+                  cbs.onToolCall?.([
+                    {
+                      id: "call_platter_1",
+                      name: "show_glass_platter",
+                      args: {
+                        id: "e2e_platter",
+                        rect: { x1: 520, y1: 180, x2: 860, y2: 310 },
+                        title: "Export Ready [[sf:sparkles]]",
+                        body: "Click Export CSV in the toolbar."
+                      }
+                    },
+                    {
+                      id: "call_circle_1",
+                      name: "draw_screen_annotation",
+                      args: {
+                        id: "e2e_circle",
+                        kind: "circle",
+                        rect: { x1: 420, y1: 180, x2: 500, y2: 240 },
+                        colorHex: "#0A84FF"
+                      }
+                    }
+                  ]);
+                } else if (text.includes("Delete")) {
+                  cbs.onInteractionStatus?.("IN_PROGRESS");
+                  cbs.onToolCall?.([
+                    {
+                      id: "call_cua_1",
+                      name: "run_desktop_automation",
+                      args: { goal: "Delete archived draft", maxSteps: 3 }
+                    }
+                  ]);
+                }
+              },
+              sendToolResponse(responses) {
+                for (const item of responses) {
+                  if (item.name === "run_desktop_automation") {
+                    cbs.onTranscript?.({ role: "assistant", text: "Archived draft ", final: false });
+                    cbs.onTranscript?.({ role: "assistant", text: "Archived draft deleted.", final: true });
+                    cbs.onInteractionStatus?.("IDLE");
+                  }
+                }
+              },
+              async close() {
+                open = false;
+              }
+            };
+          },
+          cuaFactory: () => {
+            let turn = 0;
+            return {
+              modelName: "gemini-4-hydrogen",
+              async nextTurn() {
+                turn += 1;
+                if (turn === 1) {
+                  return {
+                    interactionId: "ix_e2e_1",
+                    calls: [
+                      {
+                        id: "cua_step_1",
+                        name: "triple_click",
+                        args: {
+                          x: 400,
+                          y: 300,
+                          intent: "Delete archived draft row",
+                          safety_decision: {
+                            decision: "require_confirmation",
+                            explanation: "Delete archived draft?"
+                          }
+                        }
+                      }
+                    ]
+                  };
+                }
+                return {
+                  interactionId: "ix_e2e_2",
+                  calls: [],
+                  outputText: "Completed deletion."
+                };
+              }
+            };
+          }
+        });
+        const e2ePort = await e2eServer.ready;
+        process.stdout.write(JSON.stringify({ noKeyPort, e2ePort }) + "\\n");
+
+        process.stdin.resume();
+        process.stdin.on("end", async () => {
+          await Promise.allSettled([noKeyServer.close(), e2eServer.close()]);
+          process.exit(0);
+        });
+        """
+
+        let tempScript = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skypilot_e2e_\(UUID().uuidString).mjs")
+        try harnessScript.write(to: tempScript, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tempScript) }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: nodePath)
+        proc.arguments = [tempScript.path]
+        proc.currentDirectoryURL = repoRoot.appendingPathComponent("gateway")
+
+        let stdoutPipe = Pipe()
+        let stdinPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardInput = stdinPipe
+        proc.standardError = FileHandle.standardError
+
+        try proc.run()
+        defer {
+            try? stdinPipe.fileHandleForWriting.close()
+            if proc.isRunning { proc.terminate() }
+        }
+
+        // Read single JSON line with { noKeyPort, e2ePort }
+        let portsData = await Task.detached { () -> Data in
+            var buf = Data()
+            while true {
+                let chunk = stdoutPipe.fileHandleForReading.availableData
+                if chunk.isEmpty { break }
+                buf.append(chunk)
+                if buf.contains(0x0A) { break }
+            }
+            return buf
+        }.value
+
+        struct PortsPayload: Decodable {
+            let noKeyPort: Int
+            let e2ePort: Int
+        }
+        let lineData = portsData.split(separator: 0x0A).first.map { Data($0) } ?? portsData
+        let ports = try JSONDecoder().decode(PortsPayload.self, from: lineData)
+
+        let display = DisplayGeometry(
+            id: 1,
+            originX: 0,
+            originY: 0,
+            widthPoints: 1440,
+            heightPoints: 900,
+            scaleFactor: 2.0
+        )
+
+        // --- Part A: Real TCP WS -> MISSING_API_KEY error preserved cleanly ---
+        let keylessCapturer = E2EScreenCapturer()
+        let keylessExec = E2EActionExecutor()
+        let keylessCoordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:\(ports.noKeyPort)/v1/session")!,
+            initialDisplayGeometry: display,
+            voiceEngine: E2EVoiceEngine(),
+            actionExecutor: keylessExec,
+            screenCapturer: keylessCapturer,
+            safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            installHardwareEventTap: false
+        )
+        try await keylessCoordinator.startSession()
+        for _ in 0..<40 {
+            if keylessCoordinator.lastSessionErrorMessage != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(keylessCoordinator.lastSessionErrorMessage?.contains("MISSING_API_KEY") == true)
+        #expect(keylessCoordinator.statusMessage.contains("MISSING_API_KEY") == true)
+        #expect(keylessCoordinator.isConnected == false)
+        await keylessCoordinator.shutdown()
+
+        // --- Part B: Real TCP WS -> Co-pilot Platter/Circle + High-Risk Confirm + userConfirmed Triple-Click ---
+        let capturer = E2EScreenCapturer()
+        let executor = E2EActionExecutor()
+        // Notice: SafetyEvaluator returns .requireConfirm on .click so we ALSO prove `userConfirmed: true` prevents a second local ConfirmPill!
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:\(ports.e2ePort)/v1/session")!,
+            initialDisplayGeometry: display,
+            voiceEngine: E2EVoiceEngine(),
+            actionExecutor: executor,
+            screenCapturer: capturer,
+            safetyEvaluator: ClosureSafetyEvaluator { action, _ in
+                if case .click = action {
+                    return .requireConfirm(reason: "Local confirm check")
+                }
+                return .allow
+            },
+            installHardwareEventTap: false
+        )
+
+        try await coordinator.startSession()
+        for _ in 0..<40 {
+            if coordinator.isConnected { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(coordinator.isConnected == true)
+
+        // Emit initial captured frame (frameId = 1, displayGeneration = 1)
+        capturer.emitFrame(frameId: 1, displayGeneration: 1, geometry: display)
+        try await Task.sleep(for: .milliseconds(60))
+
+        // 1. Trigger Co-Pilot visual guidance (platter + circle)
+        coordinator.submitTextPrompt("Guide me to Export CSV")
+        for _ in 0..<60 {
+            if coordinator.annotationOverlay.activeAnnotationCount == 2 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(coordinator.annotationOverlay.activeAnnotationCount == 2)
+        #expect(Set(coordinator.annotationOverlay.activeAnnotationIDs) == Set(["e2e_platter", "e2e_circle"]))
+
+        // 2. Trigger CUA automation with `safety_decision: require_confirmation` + `triple_click`
+        coordinator.submitTextPrompt("Delete archived draft")
+        for _ in 0..<60 {
+            if coordinator.cursorPanel.activeConfirmationID != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(coordinator.cursorPanel.activeConfirmationID != nil)
+
+        // User approves via unmodified Tab shortcut (keyCode 48)
+        let handledTab = coordinator.cursorPanel.handleConfirmationShortcut(keyCode: 48, modifierFlags: [])
+        #expect(handledTab == true)
+
+        // Wait for triple-click (clickCount == 3) to execute WITHOUT a second ConfirmPill, then emit frame 2 so CUA turn 2 finishes
+        for step in 0..<80 {
+            let actions = executor.executed.withLock { $0 }
+            if !actions.isEmpty && step == 5 {
+                capturer.emitFrame(frameId: 2, displayGeneration: 1, geometry: display)
+            }
+            if !actions.isEmpty && coordinator.latestTranscript.contains("Archived draft deleted.") {
+                break
+            }
+            if !actions.isEmpty {
+                capturer.emitFrame(frameId: 2, displayGeneration: 1, geometry: display)
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let recordedActions = executor.executed.withLock { $0 }
+        #expect(recordedActions.count == 1)
+        if case .click(let point, let button, let clickCount) = recordedActions.first {
+            #expect(point == NormalizedPoint(x: 400, y: 300))
+            #expect(button == .left)
+            #expect(clickCount == 3)
+        } else {
+            Issue.record("Expected .click(clickCount: 3), got \(String(describing: recordedActions.first))")
+        }
+        #expect(coordinator.cursorPanel.activeConfirmationID == nil)
+        #expect(coordinator.latestTranscript == "Archived draft deleted.")
+
+        await coordinator.shutdown()
+    }
+}

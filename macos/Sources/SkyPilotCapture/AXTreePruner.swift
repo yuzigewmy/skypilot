@@ -138,6 +138,21 @@ public enum AXTreePruner {
         previousSnapshot: String? = nil,
         maxLines: Int = 250
     ) -> String {
+        pruneAndRenderWithBaseline(
+            root,
+            previousSnapshot: previousSnapshot,
+            maxLines: maxLines
+        ).wireOutput
+    }
+
+    /// Executes the 9-pass tree compression pipeline and returns both the compact wire snapshot
+    /// (`TREE:\n...`, `DIFF:\n...`, or `[unchanged]`) and the full canonical `TREE:\n...` baseline
+    /// representing the current UI state so subsequent turns diff against the latest tree even across `DIFF:` turns.
+    public static func pruneAndRenderWithBaseline(
+        _ root: RawAXNode,
+        previousSnapshot: String? = nil,
+        maxLines: Int = 250
+    ) -> (wireOutput: String, newTreeBaseline: String) {
         let effectiveMaxLines = max(1, maxLines)
         var urlEntries: [(tag: String, truncatedURL: String)] = []
         var urlToTag: [String: String] = [:]
@@ -170,7 +185,7 @@ public enum AXTreePruner {
 
         if let previousBody = extractValidTreeBaseline(previousSnapshot) {
             if previousSnapshot == fullTreeRendered || previousBody == fullUntruncatedBody {
-                return "[unchanged]"
+                return (wireOutput: "[unchanged]", newTreeBaseline: fullTreeRendered)
             }
 
             let prevLines = previousBody.components(separatedBy: "\n")
@@ -188,12 +203,15 @@ public enum AXTreePruner {
                 if !diffLines.isEmpty,
                    diffLines.count * 2 < bodyLines.count,
                    1 + diffLines.count <= effectiveMaxLines {
-                    return (["DIFF:"] + diffLines).joined(separator: "\n")
+                    return (
+                        wireOutput: (["DIFF:"] + diffLines).joined(separator: "\n"),
+                        newTreeBaseline: fullTreeRendered
+                    )
                 }
             }
         }
 
-        return fullTreeRendered
+        return (wireOutput: fullTreeRendered, newTreeBaseline: fullTreeRendered)
     }
 
     // MARK: - Pass 1: Associate Title / Label Siblings (Preceding or Inside Unnamed Control)

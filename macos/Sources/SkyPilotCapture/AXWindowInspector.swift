@@ -47,17 +47,31 @@ public enum AXWindowInspector {
         maxDepth: Int = 20,
         maxNodes: Int = 1200
     ) -> String {
+        inspectFrontmostApplicationWithBaseline(
+            previousSnapshot: previousSnapshot,
+            maxDepth: maxDepth,
+            maxNodes: maxNodes
+        ).wireOutput
+    }
+
+    public static func inspectFrontmostApplicationWithBaseline(
+        previousSnapshot: String? = nil,
+        maxDepth: Int = 20,
+        maxNodes: Int = 1200
+    ) -> (wireOutput: String, newTreeBaseline: String) {
+        let preservedBaseline = previousSnapshot ?? ""
+
         guard AXIsProcessTrusted() else {
-            return "[accessibility_permission_required]"
+            return (wireOutput: "[accessibility_permission_required]", newTreeBaseline: preservedBaseline)
         }
 
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            return "[no_frontmost_application]"
+            return (wireOutput: "[no_frontmost_application]", newTreeBaseline: preservedBaseline)
         }
 
         let pid = frontApp.processIdentifier
         guard isValidTargetProcess(pid: pid) else {
-            return "[frontmost_is_skypilot]"
+            return (wireOutput: "[frontmost_is_skypilot]", newTreeBaseline: preservedBaseline)
         }
 
         let deadline = ContinuousClock.now + inspectionWallClockBudget
@@ -105,7 +119,7 @@ public enum AXWindowInspector {
             rootNode.title = fallbackTitle
         }
 
-        return AXTreePruner.pruneAndRender(
+        return AXTreePruner.pruneAndRenderWithBaseline(
             rootNode,
             previousSnapshot: previousSnapshot
         )

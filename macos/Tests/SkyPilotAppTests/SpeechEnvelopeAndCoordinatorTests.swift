@@ -673,6 +673,8 @@ struct SessionCoordinatorClosedLoopTests {
         try await h.coordinator.startSession()
         #expect(h.transport.connectedURL?.absoluteString == "ws://127.0.0.1:8787/v1/session")
         #expect(h.capturer.isStarted)
+        #expect(!h.coordinator.isConnected)
+        #expect(h.coordinator.statusMessage == "Connecting…")
 
         let initialSent = await h.transport.waitForSentCount(1)
         #expect(initialSent.count == 1)
@@ -717,6 +719,7 @@ struct SessionCoordinatorClosedLoopTests {
         h.transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: samplePCM24.base64EncodedString()))
 
         try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        #expect(h.coordinator.isConnected)
         #expect(h.voice.enqueuedPlaybackChunks == [samplePCM24])
 
         h.transport.simulateServerEnvelope(.voiceInterrupted)
@@ -1009,41 +1012,75 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(hasEscapeNack)
     }
 
-    @Test("Inspect updates baseline only on TREE: prefix and SafetyGuard blocks sensitive context")
+    @Test("Inspect advances baseline across DIFF: turns so subsequent unchanged inspect yields [unchanged], and SafetyGuard blocks sensitive context")
     @MainActor
     func inspectBaselineAndSafetyBlock() async throws {
+        let rootTurn1 = RawAXNode(
+            role: "AXWindow",
+            title: "Safari",
+            children: [
+                RawAXNode(role: "AXButton", title: "Share", actions: ["AXPress"]),
+                RawAXNode(role: "AXButton", title: "Reload", actions: ["AXPress"]),
+                RawAXNode(role: "AXButton", title: "Back", actions: ["AXPress"]),
+                RawAXNode(role: "AXButton", title: "Forward", actions: ["AXPress"]),
+                RawAXNode(role: "AXButton", title: "Sidebar", actions: ["AXPress"]),
+                RawAXNode(role: "AXButton", title: "Bookmarks", actions: ["AXPress"]),
+                RawAXNode(role: "AXButton", title: "History", actions: ["AXPress"])
+            ]
+        )
+        var rootTurn2 = rootTurn1
+        rootTurn2.children.append(RawAXNode(role: "AXStaticText", title: "Copied"))
+
         final class BaselineRecorder: @unchecked Sendable {
             private let lock = NSLock()
             var seenBaselines: [String?] = []
+            let turn1: RawAXNode
+            let turn2: RawAXNode
 
-            func inspect(_ previous: String?) -> String {
+            init(turn1: RawAXNode, turn2: RawAXNode) {
+                self.turn1 = turn1
+                self.turn2 = turn2
+            }
+
+            func inspectWithBaseline(_ previous: String?) -> (wireOutput: String, newTreeBaseline: String) {
                 lock.lock()
                 seenBaselines.append(previous)
                 let callIndex = seenBaselines.count
                 lock.unlock()
 
-                if callIndex == 1 {
-                    return "TREE:\nAXWindow \"Safari\"\n  AXButton \"Share\""
-                } else {
-                    return "DIFF:\n+   AXStaticText \"Copied\""
-                }
+                let node = (callIndex == 1) ? turn1 : turn2
+                return AXTreePruner.pruneAndRenderWithBaseline(node, previousSnapshot: previous)
             }
         }
 
-        let recorder = BaselineRecorder()
-        let h = makeHarness(
-            safetyDecisionProvider: { action, _ in
+        let recorder = BaselineRecorder(turn1: rootTurn1, turn2: rootTurn2)
+        let transport = MockWebSocketTransport()
+        let voice = MockVoiceAudioController()
+        let executor = MockDesktopActionExecutor()
+        let capturer = MockScreenCapturer()
+        let inputMonitor = PhysicalInputMonitor()
+
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { transport },
+            voiceEngine: voice,
+            actionExecutor: executor,
+            screenCapturer: capturer,
+            inputMonitor: inputMonitor,
+            safetyEvaluator: ClosureSafetyEvaluator { action, _ in
                 if case .type = action {
                     return .block(reason: "macOS Secure Input is active")
                 }
                 return .allow
             },
-            axInspector: { recorder.inspect($0) }
+            axInspectorWithBaseline: { recorder.inspectWithBaseline($0) },
+            installHardwareEventTap: false
         )
-        defer { Task { @MainActor in await h.coordinator.stopSession() } }
+        defer { Task { @MainActor in await coordinator.shutdown() } }
 
-        try await h.coordinator.startSession()
-        h.capturer.emitFrame(
+        try await coordinator.startSession()
+        capturer.emitFrame(
             CapturedScreenFrame(
                 frameId: 3,
                 captureNtpMs: 1_700_000_003_000,
@@ -1054,10 +1091,10 @@ struct SessionCoordinatorClosedLoopTests {
                 jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
             )
         )
-        _ = await h.transport.waitForSentCount(2)
+        _ = await transport.waitForSentCount(2)
 
-        // First inspect -> nil baseline -> returns TREE:... (saved as baseline)
-        h.transport.simulateServerEnvelope(
+        // Turn 1: nil baseline -> wireOutput is TREE:...
+        transport.simulateServerEnvelope(
             .commandDispatch(
                 CommandDispatchPayload(
                     commandId: "cmd_inspect_1",
@@ -1069,10 +1106,10 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        _ = await h.transport.waitForSentCount(3)
+        _ = await transport.waitForSentCount(3)
 
-        // Second inspect -> receives TREE: baseline -> returns DIFF:... (must NOT overwrite TREE: baseline!)
-        h.transport.simulateServerEnvelope(
+        // Turn 2: small addition -> wireOutput is DIFF:..., AND baseline advances to Turn 2's full TREE:!
+        transport.simulateServerEnvelope(
             .commandDispatch(
                 CommandDispatchPayload(
                     commandId: "cmd_inspect_2",
@@ -1084,10 +1121,10 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        _ = await h.transport.waitForSentCount(4)
+        _ = await transport.waitForSentCount(4)
 
-        // Third inspect -> must still receive the original TREE: baseline, NOT DIFF:!
-        h.transport.simulateServerEnvelope(
+        // Turn 3: no UI change since Turn 2 -> wireOutput MUST be "[unchanged]" instead of repeating DIFF:!
+        transport.simulateServerEnvelope(
             .commandDispatch(
                 CommandDispatchPayload(
                     commandId: "cmd_inspect_3",
@@ -1099,15 +1136,30 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        _ = await h.transport.waitForSentCount(5)
+        let sentAfterInspects = await transport.waitForSentCount(5)
 
         #expect(recorder.seenBaselines.count == 3)
         #expect(recorder.seenBaselines[0] == nil)
         #expect(recorder.seenBaselines[1]?.hasPrefix("TREE:\n") == true)
-        #expect(recorder.seenBaselines[2] == recorder.seenBaselines[1])
+        #expect(recorder.seenBaselines[2]?.contains("Copied") == true)
+
+        let turn2DiffSent = sentAfterInspects.contains {
+            if case let .commandResult(cid, .ok, _, snap) = $0 {
+                return cid == "cmd_inspect_2" && snap?.hasPrefix("DIFF:\n") == true
+            }
+            return false
+        }
+        let turn3UnchangedSent = sentAfterInspects.contains {
+            if case let .commandResult(cid, .ok, _, snap) = $0 {
+                return cid == "cmd_inspect_3" && snap == "[unchanged]"
+            }
+            return false
+        }
+        #expect(turn2DiffSent)
+        #expect(turn3UnchangedSent)
 
         // Blocked safety action -> replies blocked_safety without calling actionExecutor.
-        h.transport.simulateServerEnvelope(
+        transport.simulateServerEnvelope(
             .commandDispatch(
                 CommandDispatchPayload(
                     commandId: "cmd_blocked_type",
@@ -1119,8 +1171,8 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        let afterBlock = await h.transport.waitForSentCount(6)
-        #expect(h.executor.executedActions.isEmpty)
+        let afterBlock = await transport.waitForSentCount(6)
+        #expect(executor.executedActions.isEmpty)
         #expect(
             afterBlock.contains(
                 .commandResult(
@@ -1556,5 +1608,333 @@ struct SessionCoordinatorClosedLoopTests {
                 .commandResult(commandId: "cmd_reconnected_click", status: .ok, detail: nil, axSnapshot: nil)
             )
         )
+    }
+
+    @Test("Cross-subsystem alignment: clickCount 1..3, userConfirmed no-double-pill, server confirm timeout/block/quiet-period/micro-drag, MISSING_API_KEY persistence, empty transcript guard, streaming annotation fallback ID + cancel, scroll warp, and UTF-16 clamping")
+    @MainActor
+    func crossSubsystemAlignmentAndUXHardening() async throws {
+        // 1. Wire schema: clickCount (1...3) & userConfirmed round-trip + UTF-16 input.text limit.
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let tripleClickDispatch = CommandDispatchPayload(
+            commandId: "cmd_triple",
+            basisFrameId: 7,
+            basisCaptureNtpMs: 1_700_000_007_000,
+            displayGeneration: 1,
+            op: .ready,
+            userConfirmed: true,
+            action: .click(point: NormalizedPoint(x: 320, y: 480), button: .left, clickCount: 3)
+        )
+        let encodedDispatch = try encoder.encode(ServerEnvelope.commandDispatch(tripleClickDispatch))
+        let decodedDispatch = try decoder.decode(ServerEnvelope.self, from: encodedDispatch)
+        #expect(decodedDispatch == .commandDispatch(tripleClickDispatch))
+
+        let invalidClickCountJSON = Data(
+            #"{"kind":"click","point":{"x":100,"y":200},"button":"left","clickCount":4}"#.utf8
+        )
+        #expect(throws: (any Error).self) {
+            _ = try decoder.decode(DesktopAction.self, from: invalidClickCountJSON)
+        }
+
+        // Astral emojis (🚀 = 2 UTF-16 units): 5000 rockets = 5000 Swift Characters but 10,000 UTF-16 units.
+        let fiveThousandRockets = String(repeating: "🚀", count: 5_000)
+        #expect(fiveThousandRockets.count == 5_000)
+        #expect(fiveThousandRockets.utf16.count == 10_000)
+        let clampedUTF16 = ClientEnvelope.truncateInputTextToUTF16Limit(fiveThousandRockets)
+        #expect(clampedUTF16.utf16.count == 8_192)
+        #expect(clampedUTF16.count == 4_096)
+
+        let overLimitTextJSON = try JSONSerialization.data(withJSONObject: [
+            "type": "input.text",
+            "text": fiveThousandRockets
+        ])
+        #expect(throws: (any Error).self) {
+            _ = try decoder.decode(ClientEnvelope.self, from: overLimitTextJSON)
+        }
+
+        // 2. Scroll warp-to-target & triple-click on DesktopActionExecutor without self-NACKing PhysicalInputMonitor!
+        final class ScrollSpyBackend: EventPostingBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            var cursor: CGPoint? = CGPoint(x: 80, y: 90)
+            var cursorAtScrollPost: CGPoint?
+            var recordedClickStates: [Int64] = []
+            weak var monitor: PhysicalInputMonitor?
+
+            func currentPhysicalCursorLocation() -> CGPoint? {
+                lock.withLock { cursor }
+            }
+
+            func warpPhysicalCursor(to point: CGPoint, reassociate: Bool) {
+                lock.withLock { cursor = point }
+                _ = monitor?.recordPointerMoveEvent(userData: 0, location: point, deltaPoints: 250.0)
+            }
+
+            func postMouseEvent(
+                kind: SyntheticMouseEventKind,
+                button: MouseButton,
+                at point: CGPoint,
+                clickState: Int64,
+                userData: Int64
+            ) {
+                lock.withLock {
+                    cursor = point
+                    if kind == .down {
+                        recordedClickStates.append(clickState)
+                    }
+                }
+            }
+
+            func postScrollEvent(at point: CGPoint, deltaX: Int32, deltaY: Int32, userData: Int64) {
+                lock.withLock {
+                    cursorAtScrollPost = cursor
+                }
+            }
+
+            func postKeyEvent(
+                keyCode: CGKeyCode,
+                isDown: Bool,
+                flags: CGEventFlags,
+                unicodeText: String?,
+                userData: Int64
+            ) {}
+        }
+
+        let scrollMonitor = PhysicalInputMonitor()
+        final class FlagBox: @unchecked Sendable { var interrupted = false }
+        let scrollInterrupted = FlagBox()
+        scrollMonitor.setInterruptionHandler { _ in scrollInterrupted.interrupted = true }
+        let spyBackend = ScrollSpyBackend()
+        spyBackend.monitor = scrollMonitor
+
+        let realExecutor = DesktopActionExecutor(
+            backend: spyBackend,
+            inputMonitor: scrollMonitor,
+            preserveUserCursor: true,
+            sleepBetweenFrames: false
+        )
+        try await realExecutor.execute(
+            .scroll(point: NormalizedPoint(x: 500, y: 500), deltaX: 0, deltaY: -120),
+            in: Self.sampleDisplay
+        ) { _, _, _ in }
+        let expectedScrollTarget = CoordinateMapper.toScreenPoint(
+            NormalizedPoint(x: 500, y: 500),
+            in: Self.sampleDisplay
+        )
+        #expect(spyBackend.cursorAtScrollPost == expectedScrollTarget)
+        #expect(spyBackend.currentPhysicalCursorLocation() == CGPoint(x: 80, y: 90))
+        #expect(!scrollInterrupted.interrupted)
+
+        try await realExecutor.execute(
+            .click(point: NormalizedPoint(x: 400, y: 400), button: .left, clickCount: 3),
+            in: Self.sampleDisplay
+        ) { _, _, _ in }
+        #expect(spyBackend.recordedClickStates == [1, 2, 3])
+
+        // 3. Coordinator: MISSING_API_KEY session.error before session.ready stops capture and persists across disconnect;
+        //    submitTextPrompt auto-connects when disconnected!
+        let hErr = makeHarness()
+        try await hErr.coordinator.startSession()
+        #expect(hErr.capturer.isStarted)
+        hErr.transport.simulateServerEnvelope(
+            .sessionError(code: "MISSING_API_KEY", message: "GEMINI_API_KEY environment variable is not set.")
+        )
+        try await Task.sleep(for: .milliseconds(35), clock: .continuous)
+        #expect(!hErr.capturer.isStarted)
+        #expect(hErr.coordinator.statusMessage == "Error [MISSING_API_KEY]: GEMINI_API_KEY environment variable is not set.")
+
+        struct ClosedAfterError: LocalizedError {
+            var errorDescription: String? { "Connection closed" }
+        }
+        hErr.transport.simulateUnexpectedDisconnect(ClosedAfterError())
+        try await Task.sleep(for: .milliseconds(35), clock: .continuous)
+        // Error banner MUST NOT be overwritten by "Disconnected: Connection closed"!
+        #expect(hErr.coordinator.statusMessage == "Error [MISSING_API_KEY]: GEMINI_API_KEY environment variable is not set.")
+
+        // Auto-connect on submitTextPrompt when session is inactive:
+        hErr.coordinator.submitTextPrompt("Reconnect and help me")
+        let autoConnectedSent = await hErr.transport.waitForSentCount(3)
+        #expect(autoConnectedSent.contains(.inputText(text: "Reconnect and help me")))
+        await hErr.coordinator.shutdown()
+
+        // 4. Coordinator: 3A (userConfirmed skips second confirm pill while enforcing .block),
+        //    3B (server confirm local timeout emits NO confirm.decision),
+        //    3C (micro-drag inside pill suppressed),
+        //    3D (server confirm blocked over sensitive point),
+        //    4 (empty voice.transcript does not wipe status),
+        //    5 (streaming annotation nil-ID defaults to commandId & op: .cancelled dismisses it).
+        let h = makeHarness(
+            safetyDecisionProvider: { action, _ in
+                switch action {
+                case let .click(pt, _, _) where pt.x > 900:
+                    return .block(reason: "Blocked sensitive application: com.1password.1password")
+                case .hotkey:
+                    return .requireConfirm(reason: "Destructive hotkey: Cmd+Q")
+                default:
+                    return .allow
+                }
+            }
+        )
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+
+        try await h.coordinator.startSession()
+        h.capturer.emitFrame(
+            CapturedScreenFrame(
+                frameId: 60,
+                captureNtpMs: 1_700_000_060_000,
+                displayGeneration: 1,
+                geometry: Self.sampleDisplay,
+                widthPx: 1440,
+                heightPx: 900,
+                jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+        )
+        _ = await h.transport.waitForSentCount(2)
+
+        // Item 4: non-empty transcript preserved when trailing empty final transcript arrives.
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "Click the blue Share button", final: false))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "   ", final: true))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.latestTranscript == "Click the blue Share button")
+        #expect(h.coordinator.launcherPanel.statusLabel.stringValue == "SkyPilot: Click the blue Share button")
+
+        // Item 5: begin -> delta -> cancelled with id == nil uses commandId and removes cancelled annotation.
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_stream_ink",
+                    basisFrameId: 60,
+                    basisCaptureNtpMs: 1_700_000_060_000,
+                    displayGeneration: 1,
+                    op: .begin,
+                    action: .ink(id: nil, tool: .pen, points: [NormalizedPoint(x: 100, y: 100), NormalizedPoint(x: 150, y: 150)])
+                )
+            )
+        )
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_stream_ink",
+                    basisFrameId: 60,
+                    basisCaptureNtpMs: 1_700_000_060_000,
+                    displayGeneration: 1,
+                    op: .delta,
+                    action: .ink(id: nil, tool: .pen, points: [NormalizedPoint(x: 100, y: 100), NormalizedPoint(x: 150, y: 150), NormalizedPoint(x: 200, y: 200)])
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.annotationOverlay.activeAnnotationIDs == ["cmd_stream_ink"])
+
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_stream_ink",
+                    basisFrameId: 60,
+                    basisCaptureNtpMs: 1_700_000_060_000,
+                    displayGeneration: 1,
+                    op: .cancelled,
+                    action: .ink(id: nil, tool: .pen, points: [NormalizedPoint(x: 100, y: 100)])
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.annotationOverlay.activeAnnotationCount == 0)
+
+        // Item 3D: server .confirm over blocked 1Password point (x: 950) replies .blockedSafety without showing pill!
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_confirm_1pw",
+                    basisFrameId: 60,
+                    basisCaptureNtpMs: 1_700_000_060_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .confirm(
+                        confirmId: "cfm_1pw",
+                        point: NormalizedPoint(x: 950, y: 200),
+                        title: "Click Vault?",
+                        timeoutMs: 5_000
+                    )
+                )
+            )
+        )
+        let afterBlockedConfirm = await h.transport.waitForSentCount(3)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+        #expect(
+            afterBlockedConfirm.contains(
+                .commandResult(
+                    commandId: "cmd_confirm_1pw",
+                    status: .blockedSafety,
+                    detail: "Blocked sensitive application: com.1password.1password",
+                    axSnapshot: nil
+                )
+            )
+        )
+
+        // Item 3A: userConfirmed == true executes requireConfirm hotkey directly WITHOUT a second local ConfirmPill!
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_preconfirmed_hotkey",
+                    basisFrameId: 60,
+                    basisCaptureNtpMs: 1_700_000_060_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    userConfirmed: true,
+                    action: .hotkey(keys: ["Command", "Q"])
+                )
+            )
+        )
+        let afterPreconfirmed = await h.transport.waitForSentCount(4)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+        #expect(h.executor.executedActions == [.hotkey(keys: ["Command", "Q"])])
+        #expect(
+            afterPreconfirmed.contains(
+                .commandResult(commandId: "cmd_preconfirmed_hotkey", status: .ok, detail: nil, axSnapshot: nil)
+            )
+        )
+
+        // Item 3C & 3B: present server .confirm, verify micro-drag inside pill (+8pt) is suppressed,
+        // and verify local fallback timeout does NOT send confirm.decision(approved: false)!
+        h.transport.simulateServerEnvelope(
+            .commandDispatch(
+                CommandDispatchPayload(
+                    commandId: "cmd_confirm_afk",
+                    basisFrameId: 60,
+                    basisCaptureNtpMs: 1_700_000_060_000,
+                    displayGeneration: 1,
+                    op: .ready,
+                    action: .confirm(
+                        confirmId: "cfm_afk",
+                        point: NormalizedPoint(x: 400, y: 400),
+                        title: "Submit Order?",
+                        timeoutMs: 30
+                    )
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_afk")
+        let afkPillRect = try #require(h.coordinator.cursorPanel.activeConfirmPillScreenFrame)
+
+        // Micro-drag finger slip within +8pt of ConfirmPill -> suppressed!
+        let slipTriggered = h.inputMonitor.recordMouseDragEvent(
+            userData: 0,
+            button: .left,
+            location: CGPoint(x: afkPillRect.midX, y: afkPillRect.maxY + 6.0),
+            deltaPoints: 12.0
+        )
+        #expect(!slipTriggered)
+
+        // Trigger timeout outcome on AgentCursorPanel directly (or wait) -> must NOT emit confirm.decision!
+        h.coordinator.cursorPanel.expireActiveConfirmationForTesting()
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+        let afkDecisions = h.transport.sentEnvelopes.filter {
+            if case let .confirmDecision(cid, _) = $0 { return cid == "cfm_afk" }
+            return false
+        }
+        #expect(afkDecisions.isEmpty)
     }
 }

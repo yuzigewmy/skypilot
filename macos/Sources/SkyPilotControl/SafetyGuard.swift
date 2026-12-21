@@ -95,7 +95,7 @@ public enum SafetyGuard {
     ) -> [CGPoint] {
         switch action {
         case let .move(point, _),
-             let .click(point, _),
+             let .click(point, _, _),
              let .doubleClick(point),
              let .rightClick(point),
              let .scroll(point, _, _),

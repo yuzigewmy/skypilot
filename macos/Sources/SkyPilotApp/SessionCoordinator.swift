@@ -215,7 +215,8 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
 @MainActor
 public final class SessionCoordinator: ObservableObject {
     public static let defaultGatewayURL = URL(string: "ws://127.0.0.1:8787/v1/session")!
-    private static let defaultLocalConfirmTimeoutMs: Int = 15_000
+    private static let defaultLocalConfirmTimeoutMs: Int = 10_000
+    private static let serverConfirmFallbackBufferMs: Int = 1_500
 
     private enum CoordinatorEvent: Sendable {
         case capturedFrame(CapturedScreenFrame)
@@ -236,8 +237,13 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var activeTaskDescription: String?
     @Published public private(set) var latestTranscript: String = ""
     @Published public private(set) var statusMessage: String = "Disconnected"
+    @Published public private(set) var lastSessionErrorMessage: String?
     @Published public private(set) var currentDisplayGeometry: DisplayGeometry
     @Published public private(set) var currentDisplayGeneration: Int = 0
+
+    public var hasActiveSession: Bool {
+        isSessionActive
+    }
 
     public var customInstructions: String?
     public var voiceName: String?
@@ -253,7 +259,7 @@ public final class SessionCoordinator: ObservableObject {
     private let screenCapturer: any ScreenCapturing
     private let inputMonitor: PhysicalInputMonitor
     private let safetyEvaluator: any SafetyEvaluating
-    private let axInspector: @Sendable (String?) -> String
+    private let axInspectorWithBaseline: @Sendable (String?) -> (wireOutput: String, newTreeBaseline: String)
     private let installHardwareEventTap: Bool
     private let localConfirmTimeoutMs: Int
 
@@ -288,11 +294,10 @@ public final class SessionCoordinator: ObservableObject {
         screenCapturer: any ScreenCapturing = ScreenStreamCapturer(),
         inputMonitor: PhysicalInputMonitor = PhysicalInputMonitor(),
         safetyEvaluator: any SafetyEvaluating = LiveSafetyEvaluator(),
-        axInspector: @escaping @Sendable (String?) -> String = { previousSnapshot in
-            AXWindowInspector.inspectFrontmostApplication(previousSnapshot: previousSnapshot)
-        },
+        axInspector: (@Sendable (String?) -> String)? = nil,
+        axInspectorWithBaseline: (@Sendable (String?) -> (wireOutput: String, newTreeBaseline: String))? = nil,
         installHardwareEventTap: Bool = true,
-        localConfirmTimeoutMs: Int = 15_000
+        localConfirmTimeoutMs: Int = 10_000
     ) {
         let resolvedURL = gatewayURL ?? Self.resolveConfiguredGatewayURL()
         let resolvedGeometry = initialDisplayGeometry ?? Self.resolveMainDisplayGeometry()
@@ -309,7 +314,19 @@ public final class SessionCoordinator: ObservableObject {
         self.actionExecutor = actionExecutor ?? DesktopActionExecutor(inputMonitor: inputMonitor)
         self.screenCapturer = screenCapturer
         self.safetyEvaluator = safetyEvaluator
-        self.axInspector = axInspector
+        if let axInspectorWithBaseline {
+            self.axInspectorWithBaseline = axInspectorWithBaseline
+        } else if let axInspector {
+            self.axInspectorWithBaseline = { previousSnapshot in
+                let output = axInspector(previousSnapshot)
+                let baseline = output.hasPrefix("TREE:\n") ? output : (previousSnapshot ?? "")
+                return (wireOutput: output, newTreeBaseline: baseline)
+            }
+        } else {
+            self.axInspectorWithBaseline = { previousSnapshot in
+                AXWindowInspector.inspectFrontmostApplicationWithBaseline(previousSnapshot: previousSnapshot)
+            }
+        }
         self.installHardwareEventTap = installHardwareEventTap
         self.localConfirmTimeoutMs = max(500, localConfirmTimeoutMs)
 
@@ -323,6 +340,8 @@ public final class SessionCoordinator: ObservableObject {
 
         await frameFence.reset()
         currentDisplayGeneration = 0
+        isConnected = false
+        lastSessionErrorMessage = nil
         annotationOverlay.attachToDisplay(currentDisplayGeometry)
         lastRecordedFrameId = 0
         lastAXTreeBaseline = nil
@@ -390,12 +409,17 @@ public final class SessionCoordinator: ObservableObject {
                     voiceName: voiceName
                 )
             )
-            self.isConnected = true
-            self.statusMessage = "Connected"
-            self.launcherPanel.updateStatusText("Connected · Ready")
+            if self.lastSessionErrorMessage == nil && !self.isConnected {
+                self.statusMessage = "Connecting…"
+                self.launcherPanel.updateStatusText("Connecting…")
+            }
         } catch {
             await stopSession()
             throw error
+        }
+
+        guard isSessionActive, lastSessionErrorMessage == nil else {
+            return
         }
 
         let initialSyncState = currentExcludedSyncState()
@@ -411,10 +435,15 @@ public final class SessionCoordinator: ObservableObject {
                     continuation.yield(.capturedFrame(frame))
                 }
             )
+            if !isSessionActive || (!isConnected && lastSessionErrorMessage != nil) {
+                await screenCapturer.stop()
+            }
         } catch {
             // Keep WebSocket session alive (voice & text prompts remain operational even before TCC Screen Recording is granted).
-            self.statusMessage = "Screen Recording permission required"
-            self.launcherPanel.updateStatusText(statusMessage)
+            if isSessionActive && lastSessionErrorMessage == nil {
+                self.statusMessage = "Screen Recording permission required"
+                self.launcherPanel.updateStatusText(statusMessage)
+            }
         }
     }
 
@@ -429,6 +458,7 @@ public final class SessionCoordinator: ObservableObject {
             finalStatusMessage: "Disconnected",
             cancelEventLoop: true
         )
+        lastSessionErrorMessage = nil
     }
 
     private func teardownActiveSessionResources(
@@ -496,20 +526,66 @@ public final class SessionCoordinator: ObservableObject {
     public func submitTextPrompt(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let clamped = trimmed.count > 8_192 ? String(trimmed.prefix(8_192)) : trimmed
-        launcherPanel.updateStatusText("You: \(clamped)")
-        sendOutboundAsync(.inputText(text: clamped))
+        let clamped = ClientEnvelope.truncateInputTextToUTF16Limit(trimmed)
+        guard !clamped.isEmpty else { return }
+
+        if isSessionActive {
+            launcherPanel.updateStatusText("You: \(clamped)")
+            sendOutboundAsync(.inputText(text: clamped))
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if !self.isSessionActive {
+                    try await self.startSession()
+                }
+                guard self.isSessionActive, self.lastSessionErrorMessage == nil else {
+                    return
+                }
+                self.launcherPanel.updateStatusText("You: \(clamped)")
+                self.sendOutboundAsync(.inputText(text: clamped))
+            } catch {
+                let errText = self.lastSessionErrorMessage
+                    ?? "Connection failed: \(error.localizedDescription)"
+                self.statusMessage = errText
+                self.launcherPanel.updateStatusText(errText)
+            }
+        }
     }
 
     public func toggleMicrophone() {
         if isMicrophoneActive {
             stopMicrophoneCapture(sendAudioEnd: true)
-        } else {
+            return
+        }
+
+        if isSessionActive {
             do {
                 try startMicrophoneCapture()
             } catch {
                 statusMessage = "Microphone unavailable: \(error.localizedDescription)"
                 launcherPanel.updateStatusText(statusMessage)
+            }
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if !self.isSessionActive {
+                    try await self.startSession()
+                }
+                guard self.isSessionActive, self.lastSessionErrorMessage == nil else {
+                    return
+                }
+                try self.startMicrophoneCapture()
+            } catch {
+                let errText = self.lastSessionErrorMessage
+                    ?? "Connection failed: \(error.localizedDescription)"
+                self.statusMessage = errText
+                self.launcherPanel.updateStatusText(errText)
             }
         }
     }
@@ -619,7 +695,8 @@ public final class SessionCoordinator: ObservableObject {
             await handleServerEnvelope(envelope)
 
         case let .transportDisconnected(reason):
-            let message = reason.map { "Disconnected: \($0)" } ?? "Disconnected"
+            let message = lastSessionErrorMessage
+                ?? (reason.map { "Disconnected: \($0)" } ?? "Disconnected")
             await teardownActiveSessionResources(
                 finalStatusMessage: message,
                 cancelEventLoop: false
@@ -705,8 +782,9 @@ public final class SessionCoordinator: ObservableObject {
     private func handleServerEnvelope(_ envelope: ServerEnvelope) async {
         switch envelope {
         case let .sessionReady(_, modelLive, _):
+            lastSessionErrorMessage = nil
             isConnected = true
-            statusMessage = "Connected (\(modelLive))"
+            statusMessage = "Connected (\(modelLive)) · Ready"
             launcherPanel.updateStatusText(statusMessage)
 
         case let .voiceAudio(pcm24Base64):
@@ -715,9 +793,11 @@ public final class SessionCoordinator: ObservableObject {
             }
 
         case let .voiceTranscript(role, text, _):
-            latestTranscript = text
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { break }
+            latestTranscript = trimmed
             let prefix = (role == .user) ? "You: " : "SkyPilot: "
-            launcherPanel.updateStatusText(prefix + text)
+            launcherPanel.updateStatusText(prefix + trimmed)
 
         case .voiceInterrupted:
             voiceEngine.flushPlaybackImmediately()
@@ -728,7 +808,7 @@ public final class SessionCoordinator: ObservableObject {
             launcherPanel.orbView.interactionStatus = status
             if let activeTask, !activeTask.isEmpty {
                 launcherPanel.updateStatusText("Working: \(activeTask)")
-            } else if status == .idle {
+            } else if status == .idle, lastSessionErrorMessage == nil {
                 launcherPanel.updateStatusText("Ready · ⌥Space to toggle")
             }
 
@@ -736,8 +816,14 @@ public final class SessionCoordinator: ObservableObject {
             await handleCommandDispatch(payload)
 
         case let .sessionError(code, message):
-            statusMessage = "Error (\(code)): \(message)"
-            launcherPanel.updateStatusText(statusMessage)
+            let formatted = "Error [\(code)]: \(message)"
+            lastSessionErrorMessage = formatted
+            statusMessage = formatted
+            launcherPanel.updateStatusText(formatted)
+            if !isConnected {
+                stopMicrophoneCapture(sendAudioEnd: false)
+                await screenCapturer.stop()
+            }
         }
     }
 
@@ -747,6 +833,12 @@ public final class SessionCoordinator: ObservableObject {
             if case let .confirm(confirmId, _, _, _) = payload.action {
                 cursorPanel.cancelConfirmation(confirmId: confirmId)
                 syncConfirmationGateWithCursorPanel()
+            }
+            if let targetAnnotationID = Self.annotationID(
+                for: payload.action,
+                fallbackCommandID: payload.commandId
+            ) {
+                annotationOverlay.dismissAnnotation(id: targetAnnotationID)
             }
             if let runningTask = inFlightCommandTasks.removeValue(forKey: payload.commandId) {
                 cancelledByServerCommandIDs.insert(payload.commandId)
@@ -782,19 +874,61 @@ public final class SessionCoordinator: ObservableObject {
         switch payload.action {
         case let .confirm(confirmId, point, title, timeoutMs):
             guard payload.op == .ready else { return }
+
+            if inputMonitor.isInQuietPeriod() {
+                sendOutboundAsync(
+                    .commandResult(
+                        commandId: payload.commandId,
+                        status: .skippedStale,
+                        detail: "User input quiet period active",
+                        axSnapshot: nil
+                    )
+                )
+                return
+            }
+
+            let probeClick = DesktopAction.click(point: point, button: .left, clickCount: 1)
+            if case let .block(reason) = safetyEvaluator.evaluate(
+                action: probeClick,
+                in: currentDisplayGeometry
+            ) {
+                sendOutboundAsync(
+                    .commandResult(
+                        commandId: payload.commandId,
+                        status: .blockedSafety,
+                        detail: reason,
+                        axSnapshot: nil
+                    )
+                )
+                return
+            }
+
             ensureCursorPanelVisible()
             let anchorCG = CoordinateMapper.toScreenPoint(point, in: currentDisplayGeometry)
+            let safeDisplayTimeoutMs = max(1, timeoutMs)
+            let fallbackTimeoutMs = safeDisplayTimeoutMs + Self.serverConfirmFallbackBufferMs
             cursorPanel.presentConfirmation(
                 confirmId: confirmId,
                 cgPoint: anchorCG,
                 title: title,
-                timeoutMs: timeoutMs
-            ) { [weak self] approved in
+                displayTimeoutMs: safeDisplayTimeoutMs,
+                timeoutMs: fallbackTimeoutMs
+            ) { [weak self] outcome in
                 guard let self else { return }
                 self.syncConfirmationGateWithCursorPanel()
-                self.sendOutboundAsync(
-                    .confirmDecision(confirmId: confirmId, approved: approved)
-                )
+                switch outcome {
+                case .approved:
+                    self.sendOutboundAsync(
+                        .confirmDecision(confirmId: confirmId, approved: true)
+                    )
+                case .rejected:
+                    self.sendOutboundAsync(
+                        .confirmDecision(confirmId: confirmId, approved: false)
+                    )
+                case .timedOut:
+                    // Let Gateway's authoritative timer emit `op: "cancelled"` without falsely touching human activity watchdog.
+                    break
+                }
             }
             syncConfirmationGateWithCursorPanel()
 
@@ -802,31 +936,35 @@ public final class SessionCoordinator: ObservableObject {
             guard payload.op == .ready else { return }
             let commandId = payload.commandId
             let baseline = self.lastAXTreeBaseline
-            let inspector = self.axInspector
+            let inspector = self.axInspectorWithBaseline
 
             let inspectTask = Task { @MainActor [weak self] in
-                let snapshot = await Task.detached(priority: .userInitiated) {
+                let result = await Task.detached(priority: .userInitiated) {
                     inspector(baseline)
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 self.inFlightCommandTasks.removeValue(forKey: commandId)
-                if snapshot.hasPrefix("TREE:\n") {
-                    self.lastAXTreeBaseline = snapshot
+                if result.newTreeBaseline.hasPrefix("TREE:\n") {
+                    self.lastAXTreeBaseline = result.newTreeBaseline
                 }
                 self.sendOutboundAsync(
                     .commandResult(
                         commandId: commandId,
                         status: .ok,
                         detail: nil,
-                        axSnapshot: snapshot
+                        axSnapshot: result.wireOutput
                     )
                 )
             }
             inFlightCommandTasks[commandId] = inspectTask
 
         case .ink, .shape, .platter, .label, .clearAnnotations:
-            ensureAnnotationOverlayVisible(for: payload.action)
-            annotationOverlay.apply(payload.action, in: currentDisplayGeometry)
+            let resolvedAction = Self.withFallbackAnnotationID(
+                payload.action,
+                defaultID: payload.commandId
+            )
+            ensureAnnotationOverlayVisible(for: resolvedAction)
+            annotationOverlay.apply(resolvedAction, in: currentDisplayGeometry)
             if payload.op == .ready {
                 sendOutboundAsync(
                     .commandResult(
@@ -854,10 +992,13 @@ public final class SessionCoordinator: ObservableObject {
             }
 
             let displaySnapshot = currentDisplayGeometry
-            let safetyDecision = safetyEvaluator.evaluate(
+            var safetyDecision = safetyEvaluator.evaluate(
                 action: payload.action,
                 in: displaySnapshot
             )
+            if payload.userConfirmed == true, case .requireConfirm = safetyDecision {
+                safetyDecision = .allow
+            }
 
             switch safetyDecision {
             case let .block(reason):
@@ -1100,6 +1241,77 @@ public final class SessionCoordinator: ObservableObject {
         }
         launcherPanel.onWindowVisibilityChanged = { [weak self] in
             self?.refreshExcludedWindowsIfNeeded()
+        }
+    }
+
+    // MARK: - Annotation ID Helpers
+
+    internal static func withFallbackAnnotationID(
+        _ action: DesktopAction,
+        defaultID: String
+    ) -> DesktopAction {
+        switch action {
+        case let .ink(id, tool, points, colorHex, lineWidth):
+            let resolvedID = (id?.isEmpty == false) ? id : defaultID
+            return .ink(
+                id: resolvedID,
+                tool: tool,
+                points: points,
+                colorHex: colorHex,
+                lineWidth: lineWidth
+            )
+
+        case let .shape(id, shape, rect, points, colorHex, fillHex, lineWidth):
+            let resolvedID = (id?.isEmpty == false) ? id : defaultID
+            return .shape(
+                id: resolvedID,
+                shape: shape,
+                rect: rect,
+                points: points,
+                colorHex: colorHex,
+                fillHex: fillHex,
+                lineWidth: lineWidth
+            )
+
+        case let .platter(id, rect, title, body, tintHex, cornerRadius):
+            let resolvedID = (id?.isEmpty == false) ? id : defaultID
+            return .platter(
+                id: resolvedID,
+                rect: rect,
+                title: title,
+                body: body,
+                tintHex: tintHex,
+                cornerRadius: cornerRadius
+            )
+
+        case let .label(id, point, text, style, colorHex, emphasized):
+            let resolvedID = (id?.isEmpty == false) ? id : defaultID
+            return .label(
+                id: resolvedID,
+                point: point,
+                text: text,
+                style: style,
+                colorHex: colorHex,
+                emphasized: emphasized
+            )
+
+        default:
+            return action
+        }
+    }
+
+    private static func annotationID(
+        for action: DesktopAction,
+        fallbackCommandID: String
+    ) -> String? {
+        switch action {
+        case let .ink(id, _, _, _, _),
+             let .shape(id, _, _, _, _, _, _),
+             let .platter(id, _, _, _, _, _),
+             let .label(id, _, _, _, _, _):
+            return (id?.isEmpty == false) ? id! : fallbackCommandID
+        default:
+            return nil
         }
     }
 

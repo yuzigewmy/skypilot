@@ -102,6 +102,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private idleTimer: NodeJS.Timeout | null = null;
   private connectionEpoch = 0;
   private resumptionHandle: string | undefined;
+  private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
   private open = false;
   private idlePaused = false;
@@ -244,6 +245,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private async openUpstream(options: LiveConnectOptions): Promise<void> {
     this.closeCurrentSessionOnly();
     const epoch = ++this.connectionEpoch;
+    this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     const systemText = buildLiveSystemInstruction(options.customInstructions);
 
@@ -318,6 +320,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
           }
           this.open = false;
           this.session = null;
+          this.assistantTurnTranscriptBuffer = "";
           this.pendingAssistantTranscriptOpen = false;
           this.clearIdleWatchdog();
           options.callbacks.onClose?.({
@@ -393,31 +396,45 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       }
 
       if (content.interrupted === true) {
+        this.assistantTurnTranscriptBuffer = "";
         this.pendingAssistantTranscriptOpen = false;
       }
 
       if (content.outputTranscription?.text !== undefined) {
+        this.assistantTurnTranscriptBuffer += content.outputTranscription.text;
+        const cumulativeText = this.assistantTurnTranscriptBuffer;
         const isFinal = Boolean(
           content.outputTranscription.finished ||
             content.turnComplete ||
             content.generationComplete,
         );
-        this.pendingAssistantTranscriptOpen = !isFinal;
-        callbacks.onTranscript?.({
-          role: "assistant",
-          text: content.outputTranscription.text,
-          final: isFinal,
-        });
+        if (isFinal) {
+          this.assistantTurnTranscriptBuffer = "";
+          this.pendingAssistantTranscriptOpen = false;
+        } else {
+          this.pendingAssistantTranscriptOpen = cumulativeText.length > 0;
+        }
+        if (cumulativeText.length > 0 || content.outputTranscription.text.length > 0) {
+          callbacks.onTranscript?.({
+            role: "assistant",
+            text: cumulativeText,
+            final: isFinal,
+          });
+        }
       } else if (
         (content.turnComplete || content.generationComplete) &&
         this.pendingAssistantTranscriptOpen
       ) {
+        const finalizedText = this.assistantTurnTranscriptBuffer;
+        this.assistantTurnTranscriptBuffer = "";
         this.pendingAssistantTranscriptOpen = false;
-        callbacks.onTranscript?.({
-          role: "assistant",
-          text: "",
-          final: true,
-        });
+        if (finalizedText.length > 0) {
+          callbacks.onTranscript?.({
+            role: "assistant",
+            text: finalizedText,
+            final: true,
+          });
+        }
       }
 
       if (content.interrupted === true) {
@@ -487,6 +504,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     const current = this.session;
     this.session = null;
     this.open = false;
+    this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     if (current) {
       try {

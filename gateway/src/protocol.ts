@@ -82,6 +82,7 @@ export const ClickActionSchema = z.object({
   kind: z.literal("click"),
   point: NormalizedPointSchema,
   button: MouseButtonSchema.optional(),
+  clickCount: z.number().int().min(1).max(3).optional(),
 });
 
 export const DoubleClickActionSchema = z.object({
@@ -341,6 +342,7 @@ export const CommandDispatchSchema = z.object({
   displayGeneration: z.number().int().safe().nonnegative(),
   op: CommandDispatchOpSchema,
   intent: z.string().optional(),
+  userConfirmed: z.boolean().optional(),
   action: DesktopActionSchema,
 });
 export type CommandDispatch = z.infer<typeof CommandDispatchSchema>;

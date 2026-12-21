@@ -2,6 +2,12 @@ import AppKit
 import CoreGraphics
 import QuartzCore
 
+public enum ConfirmationOutcome: Sendable, Equatable {
+    case approved
+    case rejected
+    case timedOut
+}
+
 /// Floating non-activating panel rendering SkyPilot's independent vector AI pointer,
 /// `TapBurst` click ripples, and interactive `ConfirmPill` high-risk approval banners.
 /// Excluded from `ScreenCaptureKit` via `sharingType = .none` and `excludedWindowID`.
@@ -34,7 +40,7 @@ public final class AgentCursorPanel: NSPanel {
         let confirmId: String
         let pillCGRect: CGRect
         let primaryScreenHeight: CGFloat?
-        let onDecision: @MainActor @Sendable (Bool) -> Void
+        let onOutcome: @MainActor @Sendable (ConfirmationOutcome) -> Void
         let timeoutTask: Task<Void, Never>
         let countdownTimerTask: Task<Void, Never>
         let pillView: ProgressiveGlassView
@@ -137,9 +143,33 @@ public final class AgentCursorPanel: NSPanel {
         primaryScreenHeight: CGFloat? = nil,
         onDecision: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        // Deterministically resolve any superseded confirmation with `false` before installing the new pill.
+        presentConfirmation(
+            confirmId: confirmId,
+            cgPoint: cgPoint,
+            title: title,
+            displayTimeoutMs: timeoutMs,
+            timeoutMs: timeoutMs,
+            primaryScreenHeight: primaryScreenHeight
+        ) { outcome in
+            onDecision(outcome == .approved)
+        }
+    }
+
+    /// Presents an interactive `ConfirmPill` distinguishing user `.approved`, user `.rejected`,
+    /// and local `.timedOut` outcomes, making the `.nonactivatingPanel` key so `Tab`/`Esc` are
+    /// consumed locally without leaking to the background target application.
+    public func presentConfirmation(
+        confirmId: String,
+        cgPoint: CGPoint,
+        title: String,
+        displayTimeoutMs: Int? = nil,
+        timeoutMs: Int,
+        primaryScreenHeight: CGFloat? = nil,
+        onOutcome: @escaping @MainActor @Sendable (ConfirmationOutcome) -> Void
+    ) {
+        // Deterministically resolve any superseded confirmation with `.rejected` before installing the new pill.
         if activeConfirmation != nil {
-            resolveActiveConfirmation(approved: false)
+            resolveActiveConfirmation(outcome: .rejected)
         }
 
         let safeAnchor = sanitizePoint(cgPoint)
@@ -150,6 +180,7 @@ public final class AgentCursorPanel: NSPanel {
         )
 
         let clampedTimeoutMs = max(1, timeoutMs)
+        let clampedDisplayMs = max(1, displayTimeoutMs ?? clampedTimeoutMs)
         let pill = ProgressiveGlassView(
             frame: NSRect(origin: .zero, size: Self.confirmPillSize),
             cornerRadius: 16,
@@ -167,7 +198,7 @@ public final class AgentCursorPanel: NSPanel {
         titleLabel.lineBreakMode = .byTruncatingTail
         pill.contentView.addSubview(titleLabel)
 
-        let countdownLabel = NSTextField(labelWithString: Self.formatRemaining(ms: clampedTimeoutMs))
+        let countdownLabel = NSTextField(labelWithString: Self.formatRemaining(ms: clampedDisplayMs))
         countdownLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         countdownLabel.textColor = NSColor.white.withAlphaComponent(0.72)
         countdownLabel.frame = NSRect(x: 14, y: 16, width: 64, height: 20)
@@ -196,7 +227,7 @@ public final class AgentCursorPanel: NSPanel {
         cursorCanvasView.activePillView = pill
         self.ignoresMouseEvents = false
 
-        let deadline = ContinuousClock.now + .milliseconds(clampedTimeoutMs)
+        let displayDeadline = ContinuousClock.now + .milliseconds(clampedDisplayMs)
 
         let timeoutTask = Task { @MainActor [weak self] in
             do {
@@ -210,7 +241,7 @@ public final class AgentCursorPanel: NSPanel {
             else {
                 return
             }
-            self.resolveActiveConfirmation(approved: false)
+            self.resolveActiveConfirmation(outcome: .timedOut)
         }
 
         let countdownTimerTask = Task { @MainActor [weak self, weak countdownLabel] in
@@ -227,7 +258,7 @@ public final class AgentCursorPanel: NSPanel {
                 else {
                     return
                 }
-                let remaining = ContinuousClock.now.duration(to: deadline)
+                let remaining = ContinuousClock.now.duration(to: displayDeadline)
                 let remainingMs = max(
                     0,
                     Int(remaining.components.seconds * 1_000)
@@ -241,7 +272,7 @@ public final class AgentCursorPanel: NSPanel {
             confirmId: confirmId,
             pillCGRect: clampedPillCGRect,
             primaryScreenHeight: primaryScreenHeight,
-            onDecision: onDecision,
+            onOutcome: onOutcome,
             timeoutTask: timeoutTask,
             countdownTimerTask: countdownTimerTask,
             pillView: pill
@@ -249,6 +280,9 @@ public final class AgentCursorPanel: NSPanel {
 
         installConfirmationKeyMonitors()
         updatePanelGeometryLayout(primaryScreenHeight: primaryScreenHeight)
+        if isVisible {
+            makeKey()
+        }
     }
 
     /// Cancels an active confirmation pill silently (for explicit external abort) without emitting `onDecision`.
@@ -281,6 +315,10 @@ public final class AgentCursorPanel: NSPanel {
     /// Resolves the currently active confirmation (`Tab` / Allow = `true`, `Esc` / Cancel = `false`)
     /// idempotently once, cancelling the pending timeout `Task`, removing key monitors, and restoring click-through mode.
     public func resolveActiveConfirmation(approved: Bool) {
+        resolveActiveConfirmation(outcome: approved ? .approved : .rejected)
+    }
+
+    public func resolveActiveConfirmation(outcome: ConfirmationOutcome) {
         guard let active = activeConfirmation else {
             return
         }
@@ -289,7 +327,12 @@ public final class AgentCursorPanel: NSPanel {
         teardownActiveConfirmationState(active)
         updatePanelGeometryLayout(primaryScreenHeight: prevScreenHeight)
 
-        active.onDecision(approved)
+        active.onOutcome(outcome)
+    }
+
+    /// Deterministically triggers a `.timedOut` outcome on the active confirmation (for headless testing).
+    public func expireActiveConfirmationForTesting() {
+        resolveActiveConfirmation(outcome: .timedOut)
     }
 
     /// Processes a confirmation shortcut keycode (`48` = unmodified `Tab`, `53` = unmodified `Esc`).
@@ -346,6 +389,9 @@ public final class AgentCursorPanel: NSPanel {
         }
         active.pillView.removeFromSuperview()
         self.ignoresMouseEvents = true
+        if isKeyWindow {
+            resignKey()
+        }
     }
 
     private func installConfirmationKeyMonitors() {

@@ -416,11 +416,14 @@ export function mapCuaCallToDesktopActions(
       };
 
     case "triple_click": {
-      const pt = pointFromArgs();
       return {
         actions: [
-          { kind: "double_click", point: pt },
-          { kind: "click", point: pt, button: "left" },
+          {
+            kind: "click",
+            point: pointFromArgs(),
+            button: "left",
+            clickCount: 3,
+          },
         ],
         intent,
         safetyDecision,
@@ -683,6 +686,7 @@ export interface DispatchActionCallbacks {
     basisFrame: RecordedFrame;
     action: DesktopAction;
     intent?: string;
+    userConfirmed?: boolean;
     signal: AbortSignal;
   }) => Promise<CommandResultEnvelope>;
   dispatchConfirmAndAwaitDecision: (params: {
@@ -890,6 +894,7 @@ export class CuaRunner {
           const requiresModelSafetyAck =
             mapped.safetyDecision?.decision === "require_confirmation";
           let acknowledgedModelSafety = false;
+          let userConfirmedCall = false;
           let callStatus: CommandResultEnvelope["status"] = "ok";
           let callDetail: string | undefined;
 
@@ -973,6 +978,7 @@ export class CuaRunner {
                 };
               }
 
+              userConfirmedCall = true;
               if (requiresModelSafetyAck) {
                 acknowledgedModelSafety = true;
               }
@@ -997,6 +1003,7 @@ export class CuaRunner {
               basisFrame,
               action,
               intent: mapped.intent,
+              ...(userConfirmedCall ? { userConfirmed: true } : {}),
               signal,
             });
 

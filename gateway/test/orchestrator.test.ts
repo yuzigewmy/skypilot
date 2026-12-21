@@ -316,10 +316,7 @@ describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
 
     expect(
       mapCuaCallToDesktopActions("triple_click", { x: 200, y: 300 }).actions,
-    ).toEqual([
-      { kind: "double_click", point: { x: 200, y: 300 } },
-      { kind: "click", point: { x: 200, y: 300 }, button: "left" },
-    ]);
+    ).toEqual([{ kind: "click", point: { x: 200, y: 300 }, button: "left", clickCount: 3 }]);
 
     expect(
       mapCuaCallToDesktopActions("middle_click", { x: 250, y: 350 }).actions,
@@ -845,6 +842,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       "command.dispatch",
       (m) => m.action.kind === "click",
     );
+    expect(clickDispatch.userConfirmed).toBe(true);
     expect(clickDispatch.action).toEqual({
       kind: "click",
       point: { x: 880, y: 140 },
@@ -1340,10 +1338,15 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       sessionResumption: {},
     });
 
-    // Emit interim assistant outputTranscription followed by turnComplete without outputTranscription
+    // Emit multi-chunk interim assistant outputTranscription followed by turnComplete without outputTranscription
     onmessageCallbacks[0]!({
       serverContent: {
         outputTranscription: { text: "Working on ", finished: false },
+      },
+    });
+    onmessageCallbacks[0]!({
+      serverContent: {
+        outputTranscription: { text: "your PDF.", finished: false },
       },
     });
     onmessageCallbacks[0]!({
@@ -1354,16 +1357,17 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     });
     expect(transcripts).toEqual([
       { role: "assistant", text: "Working on ", final: false },
-      { role: "assistant", text: "", final: true },
+      { role: "assistant", text: "Working on your PDF.", final: false },
+      { role: "assistant", text: "Working on your PDF.", final: true },
     ]);
 
-    // Also verify outputTranscription.finished === true marks final: true directly
+    // Also verify outputTranscription.finished === true marks final: true directly and starts fresh
     onmessageCallbacks[0]!({
       serverContent: {
         outputTranscription: { text: "All set!", finished: true },
       },
     });
-    expect(transcripts[2]).toEqual({
+    expect(transcripts[3]).toEqual({
       role: "assistant",
       text: "All set!",
       final: true,
@@ -1980,5 +1984,129 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     await client.close();
     void http;
+  });
+
+  it("closes WS with MISSING_API_KEY (1008) when default adapter lacks API key, closes WS with 1011 on LIVE_CONNECT_FAILED, and emits op: 'cancelled' on commandTimeoutMs", async () => {
+    // 1. Default Gemini4LiveAdapter without GEMINI_API_KEY / GOOGLE_API_KEY -> MISSING_API_KEY + WS close 1008
+    const savedGeminiKey = process.env.GEMINI_API_KEY;
+    const savedGoogleKey = process.env.GOOGLE_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+
+    try {
+      gateway = createGatewayServer({ port: 0 });
+      await gateway.ready;
+      const port = (gateway.server.address() as AddressInfo).port;
+
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+      const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
+        client.ws.once("close", (code, reason) =>
+          resolve({ code, reason: reason.toString("utf8") }),
+        );
+      });
+
+      client.send({
+        type: "session.start",
+        sessionId: "sess_no_key",
+        display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+      });
+
+      const errEnv = await client.waitFor("session.error");
+      expect(errEnv).toEqual({
+        type: "session.error",
+        code: "MISSING_API_KEY",
+        message: "GEMINI_API_KEY environment variable is not set.",
+      });
+
+      const closed = await closePromise;
+      expect(closed.code).toBe(1008);
+      await gateway.close();
+      gateway = null;
+    } finally {
+      if (savedGeminiKey !== undefined) {
+        process.env.GEMINI_API_KEY = savedGeminiKey;
+      }
+      if (savedGoogleKey !== undefined) {
+        process.env.GOOGLE_API_KEY = savedGoogleKey;
+      }
+    }
+
+    // 2. Custom liveFactory throwing on connect -> LIVE_CONNECT_FAILED + WS close 1011
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => {
+        const broken = new MockLiveAdapter();
+        broken.connect = async () => {
+          throw new Error("Upstream handshake rejected");
+        };
+        return broken;
+      },
+      cuaAdapter: new ScriptedCuaAdapter([]),
+    });
+    await gateway.ready;
+    const port2 = (gateway.server.address() as AddressInfo).port;
+
+    const client2 = await WsTestClient.connect(`ws://127.0.0.1:${port2}/v1/session`);
+    const close2Promise = new Promise<{ code: number; reason: string }>((resolve) => {
+      client2.ws.once("close", (code, reason) =>
+        resolve({ code, reason: reason.toString("utf8") }),
+      );
+    });
+    client2.send({
+      type: "session.start",
+      sessionId: "sess_fail_connect",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    const err2 = await client2.waitFor("session.error");
+    expect(err2.code).toBe("LIVE_CONNECT_FAILED");
+    const closed2 = await close2Promise;
+    expect(closed2.code).toBe(1011);
+    await gateway.close();
+    gateway = null;
+
+    // 3. commandTimeoutMs expiry emits command.dispatch { op: "cancelled" } to client
+    const liveAdapter3 = new MockLiveAdapter();
+    gateway = createGatewayServer({
+      port: 0,
+      commandTimeoutMs: 60,
+      liveFactory: () => liveAdapter3,
+      cuaAdapter: new ScriptedCuaAdapter([]),
+    });
+    await gateway.ready;
+    const port3 = (gateway.server.address() as AddressInfo).port;
+
+    const client3 = await WsTestClient.connect(`ws://127.0.0.1:${port3}/v1/session`);
+    client3.send({
+      type: "session.start",
+      sessionId: "sess_cmd_timeout",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client3.waitFor("session.ready");
+
+    liveAdapter3.callbacks?.onToolCall?.([
+      {
+        id: "inspect_timeout_call",
+        name: "inspect_active_window",
+        args: {},
+      },
+    ]);
+
+    const readyCmd = await client3.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "inspect" && m.op === "ready",
+    );
+    // Deliberately do NOT send command.result -> wait for commandTimeoutMs (60ms)
+    const cancelledCmd = await client3.waitFor(
+      "command.dispatch",
+      (m) => m.commandId === readyCmd.commandId && m.op === "cancelled",
+    );
+    expect(cancelledCmd.op).toBe("cancelled");
+
+    await waitForCondition(() => liveAdapter3.toolResponses.length === 1);
+    expect(liveAdapter3.toolResponses[0]?.[0]?.response).toMatchObject({
+      status: "error",
+    });
+
+    await client3.close();
   });
 });

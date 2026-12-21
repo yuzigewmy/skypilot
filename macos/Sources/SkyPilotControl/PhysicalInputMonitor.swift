@@ -146,13 +146,38 @@ private func physicalInputEventTapCallback(
             now: now
         )
 
-    case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+    case .leftMouseDragged:
         let dx = event.getDoubleValueField(.mouseEventDeltaX)
         let dy = event.getDoubleValueField(.mouseEventDeltaY)
         let delta = hypot(dx, dy)
-        _ = monitor.recordObservedEvent(
+        _ = monitor.recordMouseDragEvent(
             userData: userData,
-            scope: .pointer,
+            button: .left,
+            location: event.location,
+            deltaPoints: delta,
+            now: now
+        )
+
+    case .rightMouseDragged:
+        let dx = event.getDoubleValueField(.mouseEventDeltaX)
+        let dy = event.getDoubleValueField(.mouseEventDeltaY)
+        let delta = hypot(dx, dy)
+        _ = monitor.recordMouseDragEvent(
+            userData: userData,
+            button: .right,
+            location: event.location,
+            deltaPoints: delta,
+            now: now
+        )
+
+    case .otherMouseDragged:
+        let dx = event.getDoubleValueField(.mouseEventDeltaX)
+        let dy = event.getDoubleValueField(.mouseEventDeltaY)
+        let delta = hypot(dx, dy)
+        _ = monitor.recordMouseDragEvent(
+            userData: userData,
+            button: .middle,
+            location: event.location,
             deltaPoints: delta,
             now: now
         )
@@ -183,6 +208,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     public static let tabKeyCode: Int64 = 48
     public static let escapeKeyCode: Int64 = 53
     private static let confirmPillHitTolerancePoints: CGFloat = 4.0
+    private static let confirmPillDragTolerancePoints: CGFloat = 8.0
+    private static let maxPendingExpectedWarps: Int = 8
 
     private struct ConfirmationGate: Sendable {
         var isActive: Bool = false
@@ -206,7 +233,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     private struct State: Sendable {
         var quietUntil: TimeInterval = -.infinity
         var onHumanInterruption: (@Sendable (InterruptionScope) -> Void)?
-        var expectedWarp: ExpectedCursorWarp?
+        var expectedWarps: [ExpectedCursorWarp] = []
         var confirmationGate = ConfirmationGate()
         var nextSessionID: UInt64 = 0
         var session = TapSessionHandle()
@@ -285,10 +312,16 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         let safeTolerance = (tolerancePoints.isFinite && tolerancePoints >= 0.0) ? tolerancePoints : 4.0
 
         state.withLock { state in
-            state.expectedWarp = ExpectedCursorWarp(
-                targetPoint: targetPoint,
-                expiresAt: safeNow + safeWindow,
-                tolerancePoints: safeTolerance
+            state.expectedWarps.removeAll { safeNow > $0.expiresAt }
+            if state.expectedWarps.count >= Self.maxPendingExpectedWarps {
+                state.expectedWarps.removeFirst(state.expectedWarps.count - Self.maxPendingExpectedWarps + 1)
+            }
+            state.expectedWarps.append(
+                ExpectedCursorWarp(
+                    targetPoint: targetPoint,
+                    expiresAt: safeNow + safeWindow,
+                    tolerancePoints: safeTolerance
+                )
             )
         }
     }
@@ -312,21 +345,20 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             if state.confirmationGate.isActive {
                 return true
             }
-            guard let warp = state.expectedWarp else {
+            state.expectedWarps.removeAll { safeNow > $0.expiresAt }
+            guard !state.expectedWarps.isEmpty,
+                  location.x.isFinite,
+                  location.y.isFinite
+            else {
                 return false
             }
-            if safeNow > warp.expiresAt {
-                state.expectedWarp = nil
-                return false
+            return state.expectedWarps.contains { warp in
+                let distanceToTarget = hypot(
+                    Double(location.x - warp.targetPoint.x),
+                    Double(location.y - warp.targetPoint.y)
+                )
+                return distanceToTarget <= warp.tolerancePoints
             }
-            guard location.x.isFinite, location.y.isFinite else {
-                return false
-            }
-            let distanceToTarget = hypot(
-                Double(location.x - warp.targetPoint.x),
-                Double(location.y - warp.targetPoint.y)
-            )
-            return distanceToTarget <= warp.tolerancePoints
         }
 
         if suppressedByGateOrExpectedWarp {
@@ -364,7 +396,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         let duration = configuration.quietDuration(for: scope)
 
         let callback = state.withLock { state -> (@Sendable (InterruptionScope) -> Void)? in
-            state.expectedWarp = nil
+            state.expectedWarps.removeAll()
             state.quietUntil = max(state.quietUntil, safeNow + duration)
             return state.onHumanInterruption
         }
@@ -411,6 +443,43 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             userData: userData,
             scope: .click,
             deltaPoints: 10.0,
+            now: now
+        )
+    }
+
+    @discardableResult
+    public func recordMouseDragEvent(
+        userData: Int64,
+        button: MouseButton = .left,
+        location: CGPoint,
+        deltaPoints: Double,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        if Self.isSyntheticSkyPilotEvent(userData: userData) {
+            return false
+        }
+        if button == .left, location.x.isFinite, location.y.isFinite {
+            let insideConfirmPillDragZone = state.withLock { state -> Bool in
+                guard state.confirmationGate.isActive,
+                      let pillFrame = state.confirmationGate.pillScreenFrame
+                else {
+                    return false
+                }
+                return pillFrame
+                    .insetBy(
+                        dx: -Self.confirmPillDragTolerancePoints,
+                        dy: -Self.confirmPillDragTolerancePoints
+                    )
+                    .contains(location)
+            }
+            if insideConfirmPillDragZone {
+                return false
+            }
+        }
+        return recordObservedEvent(
+            userData: userData,
+            scope: .pointer,
+            deltaPoints: deltaPoints,
             now: now
         )
     }
