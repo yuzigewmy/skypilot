@@ -21,10 +21,13 @@ import {
   type LiveToolCall,
 } from "./live-session.js";
 import {
+  DEFAULT_ALIYUN_CUA_MODEL,
+  DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENAI_CUA_MODEL,
   Gpt62SolCuaAdapter,
 } from "./openai-cua.js";
 import {
+  DEFAULT_ALIYUN_BASE_URL,
   DEFAULT_ALIYUN_LIVE_MODEL,
   QwenOmniLiveAdapter,
 } from "./qwen-omni-live.js";
@@ -65,7 +68,7 @@ export interface GatewayServerHandle {
 }
 
 export type LiveProviderKind = "aliyun" | "gemini";
-export type CuaProviderKind = "openai" | "gemini";
+export type CuaProviderKind = "aliyun" | "openai" | "gemini";
 
 export interface ResolvedLiveProvider {
   provider: LiveProviderKind;
@@ -77,6 +80,7 @@ export interface ResolvedLiveProvider {
 export interface ResolvedCuaProvider {
   provider: CuaProviderKind;
   apiKey: string;
+  baseUrl?: string;
   modelName: string;
 }
 
@@ -140,21 +144,44 @@ export function resolveCuaProvider(
   explicitApiKey?: string,
 ): ResolvedCuaProvider {
   const rawMode = (env.SKYPILOT_CUA_PROVIDER ?? "auto").trim().toLowerCase();
+  const aliyunKey = (
+    env.ALIYUN_API_KEY ??
+    env.DASHSCOPE_API_KEY ??
+    ""
+  ).trim();
+  const aliyunBaseUrl =
+    env.ALIYUN_BASE_URL?.trim() || DEFAULT_ALIYUN_BASE_URL;
+  const aliyunModel =
+    env.ALIYUN_CUA_MODEL?.trim() || DEFAULT_ALIYUN_CUA_MODEL;
+
   const openaiKey = (env.OPENAI_API_KEY ?? "").trim();
+  const openaiBaseUrl =
+    env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_BASE_URL;
+  const openaiModel =
+    env.OPENAI_CUA_MODEL?.trim() || DEFAULT_OPENAI_CUA_MODEL;
+
   const geminiKey = (
     explicitApiKey ??
     env.GEMINI_API_KEY ??
     env.GOOGLE_API_KEY ??
     ""
   ).trim();
-  const openaiModel =
-    env.OPENAI_CUA_MODEL?.trim() || DEFAULT_OPENAI_CUA_MODEL;
   const geminiModel = env.GEMINI_CUA_MODEL?.trim() || "gemini-4-hydrogen";
+
+  if (rawMode === "aliyun" || rawMode === "qwen" || rawMode === "bailian") {
+    return {
+      provider: "aliyun",
+      apiKey: aliyunKey,
+      baseUrl: aliyunBaseUrl,
+      modelName: aliyunModel,
+    };
+  }
 
   if (rawMode === "openai" || rawMode === "gpt" || rawMode === "yyds") {
     return {
       provider: "openai",
       apiKey: openaiKey,
+      baseUrl: openaiBaseUrl,
       modelName: openaiModel,
     };
   }
@@ -167,10 +194,20 @@ export function resolveCuaProvider(
     };
   }
 
+  if (aliyunKey.length > 0 && openaiKey.length === 0) {
+    return {
+      provider: "aliyun",
+      apiKey: aliyunKey,
+      baseUrl: aliyunBaseUrl,
+      modelName: aliyunModel,
+    };
+  }
+
   if (openaiKey.length > 0) {
     return {
       provider: "openai",
       apiKey: openaiKey,
+      baseUrl: openaiBaseUrl,
       modelName: openaiModel,
     };
   }
@@ -1191,10 +1228,12 @@ export function createGatewayServer(
       return opts.cuaFactory();
     }
     const resolved = resolveCuaProvider(process.env, opts.apiKey);
-    if (resolved.provider === "openai") {
+    if (resolved.provider === "aliyun" || resolved.provider === "openai") {
       return new Gpt62SolCuaAdapter({
         apiKey: resolved.apiKey,
+        baseUrl: resolved.baseUrl,
         modelName: resolved.modelName,
+        disableThinking: resolved.provider === "aliyun",
       });
     }
     return new Gemini4HydrogenCuaAdapter({
@@ -1362,7 +1401,17 @@ function isCliEntrypoint(): boolean {
 
 if (isCliEntrypoint()) {
   const port = Number(process.env.PORT ?? 8787);
-  const handle = createGatewayServer({ port });
+  const liveFrameMinIntervalMs = Number(
+    process.env.LIVE_FRAME_MIN_INTERVAL_MS ?? 600,
+  );
+  const cuaPostActionFrameWaitMs = Number(
+    process.env.CUA_POST_ACTION_FRAME_WAIT_MS ?? 300,
+  );
+  const handle = createGatewayServer({
+    port,
+    liveFrameMinIntervalMs,
+    cuaPostActionFrameWaitMs,
+  });
   void handle.ready.then((actualPort) => {
     const liveInfo = resolveLiveProvider(process.env);
     const cuaInfo = resolveCuaProvider(process.env);

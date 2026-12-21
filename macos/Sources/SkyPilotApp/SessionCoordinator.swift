@@ -311,7 +311,10 @@ public final class SessionCoordinator: ObservableObject {
         self.transportFactory = transportFactory
         self.voiceEngine = voiceEngine
         self.inputMonitor = inputMonitor
-        self.actionExecutor = actionExecutor ?? DesktopActionExecutor(inputMonitor: inputMonitor)
+        self.actionExecutor = actionExecutor ?? DesktopActionExecutor(
+            inputMonitor: inputMonitor,
+            speedMultiplier: 2.6
+        )
         self.screenCapturer = screenCapturer
         self.safetyEvaluator = safetyEvaluator
         if let axInspectorWithBaseline {
@@ -428,9 +431,9 @@ public final class SessionCoordinator: ObservableObject {
         do {
             try await screenCapturer.start(
                 excludedWindowIDs: initialSyncState.windowIDs,
-                maxWidthPx: 1440,
-                fps: 2.0,
-                jpegQuality: 0.72,
+                maxWidthPx: 1152,
+                fps: 3.0,
+                jpegQuality: 0.68,
                 onFrame: { frame in
                     continuation.yield(.capturedFrame(frame))
                 }
@@ -1172,6 +1175,17 @@ public final class SessionCoordinator: ObservableObject {
                 axSnapshot: nil
             )
         )
+
+        if status == .ok {
+            let capturer = self.screenCapturer
+            let continuation = self.eventContinuation
+            Task.detached {
+                try? await Task.sleep(for: .milliseconds(80), clock: .continuous)
+                if let fresh = await capturer.captureNow() {
+                    continuation?.yield(.capturedFrame(fresh))
+                }
+            }
+        }
     }
 
     private func cancelAllInFlightCommandTasks() {

@@ -16,6 +16,7 @@ export const DEFAULT_ALIYUN_BASE_URL =
 export const DEFAULT_ALIYUN_LIVE_MODEL = "qwen3.8-omni-flash-realtime";
 export const DEFAULT_ALIYUN_LIVE_VOICE = "Tina";
 export const DEFAULT_ALIYUN_TRANSCRIPTION_MODEL = "qwen3-asr-flash-realtime";
+export const DEFAULT_ALIYUN_VAD_SILENCE_MS = 480;
 
 /**
  * Alibaba Cloud DashScope Realtime enforces a 256 KiB Base64 single-image payload cap
@@ -59,6 +60,7 @@ export interface QwenOmniLiveAdapterOptions {
   modelName?: string;
   defaultVoice?: string;
   transcriptionModel?: string;
+  vadSilenceDurationMs?: number;
   handshakeTimeoutMs?: number;
   webSocketFactory?: RealtimeWebSocketFactory;
 }
@@ -219,6 +221,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private readonly wsUrl: string;
   private readonly defaultVoice: string;
   private readonly transcriptionModel: string;
+  private readonly vadSilenceDurationMs: number;
   private readonly handshakeTimeoutMs: number;
   private readonly webSocketFactory: RealtimeWebSocketFactory;
 
@@ -260,6 +263,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       options.transcriptionModel?.trim() ||
       process.env.ALIYUN_TRANSCRIPTION_MODEL?.trim() ||
       DEFAULT_ALIYUN_TRANSCRIPTION_MODEL;
+    const rawVadMs = Number(
+      options.vadSilenceDurationMs ??
+        process.env.ALIYUN_VAD_SILENCE_MS ??
+        DEFAULT_ALIYUN_VAD_SILENCE_MS,
+    );
+    this.vadSilenceDurationMs =
+      Number.isFinite(rawVadMs) && rawVadMs >= 200
+        ? Math.round(rawVadMs)
+        : DEFAULT_ALIYUN_VAD_SILENCE_MS;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000;
     this.webSocketFactory =
       options.webSocketFactory ??
@@ -365,7 +377,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
                   type: "server_vad",
                   threshold: 0.5,
                   prefix_padding_ms: 300,
-                  silence_duration_ms: 800,
+                  silence_duration_ms: this.vadSilenceDurationMs,
                   create_response: true,
                   interrupt_response: true,
                 },

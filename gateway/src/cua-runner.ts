@@ -321,6 +321,7 @@ export interface MappedCuaCall {
   actions: DesktopAction[];
   intent?: string;
   safetyDecision?: ModelSafetyDecision;
+  isTerminalDone?: boolean;
   isScreenshotOnly?: boolean;
   unsupportedReason?: string;
 }
@@ -378,6 +379,21 @@ function parseSafetyDecision(raw: unknown): ModelSafetyDecision | undefined {
 }
 
 export function mapCuaCallToDesktopActions(
+  name: string,
+  args: Record<string, unknown>,
+  options: MapCuaCallOptions = {},
+): MappedCuaCall {
+  const mapped = mapCuaCallToDesktopActionsInner(name, args, options);
+  if (args.done === true && mapped.actions.length > 0 && !mapped.unsupportedReason) {
+    return {
+      ...mapped,
+      isTerminalDone: true,
+    };
+  }
+  return mapped;
+}
+
+function mapCuaCallToDesktopActionsInner(
   name: string,
   args: Record<string, unknown>,
   options: MapCuaCallOptions = {},
@@ -836,6 +852,9 @@ export class CuaRunner {
 
         const functionResults: CuaFunctionResult[] = [];
         let sawStaleThisTurn = false;
+        let allCallsSucceeded = true;
+        let terminalDoneRequested = false;
+        let lastExecutedIntent: string | undefined;
 
         for (const call of turn.calls) {
           if (signal.aborted) {
@@ -866,6 +885,8 @@ export class CuaRunner {
           }
 
           if (mapped.unsupportedReason) {
+            allCallsSucceeded = false;
+            terminalDoneRequested = false;
             functionResults.push({
               callId: call.id,
               name: call.name,
@@ -876,6 +897,7 @@ export class CuaRunner {
           }
 
           if (mapped.isScreenshotOnly) {
+            terminalDoneRequested = false;
             const latest: RecordedFrame =
               (await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)) ?? basisFrame;
             basisFrame = latest;
@@ -1036,6 +1058,14 @@ export class CuaRunner {
             }
           }
 
+          if (callStatus === "ok") {
+            lastExecutedIntent = mapped.intent ?? lastExecutedIntent;
+            terminalDoneRequested = mapped.isTerminalDone === true;
+          } else {
+            allCallsSucceeded = false;
+            terminalDoneRequested = false;
+          }
+
           functionResults.push({
             callId: call.id,
             name: call.name,
@@ -1066,6 +1096,28 @@ export class CuaRunner {
             }
             break;
           }
+        }
+
+        // Fast-path exit when the model flagged a single/final step `done: true` and all actions succeeded!
+        if (
+          !sawStaleThisTurn &&
+          stepsExecuted > 0 &&
+          allCallsSucceeded &&
+          terminalDoneRequested
+        ) {
+          return {
+            status: "ok",
+            summary: lastExecutedIntent
+              ? `Completed: ${lastExecutedIntent}`
+              : `Completed desktop automation for: ${params.goal}`,
+            stepsExecuted,
+            skippedStaleCount,
+          };
+        }
+
+        // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
+        if (!sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+          break;
         }
 
         // Obtain the freshest post-action or post-NACK valid frame for the next turn

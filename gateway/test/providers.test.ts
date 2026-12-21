@@ -1,6 +1,8 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { CuaRunner } from "../src/cua-runner.js";
+import { CausalFrameFence } from "../src/frame-fence.js";
 import {
   Gpt62SolCuaAdapter,
   pruneHistoricalImages,
@@ -370,7 +372,19 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(t2.outputText).toBe("Export dialog opened.");
   });
 
-  it("auto-routes server providers to Aliyun + OpenAI when keys are present and preserves Gemini fallback", async () => {
+  it("auto-routes server providers to Aliyun + OpenAI/Qwen when keys are present, sends enable_thinking=false on Bailian, and short-circuits done=true single-step CUA", async () => {
+    const onlyAliyunEnv: NodeJS.ProcessEnv = {
+      ALIYUN_API_KEY: "sk-ws-test",
+      ALIYUN_BASE_URL:
+        "https://llm-pw47x8fn6gl7dphb.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      ALIYUN_CUA_MODEL: "qwen3.6-flash",
+    };
+    expect(resolveCuaProvider(onlyAliyunEnv)).toMatchObject({
+      provider: "aliyun",
+      apiKey: "sk-ws-test",
+      modelName: "qwen3.6-flash",
+    });
+
     const autoAliyunEnv: NodeJS.ProcessEnv = {
       ALIYUN_API_KEY: "sk-ws-test",
       OPENAI_API_KEY: "sk-yyds-test",
@@ -384,6 +398,79 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       provider: "openai",
       apiKey: "sk-yyds-test",
       modelName: "gpt-6.2-sol",
+    });
+
+    // Verify Bailian CUA sends enable_thinking: false and CuaRunner finishes in 1 LLM call when done: true!
+    let llmCalls = 0;
+    let capturedEnableThinking: unknown;
+    const aliyunCua = new Gpt62SolCuaAdapter({
+      apiKey: "sk-ws-test",
+      baseUrl:
+        "https://llm-pw47x8fn6gl7dphb.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      modelName: "qwen3.6-flash",
+      fetchImpl: (async (_url, init) => {
+        llmCalls += 1;
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        capturedEnableThinking = body.enable_thinking;
+        return new Response(
+          JSON.stringify({
+            id: "resp_qwen_1",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      id: "call_fast_1",
+                      type: "function",
+                      function: {
+                        name: "click",
+                        arguments: JSON.stringify({
+                          x: 500,
+                          y: 500,
+                          intent: "Click Settings button",
+                          done: true,
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    const fence = new CausalFrameFence();
+    fence.recordFrame({
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1152,
+      heightPx: 720,
+      jpegBase64: "FRAME_1",
+    });
+    const runner = new CuaRunner({
+      adapter: aliyunCua,
+      fence,
+      callbacks: {
+        dispatchAndAwaitResult: async () => ({
+          type: "command.result",
+          commandId: "cmd_1",
+          status: "ok",
+        }),
+        dispatchConfirmAndAwaitDecision: async () => "approved",
+      },
+    });
+    const outcome = await runner.run({ goal: "Click Settings" });
+    expect(capturedEnableThinking).toBe(false);
+    expect(llmCalls).toBe(1);
+    expect(outcome).toMatchObject({
+      status: "ok",
+      stepsExecuted: 1,
+      summary: "Completed: Click Settings button",
     });
 
     expect(resolveLiveProvider({})).toMatchObject({

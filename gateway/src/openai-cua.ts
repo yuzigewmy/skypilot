@@ -8,13 +8,15 @@ import type {
 
 export const DEFAULT_OPENAI_BASE_URL = "https://www.yydsapi.uno";
 export const DEFAULT_OPENAI_CUA_MODEL = "gpt-6.2-sol";
+export const DEFAULT_ALIYUN_CUA_MODEL = "qwen3.8-flash";
 
 const DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION = [
   "You are SkyPilot's macOS background dual-cursor GUI automation specialist.",
   "All screen coordinates use integer normalized 0..1000 space (0,0 is top-left; 1000,1000 is bottom-right).",
   "Inspect the current desktop screenshot carefully before each action.",
   "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
-  "For destructive, financial, submission, application-quitting, or file-deleting actions, set safety_decision to { decision: 'require_confirmation', explanation: '...' }.",
+  "When a single action (such as clicking a clearly visible target, pressing a shortcut, or typing/submitting into a field) completely satisfies the user's goal, set done=true on that tool call so execution finishes immediately without an extra verification round-trip. For multi-step workflows where you need to inspect the resulting UI next, omit done or set done=false.",
+  "Omit safety_decision for normal safe actions; ONLY set safety_decision to { decision: 'require_confirmation', explanation: '...' } before destructive, financial, submission, application-quitting, or file-deleting actions.",
   "Never interact with password managers, system authentication dialogs, or terminal privilege prompts unless explicitly confirmed.",
   "When the user's requested goal is visibly satisfied on screen, stop calling tools and reply with a brief summary of what you completed.",
 ].join(" ");
@@ -22,11 +24,11 @@ const DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION = [
 const SAFETY_DECISION_SCHEMA = {
   type: "object",
   description:
-    "Optional safety classification. Set decision='require_confirmation' before destructive, irreversible, or high-impact actions.",
+    "Optional. OMIT completely for normal safe actions; ONLY set decision='require_confirmation' or 'block' for destructive, irreversible, or high-risk actions.",
   properties: {
     decision: {
       type: "string",
-      enum: ["allow", "require_confirmation", "block"],
+      enum: ["require_confirmation", "block"],
     },
     explanation: {
       type: "string",
@@ -34,6 +36,12 @@ const SAFETY_DECISION_SCHEMA = {
     },
   },
   required: ["decision"],
+} as const;
+
+const DONE_FLAG_SCHEMA = {
+  type: "boolean",
+  description:
+    "Set true ONLY when this action alone completely finishes a single-step goal and no follow-up UI inspection is required.",
 } as const;
 
 export interface OpenAiToolDefinition {
@@ -60,6 +68,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
             type: "string",
             description: "Concise description of the target control and action intent.",
           },
+          done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["x", "y", "intent"],
@@ -77,6 +86,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
           x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
           y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
           intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["x", "y", "intent"],
@@ -94,6 +104,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
           x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
           y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
           intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["x", "y", "intent"],
@@ -111,6 +122,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
           x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
           y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
           intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["x", "y", "intent"],
@@ -163,6 +175,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
           end_x: { type: "integer", description: "Destination X (0..1000)." },
           end_y: { type: "integer", description: "Destination Y (0..1000)." },
           intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["start_x", "start_y", "end_x", "end_y", "intent"],
@@ -189,6 +202,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
             description: "Scroll distance in pixels (default 300).",
           },
           intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
         },
         required: ["x", "y", "direction", "intent"],
       },
@@ -221,6 +235,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
             description: "Press Return/Enter after typing.",
           },
           intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["text", "intent"],
@@ -242,6 +257,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
             description: "Ordered modifier and key names.",
           },
           intent: { type: "string" },
+          done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["keys", "intent"],
@@ -315,6 +331,7 @@ export interface Gpt62SolCuaAdapterOptions {
   baseUrl?: string;
   modelName?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  disableThinking?: boolean;
   systemInstruction?: string;
   maxCachedSessions?: number;
   maxImagesInContext?: number;
@@ -435,6 +452,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   private readonly maxCachedSessions: number;
   private readonly maxImagesInContext: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly disableThinking: boolean;
   private supportsReasoningEffort = true;
 
   private readonly sessionHistories = new Map<string, ChatMessage[]>();
@@ -444,10 +462,19 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       options.modelName?.trim() ||
       process.env.OPENAI_CUA_MODEL?.trim() ||
       DEFAULT_OPENAI_CUA_MODEL;
-    this.apiKey = (options.apiKey ?? process.env.OPENAI_API_KEY ?? "").trim();
+    this.apiKey = (
+      options.apiKey ??
+      process.env.OPENAI_API_KEY ??
+      process.env.ALIYUN_API_KEY ??
+      process.env.DASHSCOPE_API_KEY ??
+      ""
+    ).trim();
     this.endpointUrl = resolveOpenAiChatCompletionsUrl(
       options.baseUrl ?? process.env.OPENAI_BASE_URL,
     );
+    this.disableThinking =
+      options.disableThinking ??
+      this.endpointUrl.toLowerCase().includes("aliyuncs.com");
     const rawEffort = (
       options.reasoningEffort ??
       process.env.OPENAI_REASONING_EFFORT ??
@@ -647,7 +674,9 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         tools: OPENAI_CUA_TOOLS,
         tool_choice: "auto",
       };
-      if (includeReasoningEffort) {
+      if (this.disableThinking) {
+        payload.enable_thinking = false;
+      } else if (includeReasoningEffort) {
         payload.reasoning_effort = this.reasoningEffort;
       }
 

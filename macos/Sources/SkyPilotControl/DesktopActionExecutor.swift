@@ -518,6 +518,7 @@ public actor DesktopActionExecutor {
     nonisolated private let inputMonitor: PhysicalInputMonitor?
     nonisolated private let preserveUserCursor: Bool
     nonisolated private let animationFPS: Double
+    nonisolated private let speedMultiplier: Double
     nonisolated private let sleepBetweenFrames: Bool
     nonisolated private let syncHeldState = OSAllocatedUnfairLock(initialState: SyncHeldState())
 
@@ -529,6 +530,7 @@ public actor DesktopActionExecutor {
         inputMonitor: PhysicalInputMonitor? = nil,
         preserveUserCursor: Bool = true,
         animationFPS: Double = 120.0,
+        speedMultiplier: Double = 1.0,
         sleepBetweenFrames: Bool = true
     ) {
         self.backend = backend
@@ -536,6 +538,7 @@ public actor DesktopActionExecutor {
         self.inputMonitor = inputMonitor
         self.preserveUserCursor = preserveUserCursor
         self.animationFPS = (animationFPS.isFinite && animationFPS > 0.0) ? animationFPS : 120.0
+        self.speedMultiplier = (speedMultiplier.isFinite && speedMultiplier > 0.0) ? speedMultiplier : 1.0
         self.sleepBetweenFrames = sleepBetweenFrames
     }
 
@@ -708,12 +711,13 @@ public actor DesktopActionExecutor {
     ) async throws {
         try ensureActive(generation: generation)
         let start = currentAICursorPosition ?? backend.currentPhysicalCursorLocation() ?? target
+        let samplingFPS = max(24.0, animationFPS / speedMultiplier)
         let trajectory = PointerKinematics.interpolateTrajectory(
             from: start,
             to: target,
             waypoints: waypoints,
             preset: preset,
-            fps: animationFPS
+            fps: samplingFPS
         )
 
         var previous = start
@@ -796,12 +800,13 @@ public actor DesktopActionExecutor {
 
         await cursorUpdater(startPoint, 0.0, true)
 
+        let samplingFPS = max(24.0, animationFPS / speedMultiplier)
         let dragPoints = PointerKinematics.interpolateTrajectory(
             from: startPoint,
             to: endPoint,
             waypoints: waypoints,
             preset: .deliberate,
-            fps: animationFPS
+            fps: samplingFPS
         )
 
         var previous = startPoint
