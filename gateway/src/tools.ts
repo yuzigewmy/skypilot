@@ -182,7 +182,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     name: "run_desktop_automation",
     behavior: Behavior.NON_BLOCKING,
     description:
-      "Delegate a multi-step GUI automation goal to the background dual-cursor Computer Use agent (gemini-4-hydrogen) while continuing to speak natural conversational progress updates.",
+      "Delegate a multi-step GUI automation goal to the background dual-cursor Computer Use agent while continuing to speak natural conversational progress updates.",
     parameters: {
       type: Type.OBJECT,
       properties: {

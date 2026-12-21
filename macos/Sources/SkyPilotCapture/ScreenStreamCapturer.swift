@@ -646,17 +646,52 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         return config
     }
 
+    /// Cap raw JPEG bytes at 180 KB (~240 KB Base64) so every screen frame fits safely under
+    /// Realtime WebSocket single-frame limits (e.g. Alibaba Cloud Qwen-Omni 256 KB Base64 cap).
+    public static let maxRealtimeJPEGBytes: Int = 180_000
+
     private func encodeJPEG(ciImage: CIImage, quality: Double) -> Data? {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let clampedQuality = max(0.1, min(1.0, quality))
-        let options: [CIImageRepresentationOption: Any] = [
-            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): clampedQuality
-        ]
-        return ciContext.jpegRepresentation(
-            of: ciImage,
-            colorSpace: colorSpace,
-            options: options
-        )
+
+        func render(_ image: CIImage, q: Double) -> Data? {
+            let options: [CIImageRepresentationOption: Any] = [
+                CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): q
+            ]
+            return ciContext.jpegRepresentation(
+                of: image,
+                colorSpace: colorSpace,
+                options: options
+            )
+        }
+
+        guard var bestData = render(ciImage, q: clampedQuality) else {
+            return nil
+        }
+        if bestData.count <= Self.maxRealtimeJPEGBytes {
+            return bestData
+        }
+
+        for candidateQuality in [0.52, 0.36, 0.24] where candidateQuality < clampedQuality {
+            if let compressed = render(ciImage, q: candidateQuality) {
+                bestData = compressed
+                if compressed.count <= Self.maxRealtimeJPEGBytes {
+                    return compressed
+                }
+            }
+        }
+
+        let downscaled = ciImage.transformed(by: CGAffineTransform(scaleX: 0.72, y: 0.72))
+        for fallbackQuality in [0.42, 0.24] {
+            if let scaledData = render(downscaled, q: fallbackQuality) {
+                bestData = scaledData
+                if scaledData.count <= Self.maxRealtimeJPEGBytes {
+                    return scaledData
+                }
+            }
+        }
+
+        return bestData
     }
 
     private static func currentNtpMilliseconds() -> Int64 {

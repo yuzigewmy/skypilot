@@ -1,0 +1,408 @@
+import { EventEmitter } from "node:events";
+import { describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import {
+  Gpt62SolCuaAdapter,
+  pruneHistoricalImages,
+  resolveOpenAiChatCompletionsUrl,
+} from "../src/openai-cua.js";
+import {
+  MAX_QWEN_IMAGE_BASE64_BYTES,
+  QwenOmniLiveAdapter,
+  buildQwenRealtimeTools,
+  resolveAliyunRealtimeWsUrl,
+  type RealtimeWebSocketLike,
+} from "../src/qwen-omni-live.js";
+import {
+  createGatewayServer,
+  resolveCuaProvider,
+  resolveLiveProvider,
+} from "../src/server.js";
+
+class FakeRealtimeSocket extends EventEmitter implements RealtimeWebSocketLike {
+  public readyState: number = WebSocket.OPEN;
+  public readonly sentPayloads: Array<Record<string, unknown>> = [];
+  public closedCode?: number;
+
+  public send(data: string): void {
+    this.sentPayloads.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  public close(code?: number, reason?: string): void {
+    this.readyState = WebSocket.CLOSED;
+    this.closedCode = code ?? 1000;
+    this.emit("close", this.closedCode, Buffer.from(reason ?? "", "utf8"));
+  }
+
+  public serverEmit(payload: Record<string, unknown>): void {
+    this.emit("message", Buffer.from(JSON.stringify(payload), "utf8"));
+  }
+}
+
+describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
+  it("derives Bailian workspace Realtime WebSocket URL and lowercase JSON Schema tools", () => {
+    const wsUrl = resolveAliyunRealtimeWsUrl(
+      "https://llm-pw47x8fn6gl7dphb.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "qwen3.8-omni-flash-realtime",
+    );
+    expect(wsUrl).toBe(
+      "wss://llm-pw47x8fn6gl7dphb.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime",
+    );
+
+    const tools = buildQwenRealtimeTools();
+    expect(tools.map((t) => t.name)).toEqual([
+      "draw_screen_annotation",
+      "show_glass_platter",
+      "show_screen_label",
+      "clear_screen_annotations",
+      "inspect_active_window",
+      "run_desktop_automation",
+    ]);
+    for (const tool of tools) {
+      expect(tool.type).toBe("function");
+      expect(tool.parameters.type).toBe("object");
+    }
+    const drawProps = tools[0]?.parameters.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(drawProps.kind?.type).toBe("string");
+    expect(drawProps.rect?.type).toBe("object");
+  });
+
+  it("handles QwenOmniLiveAdapter handshake, audio priming, frame size cap, barge-in, cumulative transcripts, and deferred tool response serialization", async () => {
+    const createdSockets: FakeRealtimeSocket[] = [];
+    let capturedHeaders: Record<string, string> = {};
+    let capturedUrl = "";
+
+    const adapter = new QwenOmniLiveAdapter({
+      apiKey: "test-aliyun-key",
+      baseUrl:
+        "https://llm-pw47x8fn6gl7dphb.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      modelName: "qwen3.8-omni-flash-realtime",
+      webSocketFactory: (url, opts) => {
+        capturedUrl = url;
+        capturedHeaders = opts.headers;
+        const sock = new FakeRealtimeSocket();
+        createdSockets.push(sock);
+        queueMicrotask(() => {
+          sock.emit("open");
+          sock.serverEmit({
+            type: "session.created",
+            session: { id: "sess_1" },
+          });
+        });
+        return sock;
+      },
+    });
+
+    const audioChunks: string[] = [];
+    const transcripts: Array<{
+      role: "user" | "assistant";
+      text: string;
+      final: boolean;
+    }> = [];
+    const toolCalls: Array<{
+      id: string;
+      name: string;
+      args: Record<string, unknown>;
+    }> = [];
+    const statuses: string[] = [];
+    let interruptedCount = 0;
+
+    const connectPromise = adapter.connect({
+      customInstructions: "Speak concisely in Chinese.",
+      callbacks: {
+        onAudio: (b64) => audioChunks.push(b64),
+        onTranscript: (ev) => transcripts.push(ev),
+        onInterrupted: () => {
+          interruptedCount += 1;
+        },
+        onInteractionStatus: (st) => statuses.push(st),
+        onToolCall: (calls) => toolCalls.push(...calls),
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 5));
+    expect(capturedUrl).toContain(
+      "/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime",
+    );
+    expect(capturedHeaders.Authorization).toBe("Bearer test-aliyun-key");
+    const createdSocket = createdSockets[0]!;
+    expect(createdSocket.sentPayloads[0]?.type).toBe("session.update");
+
+    createdSocket.serverEmit({
+      type: "session.updated",
+      session: { id: "sess_1" },
+    });
+    await connectPromise;
+    expect(adapter.isOpen()).toBe(true);
+
+    // Immediately primed 40ms silent PCM16 before any video frame can be sent
+    expect(createdSocket.sentPayloads[1]?.type).toBe(
+      "input_audio_buffer.append",
+    );
+
+    // Valid frame is appended; oversized (>255KB) frame is safely dropped
+    adapter.sendVideoFrame("valid_small_jpeg_b64");
+    adapter.sendVideoFrame("A".repeat(MAX_QWEN_IMAGE_BASE64_BYTES + 100));
+    const imageEvents = createdSocket.sentPayloads.filter(
+      (p) => p.type === "input_image_buffer.append",
+    );
+    expect(imageEvents).toHaveLength(1);
+    expect(imageEvents[0]?.image).toBe("valid_small_jpeg_b64");
+
+    // Sub-100ms audio does NOT emit input_audio_buffer.commit; >=100ms (3200 bytes) DOES commit
+    adapter.sendAudio(Buffer.alloc(800).toString("base64"));
+    adapter.sendAudioEnd();
+    expect(
+      createdSocket.sentPayloads.some(
+        (p) => p.type === "input_audio_buffer.commit",
+      ),
+    ).toBe(false);
+
+    adapter.sendAudio(Buffer.alloc(3_600).toString("base64"));
+    adapter.sendAudioEnd();
+    expect(
+      createdSocket.sentPayloads.some(
+        (p) => p.type === "input_audio_buffer.commit",
+      ),
+    ).toBe(true);
+
+    // Simulate assistant tool call response followed by spoken audio response
+    createdSocket.serverEmit({ type: "response.created" });
+    createdSocket.serverEmit({
+      type: "response.function_call_arguments.done",
+      call_id: "call_draw_1",
+      name: "draw_screen_annotation",
+      arguments: JSON.stringify({ kind: "circle" }),
+    });
+    // Tool call is flushed cleanly on response.done so responseInProgress is false
+    expect(toolCalls).toHaveLength(0);
+    createdSocket.serverEmit({ type: "response.done", response: { output: [] } });
+    expect(toolCalls).toEqual([
+      {
+        id: "call_draw_1",
+        name: "draw_screen_annotation",
+        args: { kind: "circle" },
+      },
+    ]);
+
+    adapter.sendToolResponse([
+      {
+        id: "call_draw_1",
+        name: "draw_screen_annotation",
+        response: { status: "ok" },
+      },
+    ]);
+    const tailTypes = createdSocket.sentPayloads.slice(-2).map((p) => p.type);
+    expect(tailTypes).toEqual(["conversation.item.create", "response.create"]);
+
+    createdSocket.serverEmit({ type: "response.created" });
+    createdSocket.serverEmit({
+      type: "response.audio_transcript.delta",
+      delta: "圆圈",
+    });
+    createdSocket.serverEmit({
+      type: "response.audio_transcript.delta",
+      delta: "已画好。",
+    });
+    createdSocket.serverEmit({
+      type: "response.audio.delta",
+      delta: "PCM24_CHUNK_1",
+    });
+    createdSocket.serverEmit({
+      type: "response.audio_transcript.done",
+      transcript: "圆圈已画好。",
+    });
+    createdSocket.serverEmit({ type: "response.done" });
+
+    expect(audioChunks).toEqual(["PCM24_CHUNK_1"]);
+    expect(transcripts).toEqual([
+      { role: "assistant", text: "圆圈", final: false },
+      { role: "assistant", text: "圆圈已画好。", final: false },
+      { role: "assistant", text: "圆圈已画好。", final: true },
+    ]);
+    expect(statuses).toEqual(["IN_PROGRESS", "IDLE", "IN_PROGRESS", "IDLE"]);
+
+    // User barge-in speech_started emits onInterrupted
+    createdSocket.serverEmit({ type: "input_audio_buffer.speech_started" });
+    expect(interruptedCount).toBe(1);
+
+    adapter.close();
+    expect(adapter.isOpen()).toBe(false);
+  });
+
+  it("drives multi-turn Gpt62SolCuaAdapter tool calls, prunes historical screenshots, and falls back if reasoning_effort is unsupported", async () => {
+    expect(resolveOpenAiChatCompletionsUrl("https://www.yydsapi.uno")).toBe(
+      "https://www.yydsapi.uno/v1/chat/completions",
+    );
+    expect(resolveOpenAiChatCompletionsUrl("https://www.yydsapi.uno/v1/")).toBe(
+      "https://www.yydsapi.uno/v1/chat/completions",
+    );
+
+    const pruned = pruneHistoricalImages(
+      [
+        { role: "system", content: "sys" },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "t1" },
+            { type: "image_url", image_url: { url: "data:image/jpeg;base64,1" } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "t2" },
+            { type: "image_url", image_url: { url: "data:image/jpeg;base64,2" } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "t3" },
+            { type: "image_url", image_url: { url: "data:image/jpeg;base64,3" } },
+          ],
+        },
+      ],
+      2,
+    );
+    expect(JSON.stringify(pruned)).toContain("[Earlier desktop screenshot omitted]");
+    expect(JSON.stringify(pruned)).not.toContain("base64,1");
+    expect(JSON.stringify(pruned)).toContain("base64,2");
+    expect(JSON.stringify(pruned)).toContain("base64,3");
+
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    let callIdx = 0;
+
+    const cua = new Gpt62SolCuaAdapter({
+      apiKey: "test-yyds-key",
+      baseUrl: "https://www.yydsapi.uno",
+      modelName: "gpt-6.2-sol",
+      fetchImpl: (async (_url, init) => {
+        callIdx += 1;
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        capturedBodies.push(parsed);
+
+        if (callIdx === 1) {
+          // Simulate relay rejecting reasoning_effort on first try -> verify automatic retry
+          return new Response(
+            JSON.stringify({
+              error: { message: "Unsupported parameter: reasoning_effort" },
+            }),
+            { status: 400 },
+          );
+        }
+        if (callIdx === 2) {
+          return new Response(
+            JSON.stringify({
+              id: "resp_turn1",
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "call_click_1",
+                        type: "function",
+                        function: {
+                          name: "click",
+                          arguments: JSON.stringify({
+                            x: 510,
+                            y: 320,
+                            intent: "Click Export button",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "resp_turn2",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "Export dialog opened.",
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    const t1 = await cua.nextTurn({
+      goal: "Open the Export dialog",
+      screenshot: { dataBase64: "FRAME_1", mimeType: "image/jpeg" },
+    });
+    expect(capturedBodies).toHaveLength(2);
+    expect(capturedBodies[0]?.reasoning_effort).toBe("low");
+    expect(capturedBodies[1]?.reasoning_effort).toBeUndefined();
+    expect(t1.calls).toEqual([
+      {
+        id: "call_click_1",
+        name: "click",
+        args: { x: 510, y: 320, intent: "Click Export button" },
+      },
+    ]);
+
+    const t2 = await cua.nextTurn({
+      previousInteractionId: t1.interactionId,
+      functionResults: [
+        {
+          callId: "call_click_1",
+          name: "click",
+          result: { status: "ok" },
+          screenshot: { dataBase64: "FRAME_2", mimeType: "image/jpeg" },
+        },
+      ],
+    });
+    expect(t2.calls).toEqual([]);
+    expect(t2.outputText).toBe("Export dialog opened.");
+  });
+
+  it("auto-routes server providers to Aliyun + OpenAI when keys are present and preserves Gemini fallback", async () => {
+    const autoAliyunEnv: NodeJS.ProcessEnv = {
+      ALIYUN_API_KEY: "sk-ws-test",
+      OPENAI_API_KEY: "sk-yyds-test",
+    };
+    expect(resolveLiveProvider(autoAliyunEnv)).toMatchObject({
+      provider: "aliyun",
+      apiKey: "sk-ws-test",
+      modelName: "qwen3.8-omni-flash-realtime",
+    });
+    expect(resolveCuaProvider(autoAliyunEnv)).toMatchObject({
+      provider: "openai",
+      apiKey: "sk-yyds-test",
+      modelName: "gpt-6.2-sol",
+    });
+
+    expect(resolveLiveProvider({})).toMatchObject({
+      provider: "gemini",
+      apiKey: "",
+      missingKeyMessage: "GEMINI_API_KEY environment variable is not set.",
+    });
+    expect(
+      resolveLiveProvider({ SKYPILOT_LIVE_PROVIDER: "aliyun" }),
+    ).toMatchObject({
+      provider: "aliyun",
+      apiKey: "",
+      missingKeyMessage: "ALIYUN_API_KEY environment variable is not set.",
+    });
+
+    // Verify createGatewayServer spins up cleanly
+    const handle = createGatewayServer({ port: 0 });
+    const port = await handle.ready;
+    expect(port).toBeGreaterThan(0);
+    await handle.close();
+  });
+});

@@ -608,7 +608,7 @@ struct BlossomOrbAndLauncherTests {
 
 // MARK: - 3. SessionCoordinator Closed-Loop Integration Tests
 
-@Suite("SessionCoordinator Closed-Loop")
+@Suite("SessionCoordinator Closed-Loop", .serialized)
 struct SessionCoordinatorClosedLoopTests {
     private static let sampleDisplay = DisplayGeometry(
         id: 1,

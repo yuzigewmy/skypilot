@@ -1,0 +1,837 @@
+import crypto from "node:crypto";
+import { WebSocket } from "ws";
+import { type FunctionDeclaration, type Schema } from "@google/genai";
+import {
+  buildLiveSystemInstruction,
+  type LiveAdapterCallbacks,
+  type LiveConnectOptions,
+  type LiveModelAdapter,
+  type LiveToolCall,
+  type LiveToolResponseItem,
+} from "./live-session.js";
+import { LIVE_COPILOT_TOOLS } from "./tools.js";
+
+export const DEFAULT_ALIYUN_BASE_URL =
+  "https://dashscope.aliyuncs.com/compatible-mode/v1";
+export const DEFAULT_ALIYUN_LIVE_MODEL = "qwen3.8-omni-flash-realtime";
+export const DEFAULT_ALIYUN_LIVE_VOICE = "Tina";
+export const DEFAULT_ALIYUN_TRANSCRIPTION_MODEL = "qwen3-asr-flash-realtime";
+
+/**
+ * Alibaba Cloud DashScope Realtime enforces a 256 KiB Base64 single-image payload cap
+ * on `input_image_buffer.append`. Guard at 255,000 bytes as belt-and-suspenders protection.
+ */
+export const MAX_QWEN_IMAGE_BASE64_BYTES = 255_000;
+
+/**
+ * Minimum PCM16 bytes (100ms at 16kHz 16-bit mono = 3,200 bytes) required before
+ * sending `input_audio_buffer.commit` on manual mic-stop.
+ */
+const MIN_COMMITTABLE_AUDIO_BYTES = 3_200;
+
+/**
+ * 40ms of zero-amplitude 16kHz 16-bit mono PCM silence (1,280 bytes), sent once right
+ * after `session.updated` because DashScope Realtime rejects `input_image_buffer.append`
+ * if no `input_audio_buffer.append` has occurred yet on the session.
+ */
+const SILENT_40MS_PCM16_BASE64 = Buffer.alloc(1_280).toString("base64");
+
+export interface RealtimeWebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  on(event: "open", listener: () => void): this;
+  on(event: "message", listener: (data: WebSocket.RawData) => void): this;
+  on(event: "error", listener: (err: Error) => void): this;
+  on(event: "close", listener: (code: number, reason: Buffer) => void): this;
+  removeAllListeners(): this;
+}
+
+export type RealtimeWebSocketFactory = (
+  url: string,
+  options: { headers: Record<string, string> },
+) => RealtimeWebSocketLike;
+
+export interface QwenOmniLiveAdapterOptions {
+  apiKey?: string;
+  baseUrl?: string;
+  wsUrl?: string;
+  modelName?: string;
+  defaultVoice?: string;
+  transcriptionModel?: string;
+  handshakeTimeoutMs?: number;
+  webSocketFactory?: RealtimeWebSocketFactory;
+}
+
+export function resolveAliyunRealtimeWsUrl(
+  rawBaseOrWsUrl: string | undefined,
+  modelName: string,
+): string {
+  const candidate = (rawBaseOrWsUrl ?? "").trim() || DEFAULT_ALIYUN_BASE_URL;
+  const parsed = new URL(candidate);
+
+  if (parsed.protocol === "https:") {
+    parsed.protocol = "wss:";
+  } else if (parsed.protocol === "http:") {
+    parsed.protocol = "ws:";
+  } else if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+    throw new Error(`Unsupported Aliyun URL protocol: ${parsed.protocol}`);
+  }
+
+  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+  if (!trimmedPath.endsWith("/api-ws/v1/realtime")) {
+    parsed.pathname = "/api-ws/v1/realtime";
+  } else {
+    parsed.pathname = trimmedPath;
+  }
+
+  parsed.searchParams.set("model", modelName);
+  return parsed.toString();
+}
+
+function normalizeJsonSchemaType(rawType: unknown): string | undefined {
+  if (typeof rawType !== "string" || rawType.length === 0) {
+    return undefined;
+  }
+  const lower = rawType.toLowerCase();
+  if (
+    lower === "object" ||
+    lower === "string" ||
+    lower === "integer" ||
+    lower === "number" ||
+    lower === "boolean" ||
+    lower === "array"
+  ) {
+    return lower;
+  }
+  return undefined;
+}
+
+export function convertGeminiSchemaToJsonSchema(
+  schema: Schema | undefined,
+): Record<string, unknown> {
+  if (!schema || typeof schema !== "object") {
+    return { type: "object", properties: {} };
+  }
+
+  const out: Record<string, unknown> = {};
+  const mappedType = normalizeJsonSchemaType(schema.type);
+  if (mappedType) {
+    out.type = mappedType;
+  }
+  if (typeof schema.description === "string" && schema.description.length > 0) {
+    out.description = schema.description;
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    out.enum = [...schema.enum];
+  }
+  if (schema.items) {
+    out.items = convertGeminiSchemaToJsonSchema(schema.items);
+  }
+  if (schema.properties && typeof schema.properties === "object") {
+    const props: Record<string, unknown> = {};
+    for (const [key, propSchema] of Object.entries(schema.properties)) {
+      props[key] = convertGeminiSchemaToJsonSchema(propSchema);
+    }
+    out.properties = props;
+  } else if (mappedType === "object") {
+    out.properties = {};
+  }
+  if (Array.isArray(schema.required) && schema.required.length > 0) {
+    out.required = [...schema.required];
+  }
+
+  return out;
+}
+
+export interface QwenRealtimeFunctionTool {
+  type: "function";
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export function buildQwenRealtimeTools(
+  declarations: FunctionDeclaration[] = LIVE_COPILOT_TOOLS,
+): QwenRealtimeFunctionTool[] {
+  return declarations
+    .filter((decl): decl is FunctionDeclaration & { name: string } =>
+      Boolean(decl.name && decl.name.trim().length > 0),
+    )
+    .map((decl) => ({
+      type: "function",
+      name: decl.name,
+      description: decl.description ?? "",
+      parameters: convertGeminiSchemaToJsonSchema(decl.parameters),
+    }));
+}
+
+function parseFunctionCallArgs(rawArgs: unknown): Record<string, unknown> {
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    return rawArgs as Record<string, unknown>;
+  }
+  if (typeof rawArgs === "string" && rawArgs.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawArgs) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall through to empty args object on malformed tool JSON.
+    }
+  }
+  return {};
+}
+
+function decodeRawWsData(raw: WebSocket.RawData): string {
+  if (typeof raw === "string") {
+    return raw;
+  }
+  if (Buffer.isBuffer(raw)) {
+    return raw.toString("utf8");
+  }
+  if (Array.isArray(raw)) {
+    return Buffer.concat(raw).toString("utf8");
+  }
+  return Buffer.from(raw).toString("utf8");
+}
+
+function estimateBase64DecodedBytes(b64: string): number {
+  const len = b64.length;
+  if (len === 0) {
+    return 0;
+  }
+  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - padding);
+}
+
+/**
+ * Production LiveModelAdapter for Alibaba Cloud Model Studio (Bailian) Qwen-Omni Realtime
+ * (`qwen3.8-omni-flash-realtime` / `qwen3.5-omni-plus-realtime`).
+ *
+ * Audio wire contract matches SkyPilot macOS `VoiceAudioEngine` 1:1:
+ * - Input:  16,000 Hz 16-bit signed little-endian mono PCM (`input_audio_format: "pcm"`)
+ * - Output: 24,000 Hz 16-bit signed little-endian mono PCM (`output_audio_format: "pcm"`)
+ */
+export class QwenOmniLiveAdapter implements LiveModelAdapter {
+  public readonly modelName: string;
+  private readonly apiKey: string;
+  private readonly wsUrl: string;
+  private readonly defaultVoice: string;
+  private readonly transcriptionModel: string;
+  private readonly handshakeTimeoutMs: number;
+  private readonly webSocketFactory: RealtimeWebSocketFactory;
+
+  private ws: RealtimeWebSocketLike | null = null;
+  private connectionEpoch = 0;
+  private open = false;
+  private explicitlyClosed = false;
+  private hasAudioForNextImage = false;
+  private uncommittedAudioBytes = 0;
+  private responseInProgress = false;
+  private pendingResponseCreate = false;
+  private assistantTurnTranscriptBuffer = "";
+  private pendingAssistantTranscriptOpen = false;
+  private readonly pendingFunctionCalls = new Map<string, LiveToolCall>();
+
+  public constructor(options: QwenOmniLiveAdapterOptions = {}) {
+    this.modelName =
+      options.modelName?.trim() ||
+      process.env.ALIYUN_LIVE_MODEL?.trim() ||
+      DEFAULT_ALIYUN_LIVE_MODEL;
+    this.apiKey = (
+      options.apiKey ??
+      process.env.ALIYUN_API_KEY ??
+      process.env.DASHSCOPE_API_KEY ??
+      ""
+    ).trim();
+    this.wsUrl = resolveAliyunRealtimeWsUrl(
+      options.wsUrl ??
+        process.env.ALIYUN_REALTIME_WS_URL ??
+        options.baseUrl ??
+        process.env.ALIYUN_BASE_URL,
+      this.modelName,
+    );
+    this.defaultVoice =
+      options.defaultVoice?.trim() ||
+      process.env.ALIYUN_LIVE_VOICE?.trim() ||
+      DEFAULT_ALIYUN_LIVE_VOICE;
+    this.transcriptionModel =
+      options.transcriptionModel?.trim() ||
+      process.env.ALIYUN_TRANSCRIPTION_MODEL?.trim() ||
+      DEFAULT_ALIYUN_TRANSCRIPTION_MODEL;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000;
+    this.webSocketFactory =
+      options.webSocketFactory ??
+      ((url, wsOpts) => new WebSocket(url, wsOpts));
+  }
+
+  public async connect(options: LiveConnectOptions): Promise<void> {
+    if (!this.apiKey) {
+      throw new Error("ALIYUN_API_KEY environment variable is not set.");
+    }
+
+    this.closeCurrentSocketOnly();
+    this.explicitlyClosed = false;
+
+    const epoch = ++this.connectionEpoch;
+    const systemText = buildLiveSystemInstruction(options.customInstructions);
+    const voice = options.voiceName?.trim() || this.defaultVoice;
+
+    const socket = this.webSocketFactory(this.wsUrl, {
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+      },
+    });
+    this.ws = socket;
+
+    await new Promise<void>((resolve, reject) => {
+      let handshakeSettled = false;
+      let sentSessionUpdate = false;
+
+      const timer = setTimeout(() => {
+        if (handshakeSettled) {
+          return;
+        }
+        handshakeSettled = true;
+        this.closeCurrentSocketOnly();
+        reject(
+          new Error(
+            `Qwen-Omni Realtime handshake timed out after ${this.handshakeTimeoutMs}ms`,
+          ),
+        );
+      }, this.handshakeTimeoutMs);
+      timer.unref?.();
+
+      const settleResolve = (): void => {
+        if (handshakeSettled) {
+          return;
+        }
+        handshakeSettled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+
+      const settleReject = (err: Error): void => {
+        if (handshakeSettled) {
+          return;
+        }
+        handshakeSettled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
+      socket.on("open", () => {
+        if (this.connectionEpoch !== epoch || this.explicitlyClosed) {
+          try {
+            socket.close();
+          } catch {
+            // Ignore teardown race.
+          }
+          settleReject(new Error("Qwen-Omni session closed during handshake."));
+        }
+      });
+
+      socket.on("message", (raw) => {
+        if (this.connectionEpoch !== epoch || this.explicitlyClosed) {
+          return;
+        }
+
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(decodeRawWsData(raw)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        const msgType = typeof msg.type === "string" ? msg.type : "";
+
+        if (!handshakeSettled) {
+          if (msgType === "session.created" && !sentSessionUpdate) {
+            sentSessionUpdate = true;
+            this.sendJsonOnSocket(socket, {
+              event_id: this.nextEventId("sess_upd"),
+              type: "session.update",
+              session: {
+                modalities: ["text", "audio"],
+                instructions: systemText,
+                voice,
+                input_audio_format: "pcm",
+                output_audio_format: "pcm",
+                input_audio_transcription: {
+                  model: this.transcriptionModel,
+                },
+                turn_detection: {
+                  type: "server_vad",
+                  threshold: 0.5,
+                  prefix_padding_ms: 300,
+                  silence_duration_ms: 800,
+                  create_response: true,
+                  interrupt_response: true,
+                },
+                tools: buildQwenRealtimeTools(),
+              },
+            });
+            return;
+          }
+
+          if (msgType === "session.updated") {
+            this.open = true;
+            // Prime 40ms of zero-amplitude PCM16 silence so immediate screen capture
+            // frames (`input_image_buffer.append`) never fail before mic activation.
+            this.sendJsonOnSocket(socket, {
+              event_id: this.nextEventId("aud_prime"),
+              type: "input_audio_buffer.append",
+              audio: SILENT_40MS_PCM16_BASE64,
+            });
+            this.hasAudioForNextImage = true;
+            options.callbacks.onReady?.();
+            settleResolve();
+            return;
+          }
+
+          if (msgType === "error") {
+            const errMsg = this.extractErrorMessage(msg);
+            this.closeCurrentSocketOnly();
+            settleReject(new Error(errMsg));
+            return;
+          }
+        }
+
+        this.handleRealtimeEvent(msg, options.callbacks);
+      });
+
+      socket.on("error", (err) => {
+        if (this.connectionEpoch !== epoch || this.explicitlyClosed) {
+          return;
+        }
+        const normalized =
+          err instanceof Error ? err : new Error(String(err));
+        if (!handshakeSettled) {
+          this.closeCurrentSocketOnly();
+          settleReject(normalized);
+          return;
+        }
+        options.callbacks.onError?.(normalized);
+      });
+
+      socket.on("close", (code, reasonBuf) => {
+        if (this.connectionEpoch !== epoch) {
+          return;
+        }
+        const reason = reasonBuf ? reasonBuf.toString("utf8") : undefined;
+        this.resetTurnState();
+        this.open = false;
+        this.ws = null;
+        if (!handshakeSettled) {
+          settleReject(
+            new Error(
+              `Qwen-Omni WebSocket closed before session.updated (code=${code}${reason ? `, reason=${reason}` : ""})`,
+            ),
+          );
+          return;
+        }
+        options.callbacks.onClose?.({ code, reason });
+      });
+    });
+  }
+
+  public sendAudio(pcm16Base64: string, _sampleRate = 16000): void {
+    if (!this.isOpen() || !this.ws || pcm16Base64.length === 0) {
+      return;
+    }
+    this.hasAudioForNextImage = true;
+    this.uncommittedAudioBytes += estimateBase64DecodedBytes(pcm16Base64);
+    this.sendJsonOnSocket(this.ws, {
+      event_id: this.nextEventId("aud"),
+      type: "input_audio_buffer.append",
+      audio: pcm16Base64,
+    });
+  }
+
+  public sendAudioEnd(): void {
+    if (!this.isOpen() || !this.ws) {
+      return;
+    }
+    this.hasAudioForNextImage = false;
+    // In `server_vad` mode, committing an empty or <100ms buffer throws an upstream error.
+    if (this.uncommittedAudioBytes >= MIN_COMMITTABLE_AUDIO_BYTES) {
+      this.uncommittedAudioBytes = 0;
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("aud_commit"),
+        type: "input_audio_buffer.commit",
+      });
+    } else {
+      this.uncommittedAudioBytes = 0;
+    }
+  }
+
+  public sendVideoFrame(jpegBase64: string, _mimeType = "image/jpeg"): void {
+    if (!this.isOpen() || !this.ws || jpegBase64.length === 0) {
+      return;
+    }
+    if (Buffer.byteLength(jpegBase64, "utf8") > MAX_QWEN_IMAGE_BASE64_BYTES) {
+      return;
+    }
+    // DashScope resets `input_audio_buffer` on every turn commit / `response.create` and
+    // requires audio in the current buffer before accepting `input_image_buffer.append`.
+    if (!this.hasAudioForNextImage) {
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("aud_prime"),
+        type: "input_audio_buffer.append",
+        audio: SILENT_40MS_PCM16_BASE64,
+      });
+    }
+    this.hasAudioForNextImage = false;
+    this.sendJsonOnSocket(this.ws, {
+      event_id: this.nextEventId("img"),
+      type: "input_image_buffer.append",
+      image: jpegBase64,
+    });
+  }
+
+  public sendText(text: string): void {
+    const trimmed = text.trim();
+    if (!this.isOpen() || !this.ws || trimmed.length === 0) {
+      return;
+    }
+    this.sendJsonOnSocket(this.ws, {
+      event_id: this.nextEventId("msg"),
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: trimmed,
+          },
+        ],
+      },
+    });
+    this.requestResponseCreate();
+  }
+
+  public sendToolResponse(responses: LiveToolResponseItem[]): void {
+    if (!this.isOpen() || !this.ws || responses.length === 0) {
+      return;
+    }
+    for (const item of responses) {
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("fco"),
+        type: "conversation.item.create",
+        item: {
+          type: "function_call_output",
+          call_id: item.id,
+          output: JSON.stringify(item.response),
+        },
+      });
+    }
+    this.requestResponseCreate();
+  }
+
+  public close(): void {
+    this.explicitlyClosed = true;
+    this.closeCurrentSocketOnly();
+  }
+
+  public isOpen(): boolean {
+    return (
+      !this.explicitlyClosed &&
+      this.open &&
+      this.ws !== null &&
+      this.ws.readyState === WebSocket.OPEN
+    );
+  }
+
+  private requestResponseCreate(): void {
+    if (!this.isOpen() || !this.ws) {
+      return;
+    }
+    if (this.responseInProgress) {
+      this.pendingResponseCreate = true;
+      return;
+    }
+    this.pendingResponseCreate = false;
+    this.responseInProgress = true;
+    this.hasAudioForNextImage = false;
+    this.sendJsonOnSocket(this.ws, {
+      event_id: this.nextEventId("resp"),
+      type: "response.create",
+    });
+  }
+
+  private handleRealtimeEvent(
+    msg: Record<string, unknown>,
+    callbacks: LiveAdapterCallbacks,
+  ): void {
+    const type = typeof msg.type === "string" ? msg.type : "";
+
+    switch (type) {
+      case "input_audio_buffer.speech_started": {
+        this.assistantTurnTranscriptBuffer = "";
+        this.pendingAssistantTranscriptOpen = false;
+        callbacks.onInterrupted?.();
+        break;
+      }
+
+      case "input_audio_buffer.speech_stopped":
+      case "input_audio_buffer.committed":
+      case "input_audio_buffer.cleared": {
+        this.uncommittedAudioBytes = 0;
+        this.hasAudioForNextImage = false;
+        break;
+      }
+
+      case "conversation.item.input_audio_transcription.text":
+      case "conversation.item.input_audio_transcription.delta": {
+        const prefix = typeof msg.text === "string" ? msg.text : "";
+        const stash = typeof msg.stash === "string" ? msg.stash : "";
+        const delta = typeof msg.delta === "string" ? msg.delta : "";
+        const interim = `${prefix}${stash}` || delta;
+        if (interim.length > 0) {
+          callbacks.onTranscript?.({
+            role: "user",
+            text: interim,
+            final: false,
+          });
+        }
+        break;
+      }
+
+      case "conversation.item.input_audio_transcription.completed": {
+        const transcript =
+          typeof msg.transcript === "string" ? msg.transcript : "";
+        if (transcript.length > 0) {
+          callbacks.onTranscript?.({
+            role: "user",
+            text: transcript,
+            final: true,
+          });
+        }
+        break;
+      }
+
+      case "response.created": {
+        this.responseInProgress = true;
+        this.hasAudioForNextImage = false;
+        this.pendingFunctionCalls.clear();
+        callbacks.onInteractionStatus?.("IN_PROGRESS");
+        break;
+      }
+
+      case "response.audio.delta":
+      case "response.output_audio.delta": {
+        if (typeof msg.delta === "string" && msg.delta.length > 0) {
+          callbacks.onAudio?.(msg.delta);
+        }
+        break;
+      }
+
+      case "response.audio_transcript.delta":
+      case "response.output_audio_transcript.delta":
+      case "response.text.delta": {
+        if (typeof msg.delta === "string" && msg.delta.length > 0) {
+          this.assistantTurnTranscriptBuffer += msg.delta;
+          this.pendingAssistantTranscriptOpen = true;
+          callbacks.onTranscript?.({
+            role: "assistant",
+            text: this.assistantTurnTranscriptBuffer,
+            final: false,
+          });
+        }
+        break;
+      }
+
+      case "response.audio_transcript.done":
+      case "response.output_audio_transcript.done":
+      case "response.text.done": {
+        const explicitText =
+          typeof msg.transcript === "string" && msg.transcript.length > 0
+            ? msg.transcript
+            : typeof msg.text === "string" && msg.text.length > 0
+              ? msg.text
+              : "";
+        const finalText = explicitText || this.assistantTurnTranscriptBuffer;
+        this.assistantTurnTranscriptBuffer = "";
+        this.pendingAssistantTranscriptOpen = false;
+        if (finalText.length > 0) {
+          callbacks.onTranscript?.({
+            role: "assistant",
+            text: finalText,
+            final: true,
+          });
+        }
+        break;
+      }
+
+      case "response.function_call_arguments.done": {
+        const callId =
+          typeof msg.call_id === "string" && msg.call_id.length > 0
+            ? msg.call_id
+            : `call_${crypto.randomUUID()}`;
+        const name = typeof msg.name === "string" ? msg.name : "";
+        if (name.length > 0) {
+          this.pendingFunctionCalls.set(callId, {
+            id: callId,
+            name,
+            args: parseFunctionCallArgs(msg.arguments),
+          });
+        }
+        break;
+      }
+
+      case "response.output_item.done": {
+        const item =
+          msg.item && typeof msg.item === "object"
+            ? (msg.item as Record<string, unknown>)
+            : null;
+        if (item && item.type === "function_call") {
+          const callId =
+            typeof item.call_id === "string" && item.call_id.length > 0
+              ? item.call_id
+              : typeof item.id === "string" && item.id.length > 0
+                ? item.id
+                : `call_${crypto.randomUUID()}`;
+          const name = typeof item.name === "string" ? item.name : "";
+          if (name.length > 0 && !this.pendingFunctionCalls.has(callId)) {
+            this.pendingFunctionCalls.set(callId, {
+              id: callId,
+              name,
+              args: parseFunctionCallArgs(item.arguments),
+            });
+          }
+        }
+        break;
+      }
+
+      case "response.done":
+      case "response.cancelled":
+      case "response.failed": {
+        this.responseInProgress = false;
+
+        if (this.pendingAssistantTranscriptOpen) {
+          const flushed = this.assistantTurnTranscriptBuffer;
+          this.assistantTurnTranscriptBuffer = "";
+          this.pendingAssistantTranscriptOpen = false;
+          if (flushed.length > 0) {
+            callbacks.onTranscript?.({
+              role: "assistant",
+              text: flushed,
+              final: true,
+            });
+          }
+        }
+
+        const respObj =
+          msg.response && typeof msg.response === "object"
+            ? (msg.response as Record<string, unknown>)
+            : null;
+        if (respObj && Array.isArray(respObj.output)) {
+          for (const outItem of respObj.output) {
+            if (outItem && typeof outItem === "object") {
+              const rec = outItem as Record<string, unknown>;
+              if (rec.type === "function_call") {
+                const callId =
+                  typeof rec.call_id === "string" && rec.call_id.length > 0
+                    ? rec.call_id
+                    : typeof rec.id === "string" && rec.id.length > 0
+                      ? rec.id
+                      : `call_${crypto.randomUUID()}`;
+                const name = typeof rec.name === "string" ? rec.name : "";
+                if (name.length > 0 && !this.pendingFunctionCalls.has(callId)) {
+                  this.pendingFunctionCalls.set(callId, {
+                    id: callId,
+                    name,
+                    args: parseFunctionCallArgs(rec.arguments),
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        const calls = [...this.pendingFunctionCalls.values()];
+        this.pendingFunctionCalls.clear();
+
+        callbacks.onInteractionStatus?.("IDLE");
+
+        if (calls.length > 0) {
+          callbacks.onToolCall?.(calls);
+        } else if (this.pendingResponseCreate) {
+          this.requestResponseCreate();
+        }
+        break;
+      }
+
+      case "error": {
+        this.responseInProgress = false;
+        const errMsg = this.extractErrorMessage(msg);
+        callbacks.onError?.(new Error(errMsg));
+        if (this.pendingResponseCreate && this.isOpen()) {
+          this.requestResponseCreate();
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private extractErrorMessage(msg: Record<string, unknown>): string {
+    if (msg.error && typeof msg.error === "object") {
+      const errRec = msg.error as Record<string, unknown>;
+      if (typeof errRec.message === "string" && errRec.message.length > 0) {
+        return errRec.message;
+      }
+    }
+    if (typeof msg.message === "string" && msg.message.length > 0) {
+      return msg.message;
+    }
+    return "Qwen-Omni Realtime error";
+  }
+
+  private nextEventId(prefix: string): string {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  }
+
+  private sendJsonOnSocket(
+    socket: RealtimeWebSocketLike,
+    payload: Record<string, unknown>,
+  ): void {
+    if (socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    try {
+      socket.send(JSON.stringify(payload));
+    } catch {
+      // Ignore send races on closing socket.
+    }
+  }
+
+  private resetTurnState(): void {
+    this.hasAudioForNextImage = false;
+    this.uncommittedAudioBytes = 0;
+    this.responseInProgress = false;
+    this.pendingResponseCreate = false;
+    this.assistantTurnTranscriptBuffer = "";
+    this.pendingAssistantTranscriptOpen = false;
+    this.pendingFunctionCalls.clear();
+  }
+
+  private closeCurrentSocketOnly(): void {
+    this.connectionEpoch += 1;
+    const current = this.ws;
+    this.ws = null;
+    this.open = false;
+    this.resetTurnState();
+    if (current) {
+      try {
+        current.close(1000, "Client closing session");
+      } catch {
+        // Ignore close errors on already-closed sockets.
+      }
+    }
+  }
+}

@@ -21,6 +21,14 @@ import {
   type LiveToolCall,
 } from "./live-session.js";
 import {
+  DEFAULT_OPENAI_CUA_MODEL,
+  Gpt62SolCuaAdapter,
+} from "./openai-cua.js";
+import {
+  DEFAULT_ALIYUN_LIVE_MODEL,
+  QwenOmniLiveAdapter,
+} from "./qwen-omni-live.js";
+import {
   ClientEnvelopeSchema,
   type ClientEnvelope,
   type CommandResultEnvelope,
@@ -54,6 +62,124 @@ export interface GatewayServerHandle {
   server: http.Server;
   ready: Promise<number>;
   close: () => Promise<void>;
+}
+
+export type LiveProviderKind = "aliyun" | "gemini";
+export type CuaProviderKind = "openai" | "gemini";
+
+export interface ResolvedLiveProvider {
+  provider: LiveProviderKind;
+  apiKey: string;
+  modelName: string;
+  missingKeyMessage: string;
+}
+
+export interface ResolvedCuaProvider {
+  provider: CuaProviderKind;
+  apiKey: string;
+  modelName: string;
+}
+
+export function resolveLiveProvider(
+  env: NodeJS.ProcessEnv = process.env,
+  explicitApiKey?: string,
+): ResolvedLiveProvider {
+  const rawMode = (env.SKYPILOT_LIVE_PROVIDER ?? "auto").trim().toLowerCase();
+  const aliyunKey = (
+    env.ALIYUN_API_KEY ??
+    env.DASHSCOPE_API_KEY ??
+    ""
+  ).trim();
+  const geminiKey = (
+    explicitApiKey ??
+    env.GEMINI_API_KEY ??
+    env.GOOGLE_API_KEY ??
+    ""
+  ).trim();
+  const aliyunModel =
+    env.ALIYUN_LIVE_MODEL?.trim() || DEFAULT_ALIYUN_LIVE_MODEL;
+  const geminiModel = env.GEMINI_LIVE_MODEL?.trim() || "gemini-4-live";
+
+  if (rawMode === "aliyun" || rawMode === "qwen" || rawMode === "bailian") {
+    return {
+      provider: "aliyun",
+      apiKey: aliyunKey,
+      modelName: aliyunModel,
+      missingKeyMessage: "ALIYUN_API_KEY environment variable is not set.",
+    };
+  }
+
+  if (rawMode === "gemini" || (explicitApiKey && explicitApiKey.trim().length > 0)) {
+    return {
+      provider: "gemini",
+      apiKey: geminiKey,
+      modelName: geminiModel,
+      missingKeyMessage: "GEMINI_API_KEY environment variable is not set.",
+    };
+  }
+
+  if (aliyunKey.length > 0) {
+    return {
+      provider: "aliyun",
+      apiKey: aliyunKey,
+      modelName: aliyunModel,
+      missingKeyMessage: "ALIYUN_API_KEY environment variable is not set.",
+    };
+  }
+
+  return {
+    provider: "gemini",
+    apiKey: geminiKey,
+    modelName: geminiModel,
+    missingKeyMessage: "GEMINI_API_KEY environment variable is not set.",
+  };
+}
+
+export function resolveCuaProvider(
+  env: NodeJS.ProcessEnv = process.env,
+  explicitApiKey?: string,
+): ResolvedCuaProvider {
+  const rawMode = (env.SKYPILOT_CUA_PROVIDER ?? "auto").trim().toLowerCase();
+  const openaiKey = (env.OPENAI_API_KEY ?? "").trim();
+  const geminiKey = (
+    explicitApiKey ??
+    env.GEMINI_API_KEY ??
+    env.GOOGLE_API_KEY ??
+    ""
+  ).trim();
+  const openaiModel =
+    env.OPENAI_CUA_MODEL?.trim() || DEFAULT_OPENAI_CUA_MODEL;
+  const geminiModel = env.GEMINI_CUA_MODEL?.trim() || "gemini-4-hydrogen";
+
+  if (rawMode === "openai" || rawMode === "gpt" || rawMode === "yyds") {
+    return {
+      provider: "openai",
+      apiKey: openaiKey,
+      modelName: openaiModel,
+    };
+  }
+
+  if (rawMode === "gemini" || (explicitApiKey && explicitApiKey.trim().length > 0)) {
+    return {
+      provider: "gemini",
+      apiKey: geminiKey,
+      modelName: geminiModel,
+    };
+  }
+
+  if (openaiKey.length > 0) {
+    return {
+      provider: "openai",
+      apiKey: openaiKey,
+      modelName: openaiModel,
+    };
+  }
+
+  return {
+    provider: "gemini",
+    apiKey: geminiKey,
+    modelName: geminiModel,
+  };
 }
 
 export function safeParsePathname(rawUrl: string | undefined): string | null {
@@ -530,20 +656,23 @@ class GatewaySessionConnection {
 
   private async handleSessionStart(msg: SessionStartEnvelope): Promise<void> {
     if (this.requireGeminiApiKey) {
-      const resolvedKey = (
-        this.configuredApiKey ??
-        process.env.GEMINI_API_KEY ??
-        process.env.GOOGLE_API_KEY ??
-        ""
-      ).trim();
-      if (resolvedKey.length === 0) {
+      const resolvedLive = resolveLiveProvider(
+        process.env,
+        this.configuredApiKey,
+      );
+      if (resolvedLive.apiKey.length === 0) {
         this.sendEnvelope({
           type: "session.error",
           code: "MISSING_API_KEY",
-          message: "GEMINI_API_KEY environment variable is not set.",
+          message: resolvedLive.missingKeyMessage,
         });
         try {
-          this.ws.close(1008, "Missing GEMINI_API_KEY");
+          this.ws.close(
+            1008,
+            resolvedLive.provider === "aliyun"
+              ? "Missing ALIYUN_API_KEY"
+              : "Missing GEMINI_API_KEY",
+          );
         } catch {
           // Ignore close errors.
         }
@@ -1039,25 +1168,40 @@ export function createGatewayServer(
   // so there is only ONE authoritative idle watchdog per session.
   const liveFactory =
     opts.liveFactory ??
-    (() =>
-      new Gemini4LiveAdapter({
-        apiKey:
-          opts.apiKey ??
-          process.env.GEMINI_API_KEY ??
-          process.env.GOOGLE_API_KEY,
+    (() => {
+      const resolved = resolveLiveProvider(process.env, opts.apiKey);
+      if (resolved.provider === "aliyun") {
+        return new QwenOmniLiveAdapter({
+          apiKey: resolved.apiKey,
+          modelName: resolved.modelName,
+        });
+      }
+      return new Gemini4LiveAdapter({
+        apiKey: resolved.apiKey,
+        modelName: resolved.modelName,
         idleTimeoutMs: 0,
-      }));
+      });
+    });
 
-  const resolveCuaAdapter = (): CuaModelAdapter =>
-    opts.cuaAdapter ??
-    (opts.cuaFactory
-      ? opts.cuaFactory()
-      : new Gemini4HydrogenCuaAdapter({
-          apiKey:
-            opts.apiKey ??
-            process.env.GEMINI_API_KEY ??
-            process.env.GOOGLE_API_KEY,
-        }));
+  const resolveCuaAdapter = (): CuaModelAdapter => {
+    if (opts.cuaAdapter) {
+      return opts.cuaAdapter;
+    }
+    if (opts.cuaFactory) {
+      return opts.cuaFactory();
+    }
+    const resolved = resolveCuaProvider(process.env, opts.apiKey);
+    if (resolved.provider === "openai") {
+      return new Gpt62SolCuaAdapter({
+        apiKey: resolved.apiKey,
+        modelName: resolved.modelName,
+      });
+    }
+    return new Gemini4HydrogenCuaAdapter({
+      apiKey: resolved.apiKey,
+      modelName: resolved.modelName,
+    });
+  };
 
   const server = http.createServer((req, res) => {
     const method = req.method ?? "GET";
@@ -1220,8 +1364,10 @@ if (isCliEntrypoint()) {
   const port = Number(process.env.PORT ?? 8787);
   const handle = createGatewayServer({ port });
   void handle.ready.then((actualPort) => {
+    const liveInfo = resolveLiveProvider(process.env);
+    const cuaInfo = resolveCuaProvider(process.env);
     process.stdout.write(
-      `SkyPilot Gateway listening on http://127.0.0.1:${actualPort} (WS /v1/session)\n`,
+      `SkyPilot Gateway listening on http://127.0.0.1:${actualPort} (WS /v1/session) [live=${liveInfo.provider}:${liveInfo.modelName}, cua=${cuaInfo.provider}:${cuaInfo.modelName}]\n`,
     );
   });
 

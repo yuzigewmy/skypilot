@@ -14,9 +14,11 @@ skypilot/
 ├── docs/
 │   ├── specs/2026-12-21-skypilot-p0-spec.md
 │   └── superpowers/plans/2026-12-21-skypilot-p0-mvp.md
-├── gateway/          # Node.js 24 + TypeScript (@google/genai) Session Gateway
-│   ├── src/          # Gemini 4 Live (v1beta) + Gemini 4 Hydrogen (computer_use) + CausalFrameFence
-│   └── test/         # Vitest unit & WebSocket orchestrator test suites
+├── start.sh          # One-command build & launch script (Gateway + SkyPilot.app)
+├── gateway/          # Node.js 24 + TypeScript Multimodal Session Gateway
+│   ├── .env.example  # Multi-provider env template (Aliyun Qwen-Omni + GPT-6.2-Sol / Gemini 4)
+│   ├── src/          # QwenOmniLiveAdapter + Gpt62SolCuaAdapter + Gemini4* + CausalFrameFence
+│   └── test/         # Vitest unit, provider & WebSocket orchestrator test suites
 └── macos/            # Swift 6.3 SwiftPM native macOS 14.0+ client (zero Xcode GUI dependency)
     ├── Package.swift
     ├── Resources/    # Info.plist (dev.skypilot.mac), SkyPilot.entitlements, BlossomOrb.metal
@@ -30,15 +32,29 @@ skypilot/
 
 ## Quick Start
 
-### 1. Build & Start the Multimodal Gateway (`gateway/`)
+### Option A: One-Command Launch (Recommended)
 
-Requires **Node.js `>= 24.0.0`** and a `GEMINI_API_KEY`:
+1. Configure `gateway/.env` (copy from `gateway/.env.example`):
+   - **Live Full-Duplex Voice + Screen Co-Pilot**: Alibaba Cloud Model Studio (`ALIYUN_API_KEY`, `ALIYUN_BASE_URL`, default model `qwen3.8-omni-flash-realtime`) *or* Google Gemini (`GEMINI_API_KEY`, `gemini-4-live`).
+   - **Background Dual-Cursor CUA Engine**: OpenAI-compatible `gpt-6.2-sol` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`) *or* Gemini 4 Hydrogen (`GEMINI_API_KEY`).
+2. Start both the local WebSocket gateway (`127.0.0.1:8787`) and `SkyPilot.app`:
+
+```bash
+./start.sh
+```
+
+Stop both services anytime with `./start.sh --stop`.
+
+### Option B: Manual Build & Start (`gateway/`)
+
+Requires **Node.js `>= 24.0.0`**:
 
 ```bash
 cd gateway
+cp .env.example .env   # fill in ALIYUN_API_KEY + OPENAI_API_KEY (or GEMINI_API_KEY)
 npm install
 npm run build
-GEMINI_API_KEY="your_api_key_here" PORT=8787 npm start
+npm start              # automatically loads gateway/.env via --env-file-if-exists=.env
 ```
 
 Health check: `curl http://127.0.0.1:8787/healthz` -> `{"ok":true}`.

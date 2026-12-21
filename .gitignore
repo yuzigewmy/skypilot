@@ -1,6 +1,9 @@
 .DS_Store
 .env
 .env.*
+!.env.example
+*.log
+.gateway.pid
 node_modules/
 gateway/dist/
 macos/.build/

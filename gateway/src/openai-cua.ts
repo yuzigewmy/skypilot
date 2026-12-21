@@ -1,0 +1,697 @@
+import crypto from "node:crypto";
+import type {
+  CuaFunctionCall,
+  CuaModelAdapter,
+  CuaTurnRequest,
+  CuaTurnResponse,
+} from "./cua-runner.js";
+
+export const DEFAULT_OPENAI_BASE_URL = "https://www.yydsapi.uno";
+export const DEFAULT_OPENAI_CUA_MODEL = "gpt-6.2-sol";
+
+const DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION = [
+  "You are SkyPilot's macOS background dual-cursor GUI automation specialist.",
+  "All screen coordinates use integer normalized 0..1000 space (0,0 is top-left; 1000,1000 is bottom-right).",
+  "Inspect the current desktop screenshot carefully before each action.",
+  "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
+  "For destructive, financial, submission, application-quitting, or file-deleting actions, set safety_decision to { decision: 'require_confirmation', explanation: '...' }.",
+  "Never interact with password managers, system authentication dialogs, or terminal privilege prompts unless explicitly confirmed.",
+  "When the user's requested goal is visibly satisfied on screen, stop calling tools and reply with a brief summary of what you completed.",
+].join(" ");
+
+const SAFETY_DECISION_SCHEMA = {
+  type: "object",
+  description:
+    "Optional safety classification. Set decision='require_confirmation' before destructive, irreversible, or high-impact actions.",
+  properties: {
+    decision: {
+      type: "string",
+      enum: ["allow", "require_confirmation", "block"],
+    },
+    explanation: {
+      type: "string",
+      description: "Human-readable reason shown in the confirmation pill.",
+    },
+  },
+  required: ["decision"],
+} as const;
+
+export interface OpenAiToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
+  {
+    type: "function",
+    function: {
+      name: "click",
+      description: "Left-click at normalized 0..1000 screen coordinates {x, y}.",
+      parameters: {
+        type: "object",
+        properties: {
+          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
+          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          intent: {
+            type: "string",
+            description: "Concise description of the target control and action intent.",
+          },
+          safety_decision: SAFETY_DECISION_SCHEMA,
+        },
+        required: ["x", "y", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "double_click",
+      description: "Double-click at normalized 0..1000 screen coordinates {x, y}.",
+      parameters: {
+        type: "object",
+        properties: {
+          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
+          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          intent: { type: "string" },
+          safety_decision: SAFETY_DECISION_SCHEMA,
+        },
+        required: ["x", "y", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "triple_click",
+      description: "Triple-click (e.g. select line/paragraph) at normalized 0..1000 coordinates {x, y}.",
+      parameters: {
+        type: "object",
+        properties: {
+          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
+          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          intent: { type: "string" },
+          safety_decision: SAFETY_DECISION_SCHEMA,
+        },
+        required: ["x", "y", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "right_click",
+      description: "Right-click (context menu) at normalized 0..1000 screen coordinates {x, y}.",
+      parameters: {
+        type: "object",
+        properties: {
+          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
+          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          intent: { type: "string" },
+          safety_decision: SAFETY_DECISION_SCHEMA,
+        },
+        required: ["x", "y", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "middle_click",
+      description: "Middle-click at normalized 0..1000 screen coordinates {x, y}.",
+      parameters: {
+        type: "object",
+        properties: {
+          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
+          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          intent: { type: "string" },
+        },
+        required: ["x", "y", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "move",
+      description: "Hover/move the background AI cursor to normalized 0..1000 coordinates {x, y}.",
+      parameters: {
+        type: "object",
+        properties: {
+          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
+          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          intent: { type: "string" },
+        },
+        required: ["x", "y", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "drag",
+      description:
+        "Drag from normalized 0..1000 start coordinates (start_x, start_y) to end coordinates (end_x, end_y).",
+      parameters: {
+        type: "object",
+        properties: {
+          start_x: { type: "integer", description: "Start X (0..1000)." },
+          start_y: { type: "integer", description: "Start Y (0..1000)." },
+          end_x: { type: "integer", description: "Destination X (0..1000)." },
+          end_y: { type: "integer", description: "Destination Y (0..1000)." },
+          intent: { type: "string" },
+          safety_decision: SAFETY_DECISION_SCHEMA,
+        },
+        required: ["start_x", "start_y", "end_x", "end_y", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "scroll",
+      description:
+        "Scroll at normalized 0..1000 coordinates {x, y} in the given direction ('up', 'down', 'left', or 'right').",
+      parameters: {
+        type: "object",
+        properties: {
+          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
+          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          direction: {
+            type: "string",
+            enum: ["up", "down", "left", "right"],
+          },
+          magnitude_in_pixels: {
+            type: "integer",
+            description: "Scroll distance in pixels (default 300).",
+          },
+          intent: { type: "string" },
+        },
+        required: ["x", "y", "direction", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "type",
+      description:
+        "Type text, optionally clicking at normalized 0..1000 coordinates {x, y} first, clearing existing text, and/or pressing Return.",
+      parameters: {
+        type: "object",
+        properties: {
+          x: {
+            type: "integer",
+            description: "Optional X coordinate (0..1000) to focus before typing.",
+          },
+          y: {
+            type: "integer",
+            description: "Optional Y coordinate (0..1000) to focus before typing.",
+          },
+          text: { type: "string", description: "UTF-8 text to enter." },
+          clear_before_typing: {
+            type: "boolean",
+            description: "Select-all and delete existing field content first.",
+          },
+          press_enter: {
+            type: "boolean",
+            description: "Press Return/Enter after typing.",
+          },
+          intent: { type: "string" },
+          safety_decision: SAFETY_DECISION_SCHEMA,
+        },
+        required: ["text", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "hotkey",
+      description:
+        "Press a macOS keyboard shortcut or key combination (e.g. ['Command', 'f'], ['Command', 'Shift', '4'], ['Return']).",
+      parameters: {
+        type: "object",
+        properties: {
+          keys: {
+            type: "array",
+            items: { type: "string" },
+            description: "Ordered modifier and key names.",
+          },
+          intent: { type: "string" },
+          safety_decision: SAFETY_DECISION_SCHEMA,
+        },
+        required: ["keys", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "wait",
+      description: "Wait briefly (up to 5000 ms) for UI animations or loading to settle.",
+      parameters: {
+        type: "object",
+        properties: {
+          milliseconds: {
+            type: "integer",
+            description: "Wait duration in milliseconds (100..5000).",
+          },
+          intent: { type: "string" },
+        },
+        required: ["milliseconds", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "take_screenshot",
+      description: "Request a fresh macOS desktop screenshot without performing any input action.",
+      parameters: {
+        type: "object",
+        properties: {
+          intent: { type: "string" },
+        },
+      },
+    },
+  },
+];
+
+type ChatContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+interface ChatToolCallWire {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+type ChatMessage =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string | ChatContentPart[] }
+  | {
+      role: "assistant";
+      content?: string | null;
+      tool_calls?: ChatToolCallWire[];
+    }
+  | {
+      role: "tool";
+      tool_call_id: string;
+      content: string;
+    };
+
+export type ReasoningEffortLevel = "low" | "medium" | "high";
+
+export interface Gpt62SolCuaAdapterOptions {
+  apiKey?: string;
+  baseUrl?: string;
+  modelName?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+  systemInstruction?: string;
+  maxCachedSessions?: number;
+  maxImagesInContext?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export function resolveOpenAiChatCompletionsUrl(rawBaseUrl?: string): string {
+  const base = ((rawBaseUrl ?? "").trim() || DEFAULT_OPENAI_BASE_URL).replace(
+    /\/+$/,
+    "",
+  );
+  if (base.endsWith("/chat/completions")) {
+    return base;
+  }
+  if (base.endsWith("/v1")) {
+    return `${base}/chat/completions`;
+  }
+  return `${base}/v1/chat/completions`;
+}
+
+function safeParseJsonObject(raw: string | undefined): Record<string, unknown> {
+  if (!raw || raw.trim().length === 0) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Fall back to empty args object.
+  }
+  return {};
+}
+
+function extractAssistantText(rawContent: unknown): string | undefined {
+  if (typeof rawContent === "string" && rawContent.trim().length > 0) {
+    return rawContent.trim();
+  }
+  if (Array.isArray(rawContent)) {
+    const chunks: string[] = [];
+    for (const part of rawContent) {
+      if (part && typeof part === "object") {
+        const rec = part as Record<string, unknown>;
+        if (rec.type === "text" && typeof rec.text === "string") {
+          chunks.push(rec.text);
+        }
+      }
+    }
+    const joined = chunks.join(" ").trim();
+    if (joined.length > 0) {
+      return joined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Keeps only the most recent `maxImages` screenshots in the outbound payload while preserving
+ * full tool-call / tool-result history, keeping multi-step GUI grounding fast and compact.
+ */
+export function pruneHistoricalImages(
+  messages: ChatMessage[],
+  maxImages = 2,
+): ChatMessage[] {
+  const imageLocations: Array<{ msgIdx: number; partIdx: number }> = [];
+  for (let mIdx = 0; mIdx < messages.length; mIdx += 1) {
+    const msg = messages[mIdx]!;
+    if (msg.role === "user" && Array.isArray(msg.content)) {
+      for (let pIdx = 0; pIdx < msg.content.length; pIdx += 1) {
+        if (msg.content[pIdx]?.type === "image_url") {
+          imageLocations.push({ msgIdx: mIdx, partIdx: pIdx });
+        }
+      }
+    }
+  }
+
+  if (imageLocations.length <= maxImages) {
+    return messages;
+  }
+
+  const keepSet = new Set(
+    imageLocations
+      .slice(Math.max(0, imageLocations.length - maxImages))
+      .map((loc) => `${loc.msgIdx}:${loc.partIdx}`),
+  );
+
+  return messages.map((msg, mIdx): ChatMessage => {
+    if (msg.role !== "user" || !Array.isArray(msg.content)) {
+      return msg;
+    }
+    const mappedParts: ChatContentPart[] = msg.content.map((part, pIdx) => {
+      if (part.type === "image_url" && !keepSet.has(`${mIdx}:${pIdx}`)) {
+        return {
+          type: "text",
+          text: "[Earlier desktop screenshot omitted]",
+        };
+      }
+      return part;
+    });
+    return {
+      role: "user",
+      content: mappedParts,
+    };
+  });
+}
+
+/**
+ * Production CuaModelAdapter for `gpt-6.2-sol` (and OpenAI-compatible multimodal endpoints
+ * such as `https://www.yydsapi.uno/v1/chat/completions`).
+ */
+export class Gpt62SolCuaAdapter implements CuaModelAdapter {
+  public readonly modelName: string;
+  private readonly apiKey: string;
+  private readonly endpointUrl: string;
+  private readonly reasoningEffort: ReasoningEffortLevel;
+  private readonly systemInstruction: string;
+  private readonly maxCachedSessions: number;
+  private readonly maxImagesInContext: number;
+  private readonly fetchImpl: typeof fetch;
+  private supportsReasoningEffort = true;
+
+  private readonly sessionHistories = new Map<string, ChatMessage[]>();
+
+  public constructor(options: Gpt62SolCuaAdapterOptions = {}) {
+    this.modelName =
+      options.modelName?.trim() ||
+      process.env.OPENAI_CUA_MODEL?.trim() ||
+      DEFAULT_OPENAI_CUA_MODEL;
+    this.apiKey = (options.apiKey ?? process.env.OPENAI_API_KEY ?? "").trim();
+    this.endpointUrl = resolveOpenAiChatCompletionsUrl(
+      options.baseUrl ?? process.env.OPENAI_BASE_URL,
+    );
+    const rawEffort = (
+      options.reasoningEffort ??
+      process.env.OPENAI_REASONING_EFFORT ??
+      "low"
+    )
+      .trim()
+      .toLowerCase();
+    this.reasoningEffort =
+      rawEffort === "high" || rawEffort === "medium" ? rawEffort : "low";
+    this.systemInstruction =
+      options.systemInstruction ?? DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION;
+    this.maxCachedSessions = Math.max(4, options.maxCachedSessions ?? 32);
+    this.maxImagesInContext = Math.max(1, options.maxImagesInContext ?? 2);
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  public async nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse> {
+    if (!this.apiKey) {
+      throw new Error("OPENAI_API_KEY environment variable is not set.");
+    }
+
+    const history = this.buildNextHistory(request);
+    const outboundMessages = pruneHistoricalImages(
+      history,
+      this.maxImagesInContext,
+    );
+
+    const responseJson = await this.invokeChatCompletions(
+      outboundMessages,
+      request.abortSignal,
+    );
+
+    const choices = Array.isArray(responseJson.choices)
+      ? (responseJson.choices as Array<Record<string, unknown>>)
+      : [];
+    const firstChoice = choices[0];
+    const message =
+      firstChoice &&
+      firstChoice.message &&
+      typeof firstChoice.message === "object"
+        ? (firstChoice.message as Record<string, unknown>)
+        : {};
+
+    const rawToolCalls = Array.isArray(message.tool_calls)
+      ? (message.tool_calls as Array<Record<string, unknown>>)
+      : [];
+
+    const parsedCalls: CuaFunctionCall[] = [];
+    const wireToolCalls: ChatToolCallWire[] = [];
+
+    for (const tc of rawToolCalls) {
+      const fn =
+        tc.function && typeof tc.function === "object"
+          ? (tc.function as Record<string, unknown>)
+          : null;
+      const fnName = fn && typeof fn.name === "string" ? fn.name.trim() : "";
+      if (!fnName) {
+        continue;
+      }
+      const callId =
+        typeof tc.id === "string" && tc.id.trim().length > 0
+          ? tc.id.trim()
+          : `call_${crypto.randomUUID()}`;
+      const rawArgsStr =
+        fn && typeof fn.arguments === "string"
+          ? fn.arguments
+          : JSON.stringify(fn?.arguments ?? {});
+
+      parsedCalls.push({
+        id: callId,
+        name: fnName,
+        args: safeParseJsonObject(rawArgsStr),
+      });
+      wireToolCalls.push({
+        id: callId,
+        type: "function",
+        function: {
+          name: fnName,
+          arguments: rawArgsStr,
+        },
+      });
+    }
+
+    const outputText = extractAssistantText(message.content);
+    const assistantRecord: ChatMessage = {
+      role: "assistant",
+      content: outputText ?? null,
+      ...(wireToolCalls.length > 0 ? { tool_calls: wireToolCalls } : {}),
+    };
+
+    const nextHistory: ChatMessage[] = [...history, assistantRecord];
+    const interactionId =
+      typeof responseJson.id === "string" && responseJson.id.trim().length > 0
+        ? `${responseJson.id.trim()}_${crypto.randomUUID().slice(0, 8)}`
+        : `cua_${crypto.randomUUID()}`;
+
+    this.storeSessionHistory(interactionId, nextHistory);
+
+    return {
+      interactionId,
+      calls: parsedCalls,
+      ...(outputText ? { outputText } : {}),
+    };
+  }
+
+  private buildNextHistory(request: CuaTurnRequest): ChatMessage[] {
+    const prior = request.previousInteractionId
+      ? this.sessionHistories.get(request.previousInteractionId)
+      : undefined;
+
+    if (prior && request.functionResults && request.functionResults.length > 0) {
+      const updated: ChatMessage[] = [...prior];
+      let latestScreenshot = request.screenshot;
+
+      for (const fr of request.functionResults) {
+        if (fr.screenshot) {
+          latestScreenshot = fr.screenshot;
+        }
+        updated.push({
+          role: "tool",
+          tool_call_id: fr.callId,
+          content: JSON.stringify(fr.result),
+        });
+      }
+
+      if (latestScreenshot) {
+        updated.push({
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Latest macOS desktop screenshot (0..1000 normalized coordinates) after the preceding tool results. Continue toward the goal or summarize completion if finished.",
+            },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:${latestScreenshot.mimeType};base64,${latestScreenshot.dataBase64}`,
+              },
+            },
+          ],
+        });
+      }
+
+      return updated;
+    }
+
+    const userParts: ChatContentPart[] = [
+      {
+        type: "text",
+        text: request.goal ?? "Complete the requested desktop task.",
+      },
+    ];
+    if (request.screenshot) {
+      userParts.push({
+        type: "image_url",
+        image_url: {
+          url: `data:${request.screenshot.mimeType};base64,${request.screenshot.dataBase64}`,
+        },
+      });
+    }
+
+    return [
+      {
+        role: "system",
+        content: this.systemInstruction,
+      },
+      {
+        role: "user",
+        content: userParts,
+      },
+    ];
+  }
+
+  private storeSessionHistory(
+    interactionId: string,
+    history: ChatMessage[],
+  ): void {
+    if (this.sessionHistories.size >= this.maxCachedSessions) {
+      const oldestKey = this.sessionHistories.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessionHistories.delete(oldestKey);
+      }
+    }
+    this.sessionHistories.set(interactionId, history);
+  }
+
+  private async invokeChatCompletions(
+    messages: ChatMessage[],
+    abortSignal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const sendOnce = async (
+      includeReasoningEffort: boolean,
+    ): Promise<Response> => {
+      const payload: Record<string, unknown> = {
+        model: this.modelName,
+        messages,
+        tools: OPENAI_CUA_TOOLS,
+        tool_choice: "auto",
+      };
+      if (includeReasoningEffort) {
+        payload.reasoning_effort = this.reasoningEffort;
+      }
+
+      return await this.fetchImpl(this.endpointUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+    };
+
+    let response = await sendOnce(this.supportsReasoningEffort);
+    let bodyText = await response.text();
+
+    if (
+      response.status === 400 &&
+      this.supportsReasoningEffort &&
+      bodyText.toLowerCase().includes("reasoning_effort")
+    ) {
+      this.supportsReasoningEffort = false;
+      response = await sendOnce(false);
+      bodyText = await response.text();
+    }
+
+    if (!response.ok) {
+      let detail = bodyText.slice(0, 400);
+      try {
+        const parsedErr = JSON.parse(bodyText) as {
+          error?: { message?: string };
+        };
+        if (parsedErr?.error?.message) {
+          detail = parsedErr.error.message;
+        }
+      } catch {
+        // Keep raw body slice.
+      }
+      throw new Error(
+        `OpenAI CUA request failed (${response.status}): ${detail}`,
+      );
+    }
+
+    return JSON.parse(bodyText) as Record<string, unknown>;
+  }
+}
