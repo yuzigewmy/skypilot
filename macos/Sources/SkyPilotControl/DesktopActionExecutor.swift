@@ -1,3 +1,5 @@
+import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 import os
@@ -489,6 +491,47 @@ public enum KeyCodeMapper {
         }
     }
 
+    /// Expands macOS symbolic hotkey names (matching Skydive's `DesktopControl.SymbolicHotKey`)
+    /// into canonical modifier + primary key tokens when passed to `.hotkey(keys:)`.
+    public static func expandSymbolicHotKeyName(_ rawName: String) -> [String]? {
+        let normalized = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "spotlight":
+            return ["Command", "Space"]
+        case "spotlightwindow", "finderspotlight":
+            return ["Option", "Command", "Space"]
+        case "missioncontrol":
+            return ["Control", "ArrowUp"]
+        case "applicationwindows", "appexpose":
+            return ["Control", "ArrowDown"]
+        case "showdesktop":
+            return ["F11"]
+        case "focusmenubar":
+            return ["Control", "F2"]
+        case "focusdock":
+            return ["Control", "F3"]
+        case "focusnextwindow", "nextwindow":
+            return ["Command", "Grave"]
+        case "spaceleft":
+            return ["Control", "ArrowLeft"]
+        case "spaceright":
+            return ["Control", "ArrowRight"]
+        case "switchapp", "nextapp":
+            return ["Command", "Tab"]
+        case "characterviewer", "emoji":
+            return ["Control", "Command", "Space"]
+        case "lookupword":
+            return ["Control", "Command", "d"]
+        default:
+            return nil
+        }
+    }
+
     public static func keyCodeForCharacter(_ ch: Character) -> CGKeyCode {
         if let code = ansiCharacterKeyCodes[ch] {
             return code
@@ -499,6 +542,113 @@ public enum KeyCodeMapper {
             return code
         }
         return 0
+    }
+}
+
+/// Keyboard layout & Input Method (IME) aware literal text mapper modeled after Skydive's
+/// `DesktopControl/DesktopText.swift` (`TISCopyCurrentKeyboardInputSource`,
+/// `TISCopyCurrentKeyboardLayoutInputSource`, and `UCKeyTranslate`).
+///
+/// When a CJK or composing Input Method (such as Simplified Pinyin `com.apple.inputmethod.SCIM.ITABC`)
+/// is active, sending physical letter key codes (`0...46`) causes `IMKServer` to hijack ASCII/URL text
+/// into an uncommitted Pinyin candidate popup. Using `unmappedUnicodeKeyCode` (`0xFF`) with
+/// `.maskNonCoalesced` + `CGEventKeyboardSetUnicodeString` delivers literal characters directly
+/// through `NSTextInputClient.insertText` without triggering IME composition.
+public enum DesktopTextLayout {
+    public static let unmappedUnicodeKeyCode: CGKeyCode = 0xFF
+
+    private static let nonCharacterKeyCodes: Set<UInt16> = [
+        36, 48, 51, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+        76, 96, 97, 98, 99, 100, 101, 103, 105, 107, 109, 111,
+        113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126
+    ]
+
+    public static func isNonKeyboardLayoutInputMethodActive() -> Bool {
+        guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return false
+        }
+        if let rawTypePtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceType) {
+            let sourceType = Unmanaged<CFString>.fromOpaque(rawTypePtr).takeUnretainedValue() as String
+            if sourceType != (kTISTypeKeyboardLayout as String) {
+                return true
+            }
+        }
+        if let rawIDPtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) {
+            let sourceID = (Unmanaged<CFString>.fromOpaque(rawIDPtr).takeUnretainedValue() as String)
+                .lowercased()
+            if sourceID.contains("inputmethod") || sourceID.contains("scim") || sourceID.contains("tcim") {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func translateCharacterInCurrentLayout(
+        _ character: Character
+    ) -> (keyCode: CGKeyCode, flags: CGEventFlags)? {
+        let utf16Units = Array(String(character).utf16)
+        guard utf16Units.count == 1, let targetUnit = utf16Units.first else {
+            return nil
+        }
+
+        guard let layoutSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let rawLayoutDataPtr = TISGetInputSourceProperty(
+                  layoutSource,
+                  kTISPropertyUnicodeKeyLayoutData
+              )
+        else {
+            return nil
+        }
+
+        let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutDataPtr).takeUnretainedValue()
+        guard let bytePtr = CFDataGetBytePtr(layoutData) else {
+            return nil
+        }
+        let keyboardLayout = UnsafeRawPointer(bytePtr).assumingMemoryBound(to: UCKeyboardLayout.self)
+        let kbdType = UInt32(LMGetKbdType())
+        let shiftModifierState = UInt32(shiftKey >> 8) & 0xFF
+        let candidateModifiers: [(state: UInt32, flags: CGEventFlags)] = [
+            (0, []),
+            (shiftModifierState, .maskShift)
+        ]
+
+        for candidate in candidateModifiers {
+            for rawCode in UInt16(0)..<UInt16(127) where !nonCharacterKeyCodes.contains(rawCode) {
+                var deadKeyState: UInt32 = 0
+                var actualLength: Int = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                let status = UCKeyTranslate(
+                    keyboardLayout,
+                    rawCode,
+                    UInt16(kUCKeyActionDown),
+                    candidate.state,
+                    kbdType,
+                    UInt32(kUCKeyTranslateNoDeadKeysBit),
+                    &deadKeyState,
+                    chars.count,
+                    &actualLength,
+                    &chars
+                )
+                if status == noErr, deadKeyState == 0, actualLength == 1, chars[0] == targetUnit {
+                    return (CGKeyCode(rawCode), candidate.flags)
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func resolveTypingEvent(
+        for character: Character,
+        imeActive: Bool
+    ) -> (keyCode: CGKeyCode, flags: CGEventFlags, unicodeText: String) {
+        let literal = String(character)
+        if imeActive {
+            return (unmappedUnicodeKeyCode, .maskNonCoalesced, literal)
+        }
+        if let translated = translateCharacterInCurrentLayout(character) {
+            return (translated.keyCode, translated.flags, literal)
+        }
+        return (unmappedUnicodeKeyCode, .maskNonCoalesced, literal)
     }
 }
 
@@ -524,6 +674,7 @@ public actor DesktopActionExecutor {
     nonisolated private let animationFPS: Double
     nonisolated private let speedMultiplier: Double
     nonisolated private let sleepBetweenFrames: Bool
+    nonisolated private let isInputMethodActiveProvider: @Sendable () -> Bool
     nonisolated private let syncHeldState = OSAllocatedUnfairLock(initialState: SyncHeldState())
 
     private var currentAICursorPosition: CGPoint?
@@ -535,7 +686,10 @@ public actor DesktopActionExecutor {
         preserveUserCursor: Bool = true,
         animationFPS: Double = 120.0,
         speedMultiplier: Double = 1.0,
-        sleepBetweenFrames: Bool = true
+        sleepBetweenFrames: Bool = true,
+        isInputMethodActiveProvider: @escaping @Sendable () -> Bool = {
+            DesktopTextLayout.isNonKeyboardLayoutInputMethodActive()
+        }
     ) {
         self.backend = backend
         self.periodSubstitutionGuard = periodSubstitutionGuard
@@ -544,6 +698,7 @@ public actor DesktopActionExecutor {
         self.animationFPS = (animationFPS.isFinite && animationFPS > 0.0) ? animationFPS : 120.0
         self.speedMultiplier = (speedMultiplier.isFinite && speedMultiplier > 0.0) ? speedMultiplier : 1.0
         self.sleepBetweenFrames = sleepBetweenFrames
+        self.isInputMethodActiveProvider = isInputMethodActiveProvider
     }
 
     /// Synchronously cancels any in-flight trajectory/typing burst and posts matching mouse-up /
@@ -644,27 +799,13 @@ public actor DesktopActionExecutor {
 
         case let .scroll(point, deltaX, deltaY):
             let target = CoordinateMapper.toScreenPoint(point, in: display)
-            try await animateAICursor(
-                to: target,
-                preset: .balanced,
+            try await performScroll(
+                at: target,
+                deltaX: deltaX,
+                deltaY: deltaY,
                 generation: executionGeneration,
                 cursorUpdater: cursorUpdater
             )
-            try ensureActive(generation: executionGeneration)
-            let parked = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
-            inputMonitor?.expectCursorWarp(to: target)
-            backend.warpPhysicalCursor(to: target, reassociate: !preserveUserCursor)
-            let clampedDX = Int32(clamping: deltaX)
-            let clampedDY = Int32(clamping: deltaY)
-            backend.postScrollEvent(
-                at: target,
-                deltaX: clampedDX,
-                deltaY: clampedDY,
-                userData: kSkyPilotSyntheticEventTag
-            )
-            if preserveUserCursor, let parked, isStillActive(generation: executionGeneration) {
-                restoreParkedPhysicalCursor(parked)
-            }
 
         case let .type(text, point, pressEnter, clearFirst):
             if let point {
@@ -676,8 +817,15 @@ public actor DesktopActionExecutor {
                     generation: executionGeneration,
                     cursorUpdater: cursorUpdater
                 )
+                if sleepBetweenFrames {
+                    // Allow newly clicked AppKit/WebKit/Blink text field to become first responder.
+                    try await performCancellableWait(
+                        milliseconds: 24,
+                        generation: executionGeneration
+                    )
+                }
             }
-            try performTyping(
+            try await performTyping(
                 text: text,
                 pressEnter: pressEnter,
                 clearFirst: clearFirst,
@@ -759,6 +907,10 @@ public actor DesktopActionExecutor {
         let parkedCursor = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
 
         if sleepBetweenFrames {
+            try await activateBackgroundTargetApplicationIfNeeded(
+                at: target,
+                generation: generation
+            )
             inputMonitor?.expectCursorWarp(to: target)
             backend.warpPhysicalCursor(to: target, reassociate: true)
             backend.postMouseEvent(
@@ -877,73 +1029,247 @@ public actor DesktopActionExecutor {
         }
     }
 
+    private func performScroll(
+        at target: CGPoint,
+        deltaX: Int,
+        deltaY: Int,
+        generation: UInt64,
+        cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
+    ) async throws {
+        try await animateAICursor(
+            to: target,
+            preset: .balanced,
+            generation: generation,
+            cursorUpdater: cursorUpdater
+        )
+        try ensureActive(generation: generation)
+
+        let parked = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
+        inputMonitor?.expectCursorWarp(to: target)
+        backend.warpPhysicalCursor(to: target, reassociate: sleepBetweenFrames || !preserveUserCursor)
+
+        if sleepBetweenFrames {
+            backend.postMouseEvent(
+                kind: .move,
+                button: .left,
+                at: target,
+                clickState: 1,
+                userData: kSkyPilotSyntheticEventTag
+            )
+            try await performCancellableWait(milliseconds: 14, generation: generation)
+
+            let maxAbs = max(abs(deltaX), abs(deltaY))
+            let stepCount = max(1, min(12, Int(ceil(Double(maxAbs) / 60.0))))
+            var remainingX = deltaX
+            var remainingY = deltaY
+
+            for stepIdx in 0..<stepCount {
+                try ensureActive(generation: generation)
+                let stepsLeft = stepCount - stepIdx
+                let chunkX = stepsLeft == 1 ? remainingX : (remainingX / stepsLeft)
+                let chunkY = stepsLeft == 1 ? remainingY : (remainingY / stepsLeft)
+                remainingX -= chunkX
+                remainingY -= chunkY
+
+                backend.postScrollEvent(
+                    at: target,
+                    deltaX: Int32(clamping: chunkX),
+                    deltaY: Int32(clamping: chunkY),
+                    userData: kSkyPilotSyntheticEventTag
+                )
+                if stepIdx + 1 < stepCount {
+                    try await performCancellableWait(milliseconds: 5, generation: generation)
+                }
+            }
+
+            try? await performCancellableWait(milliseconds: 22, generation: generation)
+        } else {
+            backend.postScrollEvent(
+                at: target,
+                deltaX: Int32(clamping: deltaX),
+                deltaY: Int32(clamping: deltaY),
+                userData: kSkyPilotSyntheticEventTag
+            )
+        }
+
+        if preserveUserCursor, let parked, isStillActive(generation: generation) {
+            restoreParkedPhysicalCursor(parked)
+        }
+    }
+
+    /// Ensures clicks targeting an unfocused background application's window are not swallowed
+    /// solely by window activation (`NSView.acceptsFirstMouse == false`), matching Skydive's
+    /// `SyntheticAppFocusEnforcer` behavior.
+    private func activateBackgroundTargetApplicationIfNeeded(
+        at target: CGPoint,
+        generation: UInt64
+    ) async throws {
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return
+        }
+
+        let selfPID = getpid()
+        var targetOwnerPID: pid_t?
+        for entry in windowList {
+            guard let ownerPIDNum = entry[kCGWindowOwnerPID as String] as? NSNumber else {
+                continue
+            }
+            let pid = pid_t(ownerPIDNum.int32Value)
+            if pid <= 0 || pid == selfPID {
+                continue
+            }
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer != 0 {
+                continue
+            }
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            if alpha <= 0.01 {
+                continue
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
+                continue
+            }
+            var rect = CGRect.zero
+            if CGRectMakeWithDictionaryRepresentation(boundsDict, &rect), rect.contains(target) {
+                targetOwnerPID = pid
+                break
+            }
+        }
+
+        guard let targetOwnerPID else {
+            return
+        }
+
+        let didActivate = await MainActor.run { () -> Bool in
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard frontPID != targetOwnerPID,
+                  let app = NSRunningApplication(processIdentifier: targetOwnerPID),
+                  !app.isTerminated
+            else {
+                return false
+            }
+            return app.activate()
+        }
+
+        if didActivate {
+            try await performCancellableWait(milliseconds: 26, generation: generation)
+        }
+    }
+
     // MARK: - Keyboard Execution Helpers
+
+    private func releaseResidualHeldKeysBeforeTyping() {
+        let residualKeys = syncHeldState.withLock { state -> [CGKeyCode] in
+            guard !state.heldKeyCodes.isEmpty else { return [] }
+            let keys = Array(state.heldKeyCodes.reversed())
+            state.heldKeyCodes.removeAll()
+            return keys
+        }
+        for keyCode in residualKeys {
+            backend.postKeyEvent(
+                keyCode: keyCode,
+                isDown: false,
+                flags: [],
+                unicodeText: nil,
+                userData: kSkyPilotSyntheticEventTag
+            )
+        }
+    }
 
     private func performTyping(
         text: String,
         pressEnter: Bool,
         clearFirst: Bool,
         generation: UInt64
-    ) throws {
+    ) async throws {
         try ensureActive(generation: generation)
+        releaseResidualHeldKeysBeforeTyping()
 
-        try periodSubstitutionGuard.withTemporaryDisable {
-            if clearFirst {
-                try performHotkey(keys: ["Command", "a"], generation: generation)
-                try tapSingleKey(
-                    keyCode: KeyCodeMapper.backspaceKeyCode,
-                    flags: [],
-                    unicodeText: nil,
-                    generation: generation
-                )
+        periodSubstitutionGuard.acquire()
+        defer {
+            periodSubstitutionGuard.release()
+        }
+
+        if clearFirst {
+            try performHotkey(keys: ["Command", "a"], generation: generation)
+            if sleepBetweenFrames {
+                try await performCancellableWait(milliseconds: 12, generation: generation)
             }
-
-            for character in text {
-                try ensureActive(generation: generation)
-                if character == "\n" || character == "\r" || character == "\r\n" {
-                    try tapSingleKey(
-                        keyCode: KeyCodeMapper.returnKeyCode,
-                        flags: [],
-                        unicodeText: nil,
-                        generation: generation
-                    )
-                } else if character == "\t" {
-                    try tapSingleKey(
-                        keyCode: KeyCodeMapper.tabKeyCode,
-                        flags: [],
-                        unicodeText: nil,
-                        generation: generation
-                    )
-                } else {
-                    let keyCode = KeyCodeMapper.keyCodeForCharacter(character)
-                    try tapSingleKey(
-                        keyCode: keyCode,
-                        flags: [],
-                        unicodeText: String(character),
-                        generation: generation
-                    )
-                }
+            try tapSingleKey(
+                keyCode: KeyCodeMapper.backspaceKeyCode,
+                flags: [],
+                unicodeText: nil,
+                generation: generation
+            )
+            if sleepBetweenFrames {
+                try await performCancellableWait(milliseconds: 16, generation: generation)
             }
+        }
 
-            if pressEnter {
+        let imeActive = isInputMethodActiveProvider()
+
+        for character in text {
+            try ensureActive(generation: generation)
+            if character == "\n" || character == "\r" || character == "\r\n" {
                 try tapSingleKey(
                     keyCode: KeyCodeMapper.returnKeyCode,
                     flags: [],
                     unicodeText: nil,
                     generation: generation
                 )
+            } else if character == "\t" {
+                try tapSingleKey(
+                    keyCode: KeyCodeMapper.tabKeyCode,
+                    flags: [],
+                    unicodeText: nil,
+                    generation: generation
+                )
+            } else {
+                let resolved = DesktopTextLayout.resolveTypingEvent(
+                    for: character,
+                    imeActive: imeActive
+                )
+                try tapSingleKey(
+                    keyCode: resolved.keyCode,
+                    flags: resolved.flags,
+                    unicodeText: resolved.unicodeText,
+                    generation: generation
+                )
             }
+
+            if sleepBetweenFrames {
+                // Skydive DesktopText default 0.25 ms inter-event pacing so fast AppKit/WebKit/Electron inputs never drop characters.
+                try await Task.sleep(nanoseconds: 300_000)
+                try ensureActive(generation: generation)
+            }
+        }
+
+        if pressEnter {
+            if sleepBetweenFrames && !text.isEmpty {
+                try await performCancellableWait(milliseconds: 16, generation: generation)
+            }
+            try tapSingleKey(
+                keyCode: KeyCodeMapper.returnKeyCode,
+                flags: [],
+                unicodeText: nil,
+                generation: generation
+            )
         }
     }
 
     private func performHotkey(keys: [String], generation: UInt64) throws {
         try ensureActive(generation: generation)
 
-        // Expand chord strings such as "Cmd+Shift+P" while preserving a literal "+" key.
+        // Expand symbolic hotkeys (e.g. "Spotlight", "MissionControl") and chord strings ("Cmd+Shift+P").
         var expandedNames: [String] = []
         for raw in keys {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.count > 1 && trimmed.contains("+") {
+            if let symbolic = KeyCodeMapper.expandSymbolicHotKeyName(trimmed) {
+                expandedNames.append(contentsOf: symbolic)
+            } else if trimmed.count > 1 && trimmed.contains("+") {
                 expandedNames.append(
                     contentsOf: trimmed
                         .split(separator: "+")

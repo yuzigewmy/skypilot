@@ -1,7 +1,9 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 import os
+import SkyPilotProtocol
 
 public enum AXWindowInspector {
     struct ManualAXCacheKey: Hashable, Sendable {
@@ -92,6 +94,7 @@ public enum AXWindowInspector {
 
         let targetRootElement = resolveTargetWindowOrApplicationRoot(appElement: appElement)
         _ = AXUIElementSetMessagingTimeout(targetRootElement, messagingTimeoutSeconds)
+        let displayGeometry = resolveMainDisplayGeometry()
 
         let clampedMaxDepth = max(0, maxDepth)
         let clampedMaxNodes = max(1, maxNodes)
@@ -104,24 +107,42 @@ public enum AXWindowInspector {
             CFSetAddValue(visitedElements, Unmanaged.passUnretained(targetRootElement).toOpaque())
         }
 
-        let fallbackTitle = frontApp.localizedName
+        let appName = frontApp.localizedName ?? frontApp.bundleIdentifier ?? "Application"
+        let bundleSuffix = frontApp.bundleIdentifier.map { " (\($0))" } ?? ""
         var rootNode = extractNode(
             from: targetRootElement,
             depth: 0,
             maxDepth: clampedMaxDepth,
             maxNodes: clampedMaxNodes,
             deadline: deadline,
+            displayGeometry: displayGeometry,
             visitedElements: visitedElements,
             visitedNodes: &visitedNodes
         )
 
-        if (rootNode.title == nil || rootNode.title?.isEmpty == true), let fallbackTitle {
-            rootNode.title = fallbackTitle
+        if let existingWindowTitle = rootNode.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingWindowTitle.isEmpty {
+            rootNode.title = "\(appName)\(bundleSuffix) — \(existingWindowTitle)"
+        } else {
+            rootNode.title = "\(appName)\(bundleSuffix)"
         }
 
-        return AXTreePruner.pruneAndRenderWithBaseline(
+        let focusFooterLines = extractFocusedElementAndSelectedTextLines(
+            appElement: appElement,
+            displayGeometry: displayGeometry
+        )
+
+        let pruned = AXTreePruner.pruneAndRenderWithBaseline(
             rootNode,
             previousSnapshot: previousSnapshot
+        )
+        guard !focusFooterLines.isEmpty, pruned.wireOutput != "[unchanged]" else {
+            return pruned
+        }
+        let footerBlock = focusFooterLines.joined(separator: "\n")
+        return (
+            wireOutput: "\(pruned.wireOutput)\n\(footerBlock)",
+            newTreeBaseline: pruned.newTreeBaseline
         )
     }
 
@@ -249,6 +270,7 @@ public enum AXWindowInspector {
         maxDepth: Int,
         maxNodes: Int,
         deadline: ContinuousClock.Instant,
+        displayGeometry: DisplayGeometry,
         visitedElements: CFMutableSet?,
         visitedNodes: inout Int
     ) -> RawAXNode {
@@ -309,6 +331,11 @@ public enum AXWindowInspector {
             aborted: &aborted
         ) ?? false
         let actions = copyFilteredActions(element, aborted: &aborted)
+        let normalizedCenter = copyNormalizedElementCenter(
+            element,
+            in: displayGeometry,
+            aborted: &aborted
+        )
 
         var extractedChildren: [RawAXNode] = []
         if !aborted,
@@ -362,6 +389,7 @@ public enum AXWindowInspector {
                     maxDepth: maxDepth,
                     maxNodes: maxNodes,
                     deadline: deadline,
+                    displayGeometry: displayGeometry,
                     visitedElements: visitedElements,
                     visitedNodes: &visitedNodes
                 )
@@ -378,9 +406,149 @@ public enum AXWindowInspector {
             isEnabled: isEnabled,
             isFocused: isFocused,
             isSelected: isSelected,
+            normalizedCenter: normalizedCenter,
             actions: actions,
             children: extractedChildren
         )
+    }
+
+    // MARK: - Focused UI Element, Selected Text & Normalized Coordinate Helpers
+
+    private static func resolveMainDisplayGeometry() -> DisplayGeometry {
+        let mainID = CGMainDisplayID()
+        let bounds = CGDisplayBounds(mainID)
+        let widthPoints = (bounds.width.isFinite && bounds.width > 0) ? Double(bounds.width) : 1440.0
+        let heightPoints = (bounds.height.isFinite && bounds.height > 0) ? Double(bounds.height) : 900.0
+        let originX = bounds.origin.x.isFinite ? Double(bounds.origin.x) : 0.0
+        let originY = bounds.origin.y.isFinite ? Double(bounds.origin.y) : 0.0
+        return DisplayGeometry(
+            id: mainID,
+            originX: originX,
+            originY: originY,
+            widthPoints: widthPoints,
+            heightPoints: heightPoints,
+            scaleFactor: 2.0
+        )
+    }
+
+    private static func copyNormalizedElementCenter(
+        _ element: AXUIElement,
+        in display: DisplayGeometry,
+        aborted: inout Bool
+    ) -> NormalizedPoint? {
+        guard !aborted,
+              let rawPos = copyRawAttribute(
+                  element,
+                  attribute: kAXPositionAttribute as CFString,
+                  aborted: &aborted
+              ),
+              CFGetTypeID(rawPos) == AXValueGetTypeID(),
+              let rawSize = copyRawAttribute(
+                  element,
+                  attribute: kAXSizeAttribute as CFString,
+                  aborted: &aborted
+              ),
+              CFGetTypeID(rawSize) == AXValueGetTypeID()
+        else {
+            return nil
+        }
+
+        let posVal = unsafeDowncast(rawPos, to: AXValue.self)
+        let sizeVal = unsafeDowncast(rawSize, to: AXValue.self)
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal, .cgPoint, &origin),
+              AXValueGetValue(sizeVal, .cgSize, &size),
+              size.width.isFinite, size.height.isFinite,
+              size.width >= 2.0, size.height >= 2.0,
+              origin.x.isFinite, origin.y.isFinite
+        else {
+            return nil
+        }
+
+        let center = CGPoint(
+            x: origin.x + size.width * 0.5,
+            y: origin.y + size.height * 0.5
+        )
+        let displayRect = CGRect(
+            x: display.originX,
+            y: display.originY,
+            width: display.widthPoints,
+            height: display.heightPoints
+        )
+        guard displayRect.contains(center) else {
+            return nil
+        }
+        return CoordinateMapper.toNormalizedPoint(center, in: display)
+    }
+
+    /// Formats Skydive `ComputerUseCore.AccessibilityTreePresentation` footer lines:
+    /// - `The focused UI element is <Role> "<Title>" @(x,y)`
+    /// - `Selected text: ```...````
+    private static func extractFocusedElementAndSelectedTextLines(
+        appElement: AXUIElement,
+        displayGeometry: DisplayGeometry
+    ) -> [String] {
+        var aborted = false
+        guard let focusedElem = copyAXElementAttribute(
+            appElement,
+            attribute: kAXFocusedUIElementAttribute as CFString,
+            aborted: &aborted
+        ) else {
+            return []
+        }
+        _ = AXUIElementSetMessagingTimeout(focusedElem, messagingTimeoutSeconds)
+
+        var lines: [String] = []
+        let role = copyStringAttribute(
+            focusedElem,
+            attribute: kAXRoleAttribute as CFString,
+            aborted: &aborted
+        ) ?? "AXElement"
+        let title = copyStringAttribute(
+            focusedElem,
+            attribute: kAXTitleAttribute as CFString,
+            aborted: &aborted
+        ) ?? copyStringAttribute(
+            focusedElem,
+            attribute: kAXDescriptionAttribute as CFString,
+            aborted: &aborted
+        ) ?? copyStringAttribute(
+            focusedElem,
+            attribute: kAXPlaceholderValueAttribute as CFString,
+            aborted: &aborted
+        )
+        let center = copyNormalizedElementCenter(
+            focusedElem,
+            in: displayGeometry,
+            aborted: &aborted
+        )
+
+        var focusDesc = "The focused UI element is \(role)"
+        if let title {
+            let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                focusDesc += " \"\(cleaned.prefix(80))\""
+            }
+        }
+        if let center {
+            focusDesc += " @(\(center.x),\(center.y))"
+        }
+        lines.append(focusDesc)
+
+        if let selectedText = copyStringAttribute(
+            focusedElem,
+            attribute: kAXSelectedTextAttribute as CFString,
+            aborted: &aborted
+        ) {
+            let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let bounded = String(trimmed.prefix(400))
+                lines.append("Selected text: ```\n\(bounded)\n```")
+            }
+        }
+
+        return lines
     }
 
     // MARK: - Safe CoreFoundation / AX Attribute Helpers

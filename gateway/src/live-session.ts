@@ -23,7 +23,8 @@ export const SKYPILOT_LIVE_SYSTEM_INSTRUCTION = [
   "2. ACCESSIBILITY INSPECTION (when small text, dense menus, or URLs need exact inspection):",
   "   - Call inspect_active_window to read the pruned macOS Accessibility tree of the frontmost window.",
   "3. BACKGROUND DUAL-CURSOR AUTOMATION (when the user asks you to click, type, navigate, or execute a multi-step GUI workflow for them):",
-  "   - Call run_desktop_automation with a clear goal while speaking brief, natural conversational progress updates.",
+  "   - For purely launching an app or opening a known http(s) URL, call open_application_or_url directly.",
+  "   - For GUI clicking, typing, searching, or multi-step workflows, call run_desktop_automation and pass ALL exact user details verbatim in goal (exact app names, URLs, search queries, button titles, and text to type — never paraphrase away literals) while speaking brief, natural conversational progress updates.",
   "Keep spoken responses warm, concise, and immediately actionable.",
 ].join("\n");
 

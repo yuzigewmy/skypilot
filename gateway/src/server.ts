@@ -338,6 +338,7 @@ class GatewaySessionConnection {
         postActionFrameWaitMs: this.cuaPostActionFrameWaitMs,
         confirmTimeoutMs: this.confirmTimeoutMs,
         commandTimeoutMs: this.commandTimeoutMs,
+        autoInspectOnStart: this.requireGeminiApiKey,
         callbacks: {
           dispatchAndAwaitResult: async ({
             basisFrame,

@@ -1,10 +1,15 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import { CuaRunner } from "../src/cua-runner.js";
+import {
+  CuaRunner,
+  formatSkydivePromptMetadata,
+  hasMeaningfulFrameChange,
+} from "../src/cua-runner.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import {
   Gpt62SolCuaAdapter,
+  OPENAI_CUA_TOOLS,
   pruneHistoricalImages,
   resolveOpenAiChatCompletionsUrl,
 } from "../src/openai-cua.js";
@@ -492,5 +497,158 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     const port = await handle.ready;
     expect(port).toBeGreaterThan(0);
     await handle.close();
+  });
+
+  it("supports Skydive-parity inspect_active_window in CUA loop, tracks AI cursor & confirmed commands in PromptMetadata, and flags unchanged frames", async () => {
+    expect(
+      OPENAI_CUA_TOOLS.some((t) => t.function.name === "inspect_active_window"),
+    ).toBe(true);
+
+    const frameA = "HEADER_" + "A".repeat(1200);
+    const frameB = "HEADER_" + "A".repeat(600) + "B".repeat(600);
+    expect(hasMeaningfulFrameChange(frameA, frameA)).toBe(false);
+    expect(hasMeaningfulFrameChange(frameA, frameB)).toBe(true);
+
+    const meta = formatSkydivePromptMetadata({
+      frame: {
+        frameId: 7,
+        captureNtpMs: 2000,
+        displayGeneration: 1,
+        widthPx: 1152,
+        heightPx: 720,
+        jpegBase64: frameA,
+      },
+      cursorPosition: { x: 480, y: 62 },
+      recentCommands: ["click(480, 62) — Focus URL bar [ok]"],
+      visualChanged: false,
+      sawStaleInterruption: true,
+      initialAxSnapshot: 'TREE:\nAXWindow "Safari"\nThe focused UI element is AXTextField @(480,62)',
+    });
+    expect(meta).toContain("AI cursor position: (480, 62)");
+    expect(meta).toContain("Visual change since previous frame: minimal/unchanged");
+    expect(meta).toContain("Earlier commands may already have taken effect.");
+    expect(meta).toContain("Confirmed commands:");
+    expect(meta).toContain("Active Window Accessibility Snapshot:");
+
+    const fence = new CausalFrameFence();
+    fence.recordFrame({
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1152,
+      heightPx: 720,
+      jpegBase64: frameA,
+    });
+
+    const recordedPrompts: string[] = [];
+    let turnIdx = 0;
+    const cua = new Gpt62SolCuaAdapter({
+      apiKey: "sk-ws-test",
+      baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      modelName: "qwen3.8-flash",
+      fetchImpl: (async (_url, init) => {
+        turnIdx += 1;
+        const body = JSON.parse(String(init?.body)) as { messages: unknown[] };
+        recordedPrompts.push(JSON.stringify(body.messages));
+        if (turnIdx === 1) {
+          return new Response(
+            JSON.stringify({
+              id: "r1",
+              choices: [
+                {
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "c_inspect",
+                        type: "function",
+                        function: {
+                          name: "inspect_active_window",
+                          arguments: JSON.stringify({ intent: "Read address bar coordinates" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "r2",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      id: "c_type",
+                      type: "function",
+                      function: {
+                        name: "type",
+                        arguments: JSON.stringify({
+                          x: 480,
+                          y: 58,
+                          text: "https://www.baidu.com",
+                          clear_before_typing: true,
+                          press_enter: true,
+                          intent: "Navigate to Baidu",
+                          done: true,
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    const dispatchedKinds: string[] = [];
+    const runner = new CuaRunner({
+      adapter: cua,
+      fence,
+      autoInspectOnStart: true,
+      postActionFrameWaitMs: 20,
+      callbacks: {
+        dispatchAndAwaitResult: async ({ action }) => {
+          dispatchedKinds.push(action.kind);
+          if (action.kind === "inspect") {
+            return {
+              type: "command.result",
+              commandId: "cmd_ax",
+              status: "ok",
+              axSnapshot:
+                'TREE:\nAXWindow "Safari"\n  AXTextField "Address" [focused] @(480,58)',
+            };
+          }
+          fence.recordFrame({
+            frameId: 2,
+            captureNtpMs: 1100,
+            displayGeneration: 1,
+            widthPx: 1152,
+            heightPx: 720,
+            jpegBase64: frameB,
+          });
+          return {
+            type: "command.result",
+            commandId: "cmd_type",
+            status: "ok",
+          };
+        },
+        dispatchConfirmAndAwaitDecision: async () => "approved",
+      },
+    });
+
+    const res = await runner.run({ goal: "Open baidu.com in Safari" });
+    expect(res.status).toBe("ok");
+    expect(dispatchedKinds).toEqual(["inspect", "inspect", "type"]);
+    expect(recordedPrompts[0]).toContain("@(480,58)");
+    expect(recordedPrompts[1]).toContain("axSnapshot");
   });
 });

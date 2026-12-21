@@ -25,6 +25,32 @@ public enum CoordinateMapper {
         return CGPoint(x: mapped.x, y: mapped.y)
     }
 
+    /// Maps a macOS CoreGraphics global top-left `CGPoint` into integer normalized `0...1000` space
+    /// relative to `display` (exact inverse of `toScreenPoint`).
+    public static func toNormalizedPoint(_ screenPoint: CGPoint, in display: DisplayGeometry) -> NormalizedPoint {
+        guard screenPoint.x.isFinite,
+              screenPoint.y.isFinite,
+              display.widthPoints.isFinite,
+              display.heightPoints.isFinite,
+              display.widthPoints > 0,
+              display.heightPoints > 0
+        else {
+            return NormalizedPoint(x: 500, y: 500)
+        }
+
+        let safeOriginX = display.originX.isFinite ? display.originX : 0.0
+        let safeOriginY = display.originY.isFinite ? display.originY : 0.0
+        let spanX = max(1.0, display.widthPoints - 1.0)
+        let spanY = max(1.0, display.heightPoints - 1.0)
+
+        let rawX = ((Double(screenPoint.x) - safeOriginX) / spanX) * normalizedScale
+        let rawY = ((Double(screenPoint.y) - safeOriginY) / spanY) * normalizedScale
+
+        let clampedX = rawX.isFinite ? min(normalizedMax, max(normalizedMin, Int(rawX.rounded()))) : 500
+        let clampedY = rawY.isFinite ? min(normalizedMax, max(normalizedMin, Int(rawY.rounded()))) : 500
+        return NormalizedPoint(x: clampedX, y: clampedY)
+    }
+
     /// Maps a normalized `0...1000` rectangle into a non-negative `CGRect`, normalizing
     /// inverted corner coordinates (`x2 < x1` or `y2 < y1`) and guarding overflow deterministically.
     public static func toScreenRect(_ norm: NormalizedRect, in display: DisplayGeometry) -> CGRect {

@@ -1377,4 +1377,64 @@ struct ControlAndSafetyTests {
         )
         #expect(resolvedViaPointAX.targetPointWindowTitle == "Google Chrome - (Incognito)")
     }
+
+    @Test("Skydive parity: DesktopTextLayout bypasses CJK Pinyin IME via unmapped 0xFF keyCode and SymbolicHotKey chords expand cleanly")
+    func desktopTextIMEBypassAndSymbolicHotKeyExpansion() async throws {
+        // 1. Symbolic hotkey expansions
+        #expect(KeyCodeMapper.expandSymbolicHotKeyName("Spotlight") == ["Command", "Space"])
+        #expect(KeyCodeMapper.expandSymbolicHotKeyName("mission_control") == ["Control", "ArrowUp"])
+        #expect(KeyCodeMapper.expandSymbolicHotKeyName("FocusNextWindow") == ["Command", "Grave"])
+
+        // 2. When IME is active (e.g. Simplified Pinyin), ASCII characters use unmapped 0xFF + .maskNonCoalesced
+        let defaultsStore = InMemoryDefaultsStore()
+        let imeBackend = MockEventPostingBackend(defaultsStore: defaultsStore)
+        let imeExecutor = DesktopActionExecutor(
+            backend: imeBackend,
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: defaultsStore),
+            preserveUserCursor: false,
+            sleepBetweenFrames: false,
+            isInputMethodActiveProvider: { true }
+        )
+
+        try await imeExecutor.execute(
+            .type(text: "baidu", point: nil, pressEnter: true, clearFirst: false),
+            in: sampleDisplay
+        ) { _, _, _ in }
+
+        let imeKeyDowns = imeBackend.recordedEvents.compactMap { event -> (CGKeyCode, CGEventFlags, String?)? in
+            if case let .key(code, isDown, flags, text) = event.payload, isDown {
+                return (code, flags, text)
+            }
+            return nil
+        }
+        #expect(imeKeyDowns.count == 6)
+        // First 5 characters use 0xFF so Pinyin IME never traps them; trailing Return uses keyCode 36
+        for idx in 0..<5 {
+            #expect(imeKeyDowns[idx].0 == DesktopTextLayout.unmappedUnicodeKeyCode)
+            #expect(imeKeyDowns[idx].1.contains(.maskNonCoalesced))
+        }
+        #expect(imeKeyDowns[5].0 == KeyCodeMapper.returnKeyCode)
+        #expect(imeKeyDowns.prefix(5).compactMap(\.2).joined() == "baidu")
+
+        // 3. Symbolic hotkey execution via .hotkey(["Spotlight"]) presses Command (55) + Space (49)
+        let hkBackend = MockEventPostingBackend(defaultsStore: defaultsStore)
+        let hkExecutor = DesktopActionExecutor(
+            backend: hkBackend,
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: defaultsStore),
+            preserveUserCursor: false,
+            sleepBetweenFrames: false,
+            isInputMethodActiveProvider: { false }
+        )
+        try await hkExecutor.execute(
+            .hotkey(keys: ["Spotlight"]),
+            in: sampleDisplay
+        ) { _, _, _ in }
+        let hkCodes = hkBackend.recordedEvents.compactMap { event -> CGKeyCode? in
+            if case let .key(code, isDown, _, _) = event.payload, isDown {
+                return code
+            }
+            return nil
+        }
+        #expect(hkCodes == [55, 49])
+    }
 }

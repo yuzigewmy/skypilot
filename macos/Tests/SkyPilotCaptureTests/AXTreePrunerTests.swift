@@ -1,5 +1,6 @@
 import ApplicationServices
 import CoreGraphics
+import CoreImage
 import Foundation
 import ScreenCaptureKit
 import SkyPilotProtocol
@@ -802,5 +803,75 @@ struct AXTreePrunerTests {
         #expect(truncated.contains("[url#2]: https://skypilot.dev/security"))
         // Omitted bottom link (url#3) was truncated away, so its footer must NOT consume budget
         #expect(!truncated.contains("[url#3]:"))
+    }
+
+    @Test("Skydive parity: AXTreePruner renders @(x,y) normalized element coordinates and ScreenStreamCapturer composites AI cursor arrow onto model frame")
+    func skydiveParityNormalizedAXCoordsAndCompositeModelCursor() {
+        let root = RawAXNode(
+            role: "AXWindow",
+            title: "Safari (com.apple.Safari) — Start Page",
+            children: [
+                RawAXNode(
+                    role: "AXTextField",
+                    title: "Search or enter website name",
+                    value: "",
+                    isFocused: true,
+                    normalizedCenter: NormalizedPoint(x: 480, y: 58)
+                ),
+                RawAXNode(
+                    role: "AXButton",
+                    title: "Reload",
+                    normalizedCenter: NormalizedPoint(x: 695, y: 58),
+                    actions: ["AXPress"]
+                )
+            ]
+        )
+
+        let rendered = AXTreePruner.pruneAndRender(root)
+        #expect(rendered.contains(#"AXTextField "Search or enter website name" [focused] @(480,58)"#))
+        #expect(rendered.contains(#"AXButton "Reload" @(695,58) (actions: press)"#))
+
+        // Composite cursor test on uniform light gray 400x300 CIImage at normalized (250, 250) -> top-left quadrant
+        let baseExtent = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let baseImage = CIImage(color: CIColor(red: 0.85, green: 0.85, blue: 0.85, alpha: 1.0))
+            .cropped(to: baseExtent)
+        let composited = ScreenStreamCapturer.compositeModelCursor(
+            onto: baseImage,
+            normalizedPoint: NormalizedPoint(x: 250, y: 250)
+        )
+        #expect(composited.extent == baseExtent)
+
+        let ciCtx = CIContext(options: nil)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var nearPixels = [UInt8](repeating: 0, count: 24 * 24 * 4)
+        var farPixels = [UInt8](repeating: 0, count: 24 * 24 * 4)
+
+        // Near cursor tip: x=100, y=(1 - 0.25)*300 = 225 in bottom-left CIImage coordinates
+        ciCtx.render(
+            composited,
+            toBitmap: &nearPixels,
+            rowBytes: 24 * 4,
+            bounds: CGRect(x: 98, y: 205, width: 24, height: 24),
+            format: .RGBA8,
+            colorSpace: colorSpace
+        )
+        // Far quadrant (bottom-right) untouched
+        ciCtx.render(
+            composited,
+            toBitmap: &farPixels,
+            rowBytes: 24 * 4,
+            bounds: CGRect(x: 340, y: 20, width: 24, height: 24),
+            format: .RGBA8,
+            colorSpace: colorSpace
+        )
+
+        let hasDarkCursorCorePixel = stride(from: 0, to: nearPixels.count, by: 4).contains { idx in
+            nearPixels[idx] < 50 && nearPixels[idx + 1] < 50
+        }
+        let farAllUniform = stride(from: 0, to: farPixels.count, by: 4).allSatisfy { idx in
+            abs(Int(farPixels[idx]) - 217) <= 3
+        }
+        #expect(hasDarkCursorCorePixel == true)
+        #expect(farAllUniform == true)
     }
 }

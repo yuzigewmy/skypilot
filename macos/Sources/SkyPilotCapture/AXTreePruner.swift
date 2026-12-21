@@ -1,4 +1,5 @@
 import Foundation
+import SkyPilotProtocol
 
 // MARK: - Raw Accessibility Tree Node
 
@@ -11,6 +12,7 @@ public struct RawAXNode: Sendable, Equatable {
     public var isEnabled: Bool
     public var isFocused: Bool
     public var isSelected: Bool
+    public var normalizedCenter: NormalizedPoint?
     public var actions: [String]
     public var children: [RawAXNode]
 
@@ -23,6 +25,7 @@ public struct RawAXNode: Sendable, Equatable {
         isEnabled: Bool = true,
         isFocused: Bool = false,
         isSelected: Bool = false,
+        normalizedCenter: NormalizedPoint? = nil,
         actions: [String] = [],
         children: [RawAXNode] = []
     ) {
@@ -34,6 +37,7 @@ public struct RawAXNode: Sendable, Equatable {
         self.isEnabled = isEnabled
         self.isFocused = isFocused
         self.isSelected = isSelected
+        self.normalizedCenter = normalizedCenter
         self.actions = actions
         self.children = children
     }
@@ -428,6 +432,7 @@ public enum AXTreePruner {
                 current.isEnabled = current.isEnabled && child.isEnabled
                 current.isFocused = current.isFocused || child.isFocused
                 current.isSelected = current.isSelected || child.isSelected
+                current.normalizedCenter = current.normalizedCenter ?? child.normalizedCenter
                 current.actions = deduplicatedStrings(current.actions + child.actions)
                 current.children = child.children
             }
@@ -598,6 +603,9 @@ public enum AXTreePruner {
         }
         if node.isSelected {
             parts.append("[selected]")
+        }
+        if let pt = node.normalizedCenter {
+            parts.append("@(\(pt.x),\(pt.y))")
         }
 
         let normalizedActions = deduplicatedStrings(node.actions.compactMap(normalizeActionName))

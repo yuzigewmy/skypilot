@@ -31,6 +31,7 @@ export interface CuaFunctionResult {
 
 export interface CuaTurnRequest {
   goal?: string;
+  promptMetadata?: string;
   previousInteractionId?: string;
   screenshot?: CuaScreenshot;
   functionResults?: CuaFunctionResult[];
@@ -196,11 +197,14 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
     | Array<Interactions.FunctionResultStep>
     | Array<Interactions.TextContent | Interactions.ImageContent> {
     if (request.functionResults && request.functionResults.length > 0) {
-      return request.functionResults.map((fr): Interactions.FunctionResultStep => {
+      return request.functionResults.map((fr, idx): Interactions.FunctionResultStep => {
         const subcontent: Array<Interactions.TextContent | Interactions.ImageContent> = [
           {
             type: "text",
-            text: JSON.stringify(fr.result),
+            text:
+              idx === request.functionResults!.length - 1 && request.promptMetadata
+                ? `${JSON.stringify(fr.result)}\n\n${request.promptMetadata}`
+                : JSON.stringify(fr.result),
           },
         ];
         if (fr.screenshot) {
@@ -220,10 +224,11 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
       });
     }
 
+    const goalText = request.goal ?? "Complete the requested desktop task.";
     const initialContent: Array<Interactions.TextContent | Interactions.ImageContent> = [
       {
         type: "text",
-        text: request.goal ?? "Complete the requested desktop task.",
+        text: request.promptMetadata ? `${goalText}\n\n${request.promptMetadata}` : goalText,
       },
     ];
     if (request.screenshot) {
@@ -692,6 +697,16 @@ function mapCuaCallToDesktopActionsInner(
         intent,
         safetyDecision,
         isScreenshotOnly: true,
+        isTerminalDone: false,
+      };
+
+    case "inspect_active_window":
+    case "inspect":
+      return {
+        actions: [{ kind: "inspect" }],
+        intent,
+        safetyDecision,
+        isTerminalDone: false,
       };
 
     default:
@@ -723,6 +738,160 @@ function targetPointForConfirm(action: DesktopAction): NormalizedPoint {
   }
 }
 
+function cursorAfterDesktopAction(
+  action: DesktopAction,
+  previous: NormalizedPoint | null,
+): NormalizedPoint | null {
+  switch (action.kind) {
+    case "click":
+    case "double_click":
+    case "right_click":
+    case "move":
+    case "scroll":
+      return action.point;
+    case "drag":
+      return action.to;
+    case "type":
+      return action.point ?? previous;
+    default:
+      return previous;
+  }
+}
+
+function summarizeExecutedAction(action: DesktopAction, intent?: string): string {
+  let base: string;
+  switch (action.kind) {
+    case "click":
+      base = `click(${action.point.x}, ${action.point.y}${action.clickCount && action.clickCount > 1 ? `, x${action.clickCount}` : ""})`;
+      break;
+    case "double_click":
+      base = `double_click(${action.point.x}, ${action.point.y})`;
+      break;
+    case "right_click":
+      base = `right_click(${action.point.x}, ${action.point.y})`;
+      break;
+    case "move":
+      base = `move(${action.point.x}, ${action.point.y})`;
+      break;
+    case "drag":
+      base = `drag(${action.from.x},${action.from.y} -> ${action.to.x},${action.to.y})`;
+      break;
+    case "scroll":
+      base = `scroll(${action.point.x}, ${action.point.y}, dx=${action.deltaX}, dy=${action.deltaY})`;
+      break;
+    case "type": {
+      const preview =
+        action.text.length > 32 ? `${action.text.slice(0, 29)}...` : action.text;
+      const ptPrefix = action.point ? `@(${action.point.x},${action.point.y}) ` : "";
+      base = `type(${ptPrefix}${JSON.stringify(preview)}${action.pressEnter ? ", enter=true" : ""})`;
+      break;
+    }
+    case "hotkey":
+      base = `hotkey(${action.keys.join("+")})`;
+      break;
+    case "wait":
+      base = `wait(${action.milliseconds}ms)`;
+      break;
+    case "inspect":
+      base = "inspect_active_window()";
+      break;
+    default:
+      base = action.kind;
+      break;
+  }
+  return intent ? `${base} — ${intent}` : base;
+}
+
+/**
+ * Fast O(1) heuristic detecting whether two Base64-encoded JPEG screenshots differ meaningfully.
+ * Skips the fixed JFIF header and compares payload length plus 48 evenly spaced slices.
+ */
+export function hasMeaningfulFrameChange(
+  previousBase64: string,
+  nextBase64: string,
+): boolean {
+  if (!previousBase64 || !nextBase64) {
+    return true;
+  }
+  if (previousBase64 === nextBase64) {
+    return false;
+  }
+  const maxLen = Math.max(previousBase64.length, nextBase64.length);
+  if (maxLen < 256) {
+    return previousBase64 !== nextBase64;
+  }
+  if (Math.abs(previousBase64.length - nextBase64.length) / maxLen >= 0.0035) {
+    return true;
+  }
+  const startOffset = Math.min(200, Math.floor(maxLen * 0.05));
+  const usableSpan = Math.max(1, Math.min(previousBase64.length, nextBase64.length) - startOffset - 16);
+  const sampleCount = 48;
+  let differingSamples = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const pos = startOffset + Math.floor((usableSpan * i) / sampleCount);
+    if (previousBase64.slice(pos, pos + 12) !== nextBase64.slice(pos, pos + 12)) {
+      differingSamples += 1;
+      if (differingSamples >= 2) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function formatSkydivePromptMetadata(params: {
+  frame: RecordedFrame;
+  cursorPosition: NormalizedPoint | null;
+  recentCommands: string[];
+  visualChanged?: boolean;
+  sawStaleInterruption?: boolean;
+  initialAxSnapshot?: string;
+}): string {
+  const lines: string[] = [
+    "[Desktop State Metadata]",
+    `Frame: #${params.frame.frameId} (${params.frame.widthPx}x${params.frame.heightPx} px; coordinates use 0..1000 normalized grid)`,
+    params.cursorPosition
+      ? `AI cursor position: (${params.cursorPosition.x}, ${params.cursorPosition.y}) [drawn as dark arrow with white border & cyan tail dot]`
+      : "AI cursor position: not yet positioned on screen",
+  ];
+
+  if (params.visualChanged === false) {
+    lines.push(
+      "Visual change since previous frame: minimal/unchanged — the target window or control may not have activated or the click missed slightly. Call inspect_active_window to read exact @(x,y) element coordinates or use a keyboard shortcut rather than blindly repeating the exact same click.",
+    );
+  }
+
+  if (params.sawStaleInterruption) {
+    lines.push(
+      "Interruption notice: Earlier commands may already have taken effect. Use this fresh picture to decide what to do next. Do not repeat those actions blindly.",
+    );
+  }
+
+  if (params.recentCommands.length > 0) {
+    lines.push("Confirmed commands:");
+    for (const cmd of params.recentCommands.slice(-6)) {
+      lines.push(`- ${cmd}`);
+    }
+  }
+
+  if (params.initialAxSnapshot) {
+    const trimmedAx = params.initialAxSnapshot.trim();
+    if (
+      trimmedAx.length > 0 &&
+      !trimmedAx.startsWith("[accessibility_permission_required]") &&
+      !trimmedAx.startsWith("[no_frontmost_application]")
+    ) {
+      const boundedAx =
+        trimmedAx.length > 1800
+          ? `${trimmedAx.slice(0, 1800)}\n… (call inspect_active_window for full updated tree)`
+          : trimmedAx;
+      lines.push(`Active Window Accessibility Snapshot:\n${boundedAx}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
 export interface DispatchActionCallbacks {
   dispatchAndAwaitResult: (params: {
     basisFrame: RecordedFrame;
@@ -749,6 +918,7 @@ export interface CuaRunnerOptions {
   postActionFrameWaitMs?: number;
   confirmTimeoutMs?: number;
   commandTimeoutMs?: number;
+  autoInspectOnStart?: boolean;
 }
 
 export interface CuaRunOutcome extends Record<string, unknown> {
@@ -766,6 +936,7 @@ export class CuaRunner {
   private readonly postActionFrameWaitMs: number;
   private readonly confirmTimeoutMs: number;
   private readonly maxWaitMs: number;
+  private readonly autoInspectOnStart: boolean;
 
   private activeAbortController: AbortController | null = null;
   private readonly frameListeners = new Set<(frame: RecordedFrame) => void>();
@@ -779,6 +950,7 @@ export class CuaRunner {
     this.confirmTimeoutMs = options.confirmTimeoutMs ?? 10000;
     const cmdTimeout = options.commandTimeoutMs ?? 15000;
     this.maxWaitMs = Math.max(0, Math.min(10_000, cmdTimeout - 1000));
+    this.autoInspectOnStart = options.autoInspectOnStart ?? false;
   }
 
   public notifyFrameRecorded(frame: RecordedFrame): void {
@@ -847,9 +1019,22 @@ export class CuaRunner {
         };
       }
       let basisFrame: RecordedFrame = initialFrame;
+      let cursorPosition: NormalizedPoint | null = null;
+      const recentConfirmedCommands: string[] = [];
+
+      let initialAxSnapshot: string | undefined;
+      if (this.autoInspectOnStart && !signal.aborted) {
+        initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550);
+      }
 
       let turn = await this.adapter.nextTurn({
         goal: params.goal,
+        promptMetadata: formatSkydivePromptMetadata({
+          frame: basisFrame,
+          cursorPosition,
+          recentCommands: recentConfirmedCommands,
+          initialAxSnapshot,
+        }),
         screenshot: {
           dataBase64: basisFrame.jpegBase64,
           mimeType: "image/jpeg",
@@ -880,6 +1065,7 @@ export class CuaRunner {
         let sawStaleThisTurn = false;
         let allCallsSucceeded = true;
         let terminalDoneRequested = false;
+        let performedMutatingGuiAction = false;
         let lastExecutedIntent: string | undefined;
 
         for (const call of turn.calls) {
@@ -908,8 +1094,12 @@ export class CuaRunner {
               }
               await new Promise((r) => setTimeout(r, 450));
               stepsExecuted += 1;
+              performedMutatingGuiAction = true;
               lastExecutedIntent = intent ?? lastExecutedIntent;
               terminalDoneRequested = call.args.done === true;
+              recentConfirmedCommands.push(
+                `open_application_or_url(${[appName, url].filter(Boolean).join(", ")}) [ok]`,
+              );
               functionResults.push({
                 callId: call.id,
                 name: call.name,
@@ -984,8 +1174,25 @@ export class CuaRunner {
           let userConfirmedCall = false;
           let callStatus: CommandResultEnvelope["status"] = "ok";
           let callDetail: string | undefined;
+          let callAxSnapshot: string | undefined;
 
           for (const action of mapped.actions) {
+            if (action.kind === "inspect") {
+              const inspectResult = await this.callbacks.dispatchAndAwaitResult({
+                basisFrame,
+                action,
+                intent: mapped.intent,
+                signal,
+              });
+              callStatus = inspectResult.status;
+              callDetail = inspectResult.detail;
+              callAxSnapshot = inspectResult.axSnapshot;
+              if (inspectResult.status === "ok") {
+                recentConfirmedCommands.push("inspect_active_window() [ok]");
+              }
+              continue;
+            }
+
             // 1. Validate CausalFrameFence BEFORE any confirm or mutating dispatch!
             const fenceCheck = this.fence.validateDispatch(
               basisFrame.frameId,
@@ -1099,6 +1306,13 @@ export class CuaRunner {
 
             if (execResult.status === "ok") {
               stepsExecuted += 1;
+              cursorPosition = cursorAfterDesktopAction(action, cursorPosition);
+              if (action.kind !== "move" && action.kind !== "wait") {
+                performedMutatingGuiAction = true;
+              }
+              recentConfirmedCommands.push(
+                `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
+              );
             } else if (execResult.status === "skipped_stale") {
               skippedStaleCount += 1;
               sawStaleThisTurn = true;
@@ -1138,6 +1352,7 @@ export class CuaRunner {
             result: {
               status: callStatus,
               ...(callDetail ? { detail: callDetail } : {}),
+              ...(callAxSnapshot !== undefined ? { axSnapshot: callAxSnapshot } : {}),
               ...(acknowledgedModelSafety && callStatus === "ok"
                 ? { safety_acknowledgement: true }
                 : {}),
@@ -1185,6 +1400,9 @@ export class CuaRunner {
           break;
         }
 
+        const previousBasisBase64 = basisFrame.jpegBase64;
+        let visualChanged: boolean | undefined;
+
         // Obtain the freshest post-action or post-NACK valid frame for the next turn
         let nextFrame: RecordedFrame | null = null;
         if (sawStaleThisTurn) {
@@ -1221,6 +1439,22 @@ export class CuaRunner {
               this.postActionFrameWaitMs,
               signal,
             )) ?? this.getValidLatestFrame();
+          if (
+            nextFrame &&
+            performedMutatingGuiAction &&
+            this.postActionFrameWaitMs >= 200 &&
+            !hasMeaningfulFrameChange(previousBasisBase64, nextFrame.jpegBase64)
+          ) {
+            // Give slow web/menu/dialog transitions one additional frame interval (~280ms) to paint.
+            const settledFrame = await this.waitForNewerValidFrame(
+              nextFrame.frameId,
+              Math.min(320, this.postActionFrameWaitMs),
+              signal,
+            );
+            if (settledFrame) {
+              nextFrame = settledFrame;
+            }
+          }
           if (!nextFrame) {
             nextFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
           }
@@ -1240,6 +1474,12 @@ export class CuaRunner {
               skippedStaleCount,
             };
           }
+          if (performedMutatingGuiAction) {
+            visualChanged = hasMeaningfulFrameChange(
+              previousBasisBase64,
+              nextFrame.jpegBase64,
+            );
+          }
         }
 
         basisFrame = nextFrame;
@@ -1253,6 +1493,13 @@ export class CuaRunner {
 
         turn = await this.adapter.nextTurn({
           previousInteractionId: turn.interactionId,
+          promptMetadata: formatSkydivePromptMetadata({
+            frame: basisFrame,
+            cursorPosition,
+            recentCommands: recentConfirmedCommands,
+            visualChanged,
+            sawStaleInterruption: sawStaleThisTurn,
+          }),
           functionResults,
           abortSignal: signal,
         });
@@ -1286,6 +1533,35 @@ export class CuaRunner {
       if (this.activeAbortController === abortController) {
         this.activeAbortController = null;
       }
+    }
+  }
+
+  private async tryFastInspectSnapshot(
+    basisFrame: RecordedFrame,
+    outerSignal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<string | undefined> {
+    const inspectController = new AbortController();
+    const onOuterAbort = (): void => inspectController.abort();
+    outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    const timer = setTimeout(() => inspectController.abort(), timeoutMs);
+    timer.unref?.();
+
+    try {
+      const res = await this.callbacks.dispatchAndAwaitResult({
+        basisFrame,
+        action: { kind: "inspect" },
+        signal: inspectController.signal,
+      });
+      if (res.status === "ok" && typeof res.axSnapshot === "string" && res.axSnapshot.length > 0) {
+        return res.axSnapshot;
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+      outerSignal.removeEventListener("abort", onOuterAbort);
     }
   }
 

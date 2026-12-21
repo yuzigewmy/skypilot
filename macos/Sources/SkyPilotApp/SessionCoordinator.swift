@@ -41,8 +41,13 @@ public protocol ScreenCapturing: AnyObject, Sendable {
         onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
     ) async throws
     func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async
+    func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?)
     func captureNow() async -> CapturedScreenFrame?
     func stop() async
+}
+
+public extension ScreenCapturing {
+    func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?) {}
 }
 
 extension ScreenStreamCapturer: ScreenCapturing {}
@@ -1216,6 +1221,8 @@ public final class SessionCoordinator: ObservableObject {
                     angleDegrees: angle,
                     isPressed: isPressed
                 )
+                let normalizedCursor = CoordinateMapper.toNormalizedPoint(point, in: display)
+                self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
             }
             if Task.isCancelled {
                 (status, detail) = resolveInterruptionCommandStatus()
@@ -1249,8 +1256,17 @@ public final class SessionCoordinator: ObservableObject {
         if status == .ok {
             let capturer = self.screenCapturer
             let continuation = self.eventContinuation
+            let settleMs: Int
+            switch action {
+            case .move:
+                settleMs = 90
+            default:
+                // Give macOS menus, sheets, browser tabs, and text fields ~220ms to finish painting
+                // so the CUA model sees the settled UI state and its newly composited AI cursor.
+                settleMs = 220
+            }
             Task.detached {
-                try? await Task.sleep(for: .milliseconds(80), clock: .continuous)
+                try? await Task.sleep(for: .milliseconds(settleMs), clock: .continuous)
                 if let fresh = await capturer.captureNow() {
                     continuation?.yield(.capturedFrame(fresh))
                 }

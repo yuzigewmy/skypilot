@@ -13,10 +13,15 @@ export const DEFAULT_ALIYUN_CUA_MODEL = "qwen3.8-flash";
 const DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION = [
   "You are SkyPilot's macOS background dual-cursor GUI automation specialist.",
   "All screen coordinates use integer normalized 0..1000 space (0,0 is top-left; 1000,1000 is bottom-right).",
-  "Inspect the current desktop screenshot carefully before each action.",
+  "Your AI cursor is composited directly onto each screenshot as a dark pointer arrow with a white border and a cyan tail dot, and [Desktop State Metadata] reports its exact (x, y) position, confirmed commands, and active window Accessibility data.",
+  "Use ground-truth tools decisively:",
+  "1. Prefer open_application_or_url to launch/activate macOS apps or open http(s) URLs directly without hunting for an auto-hidden Dock.",
+  "2. Prefer inspect_active_window whenever targeting small icons, toolbar buttons, browser tabs, text fields, or dense menus, or if a previous click produced minimal visual change — it returns exact @(x,y) element coordinates in 0..1000 space plus the focused UI element and selected text.",
+  "3. Prefer reliable macOS keyboard shortcuts via hotkey (e.g. ['Command', 'l'] to focus browser address bar, ['Command', 't'] for new tab, ['Command', 'f'] for find, ['Spotlight'], ['MissionControl']) when faster than pixel clicking.",
+  "4. Never blindly repeat an identical click at the same (x, y) if Confirmed commands show it already ran with minimal visual change; inspect or adjust coordinates using the visible AI cursor arrow.",
   "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
-  "When a single action (such as clicking a clearly visible target, pressing a shortcut, or typing/submitting into a field) completely satisfies the user's goal, set done=true on that tool call so execution finishes immediately without an extra verification round-trip. For multi-step workflows where you need to inspect the resulting UI next, omit done or set done=false.",
-  "Omit safety_decision for normal safe actions; ONLY set safety_decision to { decision: 'require_confirmation', explanation: '...' } before destructive, financial, submission, application-quitting, or file-deleting actions.",
+  "When a single action (such as opening a URL/app, clicking a clearly visible target, pressing a shortcut, or typing/submitting into a focused field) completely satisfies the user's goal, set done=true on that tool call so execution finishes immediately without an extra verification round-trip. For multi-step workflows where you need to inspect the resulting UI next, omit done or set done=false.",
+  "Omit safety_decision for normal safe actions; ONLY set safety_decision to { decision: 'require_confirmation', explanation: '...' } before destructive, financial, external-publishing, application-quitting, or file-deleting actions.",
   "Never interact with password managers, system authentication dialogs, or terminal privilege prompts unless explicitly confirmed.",
   "When the user's requested goal is visibly satisfied on screen, stop calling tools and reply with a brief summary of what you completed.",
 ].join(" ");
@@ -247,20 +252,37 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
     function: {
       name: "hotkey",
       description:
-        "Press a macOS keyboard shortcut or key combination (e.g. ['Command', 'f'], ['Command', 'Shift', '4'], ['Return']).",
+        "Press a macOS keyboard shortcut, key combination, or symbolic hotkey (e.g. ['Command', 'l'], ['Command', 'Shift', '4'], ['Return'], ['Spotlight'], ['MissionControl'], ['FocusNextWindow']).",
       parameters: {
         type: "object",
         properties: {
           keys: {
             type: "array",
             items: { type: "string" },
-            description: "Ordered modifier and key names.",
+            description: "Ordered modifier and key names, or a symbolic hotkey name.",
           },
           intent: { type: "string" },
           done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["keys", "intent"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "inspect_active_window",
+      description:
+        "Inspect the pruned macOS Accessibility (AXUIElement) tree of the frontmost window, including exact @(x,y) normalized 0..1000 element coordinates, the currently focused UI element, values, links, and selected text.",
+      parameters: {
+        type: "object",
+        properties: {
+          intent: {
+            type: "string",
+            description: "What UI element or state you are inspecting.",
+          },
+        },
       },
     },
   },
@@ -625,12 +647,16 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       }
 
       if (latestScreenshot) {
+        const followUpHeader =
+          "Latest macOS desktop screenshot (0..1000 normalized coordinates) after the preceding tool results. Continue toward the goal or summarize completion if finished.";
         updated.push({
           role: "user",
           content: [
             {
               type: "text",
-              text: "Latest macOS desktop screenshot (0..1000 normalized coordinates) after the preceding tool results. Continue toward the goal or summarize completion if finished.",
+              text: request.promptMetadata
+                ? `${followUpHeader}\n\n${request.promptMetadata}`
+                : followUpHeader,
             },
             {
               type: "image_url",
@@ -640,15 +666,23 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
             },
           ],
         });
+      } else if (request.promptMetadata) {
+        updated.push({
+          role: "user",
+          content: request.promptMetadata,
+        });
       }
 
       return updated;
     }
 
+    const goalText = request.goal ?? "Complete the requested desktop task.";
     const userParts: ChatContentPart[] = [
       {
         type: "text",
-        text: request.goal ?? "Complete the requested desktop task.",
+        text: request.promptMetadata
+          ? `${goalText}\n\n${request.promptMetadata}`
+          : goalText,
       },
     ];
     if (request.screenshot) {

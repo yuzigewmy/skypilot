@@ -236,6 +236,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
   private readonly pendingFunctionCalls = new Map<string, LiveToolCall>();
+  private readonly activeServerToolCallIds = new Set<string>();
+  private activeCallbacks: LiveAdapterCallbacks | null = null;
 
   public constructor(options: QwenOmniLiveAdapterOptions = {}) {
     this.modelName =
@@ -285,6 +287,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     this.closeCurrentSocketOnly();
     this.explicitlyClosed = false;
+    this.activeCallbacks = options.callbacks;
 
     const epoch = ++this.connectionEpoch;
     const systemText = buildLiveSystemInstruction(options.customInstructions);
@@ -512,6 +515,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws || trimmed.length === 0) {
       return;
     }
+    this.cancelOutstandingToolCalls();
     this.sendJsonOnSocket(this.ws, {
       event_id: this.nextEventId("msg"),
       type: "conversation.item.create",
@@ -533,7 +537,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws || responses.length === 0) {
       return;
     }
-    for (const item of responses) {
+    const validResponses = responses.filter((item) =>
+      this.activeServerToolCallIds.delete(item.id),
+    );
+    if (validResponses.length === 0) {
+      return;
+    }
+    for (const item of validResponses) {
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("fco"),
         type: "conversation.item.create",
@@ -588,6 +598,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       case "input_audio_buffer.speech_started": {
         this.assistantTurnTranscriptBuffer = "";
         this.pendingAssistantTranscriptOpen = false;
+        this.cancelOutstandingToolCalls();
         callbacks.onInterrupted?.();
         break;
       }
@@ -632,6 +643,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       case "response.created": {
         this.responseInProgress = true;
         this.hasAudioForNextImage = false;
+        this.uncommittedAudioBytes = 0;
         this.pendingFunctionCalls.clear();
         callbacks.onInteractionStatus?.("IN_PROGRESS");
         break;
@@ -774,6 +786,9 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         callbacks.onInteractionStatus?.("IDLE");
 
         if (calls.length > 0) {
+          for (const call of calls) {
+            this.activeServerToolCallIds.add(call.id);
+          }
           callbacks.onToolCall?.(calls);
         } else if (this.pendingResponseCreate) {
           this.requestResponseCreate();
@@ -784,6 +799,14 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       case "error": {
         this.responseInProgress = false;
         const errMsg = this.extractErrorMessage(msg);
+        const lowerErr = errMsg.toLowerCase();
+        if (
+          lowerErr.includes("buffer too small, or have no audio") ||
+          lowerErr.includes("unknown function call id")
+        ) {
+          // Benign server_vad / barge-in turn transition races on DashScope Realtime; do not surface as fatal UI error.
+          break;
+        }
         callbacks.onError?.(new Error(errMsg));
         if (this.pendingResponseCreate && this.isOpen()) {
           this.requestResponseCreate();
@@ -827,6 +850,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     }
   }
 
+  private cancelOutstandingToolCalls(): void {
+    if (this.activeServerToolCallIds.size === 0) {
+      return;
+    }
+    const ids = [...this.activeServerToolCallIds];
+    this.activeServerToolCallIds.clear();
+    this.activeCallbacks?.onToolCallCancellation?.(ids);
+  }
+
   private resetTurnState(): void {
     this.hasAudioForNextImage = false;
     this.uncommittedAudioBytes = 0;
@@ -835,6 +867,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     this.pendingFunctionCalls.clear();
+    this.activeServerToolCallIds.clear();
   }
 
   private closeCurrentSocketOnly(): void {
