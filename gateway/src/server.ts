@@ -1,0 +1,1146 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { WebSocket, WebSocketServer } from "ws";
+import {
+  CuaRunner,
+  Gemini4HydrogenCuaAdapter,
+  type ConfirmDecisionOutcome,
+  type CuaAbortReason,
+  type CuaModelAdapter,
+} from "./cua-runner.js";
+import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import {
+  Gemini4LiveAdapter,
+  LiveSessionSupervisor,
+  SKYPILOT_DEFAULT_IDLE_WATCHDOG_MS,
+  type LiveModelAdapter,
+  type LiveToolCall,
+} from "./live-session.js";
+import {
+  ClientEnvelopeSchema,
+  type ClientEnvelope,
+  type CommandResultEnvelope,
+  type DesktopAction,
+  type InteractionStatus,
+  type NormalizedPoint,
+  type ServerEnvelope,
+  type SessionStartEnvelope,
+} from "./protocol.js";
+import { mapLiveToolCallToDesktopActions } from "./tools.js";
+
+export const SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+
+export interface GatewayServerOptions {
+  port: number;
+  host?: string;
+  apiKey?: string;
+  liveFactory?: () => LiveModelAdapter;
+  cuaAdapter?: CuaModelAdapter;
+  cuaFactory?: () => CuaModelAdapter;
+  idleTimeoutMs?: number;
+  liveFrameMinIntervalMs?: number;
+  cuaFreshFrameTimeoutMs?: number;
+  cuaPostActionFrameWaitMs?: number;
+  confirmTimeoutMs?: number;
+  commandTimeoutMs?: number;
+  maxPayloadBytes?: number;
+}
+
+export interface GatewayServerHandle {
+  server: http.Server;
+  ready: Promise<number>;
+  close: () => Promise<void>;
+}
+
+export function safeParsePathname(rawUrl: string | undefined): string | null {
+  if (rawUrl === undefined) {
+    return "/";
+  }
+  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl, "http://127.0.0.1");
+    if (parsed.origin !== "http://127.0.0.1") {
+      return null;
+    }
+    return parsed.pathname;
+  } catch {
+    return null;
+  }
+}
+
+interface PendingCommandEntry {
+  commandId: string;
+  basisFrameId: number;
+  basisCaptureNtpMs: number;
+  displayGeneration: number;
+  action: DesktopAction;
+  intent?: string;
+  resolve: (result: CommandResultEnvelope) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface PendingConfirmEntry {
+  confirmId: string;
+  commandId: string;
+  basisFrameId: number;
+  basisCaptureNtpMs: number;
+  displayGeneration: number;
+  action: DesktopAction;
+  intent?: string;
+  resolve: (outcome: ConfirmDecisionOutcome) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ActiveToolCallEntry {
+  controller: AbortController;
+  cancelledByServer: boolean;
+}
+
+class GatewaySessionConnection {
+  private readonly ws: WebSocket;
+  private readonly supervisor: LiveSessionSupervisor;
+  private readonly cuaAdapter: CuaModelAdapter;
+  private readonly fence = new CausalFrameFence();
+  private readonly cuaRunner: CuaRunner;
+  private readonly liveFrameMinIntervalMs: number;
+  private readonly commandTimeoutMs: number;
+
+  private readonly pendingCommands = new Map<string, PendingCommandEntry>();
+  private readonly pendingConfirms = new Map<string, PendingConfirmEntry>();
+  private readonly activeToolCalls = new Map<string, ActiveToolCallEntry>();
+
+  private started = false;
+  private startPromise: Promise<void> | null = null;
+  private closed = false;
+  private lastLiveFrameSentAtMs = -Infinity;
+  private lastLiveStatus: InteractionStatus = "IDLE";
+  private activeAutomationToken: symbol | null = null;
+  private activeAutomationGoal: string | undefined;
+
+  public constructor(params: {
+    ws: WebSocket;
+    liveFactory: () => LiveModelAdapter;
+    cuaAdapter: CuaModelAdapter;
+    idleTimeoutMs: number;
+    liveFrameMinIntervalMs: number;
+    cuaFreshFrameTimeoutMs?: number;
+    cuaPostActionFrameWaitMs?: number;
+    confirmTimeoutMs?: number;
+    commandTimeoutMs: number;
+  }) {
+    this.ws = params.ws;
+    this.cuaAdapter = params.cuaAdapter;
+    this.liveFrameMinIntervalMs = params.liveFrameMinIntervalMs;
+    this.commandTimeoutMs = params.commandTimeoutMs;
+
+    this.supervisor = new LiveSessionSupervisor({
+      liveFactory: params.liveFactory,
+      idleTimeoutMs: params.idleTimeoutMs,
+      isBusy: () =>
+        this.activeToolCalls.size > 0 || this.activeAutomationToken !== null,
+    });
+
+    this.cuaRunner = new CuaRunner({
+      adapter: this.cuaAdapter,
+      fence: this.fence,
+      freshFrameTimeoutMs: params.cuaFreshFrameTimeoutMs,
+      postActionFrameWaitMs: params.cuaPostActionFrameWaitMs,
+      confirmTimeoutMs: params.confirmTimeoutMs,
+      commandTimeoutMs: params.commandTimeoutMs,
+      callbacks: {
+        dispatchAndAwaitResult: async ({ basisFrame, action, intent, signal }) =>
+          await this.dispatchActionAndAwaitResult({
+            basisFrameId: basisFrame.frameId,
+            basisCaptureNtpMs: basisFrame.captureNtpMs,
+            displayGeneration: basisFrame.displayGeneration,
+            action,
+            intent,
+            signal,
+          }),
+        dispatchConfirmAndAwaitDecision: async ({
+          basisFrame,
+          confirmId,
+          point,
+          title,
+          timeoutMs,
+          signal,
+        }) =>
+          await this.dispatchConfirmAndAwaitDecision({
+            basisFrame,
+            confirmId,
+            point,
+            title,
+            timeoutMs,
+            signal,
+          }),
+      },
+    });
+  }
+
+  public attach(): void {
+    this.ws.on("message", (rawData) => {
+      void this.handleRawMessage(rawData);
+    });
+    this.ws.on("close", () => {
+      void this.teardown();
+    });
+    this.ws.on("error", () => {
+      void this.teardown();
+    });
+  }
+
+  public async teardown(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+
+    for (const [, toolEntry] of this.activeToolCalls) {
+      toolEntry.controller.abort("teardown" satisfies CuaAbortReason);
+    }
+    this.activeToolCalls.clear();
+
+    this.cuaRunner.abortActive("teardown");
+
+    for (const [, entry] of this.pendingConfirms) {
+      clearTimeout(entry.timer);
+      entry.resolve("rejected");
+    }
+    this.pendingConfirms.clear();
+
+    for (const [commandId, entry] of this.pendingCommands) {
+      clearTimeout(entry.timer);
+      entry.resolve({
+        type: "command.result",
+        commandId,
+        status: "cancelled_by_user",
+        detail: "Session closed",
+      });
+    }
+    this.pendingCommands.clear();
+
+    await this.supervisor.close();
+  }
+
+  private sendEnvelope(envelope: ServerEnvelope): void {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    try {
+      this.ws.send(JSON.stringify(envelope));
+    } catch {
+      // Ignore send races on closing socket.
+    }
+  }
+
+  private async handleRawMessage(rawData: WebSocket.RawData): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+
+    let parsedJson: unknown;
+    try {
+      const text =
+        typeof rawData === "string"
+          ? rawData
+          : Buffer.isBuffer(rawData)
+            ? rawData.toString("utf8")
+            : Array.isArray(rawData)
+              ? Buffer.concat(rawData).toString("utf8")
+              : Buffer.from(rawData).toString("utf8");
+      parsedJson = JSON.parse(text);
+    } catch {
+      this.sendEnvelope({
+        type: "session.error",
+        code: "INVALID_JSON",
+        message: "Failed to parse JSON client message.",
+      });
+      return;
+    }
+
+    const validated = ClientEnvelopeSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      this.sendEnvelope({
+        type: "session.error",
+        code: "INVALID_ENVELOPE",
+        message: validated.error.issues.map((i) => i.message).join("; "),
+      });
+      return;
+    }
+
+    await this.handleEnvelope(validated.data);
+  }
+
+  private async handleEnvelope(msg: ClientEnvelope): Promise<void> {
+    if (msg.type === "session.start") {
+      if (this.started || this.startPromise !== null) {
+        this.sendEnvelope({
+          type: "session.error",
+          code: "SESSION_ALREADY_STARTED",
+          message: "session.start has already been received for this connection.",
+        });
+        return;
+      }
+      const p = this.handleSessionStart(msg);
+      this.startPromise = p;
+      try {
+        await p;
+      } finally {
+        if (!this.started && this.startPromise === p) {
+          this.startPromise = null;
+        }
+      }
+      return;
+    }
+
+    if (!this.started && this.startPromise !== null) {
+      await this.startPromise;
+    }
+
+    if (this.closed) {
+      return;
+    }
+
+    if (!this.started) {
+      this.sendEnvelope({
+        type: "session.error",
+        code: "SESSION_NOT_STARTED",
+        message: "Send session.start before streaming media or inputs.",
+      });
+      return;
+    }
+
+    switch (msg.type) {
+      case "media.frame": {
+        const prevGeneration = this.fence.getCurrentDisplayGeneration();
+        const frame: RecordedFrame = {
+          frameId: msg.frameId,
+          captureNtpMs: msg.captureNtpMs,
+          displayGeneration: msg.displayGeneration,
+          widthPx: msg.widthPx,
+          heightPx: msg.heightPx,
+          jpegBase64: msg.jpegBase64,
+        };
+        // Always record every incoming frame in CausalFrameFence for CuaRunner & visual stamping!
+        this.fence.recordFrame(frame);
+        if (
+          prevGeneration !== null &&
+          this.fence.getCurrentDisplayGeneration() !== prevGeneration
+        ) {
+          this.invalidateStalePendingDispatches({ isEscapeNack: false });
+        }
+        this.cuaRunner.notifyFrameRecorded(frame);
+
+        // Throttle frames forwarded upstream to gemini-4-live (max 1 fps by default).
+        const now = Date.now();
+        if (now - this.lastLiveFrameSentAtMs >= this.liveFrameMinIntervalMs) {
+          this.lastLiveFrameSentAtMs = now;
+          try {
+            await this.supervisor.sendVideoFrame(msg.jpegBase64, "image/jpeg");
+          } catch (error) {
+            this.reportUpstreamError("LIVE_VIDEO_SEND_FAILED", error);
+          }
+        }
+        break;
+      }
+
+      case "media.audio": {
+        try {
+          await this.supervisor.sendAudio(msg.pcm16Base64, msg.sampleRate);
+        } catch (error) {
+          this.reportUpstreamError("LIVE_AUDIO_SEND_FAILED", error);
+        }
+        break;
+      }
+
+      case "media.audio_end": {
+        try {
+          await this.supervisor.sendAudioEnd();
+        } catch (error) {
+          this.reportUpstreamError("LIVE_AUDIO_END_FAILED", error);
+        }
+        break;
+      }
+
+      case "input.text": {
+        try {
+          await this.supervisor.sendText(msg.text);
+        } catch (error) {
+          this.reportUpstreamError("LIVE_TEXT_SEND_FAILED", error);
+        }
+        break;
+      }
+
+      case "input.nack": {
+        this.supervisor.touchActivity();
+        this.fence.recordNack({
+          revision: msg.revision,
+          latestValidFrameId: msg.latestValidFrameId,
+          scope: msg.scope,
+          observedAtNtpMs: msg.observedAtNtpMs,
+        });
+        this.invalidateStalePendingDispatches({
+          isEscapeNack: msg.scope === "escape",
+        });
+        this.cuaRunner.notifyNack(msg);
+        break;
+      }
+
+      case "command.result": {
+        const pending = this.pendingCommands.get(msg.commandId);
+        if (pending) {
+          this.pendingCommands.delete(msg.commandId);
+          clearTimeout(pending.timer);
+          pending.resolve(msg);
+        }
+        for (const [confirmId, confirmEntry] of this.pendingConfirms) {
+          if (confirmEntry.commandId === msg.commandId && msg.status !== "ok") {
+            this.pendingConfirms.delete(confirmId);
+            clearTimeout(confirmEntry.timer);
+            if (msg.status === "skipped_stale") {
+              confirmEntry.resolve("skipped_stale");
+            } else if (msg.status === "blocked_safety") {
+              confirmEntry.resolve("blocked_safety");
+            } else {
+              confirmEntry.resolve("rejected");
+            }
+          }
+        }
+        break;
+      }
+
+      case "confirm.decision": {
+        this.supervisor.touchActivity();
+        const entry = this.pendingConfirms.get(msg.confirmId);
+        if (entry) {
+          this.pendingConfirms.delete(msg.confirmId);
+          clearTimeout(entry.timer);
+          entry.resolve(msg.approved ? "approved" : "rejected");
+        }
+        break;
+      }
+    }
+  }
+
+  private invalidateStalePendingDispatches(opts: { isEscapeNack: boolean }): void {
+    for (const [confirmId, confirmEntry] of [...this.pendingConfirms.entries()]) {
+      if (opts.isEscapeNack) {
+        this.pendingConfirms.delete(confirmId);
+        clearTimeout(confirmEntry.timer);
+        this.sendEnvelope({
+          type: "command.dispatch",
+          commandId: confirmEntry.commandId,
+          basisFrameId: confirmEntry.basisFrameId,
+          basisCaptureNtpMs: confirmEntry.basisCaptureNtpMs,
+          displayGeneration: confirmEntry.displayGeneration,
+          op: "cancelled",
+          ...(confirmEntry.intent ? { intent: confirmEntry.intent } : {}),
+          action: confirmEntry.action,
+        });
+        confirmEntry.resolve("rejected");
+        continue;
+      }
+
+      const check = this.fence.validateDispatch(
+        confirmEntry.basisFrameId,
+        confirmEntry.displayGeneration,
+        confirmEntry.action,
+      );
+      if (!check.allowed) {
+        this.pendingConfirms.delete(confirmId);
+        clearTimeout(confirmEntry.timer);
+        this.sendEnvelope({
+          type: "command.dispatch",
+          commandId: confirmEntry.commandId,
+          basisFrameId: confirmEntry.basisFrameId,
+          basisCaptureNtpMs: confirmEntry.basisCaptureNtpMs,
+          displayGeneration: confirmEntry.displayGeneration,
+          op: "cancelled",
+          ...(confirmEntry.intent ? { intent: confirmEntry.intent } : {}),
+          action: confirmEntry.action,
+        });
+        confirmEntry.resolve("skipped_stale");
+      }
+    }
+
+    for (const [commandId, pending] of [...this.pendingCommands.entries()]) {
+      const check = this.fence.validateDispatch(
+        pending.basisFrameId,
+        pending.displayGeneration,
+        pending.action,
+      );
+      if (!check.allowed) {
+        this.pendingCommands.delete(commandId);
+        clearTimeout(pending.timer);
+        this.sendEnvelope({
+          type: "command.dispatch",
+          commandId,
+          basisFrameId: pending.basisFrameId,
+          basisCaptureNtpMs: pending.basisCaptureNtpMs,
+          displayGeneration: pending.displayGeneration,
+          op: "cancelled",
+          ...(pending.intent ? { intent: pending.intent } : {}),
+          action: pending.action,
+        });
+        pending.resolve({
+          type: "command.result",
+          commandId,
+          status: "skipped_stale",
+          detail: "Cancelled stale in-flight command after frame invalidation.",
+        });
+      }
+    }
+  }
+
+  private async handleSessionStart(msg: SessionStartEnvelope): Promise<void> {
+    try {
+      await this.supervisor.start({
+        customInstructions: msg.customInstructions,
+        voiceName: msg.voiceName,
+        callbacks: {
+          onAudio: (pcm24Base64) => {
+            this.sendEnvelope({
+              type: "voice.audio",
+              pcm24Base64,
+            });
+          },
+          onTranscript: ({ role, text, final }) => {
+            this.sendEnvelope({
+              type: "voice.transcript",
+              role,
+              text,
+              final,
+            });
+          },
+          onInterrupted: () => {
+            this.sendEnvelope({
+              type: "voice.interrupted",
+            });
+          },
+          onInteractionStatus: (interactionStatus) => {
+            this.lastLiveStatus = interactionStatus;
+            this.sendEnvelope({
+              type: "session.status",
+              interactionStatus:
+                this.activeAutomationGoal !== undefined
+                  ? "IN_PROGRESS"
+                  : interactionStatus,
+              ...(this.activeAutomationGoal
+                ? { activeTask: this.activeAutomationGoal }
+                : {}),
+            });
+          },
+          onToolCall: (calls) => {
+            for (const call of calls) {
+              const entry: ActiveToolCallEntry = {
+                controller: new AbortController(),
+                cancelledByServer: false,
+              };
+              this.activeToolCalls.set(call.id, entry);
+              void this.handleLiveToolCall(call, entry);
+            }
+          },
+          onToolCallCancellation: (ids) => {
+            for (const id of ids) {
+              const active = this.activeToolCalls.get(id);
+              if (active) {
+                active.cancelledByServer = true;
+                active.controller.abort("tool_cancelled" satisfies CuaAbortReason);
+              }
+            }
+          },
+          onError: (err) => {
+            this.reportUpstreamError("LIVE_UPSTREAM_ERROR", err);
+          },
+        },
+      });
+
+      if (this.closed) {
+        await this.supervisor.close();
+        return;
+      }
+
+      this.started = true;
+      this.sendEnvelope({
+        type: "session.ready",
+        sessionId: msg.sessionId,
+        modelLive: this.supervisor.modelName,
+        modelCua: this.cuaAdapter.modelName,
+      });
+    } catch (error) {
+      this.reportUpstreamError("LIVE_CONNECT_FAILED", error);
+      await this.supervisor.close();
+    }
+  }
+
+  private async handleLiveToolCall(
+    call: LiveToolCall,
+    toolEntry: ActiveToolCallEntry,
+  ): Promise<void> {
+    if (this.closed || toolEntry.cancelledByServer) {
+      this.activeToolCalls.delete(call.id);
+      return;
+    }
+
+    const canSendToolResponse = (): boolean =>
+      !this.closed && !toolEntry.cancelledByServer;
+
+    try {
+      if (call.name === "run_desktop_automation") {
+        const goal =
+          typeof call.args.goal === "string" && call.args.goal.trim().length > 0
+            ? call.args.goal.trim()
+            : "Execute requested desktop task";
+        const maxSteps =
+          typeof call.args.maxSteps === "number" && Number.isFinite(call.args.maxSteps)
+            ? call.args.maxSteps
+            : undefined;
+
+        const runToken = Symbol(goal);
+        this.activeAutomationToken = runToken;
+        this.activeAutomationGoal = goal;
+        this.sendEnvelope({
+          type: "session.status",
+          interactionStatus: "IN_PROGRESS",
+          activeTask: goal,
+        });
+
+        try {
+          const outcome = await this.cuaRunner.run({
+            goal,
+            maxSteps,
+            signal: toolEntry.controller.signal,
+          });
+
+          if (canSendToolResponse()) {
+            await this.supervisor.sendToolResponse([
+              {
+                id: call.id,
+                name: call.name,
+                response: outcome,
+              },
+            ]);
+          }
+        } finally {
+          if (this.activeAutomationToken === runToken) {
+            this.activeAutomationToken = null;
+            this.activeAutomationGoal = undefined;
+            this.sendEnvelope({
+              type: "session.status",
+              interactionStatus: this.lastLiveStatus,
+            });
+          }
+        }
+        return;
+      }
+
+      if (call.name === "inspect_active_window") {
+        const frame = this.fence.latestFrame();
+        const result = await this.dispatchActionAndAwaitResult({
+          basisFrameId: frame?.frameId ?? 0,
+          basisCaptureNtpMs: frame?.captureNtpMs ?? 0,
+          displayGeneration: frame?.displayGeneration ?? 0,
+          action: { kind: "inspect" },
+          signal: toolEntry.controller.signal,
+        });
+        if (canSendToolResponse()) {
+          await this.supervisor.sendToolResponse([
+            {
+              id: call.id,
+              name: call.name,
+              response: {
+                status: result.status,
+                ...(result.axSnapshot !== undefined
+                  ? { axSnapshot: result.axSnapshot }
+                  : {}),
+                ...(result.detail ? { detail: result.detail } : {}),
+              },
+            },
+          ]);
+        }
+        return;
+      }
+
+      const actions = mapLiveToolCallToDesktopActions(call.name, call.args);
+      if (actions.length === 0) {
+        if (canSendToolResponse()) {
+          await this.supervisor.sendToolResponse([
+            {
+              id: call.id,
+              name: call.name,
+              response: {
+                status: "error",
+                error: `Unknown or empty co-pilot tool call: ${call.name}`,
+              },
+            },
+          ]);
+        }
+        return;
+      }
+
+      const frame = this.fence.latestFrame();
+      const basisFrameId = frame?.frameId ?? 0;
+      const basisCaptureNtpMs = frame?.captureNtpMs ?? 0;
+      const displayGeneration = frame?.displayGeneration ?? 0;
+
+      let finalStatus: CommandResultEnvelope["status"] = "ok";
+      let finalDetail: string | undefined;
+
+      for (const action of actions) {
+        if (toolEntry.cancelledByServer) {
+          return;
+        }
+        const check = this.fence.validateDispatch(
+          basisFrameId,
+          displayGeneration,
+          action,
+        );
+        if (!check.allowed) {
+          finalStatus = "skipped_stale";
+          finalDetail =
+            frame === null
+              ? "No screen capture frame available yet."
+              : "Annotation skipped due to stale frame or Escape interruption.";
+          break;
+        }
+
+        const res = await this.dispatchActionAndAwaitResult({
+          basisFrameId,
+          basisCaptureNtpMs,
+          displayGeneration,
+          action,
+          signal: toolEntry.controller.signal,
+        });
+        finalStatus = res.status;
+        finalDetail = res.detail;
+        if (res.status !== "ok") {
+          break;
+        }
+      }
+
+      if (canSendToolResponse()) {
+        await this.supervisor.sendToolResponse([
+          {
+            id: call.id,
+            name: call.name,
+            response: {
+              status: finalStatus,
+              ...(finalDetail ? { detail: finalDetail } : {}),
+            },
+          },
+        ]);
+      }
+    } catch (error) {
+      if (canSendToolResponse()) {
+        try {
+          await this.supervisor.sendToolResponse([
+            {
+              id: call.id,
+              name: call.name,
+              response: {
+                status: "error",
+                error: error instanceof Error ? error.message : String(error),
+              },
+            },
+          ]);
+        } catch {
+          // Ignore sendToolResponse errors during disconnect.
+        }
+      }
+    } finally {
+      this.activeToolCalls.delete(call.id);
+    }
+  }
+
+  private async dispatchActionAndAwaitResult(params: {
+    basisFrameId: number;
+    basisCaptureNtpMs: number;
+    displayGeneration: number;
+    action: DesktopAction;
+    intent?: string;
+    signal?: AbortSignal;
+  }): Promise<CommandResultEnvelope> {
+    const commandId = `cmd_${crypto.randomUUID()}`;
+    if (this.closed || params.signal?.aborted) {
+      return {
+        type: "command.result",
+        commandId,
+        status: "cancelled_by_user",
+      };
+    }
+
+    return await new Promise<CommandResultEnvelope>((resolve) => {
+      const cleanupAbort = (): void => {
+        params.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = (): void => {
+        const entry = this.pendingCommands.get(commandId);
+        if (entry) {
+          this.pendingCommands.delete(commandId);
+          clearTimeout(entry.timer);
+          this.sendEnvelope({
+            type: "command.dispatch",
+            commandId,
+            basisFrameId: params.basisFrameId,
+            basisCaptureNtpMs: params.basisCaptureNtpMs,
+            displayGeneration: params.displayGeneration,
+            op: "cancelled",
+            ...(params.intent ? { intent: params.intent } : {}),
+            action: params.action,
+          });
+          resolve({
+            type: "command.result",
+            commandId,
+            status: "cancelled_by_user",
+            detail: "Command aborted",
+          });
+        }
+      };
+
+      const timer = setTimeout(() => {
+        this.pendingCommands.delete(commandId);
+        cleanupAbort();
+        resolve({
+          type: "command.result",
+          commandId,
+          status: "error",
+          detail: `Timed out waiting for client command.result (${this.commandTimeoutMs}ms)`,
+        });
+      }, this.commandTimeoutMs);
+      timer.unref?.();
+
+      this.pendingCommands.set(commandId, {
+        commandId,
+        basisFrameId: params.basisFrameId,
+        basisCaptureNtpMs: params.basisCaptureNtpMs,
+        displayGeneration: params.displayGeneration,
+        action: params.action,
+        intent: params.intent,
+        resolve: (res) => {
+          cleanupAbort();
+          resolve(res);
+        },
+        timer,
+      });
+
+      params.signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.sendEnvelope({
+        type: "command.dispatch",
+        commandId,
+        basisFrameId: params.basisFrameId,
+        basisCaptureNtpMs: params.basisCaptureNtpMs,
+        displayGeneration: params.displayGeneration,
+        op: "ready",
+        ...(params.intent ? { intent: params.intent } : {}),
+        action: params.action,
+      });
+    });
+  }
+
+  private async dispatchConfirmAndAwaitDecision(params: {
+    basisFrame: RecordedFrame;
+    confirmId: string;
+    point: NormalizedPoint;
+    title: string;
+    timeoutMs: number;
+    signal: AbortSignal;
+  }): Promise<ConfirmDecisionOutcome> {
+    if (this.closed || params.signal.aborted) {
+      return "rejected";
+    }
+
+    const commandId = `cmd_${crypto.randomUUID()}`;
+    const confirmAction: DesktopAction = {
+      kind: "confirm",
+      confirmId: params.confirmId,
+      point: params.point,
+      title: params.title,
+      timeoutMs: params.timeoutMs,
+    };
+
+    return await new Promise<ConfirmDecisionOutcome>((resolve) => {
+      const cleanupAbort = (): void => {
+        params.signal.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = (): void => {
+        const entry = this.pendingConfirms.get(params.confirmId);
+        if (entry) {
+          this.pendingConfirms.delete(params.confirmId);
+          clearTimeout(entry.timer);
+          this.sendEnvelope({
+            type: "command.dispatch",
+            commandId,
+            basisFrameId: params.basisFrame.frameId,
+            basisCaptureNtpMs: params.basisFrame.captureNtpMs,
+            displayGeneration: params.basisFrame.displayGeneration,
+            op: "cancelled",
+            intent: params.title,
+            action: confirmAction,
+          });
+          resolve("rejected");
+        }
+      };
+
+      const timer = setTimeout(() => {
+        this.pendingConfirms.delete(params.confirmId);
+        cleanupAbort();
+        this.sendEnvelope({
+          type: "command.dispatch",
+          commandId,
+          basisFrameId: params.basisFrame.frameId,
+          basisCaptureNtpMs: params.basisFrame.captureNtpMs,
+          displayGeneration: params.basisFrame.displayGeneration,
+          op: "cancelled",
+          intent: params.title,
+          action: confirmAction,
+        });
+        resolve("timeout");
+      }, params.timeoutMs);
+      timer.unref?.();
+
+      this.pendingConfirms.set(params.confirmId, {
+        confirmId: params.confirmId,
+        commandId,
+        basisFrameId: params.basisFrame.frameId,
+        basisCaptureNtpMs: params.basisFrame.captureNtpMs,
+        displayGeneration: params.basisFrame.displayGeneration,
+        action: confirmAction,
+        intent: params.title,
+        resolve: (outcome) => {
+          cleanupAbort();
+          resolve(outcome);
+        },
+        timer,
+      });
+
+      params.signal.addEventListener("abort", onAbort, { once: true });
+
+      this.sendEnvelope({
+        type: "command.dispatch",
+        commandId,
+        basisFrameId: params.basisFrame.frameId,
+        basisCaptureNtpMs: params.basisFrame.captureNtpMs,
+        displayGeneration: params.basisFrame.displayGeneration,
+        op: "ready",
+        intent: params.title,
+        action: confirmAction,
+      });
+    });
+  }
+
+  private reportUpstreamError(code: string, error: unknown): void {
+    this.sendEnvelope({
+      type: "session.error",
+      code,
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+export function createGatewayServer(
+  opts: GatewayServerOptions,
+): GatewayServerHandle {
+  const idleTimeoutMs = opts.idleTimeoutMs ?? SKYPILOT_DEFAULT_IDLE_WATCHDOG_MS;
+  const liveFrameMinIntervalMs = opts.liveFrameMinIntervalMs ?? 1000;
+  const commandTimeoutMs = opts.commandTimeoutMs ?? 15000;
+  const maxPayload = opts.maxPayloadBytes ?? SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES;
+
+  // Disable internal adapter idle timer (idleTimeoutMs: 0) when supervised by LiveSessionSupervisor
+  // so there is only ONE authoritative idle watchdog per session.
+  const liveFactory =
+    opts.liveFactory ??
+    (() =>
+      new Gemini4LiveAdapter({
+        apiKey: opts.apiKey,
+        idleTimeoutMs: 0,
+      }));
+
+  const resolveCuaAdapter = (): CuaModelAdapter =>
+    opts.cuaAdapter ??
+    (opts.cuaFactory
+      ? opts.cuaFactory()
+      : new Gemini4HydrogenCuaAdapter({
+          apiKey: opts.apiKey,
+        }));
+
+  const server = http.createServer((req, res) => {
+    const method = req.method ?? "GET";
+    const pathname = safeParsePathname(req.url);
+
+    if (pathname === null) {
+      const badReq = JSON.stringify({ ok: false, error: "Bad Request" });
+      res.writeHead(400, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": Buffer.byteLength(badReq),
+      });
+      res.end(badReq);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/healthz") {
+      const payload = JSON.stringify({ ok: true });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": Buffer.byteLength(payload),
+      });
+      res.end(payload);
+      return;
+    }
+
+    const notFound = JSON.stringify({ ok: false, error: "Not Found" });
+    res.writeHead(404, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": Buffer.byteLength(notFound),
+    });
+    res.end(notFound);
+  });
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload });
+  const activeConnections = new Set<GatewaySessionConnection>();
+  const rawSockets = new Set<WebSocket>();
+
+  server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => {
+      socket.destroy();
+    });
+
+    const pathname = safeParsePathname(req.url);
+    if (pathname === null) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    if (pathname !== "/v1/session") {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  });
+
+  wss.on("connection", (ws) => {
+    rawSockets.add(ws);
+    const sessionConn = new GatewaySessionConnection({
+      ws,
+      liveFactory,
+      cuaAdapter: resolveCuaAdapter(),
+      idleTimeoutMs,
+      liveFrameMinIntervalMs,
+      cuaFreshFrameTimeoutMs: opts.cuaFreshFrameTimeoutMs,
+      cuaPostActionFrameWaitMs: opts.cuaPostActionFrameWaitMs,
+      confirmTimeoutMs: opts.confirmTimeoutMs,
+      commandTimeoutMs,
+    });
+    activeConnections.add(sessionConn);
+    sessionConn.attach();
+
+    ws.on("close", () => {
+      rawSockets.delete(ws);
+      activeConnections.delete(sessionConn);
+    });
+  });
+
+  const ready = new Promise<number>((resolve, reject) => {
+    const onError = (err: Error): void => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = (): void => {
+      server.off("error", onError);
+      const addr = server.address();
+      const resolvedPort =
+        typeof addr === "object" && addr !== null
+          ? (addr as AddressInfo).port
+          : opts.port;
+      resolve(resolvedPort);
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    if (opts.host) {
+      server.listen(opts.port, opts.host);
+    } else {
+      server.listen(opts.port);
+    }
+  });
+
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+
+    await Promise.allSettled(
+      [...activeConnections].map(async (conn) => {
+        await conn.teardown();
+      }),
+    );
+    activeConnections.clear();
+
+    for (const ws of rawSockets) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    rawSockets.clear();
+
+    await new Promise<void>((resolve) => {
+      wss.close(() => resolve());
+    });
+
+    if (server.listening) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+  };
+
+  return { server, ready, close };
+}
+
+function isCliEntrypoint(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) {
+    return false;
+  }
+  try {
+    const resolvedArgv = fs.realpathSync(path.resolve(argv1));
+    const currentFile = fs.realpathSync(new URL(import.meta.url));
+    return resolvedArgv === currentFile;
+  } catch {
+    return pathToFileURL(path.resolve(argv1)).href === import.meta.url;
+  }
+}
+
+if (isCliEntrypoint()) {
+  const port = Number(process.env.PORT ?? 8787);
+  const handle = createGatewayServer({ port });
+  void handle.ready.then((actualPort) => {
+    process.stdout.write(
+      `SkyPilot Gateway listening on http://127.0.0.1:${actualPort} (WS /v1/session)\n`,
+    );
+  });
+
+  const shutdown = (): void => {
+    void handle.close().finally(() => {
+      process.exit(0);
+    });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+}

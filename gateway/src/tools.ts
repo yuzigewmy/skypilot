@@ -1,0 +1,453 @@
+import {
+  Behavior,
+  Type,
+  type FunctionDeclaration,
+  type Schema,
+} from "@google/genai";
+import {
+  ShapeKindSchema,
+  type DesktopAction,
+  type NormalizedPoint,
+  type NormalizedRect,
+  type ShapeKind,
+} from "./protocol.js";
+
+const NORMALIZED_POINT_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  description: "Normalized 0..1000 integer screen coordinate relative to active captured display.",
+  properties: {
+    x: {
+      type: Type.INTEGER,
+      description: "Horizontal coordinate from 0 (left) to 1000 (right).",
+    },
+    y: {
+      type: Type.INTEGER,
+      description: "Vertical coordinate from 0 (top) to 1000 (bottom).",
+    },
+  },
+  required: ["x", "y"],
+};
+
+const NORMALIZED_RECT_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  description: "Normalized 0..1000 integer bounding rectangle {x1, y1, x2, y2}.",
+  properties: {
+    x1: { type: Type.INTEGER, description: "Start/left X coordinate (0..1000)." },
+    y1: { type: Type.INTEGER, description: "Start/top Y coordinate (0..1000)." },
+    x2: { type: Type.INTEGER, description: "End/right X coordinate (0..1000)." },
+    y2: { type: Type.INTEGER, description: "End/bottom Y coordinate (0..1000)." },
+  },
+  required: ["x1", "y1", "x2", "y2"],
+};
+
+export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
+  {
+    name: "draw_screen_annotation",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Visually guide the user on their macOS screen by drawing a smooth circle, box, arrow, line, polyline, or freehand ink stroke in normalized 0..1000 screen coordinates without moving their mouse.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        kind: {
+          type: Type.STRING,
+          enum: ["circle", "box", "arrow", "line", "polyline", "ink"],
+          description: "Visual annotation geometry to draw.",
+        },
+        id: {
+          type: Type.STRING,
+          description: "Optional annotation identifier so it can be replaced or cleared later.",
+        },
+        rect: NORMALIZED_RECT_SCHEMA,
+        points: {
+          type: Type.ARRAY,
+          items: NORMALIZED_POINT_SCHEMA,
+          description: "Ordered control points in 0..1000 space for ink or polyline strokes.",
+        },
+        tool: {
+          type: Type.STRING,
+          enum: ["pen", "highlighter"],
+          description: "Brush style when kind is 'ink'. Defaults to 'pen'.",
+        },
+        colorHex: {
+          type: Type.STRING,
+          description: "Optional hex color such as '#4DA3FF' or '#FFCC00'.",
+        },
+        label: {
+          type: Type.STRING,
+          description:
+            "Optional floating caption attached near the annotation; supports inline [[sf:symbol.name]] SF Symbols.",
+        },
+      },
+      required: ["kind"],
+    },
+  },
+  {
+    name: "show_glass_platter",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Display a translucent floating glass callout card (platter) on screen at a normalized 0..1000 rectangle. Use inline [[sf:symbol.name]] tokens in title or body for native macOS SF Symbols.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: {
+          type: Type.STRING,
+          description: "Optional platter identifier.",
+        },
+        rect: NORMALIZED_RECT_SCHEMA,
+        title: {
+          type: Type.STRING,
+          description:
+            "Concise card heading; encourage leading inline SF Symbols such as '[[sf:sparkles]] Tip'.",
+        },
+        body: {
+          type: Type.STRING,
+          description: "Helpful instructional body text (supports inline [[sf:symbol.name]] tokens).",
+        },
+        tintHex: {
+          type: Type.STRING,
+          description: "Optional glass accent tint hex color (e.g. '#4DA3FF').",
+        },
+      },
+      required: ["rect", "title", "body"],
+    },
+  },
+  {
+    name: "show_screen_label",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Place a rich floating typography badge/label on screen at normalized 0..1000 coordinates {x, y}. Supports inline [[sf:symbol.name]] SF Symbols.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: {
+          type: Type.STRING,
+          description: "Optional label identifier.",
+        },
+        x: {
+          type: Type.INTEGER,
+          description: "Horizontal normalized coordinate (0..1000).",
+        },
+        y: {
+          type: Type.INTEGER,
+          description: "Vertical normalized coordinate (0..1000).",
+        },
+        point: NORMALIZED_POINT_SCHEMA,
+        text: {
+          type: Type.STRING,
+          description: "Label text with optional inline [[sf:symbol.name]] icons.",
+        },
+        style: {
+          type: Type.STRING,
+          description: "Optional typography preset name.",
+        },
+        colorHex: {
+          type: Type.STRING,
+          description: "Optional hex text/accent color.",
+        },
+        emphasized: {
+          type: Type.BOOLEAN,
+          description: "Whether to emphasize the badge visually.",
+        },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "clear_screen_annotations",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Clear all co-pilot visual annotations/platters on the user's screen, or clear a specific annotation by targetId.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetId: {
+          type: Type.STRING,
+          description: "Optional specific annotation/platter ID to dismiss; omit to clear all.",
+        },
+      },
+    },
+  },
+  {
+    name: "inspect_active_window",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Inspect the pruned macOS Accessibility (AXUIElement) hierarchy of the frontmost application window for crisp UI element titles, roles, values, and links.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "run_desktop_automation",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Delegate a multi-step GUI automation goal to the background dual-cursor Computer Use agent (gemini-4-hydrogen) while continuing to speak natural conversational progress updates.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        goal: {
+          type: Type.STRING,
+          description:
+            "Clear description of the desktop GUI task to execute (e.g. 'Click Export and choose PDF').",
+        },
+        maxSteps: {
+          type: Type.INTEGER,
+          description: "Optional maximum number of GUI grounding turns (default 12).",
+        },
+      },
+      required: ["goal"],
+    },
+  },
+];
+
+export function clampNormalizedCoord(value: unknown, fallback = 500): number {
+  const numeric =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim().length > 0
+        ? Number(value)
+        : Number.NaN;
+  const base = Number.isFinite(numeric)
+    ? numeric
+    : Number.isFinite(fallback)
+      ? fallback
+      : 500;
+  const clamped = Math.max(0, Math.min(1000, Math.round(base)));
+  return clamped === 0 ? 0 : clamped;
+}
+
+export function clampNormalizedPoint(
+  raw: unknown,
+  fallbackX = 500,
+  fallbackY = 500,
+): NormalizedPoint {
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    return {
+      x: clampNormalizedCoord(rec.x, fallbackX),
+      y: clampNormalizedCoord(rec.y, fallbackY),
+    };
+  }
+  return {
+    x: clampNormalizedCoord(fallbackX, 500),
+    y: clampNormalizedCoord(fallbackY, 500),
+  };
+}
+
+export function clampNormalizedRect(
+  raw: unknown,
+  topLevelFallback?: Record<string, unknown>,
+): NormalizedRect | undefined {
+  const source =
+    raw && typeof raw === "object"
+      ? (raw as Record<string, unknown>)
+      : topLevelFallback &&
+          (topLevelFallback.x1 !== undefined ||
+            topLevelFallback.y1 !== undefined ||
+            topLevelFallback.x2 !== undefined ||
+            topLevelFallback.y2 !== undefined)
+        ? topLevelFallback
+        : null;
+
+  if (!source) {
+    return undefined;
+  }
+
+  return {
+    x1: clampNormalizedCoord(source.x1, 400),
+    y1: clampNormalizedCoord(source.y1, 400),
+    x2: clampNormalizedCoord(source.x2, 600),
+    y2: clampNormalizedCoord(source.y2, 600),
+  };
+}
+
+function parsePointsList(rawPoints: unknown): NormalizedPoint[] {
+  if (!Array.isArray(rawPoints)) {
+    return [];
+  }
+  return rawPoints
+    .filter((item) => item && typeof item === "object")
+    .map((item) => clampNormalizedPoint(item));
+}
+
+function optionalNonEmptyString(val: unknown): string | undefined {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+function synthesizeRectFromPoints(points: NormalizedPoint[]): NormalizedRect {
+  if (points.length >= 2) {
+    const p0 = points[0]!;
+    const p1 = points[points.length - 1]!;
+    return { x1: p0.x, y1: p0.y, x2: p1.x, y2: p1.y };
+  }
+  const center = points[0] ?? { x: 500, y: 500 };
+  return {
+    x1: clampNormalizedCoord(center.x - 30),
+    y1: clampNormalizedCoord(center.y - 30),
+    x2: clampNormalizedCoord(center.x + 30),
+    y2: clampNormalizedCoord(center.y + 30),
+  };
+}
+
+export function mapLiveToolCallToDesktopActions(
+  name: string,
+  args: Record<string, unknown>,
+): DesktopAction[] {
+  switch (name) {
+    case "draw_screen_annotation": {
+      const rawKind = typeof args.kind === "string" ? args.kind.trim() : "circle";
+      const id = optionalNonEmptyString(args.id);
+      const colorHex = optionalNonEmptyString(args.colorHex);
+      const caption = optionalNonEmptyString(args.label);
+      const points = parsePointsList(args.points);
+      const rect = clampNormalizedRect(args.rect, args);
+      const actions: DesktopAction[] = [];
+
+      if (rawKind === "ink") {
+        const inkPoints =
+          points.length > 0
+            ? points
+            : rect
+              ? [
+                  { x: rect.x1, y: rect.y1 },
+                  { x: rect.x2, y: rect.y2 },
+                ]
+              : [{ x: 500, y: 500 }];
+        const tool = args.tool === "highlighter" ? "highlighter" : "pen";
+        actions.push({
+          kind: "ink",
+          ...(id ? { id } : {}),
+          tool,
+          points: inkPoints,
+          ...(colorHex ? { colorHex } : {}),
+        });
+      } else {
+        const parsedShape = ShapeKindSchema.safeParse(rawKind);
+        const shape: ShapeKind = parsedShape.success ? parsedShape.data : "circle";
+        if (shape === "polyline") {
+          const polyPoints =
+            points.length >= 2
+              ? points
+              : rect
+                ? [
+                    { x: rect.x1, y: rect.y1 },
+                    { x: rect.x2, y: rect.y2 },
+                  ]
+                : [
+                    { x: 450, y: 500 },
+                    { x: 550, y: 500 },
+                  ];
+          actions.push({
+            kind: "shape",
+            ...(id ? { id } : {}),
+            shape: "polyline",
+            ...(rect ? { rect } : {}),
+            points: polyPoints,
+            ...(colorHex ? { colorHex } : {}),
+          });
+        } else {
+          const effectiveRect = rect ?? synthesizeRectFromPoints(points);
+          actions.push({
+            kind: "shape",
+            ...(id ? { id } : {}),
+            shape,
+            rect: effectiveRect,
+            ...(points.length >= 2 ? { points } : {}),
+            ...(colorHex ? { colorHex } : {}),
+          });
+        }
+      }
+
+      if (caption) {
+        const anchorPoint: NormalizedPoint = rect
+          ? { x: rect.x1, y: clampNormalizedCoord(Math.min(rect.y1, rect.y2) - 24) }
+          : points[0] ?? { x: 500, y: 500 };
+        actions.push({
+          kind: "label",
+          ...(id ? { id: `${id}_label` } : {}),
+          point: anchorPoint,
+          text: caption,
+          ...(colorHex ? { colorHex } : {}),
+        });
+      }
+
+      return actions;
+    }
+
+    case "show_glass_platter": {
+      const id = optionalNonEmptyString(args.id);
+      const tintHex = optionalNonEmptyString(args.tintHex);
+      const rect = clampNormalizedRect(args.rect, args) ?? {
+        x1: 620,
+        y1: 80,
+        x2: 940,
+        y2: 240,
+      };
+      const title = typeof args.title === "string" ? args.title : "SkyPilot";
+      const body = typeof args.body === "string" ? args.body : "";
+      return [
+        {
+          kind: "platter",
+          ...(id ? { id } : {}),
+          rect,
+          title,
+          body,
+          ...(tintHex ? { tintHex } : {}),
+        },
+      ];
+    }
+
+    case "show_screen_label": {
+      const id = optionalNonEmptyString(args.id);
+      const style = optionalNonEmptyString(args.style);
+      const colorHex = optionalNonEmptyString(args.colorHex);
+      const point =
+        args.point && typeof args.point === "object"
+          ? clampNormalizedPoint(args.point)
+          : {
+              x: clampNormalizedCoord(args.x, 500),
+              y: clampNormalizedCoord(args.y, 500),
+            };
+      const text =
+        typeof args.text === "string"
+          ? args.text
+          : typeof args.label === "string"
+            ? args.label
+            : "";
+      return [
+        {
+          kind: "label",
+          ...(id ? { id } : {}),
+          point,
+          text,
+          ...(style ? { style } : {}),
+          ...(colorHex ? { colorHex } : {}),
+          ...(typeof args.emphasized === "boolean" ? { emphasized: args.emphasized } : {}),
+        },
+      ];
+    }
+
+    case "clear_screen_annotations": {
+      const targetId = optionalNonEmptyString(args.targetId);
+      return [
+        {
+          kind: "clear_annotations",
+          ...(targetId ? { targetId } : {}),
+        },
+      ];
+    }
+
+    case "inspect_active_window": {
+      return [{ kind: "inspect" }];
+    }
+
+    case "run_desktop_automation": {
+      // Delegated asynchronously to CuaRunner by the session orchestrator.
+      return [];
+    }
+
+    default:
+      return [];
+  }
+}

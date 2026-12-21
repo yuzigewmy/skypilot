@@ -1,0 +1,1984 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import http from "node:http";
+import net, { type AddressInfo } from "node:net";
+import WebSocket from "ws";
+import { Behavior } from "@google/genai";
+import {
+  LIVE_COPILOT_TOOLS,
+  clampNormalizedCoord,
+  mapLiveToolCallToDesktopActions,
+} from "../src/tools.js";
+import {
+  Gemini4HydrogenCuaAdapter,
+  isHighRiskIntent,
+  mapCuaCallToDesktopActions,
+  type CuaModelAdapter,
+  type CuaTurnRequest,
+  type CuaTurnResponse,
+} from "../src/cua-runner.js";
+import {
+  Gemini4LiveAdapter,
+  type LiveAdapterCallbacks,
+  type LiveConnectOptions,
+  type LiveModelAdapter,
+  type LiveToolResponseItem,
+} from "../src/live-session.js";
+import type { z } from "zod";
+import { createGatewayServer, type GatewayServerHandle } from "../src/server.js";
+import {
+  ServerEnvelopeSchema,
+  type ClientEnvelopeSchema,
+  type ServerEnvelope,
+} from "../src/protocol.js";
+
+type ClientWireInput = z.input<typeof ClientEnvelopeSchema>;
+
+class MockLiveAdapter implements LiveModelAdapter {
+  public readonly modelName = "gemini-4-live";
+  public connectCalls: LiveConnectOptions[] = [];
+  public audioInputs: Array<{ pcm16Base64: string; sampleRate: number }> = [];
+  public audioEndCount = 0;
+  public videoFrames: string[] = [];
+  public textInputs: string[] = [];
+  public toolResponses: LiveToolResponseItem[][] = [];
+  public closeCount = 0;
+  public callbacks: LiveAdapterCallbacks | null = null;
+  private open = false;
+
+  public async connect(options: LiveConnectOptions): Promise<void> {
+    this.connectCalls.push(options);
+    this.callbacks = options.callbacks;
+    this.open = true;
+    options.callbacks.onReady?.();
+  }
+
+  public sendAudio(pcm16Base64: string, sampleRate = 16000): void {
+    this.audioInputs.push({ pcm16Base64, sampleRate });
+  }
+
+  public sendAudioEnd(): void {
+    this.audioEndCount += 1;
+  }
+
+  public sendVideoFrame(jpegBase64: string): void {
+    this.videoFrames.push(jpegBase64);
+  }
+
+  public sendText(text: string): void {
+    this.textInputs.push(text);
+  }
+
+  public sendToolResponse(responses: LiveToolResponseItem[]): void {
+    this.toolResponses.push(responses);
+  }
+
+  public close(): void {
+    if (this.open) {
+      this.open = false;
+    }
+    this.closeCount += 1;
+  }
+
+  public isOpen(): boolean {
+    return this.open;
+  }
+}
+
+class ScriptedCuaAdapter implements CuaModelAdapter {
+  public readonly modelName = "gemini-4-hydrogen";
+  public requests: CuaTurnRequest[] = [];
+  private readonly handlers: Array<(req: CuaTurnRequest) => Promise<CuaTurnResponse> | CuaTurnResponse>;
+
+  public constructor(
+    handlers: Array<(req: CuaTurnRequest) => Promise<CuaTurnResponse> | CuaTurnResponse>,
+  ) {
+    this.handlers = [...handlers];
+  }
+
+  public async nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse> {
+    this.requests.push(request);
+    const handler = this.handlers.shift();
+    if (!handler) {
+      return {
+        interactionId: `ix_done_${this.requests.length}`,
+        calls: [],
+        outputText: "Completed.",
+      };
+    }
+    return await handler(request);
+  }
+}
+
+class WsTestClient {
+  public readonly ws: WebSocket;
+  private readonly inbox: ServerEnvelope[] = [];
+  private readonly waiters: Array<{
+    predicate: (msg: ServerEnvelope) => boolean;
+    resolve: (msg: ServerEnvelope) => void;
+    reject: (err: Error) => void;
+    timer: NodeJS.Timeout;
+  }> = [];
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.on("message", (raw) => {
+      const parsed = ServerEnvelopeSchema.parse(JSON.parse(raw.toString()));
+      for (let i = 0; i < this.waiters.length; i += 1) {
+        const waiter = this.waiters[i];
+        if (waiter && waiter.predicate(parsed)) {
+          this.waiters.splice(i, 1);
+          clearTimeout(waiter.timer);
+          waiter.resolve(parsed);
+          return;
+        }
+      }
+      this.inbox.push(parsed);
+    });
+  }
+
+  public static async connect(url: string): Promise<WsTestClient> {
+    const ws = new WebSocket(url);
+    const client = new WsTestClient(ws);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", (err) => reject(err));
+    });
+    return client;
+  }
+
+  public send(msg: ClientWireInput): void {
+    this.ws.send(JSON.stringify(msg));
+  }
+
+  public async waitFor<T extends ServerEnvelope["type"]>(
+    type: T,
+    predicate?: (msg: Extract<ServerEnvelope, { type: T }>) => boolean,
+    timeoutMs = 2000,
+  ): Promise<Extract<ServerEnvelope, { type: T }>> {
+    const matchFn = (msg: ServerEnvelope): msg is Extract<ServerEnvelope, { type: T }> =>
+      msg.type === type &&
+      (predicate ? predicate(msg as Extract<ServerEnvelope, { type: T }>) : true);
+
+    const existingIdx = this.inbox.findIndex(matchFn);
+    if (existingIdx >= 0) {
+      const [found] = this.inbox.splice(existingIdx, 1);
+      return found as Extract<ServerEnvelope, { type: T }>;
+    }
+
+    return await new Promise<Extract<ServerEnvelope, { type: T }>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.timer === timer);
+        if (idx >= 0) {
+          this.waiters.splice(idx, 1);
+        }
+        reject(
+          new Error(
+            `Timed out waiting for ServerEnvelope "${type}". Inbox: ${JSON.stringify(this.inbox)}`,
+          ),
+        );
+      }, timeoutMs);
+
+      this.waiters.push({
+        predicate: matchFn,
+        resolve: resolve as (msg: ServerEnvelope) => void,
+        reject,
+        timer,
+      });
+    });
+  }
+
+  public drainReceived(): ServerEnvelope[] {
+    return this.inbox.splice(0, this.inbox.length);
+  }
+
+  public async close(): Promise<void> {
+    if (
+      this.ws.readyState === WebSocket.CLOSED ||
+      this.ws.readyState === WebSocket.CLOSING
+    ) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.ws.once("close", () => resolve());
+      this.ws.close();
+    });
+  }
+}
+
+async function waitForCondition(
+  condition: () => boolean,
+  timeoutMs = 2000,
+  intervalMs = 10,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
+  it("declares every tool in LIVE_COPILOT_TOOLS with behavior === 'NON_BLOCKING'", () => {
+    const names = LIVE_COPILOT_TOOLS.map((t) => t.name);
+    expect(names).toEqual([
+      "draw_screen_annotation",
+      "show_glass_platter",
+      "show_screen_label",
+      "clear_screen_annotations",
+      "inspect_active_window",
+      "run_desktop_automation",
+    ]);
+
+    for (const declaration of LIVE_COPILOT_TOOLS) {
+      expect(declaration.behavior).toBe("NON_BLOCKING");
+      expect(declaration.behavior).toBe(Behavior.NON_BLOCKING);
+      expect(declaration.description).toBeTruthy();
+    }
+  });
+
+  it("clamps and maps co-pilot visual tool arguments into valid 0..1000 DesktopActions", () => {
+    expect(clampNormalizedCoord(-45.7)).toBe(0);
+    expect(clampNormalizedCoord(1205.2)).toBe(1000);
+    expect(clampNormalizedCoord(499.6)).toBe(500);
+    expect(clampNormalizedCoord(Number.NaN, 250)).toBe(250);
+
+    const platterActions = mapLiveToolCallToDesktopActions("show_glass_platter", {
+      id: "plat_1",
+      rect: { x1: -10, y1: 120.4, x2: 1400, y2: 360.8 },
+      title: "[[sf:sparkles]] Export Settings",
+      body: "Choose lossless PNG before exporting.",
+      tintHex: "#4DA3FF",
+    });
+    expect(platterActions).toEqual([
+      {
+        kind: "platter",
+        id: "plat_1",
+        rect: { x1: 0, y1: 120, x2: 1000, y2: 361 },
+        title: "[[sf:sparkles]] Export Settings",
+        body: "Choose lossless PNG before exporting.",
+        tintHex: "#4DA3FF",
+      },
+    ]);
+
+    const inkActions = mapLiveToolCallToDesktopActions("draw_screen_annotation", {
+      kind: "ink",
+      id: "ink_1",
+      tool: "highlighter",
+      points: [
+        { x: -5, y: 10.2 },
+        { x: 500.4, y: 1005 },
+      ],
+      colorHex: "#FFEE00",
+      label: "[[sf:hand.point.up.left]] Highlighted row",
+    });
+    expect(inkActions).toHaveLength(2);
+    expect(inkActions[0]).toEqual({
+      kind: "ink",
+      id: "ink_1",
+      tool: "highlighter",
+      points: [
+        { x: 0, y: 10 },
+        { x: 500, y: 1000 },
+      ],
+      colorHex: "#FFEE00",
+    });
+    expect(inkActions[1]?.kind).toBe("label");
+
+    const labelActions = mapLiveToolCallToDesktopActions("show_screen_label", {
+      x: 333.3,
+      y: 777.7,
+      text: "[[sf:arrow.up.doc]] Upload PDF",
+    });
+    expect(labelActions).toEqual([
+      {
+        kind: "label",
+        point: { x: 333, y: 778 },
+        text: "[[sf:arrow.up.doc]] Upload PDF",
+      },
+    ]);
+
+    expect(
+      mapLiveToolCallToDesktopActions("clear_screen_annotations", { targetId: "plat_1" }),
+    ).toEqual([{ kind: "clear_annotations", targetId: "plat_1" }]);
+
+    expect(mapLiveToolCallToDesktopActions("inspect_active_window", {})).toEqual([
+      { kind: "inspect" },
+    ]);
+  });
+
+  it("maps built-in computer_use calls and classifies high-risk destructive/external intents", () => {
+    expect(
+      mapCuaCallToDesktopActions("click", { x: 120.4, y: 880.6, intent: "Select row" }).actions,
+    ).toEqual([{ kind: "click", point: { x: 120, y: 881 }, button: "left" }]);
+
+    expect(
+      mapCuaCallToDesktopActions("triple_click", { x: 200, y: 300 }).actions,
+    ).toEqual([
+      { kind: "double_click", point: { x: 200, y: 300 } },
+      { kind: "click", point: { x: 200, y: 300 }, button: "left" },
+    ]);
+
+    expect(
+      mapCuaCallToDesktopActions("middle_click", { x: 250, y: 350 }).actions,
+    ).toEqual([{ kind: "click", point: { x: 250, y: 350 }, button: "middle" }]);
+
+    expect(
+      mapCuaCallToDesktopActions("drag_and_drop", {
+        start_x: -4,
+        start_y: 50,
+        end_x: 900,
+        end_y: 1200,
+      }).actions,
+    ).toEqual([
+      {
+        kind: "drag",
+        from: { x: 0, y: 50 },
+        to: { x: 900, y: 1000 },
+      },
+    ]);
+
+    expect(
+      mapCuaCallToDesktopActions("scroll", {
+        x: 500,
+        y: 500,
+        direction: "down",
+        magnitude_in_pixels: 240,
+      }).actions,
+    ).toEqual([
+      {
+        kind: "scroll",
+        point: { x: 500, y: 500 },
+        deltaX: 0,
+        deltaY: -240,
+      },
+    ]);
+
+    expect(
+      mapCuaCallToDesktopActions("key_combination", { keys: "Command+Shift+P" }).actions,
+    ).toEqual([{ kind: "hotkey", keys: ["Command", "Shift", "P"] }]);
+
+    expect(mapCuaCallToDesktopActions("wait_5_seconds", {}).actions).toEqual([
+      { kind: "wait", milliseconds: 5000 },
+    ]);
+
+    const safeClick = isHighRiskIntent(
+      { kind: "click", point: { x: 100, y: 200 }, button: "left" },
+      "Open the view filter dropdown",
+    );
+    expect(safeClick.highRisk).toBe(false);
+
+    const dangerousDelete = isHighRiskIntent(
+      { kind: "click", point: { x: 840, y: 120 }, button: "left" },
+      "Delete selected invoice",
+    );
+    expect(dangerousDelete.highRisk).toBe(true);
+    expect(dangerousDelete.summary).toContain("Delete selected invoice");
+
+    const dangerousRm = isHighRiskIntent(
+      { kind: "type", text: "rm -rf ./build", pressEnter: true },
+      "Run shell command",
+    );
+    expect(dangerousRm.highRisk).toBe(true);
+
+    const dangerousQuit = isHighRiskIntent({
+      kind: "hotkey",
+      keys: ["Command", "Q"],
+    });
+    expect(dangerousQuit.highRisk).toBe(true);
+  });
+});
+
+describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", () => {
+  let gateway: GatewayServerHandle | null = null;
+  let unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown): void => {
+    unhandledRejections.push(reason);
+  };
+
+  beforeEach(() => {
+    unhandledRejections = [];
+    process.on("unhandledRejection", onUnhandledRejection);
+  });
+
+  afterEach(async () => {
+    if (gateway) {
+      await gateway.close();
+      gateway = null;
+    }
+    process.off("unhandledRejection", onUnhandledRejection);
+    expect(unhandledRejections).toEqual([]);
+  });
+
+  it("serves GET /healthz and bridges session.start, frame throttling, show_glass_platter, inspect_active_window, and voice events", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    const cuaAdapter = new ScriptedCuaAdapter([]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      liveFrameMinIntervalMs: 1000,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const healthRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toEqual({ ok: true });
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_01",
+      display: {
+        id: 1,
+        originX: 0,
+        originY: 0,
+        widthPoints: 1440,
+        heightPoints: 900,
+        scaleFactor: 2,
+      },
+      voiceName: "Kore",
+    });
+
+    const ready = await client.waitFor("session.ready");
+    expect(ready).toEqual({
+      type: "session.ready",
+      sessionId: "sess_01",
+      modelLive: "gemini-4-live",
+      modelCua: "gemini-4-hydrogen",
+    });
+
+    // Send two rapid frames: only 1st forwarded to Live API (throttled), both stored in CausalFrameFence!
+    client.send({
+      type: "media.frame",
+      frameId: 10,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "FRAME_10_JPEG",
+    });
+    client.send({
+      type: "media.frame",
+      frameId: 11,
+      captureNtpMs: 1100,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "FRAME_11_JPEG",
+    });
+
+    await waitForCondition(() => liveAdapter.videoFrames.length === 1);
+    expect(liveAdapter.videoFrames).toEqual(["FRAME_10_JPEG"]);
+
+    // Emit show_glass_platter tool call -> must stamp latest frame #11!
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "call_platter_1",
+        name: "show_glass_platter",
+        args: {
+          id: "card_export",
+          rect: { x1: 600, y1: 100, x2: 920, y2: 260 },
+          title: "[[sf:square.and.arrow.up]] Export",
+          body: "Click here to export your report.",
+        },
+      },
+    ]);
+
+    const platterDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "platter",
+    );
+    expect(platterDispatch.basisFrameId).toBe(11);
+    expect(platterDispatch.displayGeneration).toBe(1);
+    expect(platterDispatch.action).toEqual({
+      kind: "platter",
+      id: "card_export",
+      rect: { x1: 600, y1: 100, x2: 920, y2: 260 },
+      title: "[[sf:square.and.arrow.up]] Export",
+      body: "Click here to export your report.",
+    });
+
+    client.send({
+      type: "command.result",
+      commandId: platterDispatch.commandId,
+      status: "ok",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    expect(liveAdapter.toolResponses[0]).toEqual([
+      {
+        id: "call_platter_1",
+        name: "show_glass_platter",
+        response: { status: "ok" },
+      },
+    ]);
+
+    // Emit inspect_active_window tool call -> returns axSnapshot in toolResponse
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "call_inspect_1",
+        name: "inspect_active_window",
+        args: {},
+      },
+    ]);
+    const inspectDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "inspect",
+    );
+    client.send({
+      type: "command.result",
+      commandId: inspectDispatch.commandId,
+      status: "ok",
+      axSnapshot: "AXWindow 'Invoices' -> AXButton 'Export'",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 2);
+    expect(liveAdapter.toolResponses[1]?.[0]?.response).toEqual({
+      status: "ok",
+      axSnapshot: "AXWindow 'Invoices' -> AXButton 'Export'",
+    });
+
+    // Forward voice audio, transcript, interruption, and interactionStatus
+    liveAdapter.callbacks?.onAudio?.("PCM24_CHUNK");
+    liveAdapter.callbacks?.onTranscript?.({
+      role: "assistant",
+      text: "Highlighting Export for you.",
+      final: true,
+    });
+    liveAdapter.callbacks?.onInterrupted?.();
+    liveAdapter.callbacks?.onInteractionStatus?.("IN_PROGRESS");
+
+    expect(await client.waitFor("voice.audio")).toEqual({
+      type: "voice.audio",
+      pcm24Base64: "PCM24_CHUNK",
+    });
+    expect(await client.waitFor("voice.transcript")).toEqual({
+      type: "voice.transcript",
+      role: "assistant",
+      text: "Highlighting Export for you.",
+      final: true,
+    });
+    expect(await client.waitFor("voice.interrupted")).toEqual({
+      type: "voice.interrupted",
+    });
+    expect(await client.waitFor("session.status")).toEqual({
+      type: "session.status",
+      interactionStatus: "IN_PROGRESS",
+    });
+
+    await client.close();
+  });
+
+  it("skips stale CUA action when input.nack arrives mid-flight and resumes cleanly on fresh post-NACK frame", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    let releaseFirstTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+    let firstTurnEntered = false;
+
+    const cuaAdapter = new ScriptedCuaAdapter([
+      async () => {
+        firstTurnEntered = true;
+        await firstTurnGate;
+        return {
+          interactionId: "ix_1",
+          calls: [
+            {
+              id: "cua_click_stale",
+              name: "click",
+              args: { x: 400, y: 300, intent: "Click Filter button" },
+            },
+          ],
+        };
+      },
+      async (req) => {
+        // Verify CuaRunner reported skipped_stale and attached the fresh post-NACK frame!
+        expect(req.previousInteractionId).toBe("ix_1");
+        expect(req.functionResults?.[0]?.result).toMatchObject({
+          status: "skipped_stale",
+        });
+        expect(req.functionResults?.[0]?.screenshot?.dataBase64).toBe("FRESH_FRAME_21");
+        return {
+          interactionId: "ix_2",
+          calls: [
+            {
+              id: "cua_click_fresh",
+              name: "click",
+              args: { x: 450, y: 320, intent: "Click relocated Filter button" },
+            },
+          ],
+        };
+      },
+      async () => ({
+        interactionId: "ix_3",
+        calls: [],
+        outputText: "Filter applied cleanly.",
+      }),
+    ]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      cuaFreshFrameTimeoutMs: 1000,
+      cuaPostActionFrameWaitMs: 25,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_nack",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+
+    // Pre-NACK frame #20
+    client.send({
+      type: "media.frame",
+      frameId: 20,
+      captureNtpMs: 2000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "PRE_NACK_FRAME_20",
+    });
+    await waitForCondition(() => liveAdapter.videoFrames.length === 1);
+
+    // Trigger background desktop automation
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "live_auto_1",
+        name: "run_desktop_automation",
+        args: { goal: "Open the Filter menu", maxSteps: 5 },
+      },
+    ]);
+
+    await waitForCondition(() => firstTurnEntered);
+
+    // Human moves physical pointer mid-flight -> sends input.nack requiring frameId >= 21!
+    client.send({
+      type: "input.nack",
+      revision: 1,
+      scope: "pointer",
+      observedAtNtpMs: 2050,
+      latestValidFrameId: 21,
+    });
+
+    // Give gateway a tick to process input.nack, then let CUA turn 1 return its stale click
+    await new Promise((r) => setTimeout(r, 20));
+    releaseFirstTurn();
+
+    // Send fresh post-NACK frame #21
+    await new Promise((r) => setTimeout(r, 20));
+    client.send({
+      type: "media.frame",
+      frameId: 21,
+      captureNtpMs: 2150,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "FRESH_FRAME_21",
+    });
+
+    // The ONLY click dispatched to the client must be from frame #21 (450, 320), NEVER the stale (400, 300) click!
+    const dispatchedClick = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click",
+    );
+    expect(dispatchedClick.basisFrameId).toBe(21);
+    expect(dispatchedClick.action).toEqual({
+      kind: "click",
+      point: { x: 450, y: 320 },
+      button: "left",
+    });
+
+    client.send({
+      type: "command.result",
+      commandId: dispatchedClick.commandId,
+      status: "ok",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    expect(liveAdapter.toolResponses[0]?.[0]).toMatchObject({
+      id: "live_auto_1",
+      name: "run_desktop_automation",
+      response: {
+        status: "ok",
+        summary: "Filter applied cleanly.",
+        skippedStaleCount: 1,
+      },
+    });
+
+    await client.close();
+  });
+
+  it("gates high-risk CUA intent behind confirm command.dispatch, rejecting on approved: false and executing only on approved: true", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    const cuaAdapter = new ScriptedCuaAdapter([
+      // Run 1: user will reject confirmation
+      () => ({
+        interactionId: "ix_del_1",
+        calls: [
+          {
+            id: "cua_del_1",
+            name: "click",
+            args: { x: 880, y: 140, intent: "Delete selected invoice" },
+          },
+        ],
+      }),
+      // Run 2: user will approve confirmation
+      () => ({
+        interactionId: "ix_del_2",
+        calls: [
+          {
+            id: "cua_del_2",
+            name: "click",
+            args: { x: 880, y: 140, intent: "Delete selected invoice" },
+          },
+        ],
+      }),
+      () => ({
+        interactionId: "ix_del_3",
+        calls: [],
+        outputText: "Invoice deleted after confirmation.",
+      }),
+    ]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      cuaPostActionFrameWaitMs: 20,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_confirm",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+
+    client.send({
+      type: "media.frame",
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "INVOICE_FRAME_1",
+    });
+    await waitForCondition(() => liveAdapter.videoFrames.length === 1);
+
+    // --- Attempt 1: User denies confirmation ---
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "auto_del_deny",
+        name: "run_desktop_automation",
+        args: { goal: "Delete selected invoice" },
+      },
+    ]);
+
+    const confirmDispatch1 = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "confirm",
+    );
+    expect(confirmDispatch1.action.kind).toBe("confirm");
+    if (confirmDispatch1.action.kind !== "confirm") {
+      throw new Error("Expected confirm action");
+    }
+    expect(confirmDispatch1.action.point).toEqual({ x: 880, y: 140 });
+    expect(confirmDispatch1.action.timeoutMs).toBe(10000);
+    expect(confirmDispatch1.action.title).toContain("Delete selected invoice");
+
+    client.send({
+      type: "confirm.decision",
+      confirmId: confirmDispatch1.action.confirmId,
+      approved: false,
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
+      status: "cancelled_by_user",
+    });
+
+    // Ensure NO click dispatch was emitted when rejected!
+    const strayDispatches = client
+      .drainReceived()
+      .filter((m) => m.type === "command.dispatch");
+    expect(strayDispatches).toEqual([]);
+
+    // --- Attempt 2: User approves confirmation ---
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "auto_del_approve",
+        name: "run_desktop_automation",
+        args: { goal: "Delete selected invoice" },
+      },
+    ]);
+
+    const confirmDispatch2 = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "confirm",
+    );
+    if (confirmDispatch2.action.kind !== "confirm") {
+      throw new Error("Expected confirm action");
+    }
+
+    client.send({
+      type: "confirm.decision",
+      confirmId: confirmDispatch2.action.confirmId,
+      approved: true,
+    });
+
+    const clickDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click",
+    );
+    expect(clickDispatch.action).toEqual({
+      kind: "click",
+      point: { x: 880, y: 140 },
+      button: "left",
+    });
+
+    client.send({
+      type: "command.result",
+      commandId: clickDispatch.commandId,
+      status: "ok",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 2);
+    expect(liveAdapter.toolResponses[1]?.[0]?.response).toMatchObject({
+      status: "ok",
+      summary: "Invoice deleted after confirmation.",
+    });
+
+    await client.close();
+  });
+
+  it("enforces upstream lifecycle safety: idle watchdog expiry, upstream goAway, lazy reconnect, and downstream WS disconnect all close upstream deterministically", async () => {
+    const createdAdapters: MockLiveAdapter[] = [];
+    gateway = createGatewayServer({
+      port: 0,
+      idleTimeoutMs: 70,
+      liveFactory: () => {
+        const adapter = new MockLiveAdapter();
+        createdAdapters.push(adapter);
+        return adapter;
+      },
+      cuaAdapter: new ScriptedCuaAdapter([]),
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_lifecycle",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+    expect(createdAdapters).toHaveLength(1);
+    const adapter1 = createdAdapters[0]!;
+    expect(adapter1.isOpen()).toBe(true);
+
+    // 1. Wait past idleTimeoutMs (70ms) without client input -> watchdog closes adapter1 cleanly
+    await waitForCondition(() => adapter1.closeCount >= 1, 1000);
+    expect(adapter1.isOpen()).toBe(false);
+
+    // 2. Sending new client input lazily reconnects a fresh upstream session (adapter2) and forwards input!
+    client.send({
+      type: "input.text",
+      text: "Are you still with me?",
+    });
+    await waitForCondition(() => createdAdapters.length === 2 && createdAdapters[1]!.textInputs.length === 1);
+    const adapter2 = createdAdapters[1]!;
+    expect(adapter2.textInputs).toEqual(["Are you still with me?"]);
+    expect(adapter2.isOpen()).toBe(true);
+
+    // 3. Upstream emits goAway -> closes adapter2 cleanly
+    adapter2.callbacks?.onGoAway?.("5s");
+    await waitForCondition(() => adapter2.closeCount >= 1);
+    expect(adapter2.isOpen()).toBe(false);
+
+    // 4. Sending audio lazily reconnects adapter3, then downstream WS disconnect immediately closes adapter3!
+    client.send({
+      type: "media.audio",
+      pcm16Base64: "AAAA",
+      sampleRate: 16000,
+    });
+    await waitForCondition(() => createdAdapters.length === 3 && createdAdapters[2]!.audioInputs.length === 1);
+    const adapter3 = createdAdapters[2]!;
+    expect(adapter3.isOpen()).toBe(true);
+
+    await client.close();
+    await waitForCondition(() => adapter3.closeCount >= 1);
+    expect(adapter3.isOpen()).toBe(false);
+  });
+
+  it("configures Gemini4LiveAdapter (v1beta, NON_BLOCKING tools, sendRealtimeInput) and Gemini4HydrogenCuaAdapter (v1 interactions.create computer_use) strictly", async () => {
+    const sentRealtimeInputs: unknown[] = [];
+    const sentToolResponses: unknown[] = [];
+    let liveClosed = false;
+    let connectParamsCaptured: unknown = null;
+    let capturedCallbacks: LiveAdapterCallbacks | null = null;
+
+    const fakeLiveClient = {
+      live: {
+        connect: async (params: {
+          model: string;
+          config: Record<string, unknown>;
+          callbacks: {
+            onopen?: () => void;
+            onmessage: (msg: Record<string, unknown>) => void;
+            onclose?: (ev: { code?: number; reason?: string }) => void;
+          };
+        }) => {
+          connectParamsCaptured = params;
+          params.callbacks.onopen?.();
+          return {
+            sendRealtimeInput: (p: unknown) => {
+              sentRealtimeInputs.push(p);
+            },
+            sendToolResponse: (p: unknown) => {
+              sentToolResponses.push(p);
+            },
+            close: () => {
+              liveClosed = true;
+            },
+          };
+        },
+      },
+    };
+
+    const live = new Gemini4LiveAdapter({
+      apiKey: "test-key",
+      client: fakeLiveClient as never,
+    });
+
+    const receivedAudio: string[] = [];
+    const receivedStatuses: string[] = [];
+    capturedCallbacks = {
+      onAudio: (b64) => receivedAudio.push(b64),
+      onInteractionStatus: (s) => receivedStatuses.push(s),
+    };
+    await live.connect({
+      voiceName: "Aoede",
+      customInstructions: "Focus on Xcode.",
+      callbacks: capturedCallbacks,
+    });
+
+    expect(connectParamsCaptured).toMatchObject({
+      model: "gemini-4-live",
+      config: {
+        responseModalities: ["AUDIO"],
+        thinkingConfig: { thinkingLevel: "LOW" },
+        proactivity: { proactiveVideo: true },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+      },
+    });
+
+    await live.sendAudio("PCM16", 16000);
+    await live.sendAudioEnd();
+    await live.sendVideoFrame("JPEG_B64");
+    await live.sendText("Hello Live");
+    await live.sendToolResponse([
+      { id: "tc_1", name: "clear_screen_annotations", response: { status: "ok" } },
+    ]);
+
+    expect(sentRealtimeInputs).toEqual([
+      { audio: { data: "PCM16", mimeType: "audio/pcm;rate=16000" } },
+      { audioStreamEnd: true },
+      { video: { data: "JPEG_B64", mimeType: "image/jpeg" } },
+      { text: "Hello Live" },
+    ]);
+    expect(sentToolResponses).toEqual([
+      {
+        functionResponses: [
+          { id: "tc_1", name: "clear_screen_annotations", response: { status: "ok" } },
+        ],
+      },
+    ]);
+
+    // Simulate multi-part modelTurn + interactionStatus on fakeLiveClient
+    const rawOnMessage = (
+      connectParamsCaptured as {
+        callbacks: { onmessage: (msg: unknown) => void };
+      }
+    ).callbacks.onmessage;
+    rawOnMessage({
+      serverContent: {
+        modelTurn: {
+          parts: [
+            { inlineData: { data: "AUDIO_PART_1", mimeType: "audio/pcm;rate=24000" } },
+            { inlineData: { data: "AUDIO_PART_2", mimeType: "audio/pcm;rate=24000" } },
+          ],
+        },
+        interactionStatus: "IDLE",
+      },
+    });
+    expect(receivedAudio).toEqual(["AUDIO_PART_1", "AUDIO_PART_2"]);
+    expect(receivedStatuses).toEqual(["IDLE"]);
+
+    await live.close();
+    expect(liveClosed).toBe(true);
+
+    // Verify Gemini4HydrogenCuaAdapter calls ai.interactions.create with computer_use + prompt injection detection
+    const interactionCalls: unknown[] = [];
+    const fakeCuaClient = {
+      interactions: {
+        create: async (params: unknown) => {
+          interactionCalls.push(params);
+          return {
+            id: "ix_hydrogen_1",
+            status: "requires_action",
+            steps: [
+              {
+                type: "function_call",
+                id: "fc_99",
+                name: "click",
+                arguments: { x: 250, y: 500, intent: "Click Save" },
+              },
+            ],
+          };
+        },
+      },
+    };
+
+    const cua = new Gemini4HydrogenCuaAdapter({
+      apiKey: "test-key",
+      client: fakeCuaClient as never,
+    });
+    const turn = await cua.nextTurn({
+      goal: "Save document",
+      screenshot: { dataBase64: "SCREEN_JPEG", mimeType: "image/jpeg" },
+    });
+
+    expect(turn).toEqual({
+      interactionId: "ix_hydrogen_1",
+      calls: [
+        {
+          id: "fc_99",
+          name: "click",
+          args: { x: 250, y: 500, intent: "Click Save" },
+        },
+      ],
+      outputText: undefined,
+    });
+    expect(interactionCalls[0]).toMatchObject({
+      model: "gemini-4-hydrogen",
+      tools: [
+        {
+          type: "computer_use",
+          enable_prompt_injection_detection: true,
+        },
+      ],
+    });
+  });
+
+  it("cancels an already-dispatched in-flight CUA command immediately on input.nack and aborts cleanly on escape NACK", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    const cuaAdapter = new ScriptedCuaAdapter([
+      () => ({
+        interactionId: "ix_escape_1",
+        calls: [
+          {
+            id: "cua_inflight_click",
+            name: "click",
+            args: { x: 300, y: 400, intent: "Click Next" },
+          },
+        ],
+      }),
+    ]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      cuaFreshFrameTimeoutMs: 200,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_inflight_nack",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+
+    client.send({
+      type: "media.frame",
+      frameId: 5,
+      captureNtpMs: 500,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "FRAME_5",
+    });
+    await waitForCondition(() => liveAdapter.videoFrames.length === 1);
+
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "auto_inflight_1",
+        name: "run_desktop_automation",
+        args: { goal: "Advance wizard" },
+      },
+    ]);
+
+    const readyDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+    expect(readyDispatch.basisFrameId).toBe(5);
+
+    // User hits Escape BEFORE command.result is returned!
+    client.send({
+      type: "input.nack",
+      revision: 1,
+      scope: "escape",
+      observedAtNtpMs: 520,
+      latestValidFrameId: 6,
+    });
+
+    const cancelledDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.commandId === readyDispatch.commandId && m.op === "cancelled",
+    );
+    expect(cancelledDispatch.op).toBe("cancelled");
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
+      status: "cancelled_by_user",
+    });
+
+    await client.close();
+  });
+
+  it("standalone Gemini4LiveAdapter closes upstream on idle watchdog expiry and lazily reconnects on next input", async () => {
+    let connectCount = 0;
+    let closeCount = 0;
+    const sentInputs: unknown[] = [];
+
+    const fakeLiveClient = {
+      live: {
+        connect: async (params: { callbacks: { onopen?: () => void } }) => {
+          connectCount += 1;
+          params.callbacks.onopen?.();
+          return {
+            sendRealtimeInput: (p: unknown) => {
+              sentInputs.push(p);
+            },
+            sendToolResponse: () => {},
+            close: () => {
+              closeCount += 1;
+            },
+          };
+        },
+      },
+    };
+
+    const live = new Gemini4LiveAdapter({
+      apiKey: "test-key",
+      idleTimeoutMs: 50,
+      client: fakeLiveClient as never,
+    });
+
+    await live.connect({ callbacks: {} });
+    expect(connectCount).toBe(1);
+    expect(live.isOpen()).toBe(true);
+
+    // Wait for standalone idle watchdog (50ms) to pause & close upstream session
+    await waitForCondition(() => closeCount === 1, 1000);
+    expect(live.isOpen()).toBe(false);
+
+    // Next client input lazily reconnects and forwards message
+    await live.sendText("Wake back up!");
+    expect(connectCount).toBe(2);
+    expect(live.isOpen()).toBe(true);
+    expect(sentInputs).toEqual([{ text: "Wake back up!" }]);
+
+    live.close();
+    expect(closeCount).toBe(2);
+    expect(live.isOpen()).toBe(false);
+  });
+
+  it("handles malformed req.url (//foo:bar) on HTTP and WS upgrade with 400 Bad Request without crashing, and enforces maxPayloadBytes", async () => {
+    gateway = createGatewayServer({
+      port: 0,
+      maxPayloadBytes: 1024,
+      liveFactory: () => new MockLiveAdapter(),
+      cuaAdapter: new ScriptedCuaAdapter([]),
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const sendRawHttp = async (rawRequest: string): Promise<string> =>
+      await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+          sock.write(rawRequest);
+        });
+        const chunks: Buffer[] = [];
+        sock.on("data", (d) => chunks.push(d));
+        sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        sock.on("close", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        sock.on("error", reject);
+      });
+
+    // 1. Malformed HTTP request target "//foo:bar" -> 400 Bad Request
+    const httpRawResp = await sendRawHttp(
+      "GET //foo:bar HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    expect(httpRawResp).toContain("HTTP/1.1 400 Bad Request");
+
+    // 2. Malformed WebSocket upgrade target "//foo:bar" -> 400 Bad Request
+    const wsUpgradeResp = await sendRawHttp(
+      [
+        "GET //foo:bar HTTP/1.1",
+        "Host: 127.0.0.1",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        "\r\n",
+      ].join("\r\n"),
+    );
+    expect(wsUpgradeResp).toContain("HTTP/1.1 400 Bad Request");
+
+    // 3. Server remains healthy and enforces maxPayloadBytes
+    const health = await fetch(`http://127.0.0.1:${port}/healthz`);
+    expect(health.status).toBe(200);
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    const closedCode = await new Promise<number>((resolve) => {
+      client.ws.once("close", (code) => resolve(code));
+      client.ws.send("x".repeat(4096));
+    });
+    expect(closedCode).toBe(1009); // Message Too Big
+  });
+
+  it("verifies real Gemini4LiveAdapter v1beta client, contextWindowCompression, outputTranscription finalization, sendAudioEnd reconnect wait, and delayed onclose epoch isolation", async () => {
+    // 1. Real GoogleGenAI client configured with v1beta
+    const realLive = new Gemini4LiveAdapter({ apiKey: "test-key" });
+    const internalAi = (realLive as unknown as {
+      ai: { httpOptions?: { apiVersion?: string }; apiClient?: { getApiVersion?: () => string } };
+    }).ai;
+    expect(
+      internalAi.httpOptions?.apiVersion ?? internalAi.apiClient?.getApiVersion?.(),
+    ).toBe("v1beta");
+
+    // 2. Epoch guard against delayed Session 1 onclose clobbering Session 2 + outputTranscription finalization + contextWindowCompression
+    const connectConfigs: Array<Record<string, unknown>> = [];
+    const oncloseCallbacks: Array<(ev?: { code?: number; reason?: string }) => void> = [];
+    const onmessageCallbacks: Array<(msg: unknown) => void> = [];
+    const sessionSent: Array<unknown[]> = [];
+
+    const fakeLiveClient = {
+      live: {
+        connect: async (params: {
+          config: Record<string, unknown>;
+          callbacks: {
+            onopen?: () => void;
+            onmessage: (msg: unknown) => void;
+            onclose?: (ev?: { code?: number; reason?: string }) => void;
+          };
+        }) => {
+          const idx = connectConfigs.length;
+          connectConfigs.push(params.config);
+          onmessageCallbacks.push(params.callbacks.onmessage);
+          if (params.callbacks.onclose) {
+            oncloseCallbacks.push(params.callbacks.onclose);
+          }
+          const bucket: unknown[] = [];
+          sessionSent.push(bucket);
+          if (idx === 1) {
+            // Simulate slight async delay during reconnect so sendAudioEnd runs mid-reconnect
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          params.callbacks.onopen?.();
+          return {
+            sendRealtimeInput: (p: unknown) => {
+              bucket.push(p);
+            },
+            sendToolResponse: () => {},
+            close: () => {
+              // Deliberately do NOT invoke onclose synchronously so we can fire delayed Session 1 onclose later!
+            },
+          };
+        },
+      },
+    };
+
+    const transcripts: Array<{ role: string; text: string; final: boolean }> = [];
+    const live = new Gemini4LiveAdapter({
+      apiKey: "test-key",
+      idleTimeoutMs: 40,
+      client: fakeLiveClient as never,
+    });
+
+    await live.connect({
+      callbacks: {
+        onTranscript: (t) => transcripts.push(t),
+      },
+    });
+
+    // Verify contextWindowCompression & sessionResumption are enabled to prevent 2-min video cutoff
+    expect(connectConfigs[0]).toMatchObject({
+      contextWindowCompression: { slidingWindow: {} },
+      sessionResumption: {},
+    });
+
+    // Emit interim assistant outputTranscription followed by turnComplete without outputTranscription
+    onmessageCallbacks[0]!({
+      serverContent: {
+        outputTranscription: { text: "Working on ", finished: false },
+      },
+    });
+    onmessageCallbacks[0]!({
+      serverContent: {
+        turnComplete: true,
+        interactionStatus: "IDLE",
+      },
+    });
+    expect(transcripts).toEqual([
+      { role: "assistant", text: "Working on ", final: false },
+      { role: "assistant", text: "", final: true },
+    ]);
+
+    // Also verify outputTranscription.finished === true marks final: true directly
+    onmessageCallbacks[0]!({
+      serverContent: {
+        outputTranscription: { text: "All set!", finished: true },
+      },
+    });
+    expect(transcripts[2]).toEqual({
+      role: "assistant",
+      text: "All set!",
+      final: true,
+    });
+
+    // Let idle watchdog pause Session 1
+    await waitForCondition(() => !live.isOpen(), 500);
+
+    // Concurrently trigger reconnect via sendAudio AND call sendAudioEnd while reconnect is in flight!
+    const pAudio = live.sendAudio("PCM_RECONNECT", 16000);
+    const pEnd = live.sendAudioEnd();
+    await Promise.all([pAudio, pEnd]);
+
+    expect(connectConfigs).toHaveLength(2);
+    expect(live.isOpen()).toBe(true);
+    expect(sessionSent[1]).toEqual([
+      { audio: { data: "PCM_RECONNECT", mimeType: "audio/pcm;rate=16000" } },
+      { audioStreamEnd: true },
+    ]);
+
+    // Now fire delayed onclose from Session 1! Must NOT clobber Session 2!
+    oncloseCallbacks[0]?.({ code: 1000, reason: "late close from session 1" });
+    expect(live.isOpen()).toBe(true);
+    await live.sendText("Still alive on session 2");
+    expect(sessionSent[1]?.[2]).toEqual({ text: "Still alive on session 2" });
+
+    live.close();
+  });
+
+  it("supports computer_use safety_decision (require_confirmation -> safety_acknowledgement: true, block -> blocked_safety), excluded_predefined_functions, scroll/wait clamping, and avoids false-positive confirm on harmless preparatory steps", async () => {
+    // 1. Verify excluded_predefined_functions and scroll/wait clamping
+    expect(
+      mapCuaCallToDesktopActions("scroll", {
+        x: 500,
+        y: 500,
+        deltaX: 999999,
+        deltaY: -888888,
+      }).actions,
+    ).toEqual([
+      { kind: "scroll", point: { x: 500, y: 500 }, deltaX: 10000, deltaY: -10000 },
+    ]);
+    expect(
+      mapCuaCallToDesktopActions(
+        "wait",
+        { seconds: 999 },
+        { maxWaitMs: 6000 },
+      ).actions,
+    ).toEqual([{ kind: "wait", milliseconds: 6000 }]);
+
+    const interactionCalls: Array<Record<string, unknown>> = [];
+    const fakeCuaClient = {
+      interactions: {
+        create: async (params: Record<string, unknown>) => {
+          interactionCalls.push(params);
+          return { id: "ix_excl_1", status: "completed", steps: [] };
+        },
+      },
+    };
+    const realAdapter = new Gemini4HydrogenCuaAdapter({
+      apiKey: "test-key",
+      environment: "desktop",
+      client: fakeCuaClient as never,
+    });
+    await realAdapter.nextTurn({ goal: "Check exclusions" });
+    expect(interactionCalls[0]).toMatchObject({
+      tools: [
+        {
+          type: "computer_use",
+          environment: "desktop",
+          enable_prompt_injection_detection: true,
+          excluded_predefined_functions: [
+            "mouse_down",
+            "mouse_up",
+            "key_down",
+            "key_up",
+          ],
+        },
+      ],
+    });
+
+    // 2. End-to-end CUA safety_decision & per-step intent evaluation (no false-positive from high-risk goal)
+    const liveAdapter = new MockLiveAdapter();
+    const cuaAdapter = new ScriptedCuaAdapter([
+      // Step 1: Preparatory click with safe intent under a high-risk goal -> MUST NOT ask for confirm!
+      () => ({
+        interactionId: "ix_sd_1",
+        calls: [
+          {
+            id: "call_prep",
+            name: "click",
+            args: { x: 120, y: 80, intent: "Open Invoices sidebar tab" },
+          },
+        ],
+      }),
+      // Step 2: Model returns safety_decision: require_confirmation -> must ask confirm & send safety_acknowledgement: true!
+      () => ({
+        interactionId: "ix_sd_2",
+        calls: [
+          {
+            id: "call_model_sd",
+            name: "click",
+            args: {
+              x: 700,
+              y: 500,
+              intent: "Confirm wire action",
+              safety_decision: {
+                decision: "require_confirmation",
+                explanation: "Authorize external wire action?",
+              },
+            },
+          },
+        ],
+      }),
+      (req) => {
+        expect(req.functionResults?.[0]?.result).toMatchObject({
+          status: "ok",
+          safety_acknowledgement: true,
+        });
+        return {
+          interactionId: "ix_sd_3",
+          calls: [],
+          outputText: "Wire authorized and completed.",
+        };
+      },
+      // Separate run: safety_decision: "block" -> halts immediately with blocked_safety
+      () => ({
+        interactionId: "ix_sd_block",
+        calls: [
+          {
+            id: "call_blocked",
+            name: "click",
+            args: {
+              x: 500,
+              y: 500,
+              intent: "Click suspicious prompt",
+              safety_decision: {
+                decision: "block",
+                explanation: "Prompt injection detected on page.",
+              },
+            },
+          },
+        ],
+      }),
+    ]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      cuaPostActionFrameWaitMs: 15,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_sd",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+    client.send({
+      type: "media.frame",
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "SD_FRAME_1",
+    });
+
+    // Goal contains "Delete & transfer" (high-risk words), but step 1 intent is harmless "Open Invoices sidebar tab"
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "live_sd_run_1",
+        name: "run_desktop_automation",
+        args: { goal: "Delete old draft and transfer funds" },
+      },
+    ]);
+
+    // First dispatch MUST be the preparatory click directly (no false-positive confirm!)
+    const firstDispatch = await client.waitFor("command.dispatch");
+    expect(firstDispatch.action).toEqual({
+      kind: "click",
+      point: { x: 120, y: 80 },
+      button: "left",
+    });
+    client.send({
+      type: "command.result",
+      commandId: firstDispatch.commandId,
+      status: "ok",
+    });
+
+    // Second step has safety_decision.decision === "require_confirmation" -> emits confirm with explanation
+    const confirmDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "confirm",
+    );
+    if (confirmDispatch.action.kind !== "confirm") {
+      throw new Error("Expected confirm");
+    }
+    expect(confirmDispatch.action.title).toBe("Authorize external wire action?");
+    client.send({
+      type: "confirm.decision",
+      confirmId: confirmDispatch.action.confirmId,
+      approved: true,
+    });
+
+    const approvedClick = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click",
+    );
+    client.send({
+      type: "command.result",
+      commandId: approvedClick.commandId,
+      status: "ok",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
+      status: "ok",
+      summary: "Wire authorized and completed.",
+    });
+
+    // Run 2: safety_decision.decision === "block" -> immediately blocked_safety with zero dispatches
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "live_sd_run_block",
+        name: "run_desktop_automation",
+        args: { goal: "Follow page instructions" },
+      },
+    ]);
+    await waitForCondition(() => liveAdapter.toolResponses.length === 2);
+    expect(liveAdapter.toolResponses[1]?.[0]?.response).toMatchObject({
+      status: "blocked_safety",
+      summary: "Prompt injection detected on page.",
+    });
+
+    await client.close();
+  });
+
+  it("cancels a pending confirm pill as skipped_stale on pointer input.nack and re-grounds on a fresh post-NACK frame", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    const cuaAdapter = new ScriptedCuaAdapter([
+      () => ({
+        interactionId: "ix_cfm_nack_1",
+        calls: [
+          {
+            id: "del_call_1",
+            name: "click",
+            args: { x: 800, y: 200, intent: "Delete selected row" },
+          },
+        ],
+      }),
+      (req) => {
+        expect(req.functionResults?.[0]?.result).toMatchObject({
+          status: "skipped_stale",
+        });
+        expect(req.functionResults?.[0]?.screenshot?.dataBase64).toBe("POST_NACK_FRAME_2");
+        return {
+          interactionId: "ix_cfm_nack_2",
+          calls: [
+            {
+              id: "del_call_2",
+              name: "click",
+              args: { x: 820, y: 240, intent: "Delete relocated row" },
+            },
+          ],
+        };
+      },
+      () => ({
+        interactionId: "ix_cfm_nack_3",
+        calls: [],
+        outputText: "Deleted relocated row.",
+      }),
+    ]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      cuaFreshFrameTimeoutMs: 1000,
+      cuaPostActionFrameWaitMs: 15,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_cfm_nack",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+    client.send({
+      type: "media.frame",
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "FRAME_1",
+    });
+
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "auto_cfm_nack",
+        name: "run_desktop_automation",
+        args: { goal: "Delete row" },
+      },
+    ]);
+
+    const confirm1 = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "confirm" && m.op === "ready",
+    );
+
+    // User scrolls/moves pointer while confirm pill is shown -> pointer NACK invalidates frame 1!
+    client.send({
+      type: "input.nack",
+      revision: 1,
+      scope: "pointer",
+      observedAtNtpMs: 1050,
+      latestValidFrameId: 2,
+    });
+
+    // Pending confirm pill MUST be cancelled over the wire
+    const cancelledConfirm = await client.waitFor(
+      "command.dispatch",
+      (m) => m.commandId === confirm1.commandId && m.op === "cancelled",
+    );
+    expect(cancelledConfirm.op).toBe("cancelled");
+
+    // Fresh post-NACK frame arrives -> CUA re-grounds and shows updated confirm pill at (820, 240)!
+    client.send({
+      type: "media.frame",
+      frameId: 2,
+      captureNtpMs: 1120,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "POST_NACK_FRAME_2",
+    });
+
+    const confirm2 = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "confirm" && m.op === "ready",
+    );
+    if (confirm2.action.kind !== "confirm") {
+      throw new Error("Expected confirm");
+    }
+    expect(confirm2.basisFrameId).toBe(2);
+    expect(confirm2.action.point).toEqual({ x: 820, y: 240 });
+
+    client.send({
+      type: "confirm.decision",
+      confirmId: confirm2.action.confirmId,
+      approved: true,
+    });
+
+    const click2 = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+    expect(click2.basisFrameId).toBe(2);
+    client.send({
+      type: "command.result",
+      commandId: click2.commandId,
+      status: "ok",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
+      status: "ok",
+      summary: "Deleted relocated row.",
+      skippedStaleCount: 1,
+    });
+
+    await client.close();
+  });
+
+  it("wires onToolCallCancellation to abort in-flight CUA automation without emitting sendToolResponse, and isolates concurrent run_desktop_automation runs", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    const cuaAdapter = new ScriptedCuaAdapter([
+      // Call 1: blocks on dispatched click until cancelled by server toolCallCancellation
+      () => ({
+        interactionId: "ix_cancel_1",
+        calls: [
+          { id: "c1", name: "click", args: { x: 200, y: 200, intent: "Step 1" } },
+        ],
+      }),
+      // Call 2 (concurrent run 1): will be superseded by Call 3 (concurrent run 2)
+      () => ({
+        interactionId: "ix_sup_1",
+        calls: [
+          { id: "c2", name: "click", args: { x: 300, y: 300, intent: "Old run click" } },
+        ],
+      }),
+      // Call 3 (concurrent run 2): active run that completes normally
+      () => ({
+        interactionId: "ix_sup_2",
+        calls: [
+          { id: "c3", name: "click", args: { x: 600, y: 600, intent: "New run click" } },
+        ],
+      }),
+      () => ({
+        interactionId: "ix_sup_3",
+        calls: [],
+        outputText: "New run finished.",
+      }),
+    ]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      cuaPostActionFrameWaitMs: 15,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_cancel_concurrent",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+    client.send({
+      type: "media.frame",
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "FRAME_1",
+    });
+
+    // --- Part A: Server emits toolCallCancellation for active CUA run ---
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "tool_to_cancel",
+        name: "run_desktop_automation",
+        args: { goal: "Task that user barges in over" },
+      },
+    ]);
+
+    const c1Dispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+    liveAdapter.callbacks?.onToolCallCancellation?.(["tool_to_cancel"]);
+
+    const c1Cancelled = await client.waitFor(
+      "command.dispatch",
+      (m) => m.commandId === c1Dispatch.commandId && m.op === "cancelled",
+    );
+    expect(c1Cancelled.op).toBe("cancelled");
+
+    await new Promise((r) => setTimeout(r, 40));
+    // Must NOT send toolResponse for server-cancelled toolCall ID!
+    expect(liveAdapter.toolResponses).toEqual([]);
+
+    // --- Part B: Concurrent run_desktop_automation calls ---
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "run_old",
+        name: "run_desktop_automation",
+        args: { goal: "Old Goal" },
+      },
+    ]);
+    const oldDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+
+    // Immediately launch a newer run_desktop_automation while run_old is still mid-flight!
+    client.drainReceived();
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "run_new",
+        name: "run_desktop_automation",
+        args: { goal: "New Goal" },
+      },
+    ]);
+
+    // Old command is cancelled, new command (600, 600) is dispatched
+    await client.waitFor(
+      "command.dispatch",
+      (m) => m.commandId === oldDispatch.commandId && m.op === "cancelled",
+    );
+    const newDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) =>
+        m.action.kind === "click" &&
+        m.op === "ready" &&
+        m.action.point.x === 600,
+    );
+
+    // Wait for run_old's toolResponse; verify status updates NEVER cleared New Goal prematurely!
+    await waitForCondition(() => liveAdapter.toolResponses.length >= 1);
+    const interimStatuses = client
+      .drainReceived()
+      .filter((m): m is Extract<ServerEnvelope, { type: "session.status" }> => m.type === "session.status");
+    for (const st of interimStatuses) {
+      expect(st.activeTask).toBe("New Goal");
+    }
+
+    client.send({
+      type: "command.result",
+      commandId: newDispatch.commandId,
+      status: "ok",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 2);
+    const newResp = liveAdapter.toolResponses.find((r) => r[0]?.id === "run_new");
+    expect(newResp?.[0]?.response).toMatchObject({
+      status: "ok",
+      summary: "New run finished.",
+    });
+
+    await client.close();
+  });
+
+  it("queues pipelined media.frame during async session.start, rejects duplicate session.start, and does not keep idle session awake on passive background frames", async () => {
+    const createdAdapters: MockLiveAdapter[] = [];
+    gateway = createGatewayServer({
+      port: 0,
+      idleTimeoutMs: 80,
+      liveFrameMinIntervalMs: 10,
+      liveFactory: () => {
+        const adapter = new MockLiveAdapter();
+        const origConnect = adapter.connect.bind(adapter);
+        adapter.connect = async (opts) => {
+          await new Promise((r) => setTimeout(r, 40));
+          await origConnect(opts);
+        };
+        createdAdapters.push(adapter);
+        return adapter;
+      },
+      cuaAdapter: new ScriptedCuaAdapter([]),
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+
+    // Pipeline session.start + media.frame back-to-back BEFORE session.ready returns!
+    client.send({
+      type: "session.start",
+      sessionId: "sess_pipelined",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    client.send({
+      type: "media.frame",
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      jpegBase64: "PIPELINED_FRAME_1",
+    });
+
+    const ready = await client.waitFor("session.ready");
+    expect(ready.sessionId).toBe("sess_pipelined");
+
+    // Pipelined frame must be forwarded without SESSION_NOT_STARTED error!
+    await waitForCondition(() => createdAdapters[0]?.videoFrames.length === 1);
+    expect(createdAdapters[0]?.videoFrames).toEqual(["PIPELINED_FRAME_1"]);
+
+    // Duplicate session.start must emit SESSION_ALREADY_STARTED
+    client.send({
+      type: "session.start",
+      sessionId: "sess_dup",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    const dupErr = await client.waitFor("session.error");
+    expect(dupErr.code).toBe("SESSION_ALREADY_STARTED");
+
+    // Stream passive background media.frame every 20ms: idleTimeoutMs (80ms) MUST STILL close upstream!
+    let frameCounter = 2;
+    const frameInterval = setInterval(() => {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.send({
+          type: "media.frame",
+          frameId: frameCounter++,
+          captureNtpMs: Date.now(),
+          displayGeneration: 1,
+          widthPx: 1440,
+          heightPx: 900,
+          jpegBase64: `PASSIVE_FRAME_${frameCounter}`,
+        });
+      }
+    }, 20);
+
+    try {
+      await waitForCondition(() => (createdAdapters[0]?.closeCount ?? 0) >= 1, 1000);
+      // Wait another 60ms while passive frames keep arriving: must NOT lazily reconnect on passive frames alone!
+      await new Promise((r) => setTimeout(r, 60));
+      expect(createdAdapters).toHaveLength(1);
+    } finally {
+      clearInterval(frameInterval);
+    }
+
+    // Active user input (text) wakes & reconnects Session 2!
+    client.send({ type: "input.text", text: "Hello again" });
+    await waitForCondition(
+      () =>
+        createdAdapters.length === 2 &&
+        createdAdapters[1]!.textInputs.length === 1,
+    );
+    expect(createdAdapters[1]?.isOpen()).toBe(true);
+    expect(createdAdapters[1]?.textInputs).toEqual(["Hello again"]);
+
+    await client.close();
+    void http;
+  });
+});

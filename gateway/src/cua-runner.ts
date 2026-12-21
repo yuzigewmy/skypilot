@@ -1,0 +1,1271 @@
+import crypto from "node:crypto";
+import { GoogleGenAI, type Interactions } from "@google/genai";
+import {
+  CausalFrameFence,
+  type RecordedFrame,
+} from "./frame-fence.js";
+import {
+  type CommandResultEnvelope,
+  type DesktopAction,
+  type InputNackEnvelope,
+  type NormalizedPoint,
+} from "./protocol.js";
+import { clampNormalizedCoord, clampNormalizedPoint } from "./tools.js";
+
+export interface CuaFunctionCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface CuaScreenshot {
+  dataBase64: string;
+  mimeType: "image/jpeg" | "image/png";
+}
+
+export interface CuaFunctionResult {
+  callId: string;
+  name: string;
+  result: Record<string, unknown>;
+  screenshot?: CuaScreenshot;
+  isError?: boolean;
+}
+
+export interface CuaTurnRequest {
+  goal?: string;
+  previousInteractionId?: string;
+  screenshot?: CuaScreenshot;
+  functionResults?: CuaFunctionResult[];
+  abortSignal?: AbortSignal;
+}
+
+export interface CuaTurnResponse {
+  interactionId: string;
+  calls: CuaFunctionCall[];
+  outputText?: string;
+}
+
+export interface CuaModelAdapter {
+  readonly modelName: string;
+  nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse>;
+}
+
+export interface Gemini4HydrogenCuaAdapterOptions {
+  apiKey?: string;
+  modelName?: string;
+  environment?: "desktop" | "browser";
+  systemInstruction?: string;
+  client?: Pick<GoogleGenAI, "interactions">;
+}
+
+export type ConfirmDecisionOutcome =
+  | "approved"
+  | "rejected"
+  | "skipped_stale"
+  | "blocked_safety"
+  | "timeout";
+
+export type CuaAbortReason =
+  | "escape"
+  | "superseded"
+  | "tool_cancelled"
+  | "teardown";
+
+const DEFAULT_CUA_SYSTEM_INSTRUCTION = [
+  "You are SkyPilot's macOS background GUI automation specialist powered by Gemini 4 Hydrogen.",
+  "All screen coordinates use integer normalized 0..1000 space (0,0 top-left; 1000,1000 bottom-right).",
+  "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
+  "Never interact with password managers, system authentication prompts, or destructive actions without clear intent.",
+  "When the user's requested goal is satisfied on screen, stop calling tools and summarize what you completed.",
+].join(" ");
+
+function excludedFunctionsForEnvironment(env: "desktop" | "browser"): string[] {
+  return env === "browser"
+    ? ["mouse_down", "mouse_up", "key_down", "key_up", "navigate"]
+    : ["mouse_down", "mouse_up", "key_down", "key_up"];
+}
+
+export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
+  public readonly modelName: string;
+  private readonly ai: Pick<GoogleGenAI, "interactions">;
+  private environment: "desktop" | "browser";
+  private readonly systemInstruction: string;
+
+  public constructor(options: Gemini4HydrogenCuaAdapterOptions = {}) {
+    this.modelName = options.modelName ?? "gemini-4-hydrogen";
+    this.environment = options.environment ?? "desktop";
+    this.systemInstruction = options.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION;
+    this.ai =
+      options.client ??
+      new GoogleGenAI({
+        ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+      });
+  }
+
+  public async nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse> {
+    const input = this.buildInput(request);
+    const reqOptions = request.abortSignal ? { signal: request.abortSignal } : undefined;
+
+    let interaction: Interactions.Interaction;
+    try {
+      interaction = await this.ai.interactions.create(
+        {
+          model: this.modelName,
+          system_instruction: this.systemInstruction,
+          ...(request.previousInteractionId
+            ? { previous_interaction_id: request.previousInteractionId }
+            : {}),
+          input,
+          tools: [
+            {
+              type: "computer_use",
+              environment: this.environment,
+              enable_prompt_injection_detection: true,
+              excluded_predefined_functions: excludedFunctionsForEnvironment(
+                this.environment,
+              ),
+            },
+          ],
+        },
+        reqOptions,
+      );
+    } catch (error) {
+      // Graceful fallback to "browser" environment if the caller's API tier restricts "desktop".
+      if (this.environment === "desktop" && isUnsupportedEnvironmentError(error)) {
+        this.environment = "browser";
+        interaction = await this.ai.interactions.create(
+          {
+            model: this.modelName,
+            system_instruction: this.systemInstruction,
+            ...(request.previousInteractionId
+              ? { previous_interaction_id: request.previousInteractionId }
+              : {}),
+            input,
+            tools: [
+              {
+                type: "computer_use",
+                environment: "browser",
+                enable_prompt_injection_detection: true,
+                excluded_predefined_functions: excludedFunctionsForEnvironment(
+                  "browser",
+                ),
+              },
+            ],
+          },
+          reqOptions,
+        );
+      } else {
+        throw error;
+      }
+    }
+
+    const calls: CuaFunctionCall[] = [];
+    const textChunks: string[] = [];
+
+    for (const step of interaction.steps ?? []) {
+      if (step.type === "function_call") {
+        calls.push({
+          id: step.id,
+          name: step.name,
+          args: (step.arguments ?? {}) as Record<string, unknown>,
+        });
+      } else if (step.type === "model_output") {
+        for (const block of step.content ?? []) {
+          if (block.type === "text" && typeof block.text === "string") {
+            textChunks.push(block.text);
+          }
+        }
+      }
+    }
+
+    const outputText =
+      typeof interaction.output_text === "string" && interaction.output_text.trim().length > 0
+        ? interaction.output_text.trim()
+        : textChunks.length > 0
+          ? textChunks.join(" ").trim()
+          : undefined;
+
+    return {
+      interactionId: interaction.id,
+      calls,
+      outputText,
+    };
+  }
+
+  private buildInput(
+    request: CuaTurnRequest,
+  ):
+    | Array<Interactions.FunctionResultStep>
+    | Array<Interactions.TextContent | Interactions.ImageContent> {
+    if (request.functionResults && request.functionResults.length > 0) {
+      return request.functionResults.map((fr): Interactions.FunctionResultStep => {
+        const subcontent: Array<Interactions.TextContent | Interactions.ImageContent> = [
+          {
+            type: "text",
+            text: JSON.stringify(fr.result),
+          },
+        ];
+        if (fr.screenshot) {
+          subcontent.push({
+            type: "image",
+            data: fr.screenshot.dataBase64,
+            mime_type: fr.screenshot.mimeType,
+          });
+        }
+        return {
+          type: "function_result",
+          call_id: fr.callId,
+          ...(fr.name ? { name: fr.name } : {}),
+          ...(fr.isError !== undefined ? { is_error: fr.isError } : {}),
+          result: subcontent,
+        };
+      });
+    }
+
+    const initialContent: Array<Interactions.TextContent | Interactions.ImageContent> = [
+      {
+        type: "text",
+        text: request.goal ?? "Complete the requested desktop task.",
+      },
+    ];
+    if (request.screenshot) {
+      initialContent.push({
+        type: "image",
+        data: request.screenshot.dataBase64,
+        mime_type: request.screenshot.mimeType,
+      });
+    }
+    return initialContent;
+  }
+}
+
+function isUnsupportedEnvironmentError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return msg.includes("environment") && (msg.includes("invalid") || msg.includes("400"));
+}
+
+const HIGH_RISK_KEYWORD_PATTERN =
+  /\b(delet(?:e|ing)|remov(?:e|ing)|trash(?:ing)?|eras(?:e|ing)|pay(?:ing|ment)?|purchas(?:e|ing)|checkout|transfer(?:ring)?|send(?:ing)?|submit(?:ting)?|publish(?:ing)?|format(?:ting)?|quit(?:ting)?)\b|rm\s+-rf/i;
+
+const DESTRUCTIVE_ACTION_KINDS = new Set<DesktopAction["kind"]>([
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+  "type",
+  "hotkey",
+]);
+
+export function isHighRiskIntent(
+  action: DesktopAction,
+  intent?: string,
+): { highRisk: boolean; summary: string } {
+  if (!DESTRUCTIVE_ACTION_KINDS.has(action.kind)) {
+    return { highRisk: false, summary: intent ?? action.kind };
+  }
+
+  const normalizedIntent = typeof intent === "string" ? intent.trim() : "";
+
+  if (action.kind === "hotkey") {
+    const lowerKeys = action.keys.map((k) => k.trim().toLowerCase());
+    const hasCmd =
+      lowerKeys.includes("command") ||
+      lowerKeys.includes("cmd") ||
+      lowerKeys.includes("meta") ||
+      lowerKeys.includes("super");
+    if (hasCmd && lowerKeys.includes("q")) {
+      return {
+        highRisk: true,
+        summary: normalizedIntent || `Quit application (${action.keys.join("+")})`,
+      };
+    }
+    if (
+      hasCmd &&
+      (lowerKeys.includes("delete") ||
+        lowerKeys.includes("backspace") ||
+        lowerKeys.includes("forwarddelete"))
+    ) {
+      return {
+        highRisk: true,
+        summary: normalizedIntent || `Delete/Trash item (${action.keys.join("+")})`,
+      };
+    }
+  }
+
+  if (action.kind === "type" && HIGH_RISK_KEYWORD_PATTERN.test(action.text)) {
+    return {
+      highRisk: true,
+      summary: normalizedIntent || `Type high-risk text: "${action.text.slice(0, 64)}"`,
+    };
+  }
+
+  if (normalizedIntent.length > 0 && HIGH_RISK_KEYWORD_PATTERN.test(normalizedIntent)) {
+    return {
+      highRisk: true,
+      summary: normalizedIntent,
+    };
+  }
+
+  return {
+    highRisk: false,
+    summary: normalizedIntent || action.kind,
+  };
+}
+
+export interface ModelSafetyDecision {
+  decision: string;
+  explanation?: string;
+}
+
+export interface MappedCuaCall {
+  actions: DesktopAction[];
+  intent?: string;
+  safetyDecision?: ModelSafetyDecision;
+  isScreenshotOnly?: boolean;
+  unsupportedReason?: string;
+}
+
+export interface MapCuaCallOptions {
+  maxWaitMs?: number;
+}
+
+function clampScrollDelta(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return num === Number.POSITIVE_INFINITY
+      ? 10_000
+      : num === Number.NEGATIVE_INFINITY
+        ? -10_000
+        : 0;
+  }
+  const clamped = Math.max(-10_000, Math.min(10_000, Math.round(num)));
+  return clamped === 0 ? 0 : clamped;
+}
+
+function clampWaitMilliseconds(rawMs: number, maxWaitMs: number): number {
+  const cap = Math.max(
+    0,
+    Math.min(10_000, Number.isFinite(maxWaitMs) ? Math.floor(maxWaitMs) : 10_000),
+  );
+  if (Number.isNaN(rawMs)) {
+    return 0;
+  }
+  if (rawMs === Number.POSITIVE_INFINITY) {
+    return cap;
+  }
+  if (rawMs === Number.NEGATIVE_INFINITY || rawMs <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(cap, Math.round(rawMs)));
+}
+
+function parseSafetyDecision(raw: unknown): ModelSafetyDecision | undefined {
+  if (!raw || typeof raw !== "object") {
+    return undefined;
+  }
+  const rec = raw as { decision?: unknown; explanation?: unknown };
+  if (typeof rec.decision !== "string" || rec.decision.trim().length === 0) {
+    return undefined;
+  }
+  const explanation =
+    typeof rec.explanation === "string" && rec.explanation.trim().length > 0
+      ? rec.explanation.trim()
+      : undefined;
+  return {
+    decision: rec.decision.trim().toLowerCase(),
+    ...(explanation ? { explanation } : {}),
+  };
+}
+
+export function mapCuaCallToDesktopActions(
+  name: string,
+  args: Record<string, unknown>,
+  options: MapCuaCallOptions = {},
+): MappedCuaCall {
+  const intent =
+    typeof args.intent === "string" && args.intent.trim().length > 0
+      ? args.intent.trim()
+      : undefined;
+  const safetyDecision = parseSafetyDecision(args.safety_decision);
+  const maxWaitMs = options.maxWaitMs ?? 10_000;
+
+  const pointFromArgs = (defaultX = 500, defaultY = 500): NormalizedPoint =>
+    args.point && typeof args.point === "object"
+      ? clampNormalizedPoint(args.point, defaultX, defaultY)
+      : {
+          x: clampNormalizedCoord(args.x, defaultX),
+          y: clampNormalizedCoord(args.y, defaultY),
+        };
+
+  switch (name) {
+    case "click":
+    case "click_at":
+    case "left_click":
+      return {
+        actions: [{ kind: "click", point: pointFromArgs(), button: "left" }],
+        intent,
+        safetyDecision,
+      };
+
+    case "double_click":
+    case "double_click_at":
+      return {
+        actions: [{ kind: "double_click", point: pointFromArgs() }],
+        intent,
+        safetyDecision,
+      };
+
+    case "triple_click": {
+      const pt = pointFromArgs();
+      return {
+        actions: [
+          { kind: "double_click", point: pt },
+          { kind: "click", point: pt, button: "left" },
+        ],
+        intent,
+        safetyDecision,
+      };
+    }
+
+    case "middle_click":
+      return {
+        actions: [{ kind: "click", point: pointFromArgs(), button: "middle" }],
+        intent,
+        safetyDecision,
+      };
+
+    case "right_click":
+    case "context_click":
+      return {
+        actions: [{ kind: "right_click", point: pointFromArgs() }],
+        intent,
+        safetyDecision,
+      };
+
+    case "move":
+    case "hover_at":
+    case "mouse_move":
+      return {
+        actions: [{ kind: "move", point: pointFromArgs() }],
+        intent,
+        safetyDecision,
+      };
+
+    case "drag_and_drop":
+    case "drag": {
+      const from =
+        args.from && typeof args.from === "object"
+          ? clampNormalizedPoint(args.from)
+          : {
+              x: clampNormalizedCoord(args.start_x ?? args.x, 400),
+              y: clampNormalizedCoord(args.start_y ?? args.y, 400),
+            };
+      const to =
+        args.to && typeof args.to === "object"
+          ? clampNormalizedPoint(args.to)
+          : {
+              x: clampNormalizedCoord(args.end_x ?? args.destination_x, 600),
+              y: clampNormalizedCoord(args.end_y ?? args.destination_y, 600),
+            };
+      return {
+        actions: [{ kind: "drag", from, to }],
+        intent,
+        safetyDecision,
+      };
+    }
+
+    case "scroll":
+    case "scroll_at":
+    case "scroll_document": {
+      const point = pointFromArgs(500, 500);
+      if (args.deltaX !== undefined || args.deltaY !== undefined) {
+        return {
+          actions: [
+            {
+              kind: "scroll",
+              point,
+              deltaX: clampScrollDelta(args.deltaX ?? 0),
+              deltaY: clampScrollDelta(args.deltaY ?? 0),
+            },
+          ],
+          intent,
+          safetyDecision,
+        };
+      }
+      const rawMag = Number(args.magnitude_in_pixels ?? args.magnitude ?? 300);
+      const mag = Number.isFinite(rawMag)
+        ? Math.max(1, Math.min(10_000, Math.round(Math.abs(rawMag))))
+        : rawMag === Number.POSITIVE_INFINITY || rawMag === Number.NEGATIVE_INFINITY
+          ? 10_000
+          : 300;
+      const dir = typeof args.direction === "string" ? args.direction.toLowerCase() : "down";
+      let deltaX = 0;
+      let deltaY = 0;
+      if (dir === "up") {
+        deltaY = mag;
+      } else if (dir === "down") {
+        deltaY = -mag;
+      } else if (dir === "left") {
+        deltaX = mag;
+      } else if (dir === "right") {
+        deltaX = -mag;
+      } else {
+        deltaY = -mag;
+      }
+      return {
+        actions: [{ kind: "scroll", point, deltaX, deltaY }],
+        intent,
+        safetyDecision,
+      };
+    }
+
+    case "type":
+    case "type_text_at": {
+      const hasCoords =
+        args.x !== undefined ||
+        args.y !== undefined ||
+        (args.point !== undefined && typeof args.point === "object");
+      const text = typeof args.text === "string" ? args.text : "";
+      const pressEnter =
+        typeof args.press_enter === "boolean"
+          ? args.press_enter
+          : typeof args.pressEnter === "boolean"
+            ? args.pressEnter
+            : undefined;
+      const clearFirst =
+        typeof args.clear_before_typing === "boolean"
+          ? args.clear_before_typing
+          : typeof args.clearFirst === "boolean"
+            ? args.clearFirst
+            : undefined;
+      return {
+        actions: [
+          {
+            kind: "type",
+            ...(hasCoords ? { point: pointFromArgs() } : {}),
+            text,
+            ...(pressEnter !== undefined ? { pressEnter } : {}),
+            ...(clearFirst !== undefined ? { clearFirst } : {}),
+          },
+        ],
+        intent,
+        safetyDecision,
+      };
+    }
+
+    case "hotkey":
+    case "key_combination": {
+      let keys: string[] = [];
+      if (Array.isArray(args.keys)) {
+        keys = args.keys
+          .map((k) => String(k).trim())
+          .filter((k) => k.length > 0);
+      } else if (typeof args.keys === "string") {
+        keys = args.keys
+          .split("+")
+          .map((k) => k.trim())
+          .filter((k) => k.length > 0);
+      }
+      if (keys.length === 0) {
+        return {
+          actions: [],
+          intent,
+          safetyDecision,
+          unsupportedReason: "hotkey called with empty keys",
+        };
+      }
+      return {
+        actions: [{ kind: "hotkey", keys }],
+        intent,
+        safetyDecision,
+      };
+    }
+
+    case "press_key": {
+      const key = typeof args.key === "string" ? args.key.trim() : "";
+      if (!key) {
+        return {
+          actions: [],
+          intent,
+          safetyDecision,
+          unsupportedReason: "press_key called with empty key",
+        };
+      }
+      return {
+        actions: [{ kind: "hotkey", keys: [key] }],
+        intent,
+        safetyDecision,
+      };
+    }
+
+    case "go_back":
+      return {
+        actions: [{ kind: "hotkey", keys: ["Command", "["] }],
+        intent,
+        safetyDecision,
+      };
+
+    case "go_forward":
+      return {
+        actions: [{ kind: "hotkey", keys: ["Command", "]"] }],
+        intent,
+        safetyDecision,
+      };
+
+    case "wait": {
+      const rawMs =
+        args.milliseconds !== undefined
+          ? Number(args.milliseconds)
+          : (args.seconds !== undefined ? Number(args.seconds) : 1) * 1000;
+      return {
+        actions: [
+          {
+            kind: "wait",
+            milliseconds: clampWaitMilliseconds(rawMs, maxWaitMs),
+          },
+        ],
+        intent,
+        safetyDecision,
+      };
+    }
+
+    case "wait_5_seconds":
+      return {
+        actions: [
+          {
+            kind: "wait",
+            milliseconds: clampWaitMilliseconds(5000, maxWaitMs),
+          },
+        ],
+        intent,
+        safetyDecision,
+      };
+
+    case "take_screenshot":
+      return {
+        actions: [],
+        intent,
+        safetyDecision,
+        isScreenshotOnly: true,
+      };
+
+    default:
+      return {
+        actions: [],
+        intent,
+        safetyDecision,
+        unsupportedReason: `Unsupported computer_use function: ${name}`,
+      };
+  }
+}
+
+function targetPointForConfirm(action: DesktopAction): NormalizedPoint {
+  switch (action.kind) {
+    case "click":
+    case "double_click":
+    case "right_click":
+    case "move":
+    case "scroll":
+    case "label":
+    case "confirm":
+      return action.point;
+    case "drag":
+      return action.from;
+    case "type":
+      return action.point ?? { x: 500, y: 500 };
+    default:
+      return { x: 500, y: 500 };
+  }
+}
+
+export interface DispatchActionCallbacks {
+  dispatchAndAwaitResult: (params: {
+    basisFrame: RecordedFrame;
+    action: DesktopAction;
+    intent?: string;
+    signal: AbortSignal;
+  }) => Promise<CommandResultEnvelope>;
+  dispatchConfirmAndAwaitDecision: (params: {
+    basisFrame: RecordedFrame;
+    confirmId: string;
+    point: NormalizedPoint;
+    title: string;
+    timeoutMs: number;
+    signal: AbortSignal;
+  }) => Promise<ConfirmDecisionOutcome>;
+}
+
+export interface CuaRunnerOptions {
+  adapter: CuaModelAdapter;
+  fence: CausalFrameFence;
+  callbacks: DispatchActionCallbacks;
+  freshFrameTimeoutMs?: number;
+  postActionFrameWaitMs?: number;
+  confirmTimeoutMs?: number;
+  commandTimeoutMs?: number;
+}
+
+export interface CuaRunOutcome extends Record<string, unknown> {
+  status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
+  summary: string;
+  stepsExecuted: number;
+  skippedStaleCount: number;
+}
+
+export class CuaRunner {
+  private readonly adapter: CuaModelAdapter;
+  private readonly fence: CausalFrameFence;
+  private readonly callbacks: DispatchActionCallbacks;
+  private readonly freshFrameTimeoutMs: number;
+  private readonly postActionFrameWaitMs: number;
+  private readonly confirmTimeoutMs: number;
+  private readonly maxWaitMs: number;
+
+  private activeAbortController: AbortController | null = null;
+  private readonly frameListeners = new Set<(frame: RecordedFrame) => void>();
+
+  public constructor(options: CuaRunnerOptions) {
+    this.adapter = options.adapter;
+    this.fence = options.fence;
+    this.callbacks = options.callbacks;
+    this.freshFrameTimeoutMs = options.freshFrameTimeoutMs ?? 3000;
+    this.postActionFrameWaitMs = options.postActionFrameWaitMs ?? 650;
+    this.confirmTimeoutMs = options.confirmTimeoutMs ?? 10000;
+    const cmdTimeout = options.commandTimeoutMs ?? 15000;
+    this.maxWaitMs = Math.max(0, Math.min(10_000, cmdTimeout - 1000));
+  }
+
+  public notifyFrameRecorded(frame: RecordedFrame): void {
+    for (const listener of [...this.frameListeners]) {
+      listener(frame);
+    }
+  }
+
+  public notifyNack(nack: InputNackEnvelope): void {
+    if (nack.scope === "escape") {
+      this.activeAbortController?.abort("escape" satisfies CuaAbortReason);
+    }
+  }
+
+  public abortActive(reason: CuaAbortReason = "teardown"): void {
+    this.activeAbortController?.abort(reason);
+    this.activeAbortController = null;
+  }
+
+  public async run(params: {
+    goal: string;
+    maxSteps?: number;
+    signal?: AbortSignal;
+  }): Promise<CuaRunOutcome> {
+    if (this.activeAbortController) {
+      this.activeAbortController.abort("superseded" satisfies CuaAbortReason);
+    }
+
+    const abortController = new AbortController();
+    this.activeAbortController = abortController;
+    const { signal } = abortController;
+
+    const onExternalAbort = (): void => {
+      const reason =
+        (params.signal?.reason as CuaAbortReason | undefined) ?? "tool_cancelled";
+      abortController.abort(reason);
+    };
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onExternalAbort();
+      } else {
+        params.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const maxSteps = Math.max(1, Math.min(50, Math.round(params.maxSteps ?? 12)));
+    let stepsExecuted = 0;
+    let skippedStaleCount = 0;
+
+    try {
+      const initialFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
+      if (!initialFrame) {
+        if (signal.aborted) {
+          return {
+            status: "cancelled_by_user",
+            summary: "Desktop automation cancelled before initial frame.",
+            stepsExecuted,
+            skippedStaleCount,
+          };
+        }
+        return {
+          status: "error",
+          summary: "No valid screen capture frame available to start desktop automation.",
+          stepsExecuted,
+          skippedStaleCount,
+        };
+      }
+      let basisFrame: RecordedFrame = initialFrame;
+
+      let turn = await this.adapter.nextTurn({
+        goal: params.goal,
+        screenshot: {
+          dataBase64: basisFrame.jpegBase64,
+          mimeType: "image/jpeg",
+        },
+        abortSignal: signal,
+      });
+
+      for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+        if (signal.aborted) {
+          return {
+            status: "cancelled_by_user",
+            summary: "Desktop automation cancelled.",
+            stepsExecuted,
+            skippedStaleCount,
+          };
+        }
+
+        if (turn.calls.length === 0) {
+          return {
+            status: "ok",
+            summary: turn.outputText ?? `Completed desktop automation for: ${params.goal}`,
+            stepsExecuted,
+            skippedStaleCount,
+          };
+        }
+
+        const functionResults: CuaFunctionResult[] = [];
+        let sawStaleThisTurn = false;
+
+        for (const call of turn.calls) {
+          if (signal.aborted) {
+            return {
+              status: "cancelled_by_user",
+              summary: "Desktop automation cancelled by user interruption.",
+              stepsExecuted,
+              skippedStaleCount,
+            };
+          }
+
+          const mapped = mapCuaCallToDesktopActions(call.name, call.args, {
+            maxWaitMs: this.maxWaitMs,
+          });
+
+          if (
+            mapped.safetyDecision?.decision === "block" ||
+            mapped.safetyDecision?.decision === "blocked"
+          ) {
+            return {
+              status: "blocked_safety",
+              summary:
+                mapped.safetyDecision.explanation ??
+                "Blocked by Gemini Computer Use safety policy.",
+              stepsExecuted,
+              skippedStaleCount,
+            };
+          }
+
+          if (mapped.unsupportedReason) {
+            functionResults.push({
+              callId: call.id,
+              name: call.name,
+              isError: true,
+              result: { status: "error", error: mapped.unsupportedReason },
+            });
+            continue;
+          }
+
+          if (mapped.isScreenshotOnly) {
+            const latest: RecordedFrame =
+              (await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)) ?? basisFrame;
+            basisFrame = latest;
+            functionResults.push({
+              callId: call.id,
+              name: call.name,
+              result: { status: "ok", frameId: latest.frameId },
+              screenshot: {
+                dataBase64: latest.jpegBase64,
+                mimeType: "image/jpeg",
+              },
+            });
+            continue;
+          }
+
+          const requiresModelSafetyAck =
+            mapped.safetyDecision?.decision === "require_confirmation";
+          let acknowledgedModelSafety = false;
+          let callStatus: CommandResultEnvelope["status"] = "ok";
+          let callDetail: string | undefined;
+
+          for (const action of mapped.actions) {
+            // 1. Validate CausalFrameFence BEFORE any confirm or mutating dispatch!
+            const fenceCheck = this.fence.validateDispatch(
+              basisFrame.frameId,
+              basisFrame.displayGeneration,
+              action,
+            );
+            if (!fenceCheck.allowed) {
+              skippedStaleCount += 1;
+              sawStaleThisTurn = true;
+              callStatus = "skipped_stale";
+              callDetail =
+                "Frame invalidated by physical user input or display switch; skipping stale action.";
+              break;
+            }
+
+            // 2. Evaluate per-step intent ONLY (never overall goal) + model safety_decision!
+            const risk = isHighRiskIntent(action, mapped.intent);
+            if ((requiresModelSafetyAck && !acknowledgedModelSafety) || risk.highRisk) {
+              const confirmId = `cfm_${crypto.randomUUID()}`;
+              const confirmPoint = targetPointForConfirm(action);
+              const confirmTitle = mapped.safetyDecision?.explanation ?? risk.summary;
+              const confirmFence = this.fence.validateDispatch(
+                basisFrame.frameId,
+                basisFrame.displayGeneration,
+                {
+                  kind: "confirm",
+                  confirmId,
+                  point: confirmPoint,
+                  title: confirmTitle,
+                  timeoutMs: this.confirmTimeoutMs,
+                },
+              );
+              if (!confirmFence.allowed) {
+                skippedStaleCount += 1;
+                sawStaleThisTurn = true;
+                callStatus = "skipped_stale";
+                callDetail = "Frame invalidated before confirmation pill could be shown.";
+                break;
+              }
+
+              const decision = await this.callbacks.dispatchConfirmAndAwaitDecision({
+                basisFrame,
+                confirmId,
+                point: confirmPoint,
+                title: confirmTitle,
+                timeoutMs: this.confirmTimeoutMs,
+                signal,
+              });
+
+              if (decision === "skipped_stale") {
+                skippedStaleCount += 1;
+                sawStaleThisTurn = true;
+                callStatus = "skipped_stale";
+                callDetail =
+                  "Confirmation pill invalidated by physical user input or display switch; re-evaluating on fresh frame.";
+                break;
+              }
+
+              if (decision === "blocked_safety") {
+                return {
+                  status: "blocked_safety",
+                  summary: `Blocked by safety guard: ${confirmTitle}`,
+                  stepsExecuted,
+                  skippedStaleCount,
+                };
+              }
+
+              if (decision !== "approved") {
+                return {
+                  status: "cancelled_by_user",
+                  summary:
+                    decision === "timeout"
+                      ? `Confirmation timed out for: ${confirmTitle}`
+                      : `User rejected high-risk action: ${confirmTitle}`,
+                  stepsExecuted,
+                  skippedStaleCount,
+                };
+              }
+
+              if (requiresModelSafetyAck) {
+                acknowledgedModelSafety = true;
+              }
+
+              // Re-verify fence after user approved confirmation!
+              const postConfirmFence = this.fence.validateDispatch(
+                basisFrame.frameId,
+                basisFrame.displayGeneration,
+                action,
+              );
+              if (!postConfirmFence.allowed) {
+                skippedStaleCount += 1;
+                sawStaleThisTurn = true;
+                callStatus = "skipped_stale";
+                callDetail = "Frame invalidated while awaiting confirmation.";
+                break;
+              }
+            }
+
+            // 3. Dispatch validated action to macOS client
+            const execResult = await this.callbacks.dispatchAndAwaitResult({
+              basisFrame,
+              action,
+              intent: mapped.intent,
+              signal,
+            });
+
+            callStatus = execResult.status;
+            callDetail = execResult.detail;
+
+            if (execResult.status === "ok") {
+              stepsExecuted += 1;
+            } else if (execResult.status === "skipped_stale") {
+              skippedStaleCount += 1;
+              sawStaleThisTurn = true;
+              break;
+            } else if (execResult.status === "blocked_safety") {
+              return {
+                status: "blocked_safety",
+                summary:
+                  execResult.detail ?? "Blocked by macOS sensitive-window / Secure Input guard.",
+                stepsExecuted,
+                skippedStaleCount,
+              };
+            } else if (execResult.status === "cancelled_by_user") {
+              return {
+                status: "cancelled_by_user",
+                summary: execResult.detail ?? "Cancelled by user.",
+                stepsExecuted,
+                skippedStaleCount,
+              };
+            } else {
+              break;
+            }
+          }
+
+          functionResults.push({
+            callId: call.id,
+            name: call.name,
+            isError: callStatus === "error",
+            result: {
+              status: callStatus,
+              ...(callDetail ? { detail: callDetail } : {}),
+              ...(acknowledgedModelSafety && callStatus === "ok"
+                ? { safety_acknowledgement: true }
+                : {}),
+            },
+          });
+
+          if (sawStaleThisTurn) {
+            // Fill any remaining parallel calls from this stale turn as skipped_stale without executing them!
+            const remainingIdx = turn.calls.indexOf(call) + 1;
+            for (let j = remainingIdx; j < turn.calls.length; j += 1) {
+              const skippedCall = turn.calls[j]!;
+              skippedStaleCount += 1;
+              functionResults.push({
+                callId: skippedCall.id,
+                name: skippedCall.name,
+                result: {
+                  status: "skipped_stale",
+                  detail: "Skipped because basis frame became stale.",
+                },
+              });
+            }
+            break;
+          }
+        }
+
+        // Obtain the freshest post-action or post-NACK valid frame for the next turn
+        let nextFrame: RecordedFrame | null = null;
+        if (sawStaleThisTurn) {
+          if (signal.aborted) {
+            return {
+              status: "cancelled_by_user",
+              summary: "Automation aborted by user interruption.",
+              stepsExecuted,
+              skippedStaleCount,
+            };
+          }
+          nextFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
+          if (!nextFrame) {
+            if (signal.aborted) {
+              return {
+                status: "cancelled_by_user",
+                summary: "Automation cancelled while waiting for fresh frame.",
+                stepsExecuted,
+                skippedStaleCount,
+              };
+            }
+            return {
+              status: "skipped_stale",
+              summary:
+                "Skipped stale automation step after user input interruption; no fresh post-NACK frame arrived before timeout.",
+              stepsExecuted,
+              skippedStaleCount,
+            };
+          }
+        } else {
+          nextFrame =
+            (await this.waitForNewerValidFrame(
+              basisFrame.frameId,
+              this.postActionFrameWaitMs,
+              signal,
+            )) ?? this.getValidLatestFrame();
+          if (!nextFrame) {
+            nextFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
+          }
+          if (!nextFrame) {
+            if (signal.aborted) {
+              return {
+                status: "cancelled_by_user",
+                summary: "Automation cancelled.",
+                stepsExecuted,
+                skippedStaleCount,
+              };
+            }
+            return {
+              status: "skipped_stale",
+              summary: "No valid screen frame available after user interruption.",
+              stepsExecuted,
+              skippedStaleCount,
+            };
+          }
+        }
+
+        basisFrame = nextFrame;
+        const screenshotPayload: CuaScreenshot = {
+          dataBase64: basisFrame.jpegBase64,
+          mimeType: "image/jpeg",
+        };
+        for (const fr of functionResults) {
+          fr.screenshot = screenshotPayload;
+        }
+
+        turn = await this.adapter.nextTurn({
+          previousInteractionId: turn.interactionId,
+          functionResults,
+          abortSignal: signal,
+        });
+      }
+
+      return {
+        status: "ok",
+        summary:
+          turn.outputText ??
+          `Reached step limit (${maxSteps}) while automating: ${params.goal}`,
+        stepsExecuted,
+        skippedStaleCount,
+      };
+    } catch (error) {
+      if (signal.aborted) {
+        return {
+          status: "cancelled_by_user",
+          summary: "Desktop automation aborted.",
+          stepsExecuted,
+          skippedStaleCount,
+        };
+      }
+      return {
+        status: "error",
+        summary: error instanceof Error ? error.message : String(error),
+        stepsExecuted,
+        skippedStaleCount,
+      };
+    } finally {
+      params.signal?.removeEventListener("abort", onExternalAbort);
+      if (this.activeAbortController === abortController) {
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  private getValidLatestFrame(): RecordedFrame | null {
+    const latest = this.fence.latestFrame();
+    if (!latest) {
+      return null;
+    }
+    const currentGen = this.fence.getCurrentDisplayGeneration();
+    if (
+      currentGen !== null &&
+      latest.displayGeneration === currentGen &&
+      latest.frameId >= this.fence.getMinimumValidFrameId()
+    ) {
+      return latest;
+    }
+    return null;
+  }
+
+  private async waitForValidFrame(
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<RecordedFrame | null> {
+    const existing = this.getValidLatestFrame();
+    if (existing) {
+      return existing;
+    }
+    if (signal.aborted) {
+      return null;
+    }
+
+    return await new Promise<RecordedFrame | null>((resolve) => {
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        this.frameListeners.delete(onFrame);
+        signal.removeEventListener("abort", onAbort);
+      };
+
+      const onFrame = (): void => {
+        const valid = this.getValidLatestFrame();
+        if (valid) {
+          cleanup();
+          resolve(valid);
+        }
+      };
+
+      const onAbort = (): void => {
+        cleanup();
+        resolve(null);
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve(this.getValidLatestFrame());
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.frameListeners.add(onFrame);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private async waitForNewerValidFrame(
+    previousFrameId: number,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<RecordedFrame | null> {
+    const existing = this.getValidLatestFrame();
+    if (existing && existing.frameId > previousFrameId) {
+      return existing;
+    }
+    if (signal.aborted || timeoutMs <= 0) {
+      return null;
+    }
+
+    return await new Promise<RecordedFrame | null>((resolve) => {
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        this.frameListeners.delete(onFrame);
+        signal.removeEventListener("abort", onAbort);
+      };
+
+      const onFrame = (): void => {
+        const valid = this.getValidLatestFrame();
+        if (valid && valid.frameId > previousFrameId) {
+          cleanup();
+          resolve(valid);
+        }
+      };
+
+      const onAbort = (): void => {
+        cleanup();
+        resolve(null);
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        const valid = this.getValidLatestFrame();
+        resolve(valid && valid.frameId > previousFrameId ? valid : null);
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.frameListeners.add(onFrame);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
