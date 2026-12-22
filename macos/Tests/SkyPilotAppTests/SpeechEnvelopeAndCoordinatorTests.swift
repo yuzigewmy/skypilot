@@ -575,6 +575,52 @@ struct BlossomOrbAndLauncherTests {
         #expect(launcher.canBecomeKey)
         #expect(!launcher.canBecomeMain)
         #expect(!launcher.isOpaque)
+        #expect(launcher.appearance?.name == .darkAqua)
+        #expect(launcher.glassView.effectiveScrimAlpha >= 0.75)
+
+        // Verify WCAG contrast legibility over a pure-white (#FFFFFF) browser background:
+        // primary & status text >= 7:1 (AAA), placeholder >= 4.5:1 (AA).
+        func srgbChannelLinear(_ c: CGFloat) -> CGFloat {
+            c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        func compositeOver(_ bg: (CGFloat, CGFloat, CGFloat), color: NSColor) -> (CGFloat, CGFloat, CGFloat) {
+            let srgb = color.usingColorSpace(.sRGB) ?? color
+            let a = srgb.alphaComponent
+            return (
+                srgb.redComponent * a + bg.0 * (1.0 - a),
+                srgb.greenComponent * a + bg.1 * (1.0 - a),
+                srgb.blueComponent * a + bg.2 * (1.0 - a)
+            )
+        }
+        func relativeLuminance(_ rgb: (CGFloat, CGFloat, CGFloat)) -> CGFloat {
+            0.2126 * srgbChannelLinear(rgb.0)
+                + 0.7152 * srgbChannelLinear(rgb.1)
+                + 0.0722 * srgbChannelLinear(rgb.2)
+        }
+        func contrastRatio(_ a: (CGFloat, CGFloat, CGFloat), _ b: (CGFloat, CGFloat, CGFloat)) -> CGFloat {
+            let la = relativeLuminance(a)
+            let lb = relativeLuminance(b)
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+
+        let pureWhiteDesktop: (CGFloat, CGFloat, CGFloat) = (1.0, 1.0, 1.0)
+        let scrimColor = NSColor(
+            srgbRed: 0.055,
+            green: 0.072,
+            blue: 0.115,
+            alpha: launcher.glassView.effectiveScrimAlpha
+        )
+        let glassSurfaceOverWhite = compositeOver(pureWhiteDesktop, color: scrimColor)
+
+        let primaryRGB = compositeOver(glassSurfaceOverWhite, color: launcher.promptTextField.textColor ?? .white)
+        let statusRGB = compositeOver(glassSurfaceOverWhite, color: launcher.statusLabel.textColor ?? .white)
+        let placeholderColor = (launcher.promptTextField.placeholderAttributedString?
+            .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor) ?? .gray
+        let placeholderRGB = compositeOver(glassSurfaceOverWhite, color: placeholderColor)
+
+        #expect(contrastRatio(primaryRGB, glassSurfaceOverWhite) >= 7.0)
+        #expect(contrastRatio(statusRGB, glassSurfaceOverWhite) >= 7.0)
+        #expect(contrastRatio(placeholderRGB, glassSurfaceOverWhite) >= 4.5)
 
         var submittedPrompts: [String] = []
         launcher.onSubmitPrompt = { text in
