@@ -27,7 +27,11 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         DesktopTextLayout.startObservingOnMain()
         _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
 
-        let sessionCoordinator = SessionCoordinator()
+        let localGateway = try? LocalGateway()
+        let sessionCoordinator = SessionCoordinator(
+            gatewayURL: SessionCoordinator.resolveConfiguredGatewayURL(localURL: localGateway?.sessionURL)
+        )
+        sessionCoordinator.localGateway = localGateway
         self.coordinator = sessionCoordinator
 
         setupStatusBarMenu()
@@ -53,14 +57,15 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         startupConnectTask = nil
         shortcut.stop()
         coordinator?.permissionGuide.shutdown()
-        guard let activeCoordinator = coordinator else {
-            return .terminateNow
-        }
         guard !isTerminating else {
             return .terminateLater
         }
+        guard let activeCoordinator = coordinator else {
+            return .terminateNow
+        }
         isTerminating = true
         self.coordinator = nil
+        activeCoordinator.localGateway?.stop()
 
         var didReply = false
         let finishTermination: @MainActor () -> Void = {
@@ -71,15 +76,21 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         Task { @MainActor in
             await activeCoordinator.shutdown()
+            await activeCoordinator.localGateway?.waitForExit()
             finishTermination()
         }
 
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(500), clock: .continuous)
+            activeCoordinator.localGateway?.stop(force: true)
             finishTermination()
         }
 
         return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator?.localGateway?.stop()
     }
 
     func buildMainMenu() -> NSMenu {
@@ -270,11 +281,12 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func handleToggleConnection() {
+        guard let coordinator else { return }
+        let disconnect = coordinator.isConnected || coordinator.hasActiveSession
         startupConnectTask?.cancel()
         startupConnectTask = nil
-        guard let coordinator else { return }
         Task { @MainActor [weak self] in
-            if coordinator.isConnected || coordinator.hasActiveSession {
+            if disconnect {
                 await coordinator.stopSession()
             } else {
                 try? await coordinator.startSession()
@@ -325,6 +337,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         if alert.runModal() == .alertFirstButtonReturn {
             let candidate = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if let url = URL(string: candidate), url.scheme != nil {
+                startupConnectTask?.cancel()
                 coordinator.gatewayURL = url
                 Task { @MainActor [weak self] in
                     try? await coordinator.startSession()

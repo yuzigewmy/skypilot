@@ -381,3 +381,143 @@ struct CrossProcessGatewayE2ETests {
         await coordinator.shutdown()
     }
 }
+
+@Suite("Local gateway lifetime")
+@MainActor
+struct LocalGatewayTests {
+    private var gatewayDirectory: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "gateway")
+    }
+
+    @Test("Only the app-managed gateway exits when its parent pipe closes")
+    func parentExit() async throws {
+        let node = try #require(findNodeExecutable())
+        for managed in [true, false] {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: node)
+            child.arguments = [gatewayDirectory.appending(path: "dist/server.js").path] + (managed ? ["--app-managed"] : [])
+            child.environment = ["PORT": "0", "SKYPILOT_DB_PATH": ":memory:"]
+            let input = Pipe()
+            let output = Pipe()
+            child.standardInput = input
+            child.standardOutput = output
+            try child.run()
+            defer { if child.isRunning { child.terminate() } }
+            let message = await Task.detached { output.fileHandleForReading.availableData }.value
+            #expect(String(decoding: message, as: UTF8.self).contains("SkyPilot Gateway listening"))
+            try input.fileHandleForWriting.close()
+            for _ in 0..<50 where child.isRunning {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(child.isRunning != managed)
+        }
+    }
+
+    private func makeManifest(in directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: directory.appending(path: "dist"), withDestinationURL: gatewayDirectory.appending(path: "dist")
+        )
+        let node = Process()
+        node.executableURL = URL(fileURLWithPath: try #require(findNodeExecutable()))
+        node.environment = ["HOME": directory.path]
+        node.currentDirectoryURL = directory
+        node.arguments = ["-e", """
+            const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
+              require("node:fs").writeFileSync("gateway.json", JSON.stringify({
+                node: process.execPath, directory: process.cwd(), port: server.address().port
+              }));
+              server.close();
+            });
+            """]
+        try node.run()
+        node.waitUntilExit()
+        return directory.appending(path: "gateway.json")
+    }
+
+    @Test("Local sessions wait for readiness, reuse a healthy gateway, and restart a lost child")
+    func lifetime() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manifest = try makeManifest(in: directory)
+        let environment = ["SKYPILOT_DB_PATH": ":memory:", "HOME": directory.path]
+        let gateway = try LocalGateway(manifestURL: manifest, environment: environment)
+        defer { gateway.stop() }
+        try await gateway.ensureReady(for: URL(string: "wss://example.com/v1/session")!)
+        #expect(gateway.process == nil)
+
+        let url = gateway.sessionURL
+        let pending = Task { try await gateway.ensureReady(for: url) }
+        try await gateway.ensureReady(for: url)
+        try await pending.value
+        let child = try #require(gateway.process)
+        #expect(child.isRunning)
+        let status = URL(string: "http://127.0.0.1:\(try #require(url.port))/v1/session/status")!
+        let (_, response) = try await URLSession.shared.data(from: status)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+
+        let second = try LocalGateway(manifestURL: manifest, environment: environment)
+        try await second.ensureReady(for: url)
+        #expect(second.process == nil)
+        second.stop()
+        #expect(child.isRunning)
+
+        child.terminate()
+        await gateway.waitForExit()
+        try await gateway.ensureReady(for: url)
+        let restarted = try #require(gateway.process)
+        #expect(restarted !== child)
+        gateway.stop()
+        await gateway.waitForExit()
+        #expect(!restarted.isRunning)
+    }
+
+    @Test("Quitting during startup cannot leave a running gateway or resume a pending connection")
+    func earlyQuit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let gateway = try LocalGateway(
+            manifestURL: makeManifest(in: directory),
+            environment: ["SKYPILOT_DB_PATH": ":memory:", "HOME": directory.path]
+        )
+        let pending = Task { try await gateway.ensureReady(for: gateway.sessionURL) }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while gateway.process == nil && .now < deadline { await Task.yield() }
+        gateway.stop()
+        await gateway.waitForExit()
+        await #expect(throws: CancellationError.self) { try await pending.value }
+        #expect(gateway.process?.isRunning == false)
+    }
+
+    @Test("An input during cold startup joins the pending session, while a later reconnect starts a new one")
+    func coldStart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let gateway = try LocalGateway(
+            manifestURL: makeManifest(in: directory),
+            environment: ["SKYPILOT_DB_PATH": ":memory:", "HOME": directory.path]
+        )
+        defer { gateway.stop() }
+        let transport = MockWebSocketTransport()
+        let coordinator = SessionCoordinator(
+            gatewayURL: gateway.sessionURL,
+            initialDisplayGeometry: DisplayGeometry(id: 1, originX: 16000, widthPoints: 800, heightPoints: 600, scaleFactor: 1),
+            transportFactory: { transport }, voiceEngine: E2EVoiceEngine(), actionExecutor: E2EActionExecutor(),
+            screenCapturer: E2EScreenCapturer(), installHardwareEventTap: false
+        )
+        coordinator.localGateway = gateway
+        let pending = Task { try await coordinator.startSession() }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while gateway.process == nil && .now < deadline { await Task.yield() }
+        #expect(coordinator.statusMessage == "Connecting…")
+        try await coordinator.startSession()
+        try await pending.value
+        #expect(transport.sentEnvelopes.count == 1)
+        try await coordinator.startSession()
+        #expect(transport.sentEnvelopes.count == 2)
+        await coordinator.shutdown()
+    }
+}

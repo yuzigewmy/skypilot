@@ -1855,6 +1855,7 @@ function isCliEntrypoint(): boolean {
 }
 
 if (isCliEntrypoint()) {
+  const appManaged = process.argv.includes("--app-managed");
   const port = Number(process.env.PORT ?? 8787);
   const liveFrameMinIntervalMs = Number(
     process.env.LIVE_FRAME_MIN_INTERVAL_MS ?? 600,
@@ -1864,6 +1865,7 @@ if (isCliEntrypoint()) {
   );
   const handle = createGatewayServer({
     port,
+    host: appManaged ? "127.0.0.1" : undefined,
     liveFrameMinIntervalMs,
     cuaPostActionFrameWaitMs,
   });
@@ -1882,4 +1884,9 @@ if (isCliEntrypoint()) {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  if (appManaged) {
+    // The app owns the only writer, including when macOS force-quits it.
+    process.stdin.once("end", shutdown);
+    process.stdin.resume();
+  }
 }

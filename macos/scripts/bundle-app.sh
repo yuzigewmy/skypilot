@@ -21,6 +21,8 @@ HELPER_BIN="${HELPER_APP}/Contents/MacOS/SkyPilotHelper"
 AGENTS_DIR="${CONTENTS_DIR}/Library/LaunchAgents"
 SIGN_IDENTITY="${SKYPILOT_CODESIGN_IDENTITY:-${DEVELOPER_ID_CERT:--}}"
 
+"${SCRIPT_DIR}/build-gateway.sh"
+
 echo "==> Building ${APP_NAME} release executable via SwiftPM..."
 swift build -c release --product SkyPilotApp
 swift build -c release --product SkyPilotHelper

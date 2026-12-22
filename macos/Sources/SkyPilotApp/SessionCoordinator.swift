@@ -274,6 +274,8 @@ public final class SessionCoordinator: ObservableObject {
         var visibleWindowIDs: Set<CGWindowID> = []
     }
 
+    var localGateway: LocalGateway?
+    private var pendingGatewaySession: Task<Void, Error>?
     @Published public var gatewayURL: URL
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var isMicrophoneActive: Bool = false
@@ -304,7 +306,7 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var currentMultiDisplayLayout: MultiDisplayLayout?
 
     public var hasActiveSession: Bool {
-        isSessionActive
+        isSessionActive || pendingGatewaySession != nil
     }
 
     public var customInstructions: String?
@@ -484,9 +486,42 @@ public final class SessionCoordinator: ObservableObject {
     // MARK: - Session Lifecycle
 
     public func startSession() async throws {
+        let endpoint = gatewayURL
+        guard let localGateway, localGateway.manages(endpoint) else {
+            await stopSession()
+            return try await openSession()
+        }
+        // A prompt or microphone request during cold startup joins the same WebSocket session.
+        if let pendingGatewaySession, !pendingGatewaySession.isCancelled, !isSessionActive {
+            return try await pendingGatewaySession.value
+        }
         await stopSession()
+        statusMessage = "Connecting…"
+        launcherPanel.updateStatusText(statusMessage)
+        let pending = Task {
+            try await localGateway.ensureReady(for: endpoint)
+            try await openSession()
+        }
+        pendingGatewaySession = pending
+        defer { if pendingGatewaySession == pending { pendingGatewaySession = nil } }
+        do {
+            try await withTaskCancellationHandler {
+                try await pending.value
+            } onCancel: {
+                pending.cancel()
+            }
+        } catch {
+            if pendingGatewaySession == pending {
+                statusMessage = pending.isCancelled ? "Disconnected" : "Connection failed: \(error.localizedDescription)"
+                launcherPanel.updateStatusText(statusMessage)
+            }
+            throw error
+        }
+    }
 
+    private func openSession() async throws {
         await frameFence.reset()
+        try Task.checkCancellation()
         currentDisplayGeneration = 0
         currentMultiDisplayLayout = nil
         lastModelCursorCGPoint = nil
@@ -652,6 +687,12 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func stopSession() async {
+        if let pendingGatewaySession {
+            pendingGatewaySession.cancel()
+            self.pendingGatewaySession = nil
+            statusMessage = "Disconnected"
+            launcherPanel.updateStatusText(statusMessage)
+        }
         let hadActiveResources = isSessionActive || activeTransport != nil || isMicrophoneActive
         isSessionActive = false
         guard hadActiveResources else {
@@ -2412,13 +2453,13 @@ public final class SessionCoordinator: ObservableObject {
 
     // MARK: - Configuration & Display Helpers
 
-    public static func resolveConfiguredGatewayURL() -> URL {
+    public static func resolveConfiguredGatewayURL(localURL: URL? = nil) -> URL {
         if let raw = ProcessInfo.processInfo.environment["SKYPILOT_GATEWAY_URL"],
            let parsed = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed.scheme != nil {
             return parsed
         }
-        return defaultGatewayURL
+        return localURL ?? defaultGatewayURL
     }
 
     public static func resolveMainDisplayGeometry() -> DisplayGeometry {

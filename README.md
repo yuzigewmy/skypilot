@@ -37,13 +37,18 @@ skypilot/
 1. Configure `gateway/.env` (copy from `gateway/.env.example`):
    - **Live Full-Duplex Voice + Screen Co-Pilot**: Alibaba Cloud Model Studio (`ALIYUN_API_KEY`, `ALIYUN_BASE_URL`, default model `qwen3.8-omni-flash-realtime`) *or* Google Gemini (`GEMINI_API_KEY`, `gemini-4-live`).
    - **Background Dual-Cursor CUA Engine**: OpenAI-compatible `gpt-6.2-sol` (`OPENAI_API_KEY`, `OPENAI_BASE_URL`) *or* Gemini 4 Hydrogen (`GEMINI_API_KEY`).
-2. Start both the local WebSocket gateway (`127.0.0.1:8787`) and `SkyPilot.app`:
+2. Install the gateway dependencies with Node.js 24+ and launch SkyPilot:
 
 ```bash
+(cd gateway && npm install)
 ./start.sh
 ```
 
-Stop both services anytime with `./start.sh --stop`.
+After packaging, open SkyPilot directly from Finder or the Dock. It starts the local gateway on `127.0.0.1` (port `8787` by default), waits for it to become healthy and connects. Quit SkyPilot or run `./start.sh --stop` to stop the gateway it started.
+
+If upgrading from a build that installed the `dev.skypilot.gateway` LaunchAgent, unload and remove that old agent first, then run `./start.sh --rebuild` once to replace the client.
+
+For a standalone gateway, run `./start.sh --gateway-only` and stop it with Ctrl-C. SkyPilot reuses an existing healthy gateway and leaves it running on quit. Set `SKYPILOT_GATEWAY_URL` to connect to a different endpoint or `SKYPILOT_AUTO_CONNECT=0` to skip automatic startup and connection.
 
 ### Option B: Manual Build & Start (`gateway/`)
 
@@ -61,7 +66,7 @@ Health check: `curl http://127.0.0.1:8787/healthz` -> `{"ok":true}`.
 
 ### 2. Build, Bundle & Launch `SkyPilot.app` (`macos/`)
 
-Builds directly with Apple Command Line Tools (`Swift 6.3+`) or Xcode:
+Requires Node.js 24+ with the gateway dependencies installed, and Apple Command Line Tools (`Swift 6.3+`) or Xcode:
 
 ```bash
 cd macos
@@ -69,6 +74,8 @@ cd macos
 ./build/SkyPilot.app/Contents/MacOS/SkyPilot --self-check
 open ./build/SkyPilot.app
 ```
+
+The build records the Node executable, gateway directory and port in `~/Library/Application Support/SkyPilot/gateway.json`. The checkout and `gateway/.env` stay outside the app. Rerun `./start.sh` after moving the checkout, changing Node installations or changing `PORT`. With `SKYPILOT_STAGING_DIR` set, the build writes `gateway.json` beside the staged app instead.
 
 For production **Developer ID** distribution signing (before `xcrun notarytool submit`):
 
