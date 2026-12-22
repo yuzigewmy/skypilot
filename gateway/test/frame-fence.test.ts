@@ -249,6 +249,17 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
     ).toBe(false);
   });
 
+  it("preserves optional visual deltas on single-display frames and accepts legacy frames", () => {
+    const frame = { type: "media.frame", frameId: 1, captureNtpMs: 20, displayGeneration: 1,
+      widthPx: 1280, heightPx: 800, jpegBase64: "image" };
+    const changedRect = { x1: 125, y1: 100, x2: 1000, y2: 800 };
+    const delta = { ...frame, changedRect, busyAnimation: false };
+    expect(ClientEnvelopeSchema.parse(frame)).toEqual(frame);
+    expect(ClientEnvelopeSchema.parse(delta)).toEqual(delta);
+    expect(ClientEnvelopeSchema.safeParse({ ...delta, busyAnimation: 1 }).success).toBe(false);
+    expect(ClientEnvelopeSchema.safeParse({ ...delta, changedRect: { ...changedRect, x2: 1001 } }).success).toBe(false);
+  });
+
   it("validates all ClientEnvelopeSchema and ServerEnvelopeSchema message types", () => {
     const clientMessages = [
       {

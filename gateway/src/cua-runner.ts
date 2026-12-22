@@ -973,6 +973,11 @@ export function formatSkydivePromptMetadata(params: {
 
   lines.push("Held modifiers: " + (params.heldModifiers?.join("+") || "none"));
 
+  if (params.frame.changedRect) {
+    const { x1, y1, x2, y2 } = params.frame.changedRect;
+    lines.push(`Last visual delta bounding box: [${x1}, ${y1}, ${x2 - x1}, ${y2 - y1}] (x, y, width, height)`);
+  }
+
   if (params.frame.displays && params.frame.displays.length >= 2) {
     const activeId = params.frame.activeDisplayId;
     const mouseId = params.frame.mouseDisplayId;

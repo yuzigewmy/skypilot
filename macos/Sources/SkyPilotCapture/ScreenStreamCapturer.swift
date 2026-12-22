@@ -23,6 +23,8 @@ public struct CapturedScreenFrame: Sendable, Equatable {
     public let activeDisplayId: UInt32?
     public let mouseDisplayId: UInt32?
     public let isPeekingDisplay: Bool?
+    public let changedRect: NormalizedRect?
+    public let busyAnimation: Bool?
 
     public init(
         frameId: Int,
@@ -36,7 +38,9 @@ public struct CapturedScreenFrame: Sendable, Equatable {
         displays: [DisplaySummary]? = nil,
         activeDisplayId: UInt32? = nil,
         mouseDisplayId: UInt32? = nil,
-        isPeekingDisplay: Bool? = nil
+        isPeekingDisplay: Bool? = nil,
+        changedRect: NormalizedRect? = nil,
+        busyAnimation: Bool? = nil
     ) {
         self.frameId = frameId
         self.captureNtpMs = captureNtpMs
@@ -46,6 +50,8 @@ public struct CapturedScreenFrame: Sendable, Equatable {
         self.heightPx = heightPx
         self.jpegData = jpegData
         self.multiDisplayLayout = multiDisplayLayout
+        self.changedRect = changedRect
+        self.busyAnimation = busyAnimation
 
         if let multiDisplayLayout, multiDisplayLayout.isMultiDisplay {
             self.displays = displays ?? multiDisplayLayout.displaySummaries
@@ -147,7 +153,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         var stream: SCStream?
         var outputHandler: StreamOutputHandler?
         var latestFrame: CapturedScreenFrame?
-        var latestFrameCapturedAt: ContinuousClock.Instant?
+        var frameGate = FrameChangeGate()
         var onFrame: (@Sendable (CapturedScreenFrame) -> Void)?
     }
 
@@ -512,6 +518,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     /// user display completely untouched.
     public func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?) {
         stateLock.withLockUnchecked { state in
+            if state.modelCursorNormalizedPoint != point { state.frameGate.recordInput() }
             state.modelCursorNormalizedPoint = point
         }
     }
@@ -812,24 +819,24 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     }
 
     public func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame? {
-        await captureNow(bypassCache: true, switchTarget: (displayID, isPeeking))
+        await captureNow(periodic: false, switchTarget: (displayID, isPeeking))
     }
 
     public func captureNow() async -> CapturedScreenFrame? {
-        await captureNow(bypassCache: false)
+        await captureNow(periodic: false)
     }
 
     public func invalidatePendingFrames() -> Int {
         stateLock.withLockUnchecked { state in
             state.frameOrder.invalidate(at: .now)
             state.latestFrame = nil
-            state.latestFrameCapturedAt = nil
+            state.frameGate.recordInput()
             return state.frameCounter
         }
     }
 
     private func captureNow(
-        bypassCache: Bool,
+        periodic: Bool,
         switchTarget: (displayID: UInt32, isPeeking: Bool)? = nil
     ) async -> CapturedScreenFrame? {
         guard let snapshot = stateLock.withLockUnchecked({ state -> State? in
@@ -863,9 +870,9 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         }
 
         var cachedFrame: CapturedScreenFrame? {
-            bypassCache ? nil : stateLock.withLockUnchecked { $0.latestFrame }
+            periodic || switchTarget != nil ? nil : stateLock.withLockUnchecked { $0.latestFrame }
         }
-        if let cachedFrame, let cachedAt = snapshot.latestFrameCapturedAt,
+        if let cachedFrame, let cachedAt = snapshot.frameGate.publishedAt,
            ContinuousClock.now - cachedAt < .milliseconds(40) {
             return cachedFrame
         }
@@ -943,6 +950,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             baseCIImage = CIImage(cgImage: safeImage)
         }
 
+        guard let candidate = evaluateFrame(baseCIImage, geometry: geometry, layout: layout,
+                                            at: capturedInstant, force: !periodic) else { return nil }
         let cursorToComposite = snapshot.compositeModelCursor && switchTarget?.isPeeking != false
             ? snapshot.modelCursorNormalizedPoint : nil
         let ciImage = Self.compositeModelCursor(onto: baseCIImage, normalizedPoint: cursorToComposite)
@@ -983,6 +992,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             }
             guard state.frameOrder.commit(capturedInstant) else { return nil }
             let meta = Self.advanceSequenceLocked(&state, geometry: geometry, layout: layout)
+            let delta = state.frameGate.publish(candidate)
             let captured = CapturedScreenFrame(
                 frameId: meta.frameId,
                 captureNtpMs: captureNtpMs,
@@ -991,10 +1001,11 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 widthPx: encoded.widthPx,
                 heightPx: encoded.heightPx,
                 jpegData: encoded.jpegData,
-                multiDisplayLayout: layout
+                multiDisplayLayout: layout,
+                changedRect: delta.changedRect,
+                busyAnimation: delta.busyAnimation
             )
             state.latestFrame = captured
-            state.latestFrameCapturedAt = capturedInstant
             if switchTarget != nil {
                 _ = scheduleSerializedConfigSyncLocked(&state, expectedGeneration: snapshot.activeStreamGeneration)
             }
@@ -1024,7 +1035,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             state.modelCursorNormalizedPoint = nil
             state.onFrame = nil
             state.latestFrame = nil
-            state.latestFrameCapturedAt = nil
+            state.frameGate = FrameChangeGate()
             return (active, task, secondaryTask)
         }
 
@@ -1058,6 +1069,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             || state.currentOrderedDisplays != layout?.orderedDisplays
             || state.isSwitchingDisplay {
             state.displayGeneration += 1
+            state.frameGate = FrameChangeGate()
             state.currentGeometry = geometry
             state.currentOrderedDisplays = layout?.orderedDisplays
         }
@@ -1141,6 +1153,18 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         }
     }
 
+    // Compare the privacy-filtered desktop, excluding our own animated pointer.
+    private func evaluateFrame(
+        _ image: CIImage, geometry: DisplayGeometry, layout: MultiDisplayLayout?,
+        at instant: ContinuousClock.Instant, force: Bool = false
+    ) -> FrameChangeGate.Candidate? {
+        let luma = FrameChangeGate.luma(of: image, context: ciContext)
+        return stateLock.withLockUnchecked { state in
+            let changedDisplay = state.currentGeometry != geometry || state.currentOrderedDisplays != layout?.orderedDisplays
+            return state.frameGate.evaluate(luma, at: instant, force: force || changedDisplay)
+        }
+    }
+
     private func processScreenImage(
         _ source: CIImage,
         redactor: SecureFieldRedactor,
@@ -1219,6 +1243,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             baseCIImage = rawCIImage
         }
 
+        guard let candidate = evaluateFrame(baseCIImage, geometry: liveGeometry, layout: layout,
+                                            at: capturedInstant) else { return }
         let ciImage = Self.compositeModelCursor(onto: baseCIImage, normalizedPoint: cursorToComposite)
         guard let encoded = MultiDisplayCompositor.encodeJPEGWithinBudget(
             ciImage: ciImage,
@@ -1246,6 +1272,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             state.mouseDisplayID = liveMouseDisplayID
             let previousGeometry = state.currentGeometry
             let meta = Self.advanceSequenceLocked(&state, geometry: liveGeometry, layout: layout)
+            let delta = state.frameGate.publish(candidate)
             let frame = CapturedScreenFrame(
                 frameId: meta.frameId,
                 captureNtpMs: captureNtpMs,
@@ -1254,10 +1281,11 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 widthPx: encoded.widthPx,
                 heightPx: encoded.heightPx,
                 jpegData: encoded.jpegData,
-                multiDisplayLayout: layout
+                multiDisplayLayout: layout,
+                changedRect: delta.changedRect,
+                busyAnimation: delta.busyAnimation
             )
             state.latestFrame = frame
-            state.latestFrameCapturedAt = capturedInstant
 
             if let previousGeometry,
                (previousGeometry.widthPoints != liveGeometry.widthPoints
@@ -1384,7 +1412,10 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             guard let self else { return }
             while !Task.isCancelled {
                 await self.pollDisplaysAndRefreshSecondaryThumbnails(expectedGeneration: expectedGeneration)
-                try? await Task.sleep(for: .seconds(2), clock: .continuous)
+                let last = self.stateLock.withLockUnchecked { $0.frameGate.publishedAt }
+                let deadline = (last ?? .now) + FrameChangeGate.heartbeat
+                let next = deadline > .now ? deadline : .now + FrameChangeGate.heartbeat
+                try? await Task.sleep(until: next, clock: .continuous)
             }
         }
 
@@ -1482,12 +1513,12 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                       state.displayGeneration == currentState.displayGeneration,
                       !state.isSwitchingDisplay else { return false }
                 if (state.currentOrderedDisplays?.count ?? 1) != geometries.count { return true }
-                guard geometries.count >= 2 else { return false }
-                guard let last = state.latestFrameCapturedAt else { return true }
+                if state.frameGate.heartbeatDue(at: .now) { return true }
+                guard geometries.count >= 2, let last = state.frameGate.publishedAt else { return false }
                 return ContinuousClock.now - last >= .seconds(1 / state.fps)
             }
             guard needsFrame else { return }
-            frame = await captureNow(bypassCache: true)
+            frame = await captureNow(periodic: true)
         }
         guard let frame else { return }
         let callback = stateLock.withLockUnchecked { state in

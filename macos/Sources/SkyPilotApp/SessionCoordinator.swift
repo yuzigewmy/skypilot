@@ -1272,7 +1272,9 @@ public final class SessionCoordinator: ObservableObject {
                     displays: frame.displays,
                     activeDisplayId: frame.activeDisplayId,
                     mouseDisplayId: frame.mouseDisplayId,
-                    isPeekingDisplay: frame.isPeekingDisplay
+                    isPeekingDisplay: frame.isPeekingDisplay,
+                    changedRect: frame.changedRect,
+                    busyAnimation: frame.busyAnimation
                 )
             )
         )

@@ -692,6 +692,8 @@ class GatewaySessionConnection {
           widthPx: msg.widthPx,
           heightPx: msg.heightPx,
           jpegBase64: msg.jpegBase64,
+          ...(msg.changedRect ? { changedRect: msg.changedRect } : {}),
+          ...(msg.busyAnimation !== undefined ? { busyAnimation: msg.busyAnimation } : {}),
           ...(msg.displays ? { displays: msg.displays } : {}),
           ...(msg.activeDisplayId !== undefined
             ? { activeDisplayId: msg.activeDisplayId }
@@ -713,9 +715,12 @@ class GatewaySessionConnection {
         }
         this.cuaRunner?.notifyFrameRecorded(frame);
 
-        // Throttle frames forwarded upstream to gemini-4-live (max 1 fps by default).
+        // Only Live backs off during animation. CUA still sees every recorded frame.
         const now = Date.now();
-        if (now - this.lastLiveFrameSentAtMs >= this.liveFrameMinIntervalMs) {
+        const intervalMs = frame.busyAnimation
+          ? Math.max(this.liveFrameMinIntervalMs, 1500)
+          : this.liveFrameMinIntervalMs;
+        if (now - this.lastLiveFrameSentAtMs >= intervalMs) {
           this.lastLiveFrameSentAtMs = now;
           try {
             await this.supervisor.sendVideoFrame(msg.jpegBase64, "image/jpeg");

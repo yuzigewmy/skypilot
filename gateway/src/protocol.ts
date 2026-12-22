@@ -381,6 +381,8 @@ export const MediaFrameEnvelopeSchema = z.object({
   widthPx: z.number().int().safe().positive(),
   heightPx: z.number().int().safe().positive(),
   jpegBase64: z.string().min(1),
+  changedRect: area.optional(),
+  busyAnimation: z.boolean().optional(),
   displays: z.array(DisplaySummarySchema).optional(),
   activeDisplayId: z.number().int().min(0).max(0xffffffff).optional(),
   mouseDisplayId: z.number().int().min(0).max(0xffffffff).optional(),

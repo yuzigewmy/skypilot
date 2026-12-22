@@ -3,6 +3,7 @@ import {
   type DesktopAction,
   type DisplaySummary,
   type InterruptionScope,
+  type NormalizedRect,
 } from "./protocol.js";
 
 export interface RecordedFrame {
@@ -12,6 +13,8 @@ export interface RecordedFrame {
   jpegBase64: string;
   widthPx: number;
   heightPx: number;
+  changedRect?: NormalizedRect;
+  busyAnimation?: boolean;
   displays?: DisplaySummary[];
   activeDisplayId?: number;
   mouseDisplayId?: number;

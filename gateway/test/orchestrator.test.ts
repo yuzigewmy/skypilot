@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { once } from "node:events";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
@@ -543,6 +544,50 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(prompt).toContain("e\u0301🚀");
         expect(prompt).not.toContain("🚀!!");
       }
+      await client.close();
+    },
+  );
+
+  it.each([[600, 1500], [2000, 2000]])(
+    "backs off only Live during busy animation with a %d ms minimum and keeps visual deltas for CUA",
+    async (liveFrameMinIntervalMs, busyIntervalMs) => {
+      const live = new MockLiveAdapter();
+      const cuaAdapter = new ScriptedCuaAdapter([]);
+      gateway = createGatewayServer({
+        port: 0, dbPath: ":memory:", liveFactory: () => live, cuaAdapter, liveFrameMinIntervalMs,
+      });
+      const port = await gateway.ready;
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+      client.send({ type: "session.start", sessionId: "delta",
+        display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+      await client.waitFor("session.ready");
+
+      const send = async (frameId: number, at: number, busyAnimation?: boolean) => {
+        const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+        try {
+          client.send({
+            type: "media.frame", frameId, captureNtpMs: at, displayGeneration: 1,
+            widthPx: 1440, heightPx: 900, jpegBase64: `img${frameId}`, busyAnimation,
+            changedRect: busyAnimation ? { x1: 125, y1: 200, x2: 875, y2: 800 } : undefined,
+          });
+          client.ws.ping();
+          await once(client.ws, "pong");
+        } finally {
+          clock.mockRestore();
+        }
+      };
+      await send(1, 0);
+      await send(2, busyIntervalMs - 1, true);
+      live.callbacks?.onToolCall?.([
+        { id: "delta", name: "run_desktop_automation", args: { goal: "Read the menu" } },
+      ]);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(cuaAdapter.requests[0]?.screenshot?.dataBase64).toBe("img2");
+      expect.soft(cuaAdapter.requests[0]?.promptMetadata).toContain("Last visual delta bounding box: [125, 200, 750, 600]");
+      await send(3, busyIntervalMs, true);
+      await send(4, busyIntervalMs + liveFrameMinIntervalMs, false);
+      await send(5, busyIntervalMs + 2 * liveFrameMinIntervalMs);
+      expect(live.videoFrames).toEqual(["img1", "img3", "img4", "img5"]);
       await client.close();
     },
   );

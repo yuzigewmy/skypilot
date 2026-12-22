@@ -17,6 +17,22 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ClientEnvelope Wire Tests
 
+    @Test("Single-display visual hints round-trip, while unannotated frames retain their original wire shape")
+    func visualHints() throws {
+        let rect = NormalizedRect(x1: 25, y1: 0, x2: 933, y2: 800)
+        for (box, busy) in [(nil, nil), (rect, nil), (nil, true), (rect, true)] as [(NormalizedRect?, Bool?)] {
+            let payload = MediaFramePayload(
+                frameId: 1, captureNtpMs: 43, displayGeneration: 1, widthPx: 123, heightPx: 45,
+                jpegBase64: "YWJj", changedRect: box, busyAnimation: busy
+            )
+            let data = try encoder.encode(ClientEnvelope.mediaFrame(payload))
+            let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect((json["changedRect"] != nil) == (box != nil))
+            #expect(json["busyAnimation"] as? Bool == busy)
+            #expect(try decoder.decode(ClientEnvelope.self, from: data).mediaFrameValue == payload)
+        }
+    }
+
     @Test("ClientEnvelope round-trips all 8 message types and rejects invalid decoded display dimensions")
     func clientEnvelopeRoundTripsAllCasesAndExactJSONShape() throws {
         let display = DisplayGeometry(

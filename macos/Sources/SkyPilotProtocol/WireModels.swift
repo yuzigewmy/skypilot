@@ -907,6 +907,8 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
     public let activeDisplayId: UInt32?
     public let mouseDisplayId: UInt32?
     public let isPeekingDisplay: Bool?
+    public let changedRect: NormalizedRect?
+    public let busyAnimation: Bool?
 
     public init(
         frameId: Int,
@@ -918,7 +920,9 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         displays: [DisplaySummary]? = nil,
         activeDisplayId: UInt32? = nil,
         mouseDisplayId: UInt32? = nil,
-        isPeekingDisplay: Bool? = nil
+        isPeekingDisplay: Bool? = nil,
+        changedRect: NormalizedRect? = nil,
+        busyAnimation: Bool? = nil
     ) {
         self.frameId = frameId
         self.captureNtpMs = captureNtpMs
@@ -930,6 +934,8 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         self.activeDisplayId = activeDisplayId
         self.mouseDisplayId = mouseDisplayId
         self.isPeekingDisplay = isPeekingDisplay
+        self.changedRect = changedRect
+        self.busyAnimation = busyAnimation
     }
 
     public var hasMultiDisplayMetadata: Bool {
@@ -997,7 +1003,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     case confirmDecision(confirmId: String, approved: Bool)
 
     public static func mediaFrame(_ payload: MediaFramePayload) -> ClientEnvelope {
-        if payload.hasMultiDisplayMetadata {
+        if payload.hasMultiDisplayMetadata || payload.changedRect != nil || payload.busyAnimation != nil {
             return .mediaFramePayload(payload)
         }
         return .mediaFrame(
@@ -1109,6 +1115,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case activeDisplayId
         case mouseDisplayId
         case isPeekingDisplay
+        case changedRect
+        case busyAnimation
         case text
         case revision
         case scope
@@ -1191,7 +1199,9 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             let activeDisplayId = try container.decodeIfPresent(UInt32.self, forKey: .activeDisplayId)
             let mouseDisplayId = try container.decodeIfPresent(UInt32.self, forKey: .mouseDisplayId)
             let isPeekingDisplay = try container.decodeIfPresent(Bool.self, forKey: .isPeekingDisplay)
-            guard frameId >= 1,
+            let changedRect = try container.decodeIfPresent(NormalizedRect.self, forKey: .changedRect)
+            let busyAnimation = try container.decodeIfPresent(Bool.self, forKey: .busyAnimation)
+            guard frameId >= 1, changedRect?.isArea != false,
                   captureNtpMs >= 0,
                   displayGeneration >= 1,
                   widthPx >= 1,
@@ -1215,7 +1225,9 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     displays: displays,
                     activeDisplayId: activeDisplayId,
                     mouseDisplayId: mouseDisplayId,
-                    isPeekingDisplay: isPeekingDisplay
+                    isPeekingDisplay: isPeekingDisplay,
+                    changedRect: changedRect,
+                    busyAnimation: busyAnimation
                 )
             )
 
@@ -1333,6 +1345,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.activeDisplayId, forKey: .activeDisplayId)
             try container.encodeIfPresent(payload.mouseDisplayId, forKey: .mouseDisplayId)
             try container.encodeIfPresent(payload.isPeekingDisplay, forKey: .isPeekingDisplay)
+            try container.encodeIfPresent(payload.changedRect, forKey: .changedRect)
+            try container.encodeIfPresent(payload.busyAnimation, forKey: .busyAnimation)
 
         case let .inputText(text):
             try container.encode(MessageType.inputText, forKey: .type)
