@@ -334,8 +334,8 @@ public final class SessionCoordinator: ObservableObject {
     var frontmostBundleId: @MainActor () -> String? = {
         AXWindowInspector.refreshFrontmostAppSnapshotOnMain()?.bundleIdentifier
     }
-    private let axInspectorWithBaseline:
-        @Sendable (String?, String?, DisplayGeometry, MultiDisplayLayout?) -> (wireOutput: String, newTreeBaseline: String, lineageID: String?)
+    var axInspectorWithBaseline:
+        @Sendable (String?, String?, DisplayGeometry, MultiDisplayLayout?) -> AXWindowInspector.Inspection
     private let installHardwareEventTap: Bool
     var startInputTap: (@escaping @Sendable (InterruptionScope) -> Void) -> Bool
     private let localConfirmTimeoutMs: Int
@@ -458,13 +458,13 @@ public final class SessionCoordinator: ObservableObject {
         if let axInspectorWithBaseline {
             self.axInspectorWithBaseline = { previousSnapshot, _, _, _ in
                 let result = axInspectorWithBaseline(previousSnapshot)
-                return (result.wireOutput, result.newTreeBaseline, nil)
+                return (result.wireOutput, result.newTreeBaseline, nil, nil, nil)
             }
         } else if let axInspector {
             self.axInspectorWithBaseline = { previousSnapshot, _, _, _ in
                 let output = axInspector(previousSnapshot)
                 let baseline = output.hasPrefix("TREE:\n") ? output : (previousSnapshot ?? "")
-                return (wireOutput: output, newTreeBaseline: baseline, lineageID: nil)
+                return (output, baseline, nil, nil, nil)
             }
         } else {
             self.axInspectorWithBaseline = { previousSnapshot, previousLineageID, targetDisplay, multiDisplayLayout in
@@ -1567,7 +1567,7 @@ public final class SessionCoordinator: ObservableObject {
             }
             syncConfirmationGateWithCursorPanel()
 
-        case .inspect:
+        case let .inspect(localOnly):
             guard payload.op == .ready else { return }
             let commandId = payload.commandId
             let baseline = self.lastAXTreeBaseline
@@ -1575,7 +1575,9 @@ public final class SessionCoordinator: ObservableObject {
             let targetDisplay = self.currentDisplayGeometry
             let multiLayout = self.currentMultiDisplayLayout
             let inspector = self.axInspectorWithBaseline
-            _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
+            let frameId = lastRecordedFrameId
+            let generation = currentDisplayGeneration
+            let foreground = frontmostBundleId()
 
             let inspectTask = Task { @MainActor [weak self] in
                 let result = await Task.detached(priority: .userInitiated) {
@@ -1583,18 +1585,23 @@ public final class SessionCoordinator: ObservableObject {
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 self.inFlightCommandTasks.removeValue(forKey: commandId)
-                if result.newTreeBaseline.hasPrefix("TREE:\n") {
+                if !localOnly, result.newTreeBaseline.hasPrefix("TREE:\n") {
                     self.lastAXTreeBaseline = result.newTreeBaseline
                     self.lastAXLineageID = result.lineageID
                 }
-                self.sendOutboundAsync(
-                    .commandResult(
-                        commandId: commandId,
-                        status: .ok,
-                        detail: nil,
-                        axSnapshot: result.wireOutput
+                var snapshot: AXControlSnapshot?
+                if let controls = result.controls, let lineage = result.lineageID,
+                   frameId > self.invalidatedFrameId, frameId == self.lastRecordedFrameId,
+                   foreground == self.frontmostBundleId(),
+                   multiLayout?.isPeekingDisplay == true || foreground == nil || result.bundleId == foreground {
+                    snapshot = AXControlSnapshot(
+                        frameId: frameId, displayGeneration: generation, activeDisplayId: targetDisplay.id,
+                        lineageId: String(lineage.hashValue, radix: 16), bundleId: result.bundleId, controls: controls
                     )
-                )
+                }
+                self.sendOutboundAsync(.commandResult(CommandResultPayload(
+                    commandId: commandId, status: .ok, axSnapshot: localOnly ? nil : result.wireOutput, axControls: snapshot
+                )))
             }
             inFlightCommandTasks[commandId] = inspectTask
 

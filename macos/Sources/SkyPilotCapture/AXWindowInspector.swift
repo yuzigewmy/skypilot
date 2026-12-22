@@ -142,6 +142,10 @@ public enum AXWindowInspector {
         return (result.wireOutput, result.newTreeBaseline)
     }
 
+    public typealias Inspection = (
+        wireOutput: String, newTreeBaseline: String, lineageID: String?, bundleId: String?, controls: [AXControl]?
+    )
+
     public static func inspectFrontmostApplicationWithBaseline(
         previousSnapshot: String? = nil,
         previousLineageID: String? = nil,
@@ -149,11 +153,13 @@ public enum AXWindowInspector {
         multiDisplayLayout: MultiDisplayLayout? = nil,
         maxDepth: Int = 20,
         maxNodes: Int = 1200
-    ) -> (wireOutput: String, newTreeBaseline: String, lineageID: String?) {
-        let preservedBaseline = previousSnapshot ?? ""
+    ) -> Inspection {
+        func unavailable(_ status: String) -> Inspection {
+            (status, previousSnapshot ?? "", previousLineageID, nil, nil)
+        }
 
         guard AXIsProcessTrusted() else {
-            return (wireOutput: "[accessibility_permission_required]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
+            return unavailable("[accessibility_permission_required]")
         }
 
         let scopedDisplay = activeDisplay ?? multiDisplayLayout?.activeDisplay
@@ -168,12 +174,12 @@ public enum AXWindowInspector {
         }
 
         guard let frontApp = resolvedApp else {
-            return (wireOutput: "[no_frontmost_application]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
+            return unavailable("[no_frontmost_application]")
         }
 
         let pid = frontApp.pid
         guard isValidTargetProcess(pid: pid) else {
-            return (wireOutput: "[frontmost_is_skypilot]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
+            return unavailable("[frontmost_is_skypilot]")
         }
 
         let deadline = ContinuousClock.now + inspectionWallClockBudget
@@ -196,7 +202,7 @@ public enum AXWindowInspector {
             appElement: appElement,
             targetDisplay: scopedDisplay
         ) else {
-            return (wireOutput: "[no_window_on_display]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
+            return unavailable("[no_window_on_display]")
         }
         _ = AXUIElementSetMessagingTimeout(targetRootElement, messagingTimeoutSeconds)
 
@@ -213,6 +219,7 @@ public enum AXWindowInspector {
 
         let appName = frontApp.localizedName ?? frontApp.bundleIdentifier ?? "Application"
         let bundleSuffix = frontApp.bundleIdentifier.map { " (\($0))" } ?? ""
+        var controls: [AXControl] = []
         var rootNode = extractNode(
             from: targetRootElement,
             depth: 0,
@@ -222,10 +229,11 @@ public enum AXWindowInspector {
             displayGeometry: displayGeometry,
             multiDisplayLayout: multiDisplayLayout,
             visitedElements: visitedElements,
-            visitedNodes: &visitedNodes
+            visitedNodes: &visitedNodes,
+            controls: &controls
         )
 
-        let lineageID = "\(pid):\(rootNode.title ?? "")"
+        let lineageID = "\(pid):\(frontApp.launchTime ?? 0):\(CFHash(targetRootElement)):\(rootNode.title ?? "")"
         if let existingWindowTitle = rootNode.title?.trimmingCharacters(in: .whitespacesAndNewlines),
            !existingWindowTitle.isEmpty {
             rootNode.title = "\(appName)\(bundleSuffix) — \(existingWindowTitle)"
@@ -246,15 +254,11 @@ public enum AXWindowInspector {
             previousLineageID: previousLineageID,
             lineageID: previousLineageID == nil ? nil : lineageID
         )
-        guard !focusFooterLines.isEmpty, pruned.wireOutput != "[unchanged]" else {
-            return (pruned.wireOutput, pruned.newTreeBaseline, lineageID)
+        var output = pruned.wireOutput
+        if !focusFooterLines.isEmpty, output != "[unchanged]" {
+            output += "\n" + focusFooterLines.joined(separator: "\n")
         }
-        let footerBlock = focusFooterLines.joined(separator: "\n")
-        return (
-            wireOutput: "\(pruned.wireOutput)\n\(footerBlock)",
-            newTreeBaseline: pruned.newTreeBaseline,
-            lineageID: lineageID
-        )
+        return (output, pruned.newTreeBaseline, lineageID, frontApp.bundleIdentifier, controls)
     }
 
     // MARK: - Multi-Display Coordinate Projection Helpers (Testable in Headless CI)
@@ -287,9 +291,15 @@ public enum AXWindowInspector {
             return nil
         }
 
+        return project(center, in: effectiveDisplay, multiDisplayLayout: multiDisplayLayout)
+    }
+
+    private static func project(
+        _ point: CGPoint, in effectiveDisplay: DisplayGeometry, multiDisplayLayout: MultiDisplayLayout?
+    ) -> NormalizedPoint {
         if let layout = multiDisplayLayout {
             if layout.activeDisplay.id == effectiveDisplay.id {
-                return layout.activeDisplayCGPointToCompositeNormalized(center)
+                return layout.activeDisplayCGPointToCompositeNormalized(point)
             }
             if layout.isMultiDisplay {
                 let rebound = MultiDisplayLayout(
@@ -298,11 +308,33 @@ public enum AXWindowInspector {
                     mouseDisplayID: layout.mouseDisplayID,
                     isPeekingDisplay: layout.isPeekingDisplay
                 )
-                return rebound.activeDisplayCGPointToCompositeNormalized(center)
+                return rebound.activeDisplayCGPointToCompositeNormalized(point)
             }
         }
 
-        return CoordinateMapper.toNormalizedPoint(center, in: effectiveDisplay)
+        return CoordinateMapper.toNormalizedPoint(point, in: effectiveDisplay)
+    }
+
+    // Record original labels before pruning can merge in values, identifiers or link markup.
+    private static func projectElement(
+        _ frame: CGRect, role: String, title: String?, enabled: Bool,
+        in display: DisplayGeometry, multiDisplayLayout: MultiDisplayLayout?, controls: inout [AXControl]
+    ) -> NormalizedPoint? {
+        guard let center = projectElementBoundsToNormalizedCenter(
+            origin: frame.origin, size: frame.size, targetDisplay: display, multiDisplayLayout: multiDisplayLayout
+        ) else { return nil }
+        guard AXTreePruner.interactiveRoles.contains(role),
+              let label = title?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty
+        else { return center }
+        let start = project(frame.origin, in: display, multiDisplayLayout: multiDisplayLayout)
+        let end = project(CGPoint(x: frame.maxX, y: frame.maxY), in: display, multiDisplayLayout: multiDisplayLayout)
+        if start.x < end.x && start.y < end.y {
+            controls.append(AXControl(
+                role: role, title: label, enabled: enabled,
+                bounds: NormalizedRect(x1: start.x, y1: start.y, x2: end.x, y2: end.y)
+            ))
+        }
+        return center
     }
 
     public static func projectRawWindowTree(
@@ -311,15 +343,16 @@ public enum AXWindowInspector {
         targetDisplay: DisplayGeometry? = nil,
         multiDisplayLayout: MultiDisplayLayout? = nil,
         previousSnapshot: String? = nil
-    ) -> (wireOutput: String, newTreeBaseline: String) {
+    ) -> (wireOutput: String, newTreeBaseline: String, controls: [AXControl]) {
+        let display = targetDisplay ?? multiDisplayLayout?.activeDisplay ?? resolveMainDisplayGeometry()
+        var controls: [AXControl] = []
         func mapCenters(_ node: RawAXNode) -> RawAXNode {
+            if node.role == kAXSecureTextFieldSubrole { return RawAXNode(role: node.role) }
             var updated = node
             if let id = node.identifier, let frame = elementFramesByIdentifier[id] {
-                updated.normalizedCenter = projectElementBoundsToNormalizedCenter(
-                    origin: frame.origin,
-                    size: frame.size,
-                    targetDisplay: targetDisplay,
-                    multiDisplayLayout: multiDisplayLayout
+                updated.normalizedCenter = projectElement(
+                    frame, role: node.role, title: node.title, enabled: node.isEnabled,
+                    in: display, multiDisplayLayout: multiDisplayLayout, controls: &controls
                 )
             }
             updated.children = node.children.map(mapCenters)
@@ -327,10 +360,11 @@ public enum AXWindowInspector {
         }
 
         let projectedRoot = mapCenters(root)
-        return AXTreePruner.pruneAndRenderWithBaseline(
+        let pruned = AXTreePruner.pruneAndRenderWithBaseline(
             projectedRoot,
             previousSnapshot: previousSnapshot
         )
+        return (pruned.wireOutput, pruned.newTreeBaseline, controls)
     }
 
     // MARK: - Policy Helpers (Testable in Headless CI)
@@ -736,7 +770,8 @@ public enum AXWindowInspector {
         displayGeometry: DisplayGeometry,
         multiDisplayLayout: MultiDisplayLayout?,
         visitedElements: CFMutableSet?,
-        visitedNodes: inout Int
+        visitedNodes: inout Int,
+        controls: inout [AXControl]
     ) -> RawAXNode {
         visitedNodes += 1
         _ = AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
@@ -802,12 +837,13 @@ public enum AXWindowInspector {
             aborted: &aborted
         ) ?? false
         let actions = copyFilteredActions(element, aborted: &aborted)
-        let normalizedCenter = copyNormalizedElementCenter(
-            element,
-            in: displayGeometry,
-            multiDisplayLayout: multiDisplayLayout,
-            aborted: &aborted
-        )
+        let normalizedCenter = copyElementBounds(element, aborted: &aborted).flatMap { frame in
+            let editable = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role)
+            return projectElement(
+                frame, role: role, title: editable ? explicitTitle : title, enabled: isEnabled,
+                in: displayGeometry, multiDisplayLayout: multiDisplayLayout, controls: &controls
+            )
+        }
 
         var extractedChildren: [RawAXNode] = []
         if !aborted,
@@ -864,7 +900,8 @@ public enum AXWindowInspector {
                     displayGeometry: displayGeometry,
                     multiDisplayLayout: multiDisplayLayout,
                     visitedElements: visitedElements,
-                    visitedNodes: &visitedNodes
+                    visitedNodes: &visitedNodes,
+                    controls: &controls
                 )
                 extractedChildren.append(childNode)
             }

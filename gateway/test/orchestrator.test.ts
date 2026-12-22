@@ -582,6 +582,71 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     expect(unhandledRejections).toEqual([]);
   });
 
+  it("resolves Live and CUA annotations from fresh local AX bounds without sending controls to providers", async () => {
+    const live = new MockLiveAdapter();
+    const name = "draw_screen_annotation";
+    const args = { kind: "box", targetDescription: "保存" };
+    const guess = { x1: 1, y1: 2, x2: 3, y2: 4 };
+    const cua = new ScriptedCuaAdapter([() => ({
+      interactionId: "draw", calls: [{ id: "box", name, args: { ...args, rect: guess, points: [{ x: 2, y: 3 }, { x: 3, y: 5 }] } }],
+    })]);
+    gateway = createGatewayServer({
+      port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: cua,
+      liveFrameMinIntervalMs: 0, cuaPostActionFrameWaitMs: 0,
+    });
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`);
+    client.send({ type: "session.start", sessionId: "ax",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+    await client.waitFor("session.ready");
+    const frame = { type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+      activeDisplayId: 1, widthPx: 1440, heightPx: 900, jpegBase64: "image", frontmostBundleId: "test.editor" } as const;
+    client.send(frame);
+    await waitForCondition(() => live.videoFrames.length === 1);
+    const rect = { x1: 120, y1: 230, x2: 200, y2: 264 };
+    const cancel = { ...rect, x1: 320, x2: 400 };
+    const inspect = async (frameId: number, title: string, bounds = rect, explicit = false) => {
+      const dispatch = await client.waitFor("command.dispatch");
+      expect(dispatch.basisFrameId).toBe(frameId);
+      expect(dispatch.action).toEqual(explicit ? { kind: "inspect" } : { kind: "inspect", localOnly: true });
+      client.send({ type: "command.result", commandId: dispatch.commandId, status: "ok",
+        ...(explicit ? { axSnapshot: "[unchanged]" } : {}), axControls: {
+          frameId, displayGeneration: 1, activeDisplayId: 1, bundleId: "test.editor", lineageId: "local-only-window",
+          controls: [{ role: "AXButton", title, bounds, enabled: true },
+            { role: "AXButton", title: "Cancel", bounds: cancel, enabled: true }],
+        } });
+    };
+    const draw = async (bounds: typeof rect) => {
+      const shape = await client.waitFor("command.dispatch");
+      expect(shape.action).toEqual({ kind: "shape", shape: "box", rect: bounds });
+      client.send({ type: "command.result", commandId: shape.commandId, status: "ok" });
+    };
+
+    live.callbacks?.onToolCall?.([{ name, id: "live", args },
+      { name, id: "cancel", args: { ...args, targetDescription: "取消" } }]);
+    await inspect(1, "Save");
+    await draw(rect);
+    await draw(cancel);
+    await waitForCondition(() => live.toolResponses.length === 2);
+    const moved = { ...rect, x1: 135 };
+    live.callbacks?.onToolCall?.([{ name: "inspect_active_window", id: "read", args: {} }]);
+    await inspect(1, "Save", moved, true);
+    await waitForCondition(() => live.toolResponses.length === 3);
+    expect(live.toolResponses[2]?.[0]?.response).toEqual({ status: "ok", axSnapshot: "[unchanged]" });
+    live.callbacks?.onToolCall?.([{ name: "run_desktop_automation", id: "cua", args: { goal: "mark it" } }]);
+    await draw(moved);
+    await waitForCondition(() => live.toolResponses.length === 4);
+
+    client.send({ ...frame, frameId: 2 });
+    await waitForCondition(() => live.videoFrames.length === 2);
+    live.callbacks?.onToolCall?.([{ name, id: "negative", args: { ...args, rect: guess } }]);
+    await inspect(2, "Don't Save");
+    await waitForCondition(() => live.toolResponses.length === 5);
+    expect(live.toolResponses[4]?.[0]?.response.status).toBe("error");
+    expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
+    expect(JSON.stringify([cua.requests, live.toolResponses])).not.toContain("local-only-window");
+    await client.close();
+  });
+
   describe("instant input", () => {
     const frame = { type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
       widthPx: 1440, heightPx: 900, jpegBase64: "image", frontmostBundleId: "com.apple.Safari" } as const;

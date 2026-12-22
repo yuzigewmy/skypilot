@@ -36,6 +36,7 @@ import {
 } from "./qwen-omni-live.js";
 import {
   ClientEnvelopeSchema,
+  isMutatingAction,
   type ClientEnvelope,
   type CommandResultEnvelope,
   type DesktopAction,
@@ -49,7 +50,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { mapLiveToolCallToDesktopActions } from "./tools.js";
+import { annotationTargetDescription, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export const SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
@@ -1065,17 +1066,20 @@ class GatewaySessionConnection {
           },
           onToolCall: (calls) => {
             let input: Promise<void> | undefined;
+            let annotations: Promise<void> | undefined;
             for (const call of calls) {
               const entry: ActiveToolCallEntry = {
                 controller: new AbortController(),
                 cancelledByServer: false,
               };
               this.activeToolCalls.set(call.id, entry);
+              const run = () => this.handleLiveToolCall(call, entry);
               if (call.name === "hold" || call.name === "release") {
-                const run = () => this.handleLiveToolCall(call, entry);
                 input = input ? input.then(run) : run();
+              } else if (annotationTargetDescription(call.name, call.args)) {
+                annotations = annotations ? annotations.then(run) : run();
               } else {
-                void this.handleLiveToolCall(call, entry);
+                void run();
               }
             }
           },
@@ -1140,6 +1144,7 @@ class GatewaySessionConnection {
       }
 
       if (call.name === "open_application_or_url") {
+        this.cuaRunner?.ax.invalidate();
         const appName =
           typeof call.args.appName === "string" ? call.args.appName.trim() : "";
         const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
@@ -1271,13 +1276,13 @@ class GatewaySessionConnection {
 
       if (call.name === "inspect_active_window") {
         const frame = this.fence.latestFrame();
-        const result = await this.dispatchActionAndAwaitResult({
+        const result = await this.ensureCuaRunner().runner.ax.inspect(this.dispatchActionAndAwaitResult({
           basisFrameId: frame?.frameId ?? 0,
           basisCaptureNtpMs: frame?.captureNtpMs ?? 0,
           displayGeneration: frame?.displayGeneration ?? 0,
           action: { kind: "inspect" },
           signal: toolEntry.controller.signal,
-        });
+        }));
         if (canSendToolResponse()) {
           await this.supervisor.sendToolResponse([
             {
@@ -1296,7 +1301,9 @@ class GatewaySessionConnection {
         return;
       }
 
-      const actions = mapLiveToolCallToDesktopActions(call.name, call.args);
+      const target = annotationTargetDescription(call.name, call.args);
+      const bounds = target ? await this.ensureCuaRunner().runner.annotationBounds(target, toolEntry.controller.signal) : undefined;
+      const actions = mapLiveToolCallToDesktopActions(call.name, call.args, bounds);
       if (actions.length === 0) {
         if (canSendToolResponse()) {
           await this.supervisor.sendToolResponse([
@@ -1431,6 +1438,7 @@ class GatewaySessionConnection {
       };
     }
 
+    if (isMutatingAction(params.action)) this.cuaRunner?.ax.invalidate();
     return await new Promise<CommandResultEnvelope>((resolve) => {
       const cleanupAbort = (): void => {
         params.signal?.removeEventListener("abort", onAbort);

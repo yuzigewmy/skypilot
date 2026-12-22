@@ -110,7 +110,7 @@ public enum AXTreePruner {
         "AXUnknown"
     ]
 
-    private static let interactiveRoles: Set<String> = [
+    static let interactiveRoles: Set<String> = [
         "AXButton",
         "AXTextField",
         "AXTextArea",

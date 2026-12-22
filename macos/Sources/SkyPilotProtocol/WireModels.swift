@@ -439,7 +439,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
     case release
     case angle(degrees: Double)
     case wait(milliseconds: Int)
-    case inspect
+    case inspect(localOnly: Bool)
     case confirm(
         confirmId: String,
         point: NormalizedPoint,
@@ -472,6 +472,8 @@ public enum DesktopAction: Codable, Sendable, Equatable {
     case canvasList
 
     // Keep the original labeled constructors while carrying the complete payload through projection and replay.
+    public static var inspect: DesktopAction { .inspect(localOnly: false) }
+
     public static func ink(
         id: String? = nil, tool: InkTool = .pen, points: [NormalizedPoint],
         colorHex: String? = nil, lineWidth: Double? = nil, op: InkOperation? = nil, speed: Double? = nil,
@@ -562,6 +564,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case appName
         case degrees
         case milliseconds
+        case localOnly
         case confirmId
         case title
         case timeoutMs
@@ -691,7 +694,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             self = .wait(milliseconds: milliseconds)
 
         case .inspect:
-            self = .inspect
+            self = .inspect(localOnly: try container.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false)
 
         case .confirm:
             let confirmId = try container.decode(String.self, forKey: .confirmId)
@@ -859,8 +862,8 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case let .wait(milliseconds):
             try container.encode(milliseconds, forKey: .milliseconds)
 
-        case .inspect:
-            break
+        case let .inspect(localOnly):
+            if localOnly { try container.encode(true, forKey: .localOnly) }
 
         case let .confirm(confirmId, point, title, timeoutMs):
             try container.encode(confirmId, forKey: .confirmId)
@@ -961,11 +964,47 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
     }
 }
 
+public struct AXControl: Codable, Sendable, Equatable {
+    public let role: String
+    public let title: String
+    public let enabled: Bool
+    public let bounds: NormalizedRect
+
+    public init(role: String, title: String, enabled: Bool, bounds: NormalizedRect) {
+        self.role = role
+        self.title = title
+        self.enabled = enabled
+        self.bounds = bounds
+    }
+}
+
+public struct AXControlSnapshot: Codable, Sendable, Equatable {
+    public let frameId: Int
+    public let displayGeneration: Int
+    public let activeDisplayId: UInt32
+    public let lineageId: String
+    public let bundleId: String?
+    public let controls: [AXControl]
+
+    public init(
+        frameId: Int, displayGeneration: Int, activeDisplayId: UInt32, lineageId: String,
+        bundleId: String?, controls: [AXControl]
+    ) {
+        self.frameId = frameId
+        self.displayGeneration = displayGeneration
+        self.activeDisplayId = activeDisplayId
+        self.lineageId = lineageId
+        self.bundleId = bundleId
+        self.controls = controls
+    }
+}
+
 public struct CommandResultPayload: Codable, Sendable, Equatable {
     public let commandId: String
     public let status: CommandResultStatus
     public let detail: String?
     public let axSnapshot: String?
+    public let axControls: AXControlSnapshot?
     public let newDisplayGeneration: Int?
     public let partialTypedText: String?
 
@@ -974,6 +1013,7 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
         status: CommandResultStatus,
         detail: String? = nil,
         axSnapshot: String? = nil,
+        axControls: AXControlSnapshot? = nil,
         newDisplayGeneration: Int? = nil,
         partialTypedText: String? = nil
     ) {
@@ -981,6 +1021,7 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
         self.status = status
         self.detail = detail
         self.axSnapshot = axSnapshot
+        self.axControls = axControls
         self.newDisplayGeneration = newDisplayGeneration
         self.partialTypedText = partialTypedText
     }
@@ -1035,7 +1076,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     }
 
     public static func commandResult(_ payload: CommandResultPayload) -> ClientEnvelope {
-        if payload.newDisplayGeneration != nil || payload.partialTypedText != nil {
+        if payload.newDisplayGeneration != nil || payload.partialTypedText != nil || payload.axControls != nil {
             return .commandResultPayload(payload)
         }
         return .commandResult(
@@ -1145,6 +1186,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case status
         case detail
         case axSnapshot
+        case axControls
         case newDisplayGeneration
         case partialTypedText
         case confirmId
@@ -1304,6 +1346,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     status: try container.decode(CommandResultStatus.self, forKey: .status),
                     detail: try container.decodeIfPresent(String.self, forKey: .detail),
                     axSnapshot: try container.decodeIfPresent(String.self, forKey: .axSnapshot),
+                    axControls: try container.decodeIfPresent(AXControlSnapshot.self, forKey: .axControls),
                     newDisplayGeneration: newDisplayGeneration,
                     partialTypedText: try container.decodeIfPresent(String.self, forKey: .partialTypedText)
                 )
@@ -1393,6 +1436,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encode(payload.status, forKey: .status)
             try container.encodeIfPresent(payload.detail, forKey: .detail)
             try container.encodeIfPresent(payload.axSnapshot, forKey: .axSnapshot)
+            try container.encodeIfPresent(payload.axControls, forKey: .axControls)
             try container.encodeIfPresent(payload.newDisplayGeneration, forKey: .newDisplayGeneration)
             try container.encodeIfPresent(payload.partialTypedText, forKey: .partialTypedText)
 

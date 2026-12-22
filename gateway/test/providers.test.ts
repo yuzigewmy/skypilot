@@ -14,6 +14,7 @@ import {
   resolveOpenAiChatCompletionsUrl,
 } from "../src/openai-cua.js";
 import {
+  DEFAULT_ALIYUN_VAD_SILENCE_MS,
   MAX_QWEN_IMAGE_BASE64_BYTES,
   QwenOmniLiveAdapter,
   buildQwenRealtimeTools,
@@ -83,6 +84,9 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     >;
     expect(drawProps.kind?.type).toBe("string");
     expect(drawProps.rect?.type).toBe("object");
+    expect(drawProps.targetDescription?.type).toBe("string");
+    const draw = OPENAI_CUA_TOOLS.find(t => t.function.name === "draw_screen_annotation");
+    expect(draw?.function.parameters).toMatchObject({ properties: { targetDescription: { type: "string" } } });
   });
 
   it("handles QwenOmniLiveAdapter handshake, audio priming, frame size cap, barge-in, cumulative transcripts, and deferred tool response serialization", async () => {
@@ -152,6 +156,10 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     });
     await connectPromise;
     expect(adapter.isOpen()).toBe(true);
+    expect(DEFAULT_ALIYUN_VAD_SILENCE_MS).toBe(600);
+    expect(createdSocket.sentPayloads[0]?.session).toMatchObject({
+      instructions: expect.stringMatching(/Chinese.*original.*English.*targetDescription/i),
+    });
 
     // Immediately primed 40ms silent PCM16 before any video frame can be sent
     expect(createdSocket.sentPayloads[1]?.type).toBe(

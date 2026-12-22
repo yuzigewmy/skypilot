@@ -16,7 +16,7 @@ export const DEFAULT_ALIYUN_BASE_URL =
 export const DEFAULT_ALIYUN_LIVE_MODEL = "qwen3.8-omni-flash-realtime";
 export const DEFAULT_ALIYUN_LIVE_VOICE = "Tina";
 export const DEFAULT_ALIYUN_TRANSCRIPTION_MODEL = "qwen3-asr-flash-realtime";
-export const DEFAULT_ALIYUN_VAD_SILENCE_MS = 480;
+export const DEFAULT_ALIYUN_VAD_SILENCE_MS = 600;
 
 /**
  * Alibaba Cloud DashScope Realtime enforces a 256 KiB Base64 single-image payload cap

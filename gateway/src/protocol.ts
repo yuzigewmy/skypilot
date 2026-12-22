@@ -179,6 +179,7 @@ export const WaitActionSchema = z.object({
 
 export const InspectActionSchema = z.object({
   kind: z.literal("inspect"),
+  localOnly: z.literal(true).optional(),
 });
 
 export const ConfirmActionSchema = z.object({
@@ -413,12 +414,29 @@ export const InputNackEnvelopeSchema = z.object({
 });
 export type InputNackEnvelope = z.infer<typeof InputNackEnvelopeSchema>;
 
+const AXControlsSchema = z.object({
+  frameId: MediaFrameEnvelopeSchema.shape.frameId,
+  displayGeneration: MediaFrameEnvelopeSchema.shape.displayGeneration,
+  activeDisplayId: DisplayGeometrySchema.shape.id,
+  lineageId: z.string().min(1),
+  bundleId: z.string().min(1).optional(),
+  controls: z.array(z.object({
+    role: z.string().min(1),
+    title: z.string().min(1),
+    enabled: z.boolean(),
+    bounds: area,
+  })),
+});
+export type AXControls = z.infer<typeof AXControlsSchema>;
+export type AXControl = AXControls["controls"][number];
+
 export const CommandResultEnvelopeSchema = z.object({
   type: z.literal("command.result"),
   commandId: z.string().min(1),
   status: CommandResultStatusSchema,
   detail: z.string().optional(),
   axSnapshot: z.string().optional(),
+  axControls: AXControlsSchema.optional(),
   partialTypedText: z.string().optional(),
   newDisplayGeneration: z.number().int().safe().positive().optional(),
 });

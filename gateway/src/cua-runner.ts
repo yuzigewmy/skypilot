@@ -3,6 +3,7 @@ import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import { SemanticResolver } from "./ax-resolver.js";
 import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
   isSymbolicHotkey,
@@ -13,6 +14,7 @@ import {
   type DesktopAction,
   type InputNackEnvelope,
   type NormalizedPoint,
+  type NormalizedRect,
 } from "./protocol.js";
 import {
   TaskCheckpointStore,
@@ -20,7 +22,7 @@ import {
   executeVfsMemoryToolCall,
 } from "./task-store.js";
 import { CUA_INPUT_TOOLS } from "./openai-cua.js";
-import { clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
+import { annotationTargetDescription, clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export interface CuaFunctionCall {
   id: string;
@@ -429,6 +431,7 @@ export interface MappedCuaCall {
 
 export interface MapCuaCallOptions {
   maxWaitMs?: number;
+  axBounds?: NormalizedRect;
 }
 
 function clampScrollDelta(value: unknown): number {
@@ -714,7 +717,7 @@ function mapCuaCallToDesktopActionsInner(
     case "show_screen_label":
     case "clear_screen_annotations":
       try {
-        return { actions: mapLiveToolCallToDesktopActions(name, args), intent, safetyDecision };
+        return { actions: mapLiveToolCallToDesktopActions(name, args, options.axBounds), intent, safetyDecision };
       } catch (error) {
         return { actions: [], intent, safetyDecision, unsupportedReason: String(error) };
       }
@@ -1135,6 +1138,7 @@ export interface CuaRunOutcome extends Record<string, unknown> {
 }
 
 export class CuaRunner {
+  public readonly ax = new SemanticResolver();
   private readonly adapter: CuaModelAdapter;
   private readonly fence: CausalFrameFence;
   private readonly callbacks: DispatchActionCallbacks;
@@ -1164,6 +1168,18 @@ export class CuaRunner {
     this.autoInspectOnStart = options.autoInspectOnStart ?? false;
   }
 
+  public async annotationBounds(description: string, signal: AbortSignal): Promise<NormalizedRect | undefined> {
+    const frame = this.getValidLatestFrame();
+    if (!frame) return;
+    if (!this.ax.current(frame)) {
+      await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+        basisFrame: frame, action: { kind: "inspect", localOnly: true }, signal,
+      }));
+    }
+    const current = this.ax.current(this.getValidLatestFrame());
+    if (current && !signal.aborted) return SemanticResolver.resolve(description, current.controls)?.bounds;
+  }
+
   public notifyFrameRecorded(frame: RecordedFrame): void {
     if (this.streamGeneration !== undefined && frame.displayGeneration > this.streamGeneration) {
       this.activeAbortController?.abort("display_changed");
@@ -1174,6 +1190,7 @@ export class CuaRunner {
   }
 
   public notifyNack(nack: InputNackEnvelope): void {
+    this.ax.invalidate();
     if (nack.scope === "escape" || this.streamGeneration !== undefined) {
       this.activeAbortController?.abort(nack.scope);
     }
@@ -1461,6 +1478,7 @@ export class CuaRunner {
           onlyMemoryCallsThisTurn = false;
 
           if (call.name === "open_application_or_url") {
+            this.ax.invalidate();
             const appName =
               typeof call.args.appName === "string" ? call.args.appName.trim() : "";
             const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
@@ -1504,8 +1522,10 @@ export class CuaRunner {
             continue;
           }
 
+          const target = annotationTargetDescription(call.name, call.args);
           const mapped = mapCuaCallToDesktopActions(call.name, call.args, {
             maxWaitMs: this.maxWaitMs,
+            axBounds: target ? await this.annotationBounds(target, signal) : undefined,
           });
 
           if (
@@ -1577,12 +1597,12 @@ export class CuaRunner {
 
           for (const action of mapped.actions) {
             if (action.kind === "inspect") {
-              const inspectResult = await this.callbacks.dispatchAndAwaitResult({
+              const inspectResult = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
                 basisFrame,
                 action,
                 intent: mapped.intent,
                 signal,
-              });
+              }));
               callStatus = inspectResult.status;
               callDetail = inspectResult.detail;
               callAxSnapshot = inspectResult.axSnapshot;
@@ -2067,11 +2087,11 @@ export class CuaRunner {
     timer.unref?.();
 
     try {
-      const res = await this.callbacks.dispatchAndAwaitResult({
+      const res = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
         basisFrame,
         action: { kind: "inspect" },
         signal: inspectController.signal,
-      });
+      }));
       if (res.status === "ok" && typeof res.axSnapshot === "string" && res.axSnapshot.length > 0) {
         return res.axSnapshot;
       }

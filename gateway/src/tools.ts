@@ -59,6 +59,10 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
       type: Type.OBJECT,
       properties: {
         canvasId: CANVAS_ID,
+        targetDescription: {
+          type: Type.STRING,
+          description: "Original on-screen control label for a desktop shape (not ink or arc). A unique enabled match supplies the exact rectangle, so omit coordinates. Add a visual ordinal such as 第二个 to disambiguate.",
+        },
         kind: {
           type: Type.STRING,
           enum: [...ShapeKindSchema.options, "ink"],
@@ -482,9 +486,16 @@ function synthesizeRectFromPoints(points: NormalizedPoint[]): NormalizedRect {
   };
 }
 
+export function annotationTargetDescription(name: string, args: Record<string, unknown>): string | undefined {
+  if (name === "draw_screen_annotation" && args.canvasId === undefined && args.kind !== "ink" && args.kind !== "arc") {
+    return optionalNonEmptyString(args.targetDescription);
+  }
+}
+
 export function mapLiveToolCallToDesktopActions(
   name: string,
   args: Record<string, unknown>,
+  axBounds?: NormalizedRect,
 ): DesktopAction[] {
   switch (name) {
     case "hold":
@@ -499,6 +510,11 @@ export function mapLiveToolCallToDesktopActions(
       return [DesktopActionSchema.parse({ ...args, kind: name })];
 
     case "draw_screen_annotation": {
+      if (args.targetDescription !== undefined) {
+        if (!axBounds) throw new Error("No unique enabled desktop control matched targetDescription.");
+        const { points, windowTarget, ...style } = args;
+        args = { ...style, rect: axBounds };
+      }
       const rawKind = typeof args.kind === "string" ? args.kind.trim() : "circle";
       const id = optionalNonEmptyString(args.id);
       const colorHex = optionalNonEmptyString(args.colorHex);

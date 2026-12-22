@@ -361,6 +361,38 @@ struct MultiDisplayCompositorTests {
         #expect(thumbConfig.excludesCurrentProcessAudio == false)
     }
 
+    @Test("AX controls use real titles and visible composite bounds without editable values or protected subtrees")
+    func inspectAXControlsProjection() throws {
+        let layout = MultiDisplayLayout(displays: [display1, display2], activeDisplayID: display2.id, isPeekingDisplay: true)
+        let root = RawAXNode(role: "AXWindow", title: "Private project", children: [
+            RawAXNode(role: "AXButton", title: "Don't Save", identifier: "button", isEnabled: false),
+            RawAXNode(role: "AXTextField", title: "搜索", value: "private search", identifier: "search"),
+            RawAXNode(role: "AXLink", title: "Settings", identifier: "link", url: "https://private.test/"),
+            RawAXNode(role: "AXTextArea", value: "private note", identifier: "value"),
+            RawAXNode(role: "AXButton", title: "  ", identifier: "blank"),
+            RawAXNode(role: "AXButton", title: "Offscreen", identifier: "other"),
+            RawAXNode(role: "AXButton", title: "Missing bounds"),
+            RawAXNode(role: "AXSecureTextField", title: "Password", identifier: "secret", children: [
+                RawAXNode(role: "AXButton", title: "Secret", identifier: "child")
+            ])
+        ])
+        let rect = CGRect(x: 1632, y: 108, width: 192, height: 54)
+        var frames = Dictionary(uniqueKeysWithValues: ["button", "link", "value", "blank", "secret", "child"].map { ($0, rect) })
+        frames["search"] = CGRect(x: 1420, y: 1050, width: 100, height: 40)
+        frames["other"] = CGRect(x: 10, y: 10, width: 100, height: 40)
+        let result = AXWindowInspector.projectRawWindowTree(
+            root, elementFramesByIdentifier: frames, targetDisplay: display2, multiDisplayLayout: layout
+        )
+        #expect(result.controls.map(\.title) == ["Don't Save", "搜索", "Settings"])
+        let button = try #require(result.controls.first)
+        #expect(button.role == "AXButton" && !button.enabled)
+        #expect(button.bounds == NormalizedRect(x1: 100, y1: 85, x2: 200, y2: 127))
+        let search = try #require(result.controls.first { $0.role == "AXTextField" })
+        #expect(search.bounds.x1 == 0 && search.bounds.y2 == layout.largeViewMaxNormY)
+        let metadata = String(decoding: try JSONEncoder().encode(result.controls), as: UTF8.self)
+        #expect(!metadata.contains("private"))
+    }
+
     @Test("AXWindowInspector projects secondary/peeked display element coordinates into composite Large View sub-rect")
     func axWindowInspectorProjectsPeekedSecondaryDisplayCoordinates() {
         let layout = MultiDisplayLayout(

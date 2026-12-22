@@ -1309,6 +1309,99 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(hasEscapeNack)
     }
 
+    @Test("Every inspect carries a fresh local AX control list independent of the incremental text")
+    @MainActor
+    func inspectAXControlsWire() async throws {
+        let h = makeHarness()
+        h.coordinator.frontmostBundleId = { "dev.test.Editor" }
+        h.coordinator.axInspectorWithBaseline = { previous, _, display, layout in
+            var buttons = (0..<10).map { RawAXNode(role: "AXButton", title: "Save \($0)", identifier: "\($0)") }
+            if previous != nil { buttons.removeLast() }
+            let tree = AXWindowInspector.projectRawWindowTree(
+                RawAXNode(role: "AXWindow", children: buttons),
+                elementFramesByIdentifier: Dictionary(uniqueKeysWithValues: (0..<10).map {
+                    ("\($0)", CGRect(x: 100, y: 50 * $0, width: 90, height: 32))
+                }),
+                targetDisplay: display, multiDisplayLayout: layout, previousSnapshot: previous
+            )
+            return (tree.wireOutput, tree.newTreeBaseline, "42:Private window", "dev.test.Editor", tree.controls)
+        }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        func inspect(_ action: DesktopAction = .inspect) async throws -> CommandResultPayload {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "inspect-\(count)", basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 3,
+                op: .ready, action: action
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            let envelope = try #require(sent.last)
+            let data = try JSONEncoder().encode(envelope)
+            let decoded = try JSONDecoder().decode(ClientEnvelope.self, from: data)
+            #expect(decoded == envelope)
+            return try #require(decoded.commandResultValue)
+        }
+
+        _ = await h.transport.waitForSentCount(1)
+        #expect(try await inspect().axControls == nil)
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 42, captureNtpMs: 42, displayGeneration: 3, geometry: Self.sampleDisplay,
+            widthPx: 1440, heightPx: 900, jpegData: Data([1])
+        ))
+        _ = await h.transport.waitForSentCount(3)
+        let local = try JSONDecoder().decode(DesktopAction.self, from: Data(#"{"kind":"inspect","localOnly":true}"#.utf8))
+        #expect(try JSONDecoder().decode(DesktopAction.self, from: JSONEncoder().encode(local)) == local)
+        let automatic = try await inspect(local)
+        let first = try await inspect()
+        #expect(automatic.axSnapshot == nil && automatic.axControls == first.axControls)
+        let diff = try await inspect()
+        let unchanged = try await inspect()
+        #expect(first.axSnapshot?.hasPrefix("TREE:\n") == true)
+        #expect(diff.axSnapshot?.hasPrefix("DIFF:\n") == true)
+        #expect(unchanged.axSnapshot == "[unchanged]")
+        #expect(first.axControls?.controls.count == 10)
+        let current = try #require(diff.axControls)
+        #expect(current.frameId == 42 && current.displayGeneration == 3 && current.activeDisplayId == 1)
+        #expect(current.bundleId == "dev.test.Editor")
+        #expect(current.lineageId == first.axControls?.lineageId && !current.lineageId.contains("Private"))
+        #expect(current.controls.map(\.title) == (0..<9).map { "Save \($0)" })
+        #expect(unchanged.axControls == current)
+
+        h.coordinator.frontmostBundleId = { "dev.test.Other" }
+        #expect(try await inspect().axControls == nil)
+        h.coordinator.frontmostBundleId = { nil }
+        h.coordinator.axInspectorWithBaseline = { _, _, _, _ in
+            ("TREE:\nAXWindow", "TREE:\nAXWindow", "new", nil, [])
+        }
+        let empty = try await inspect()
+        #expect(empty.axControls?.controls == [] && empty.axControls?.lineageId != current.lineageId)
+        h.coordinator.axInspectorWithBaseline = { previous, lineage, _, _ in
+            ("[no_window_on_display]", previous ?? "", lineage, nil, nil)
+        }
+        #expect(try await inspect().axControls == nil)
+
+        let release = DispatchSemaphore(value: 0)
+        h.coordinator.axInspectorWithBaseline = { [capturer = h.capturer] _, _, display, _ in
+            capturer.emitFrame(CapturedScreenFrame(
+                frameId: 43, captureNtpMs: 43, displayGeneration: 3, geometry: display,
+                widthPx: 1440, heightPx: 900, jpegData: Data([1])
+            ))
+            _ = release.wait(timeout: .now() + 3)
+            return ("[unchanged]", "TREE:\nAXWindow", "new", nil, current.controls)
+        }
+        let count = h.transport.sentEnvelopes.count
+        h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+            commandId: "slow", basisFrameId: 42, basisCaptureNtpMs: 42, displayGeneration: 3,
+            op: .ready, action: .inspect
+        )))
+        let frame = await h.transport.waitForSentCount(count + 1)
+        release.signal()
+        #expect(frame.last?.mediaFrameValue?.frameId == 43)
+        let sent = await h.transport.waitForSentCount(count + 2)
+        let stale = try #require(sent.last?.commandResultValue)
+        #expect(stale.axSnapshot == "[unchanged]" && stale.axControls == nil)
+    }
+
     @Test("Inspect advances baseline across DIFF: turns so subsequent unchanged inspect yields [unchanged], and SafetyGuard blocks sensitive context")
     @MainActor
     func inspectBaselineAndSafetyBlock() async throws {
