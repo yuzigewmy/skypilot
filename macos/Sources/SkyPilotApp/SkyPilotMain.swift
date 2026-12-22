@@ -106,16 +106,8 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func setupStatusBarMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            if let icon = NSImage(
-                systemSymbolName: "sparkles",
-                accessibilityDescription: "SkyPilot"
-            ) {
-                icon.isTemplate = true
-                button.image = icon
-            } else {
-                button.title = "SkyPilot"
-            }
-            button.toolTip = "SkyPilot AI Co-Pilot"
+            button.image = Self.makeAgnesMenuBarIcon()
+            button.toolTip = "Agnes SkyPilot Co-Pilot"
         }
 
         if let coordinator {
@@ -124,6 +116,55 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             item.menu = buildStatusMenu()
         }
         self.statusItem = item
+    }
+
+    private static func makeAgnesMenuBarIcon() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: true) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let scale = min(rect.width, rect.height) / 64.0
+            ctx.saveGState()
+            ctx.scaleBy(x: scale, y: scale)
+            NSColor.black.setFill()
+            NSColor.black.setStroke()
+
+            // 1. Top "i" intelligence beacon dot
+            let dotRect = CGRect(x: 48.85 - 4.5, y: 10.15 - 4.5, width: 9.0, height: 9.0)
+            ctx.fillEllipse(in: dotRect)
+
+            // 2. Calligraphic sweeping diagonal stroke + bottom-left crescent swoosh
+            let sweep = CGMutablePath()
+            sweep.move(to: CGPoint(x: 46.2, y: 20.6))
+            sweep.addQuadCurve(to: CGPoint(x: 20.2, y: 45.8), control: CGPoint(x: 35.6, y: 34.0))
+            sweep.addQuadCurve(to: CGPoint(x: 7.4, y: 41.6), control: CGPoint(x: 12.2, y: 48.8))
+            sweep.addQuadCurve(to: CGPoint(x: 22.8, y: 54.6), control: CGPoint(x: 9.2, y: 55.6))
+            sweep.addQuadCurve(to: CGPoint(x: 51.0, y: 22.8), control: CGPoint(x: 39.8, y: 42.4))
+            sweep.closeSubpath()
+            ctx.addPath(sweep)
+            ctx.fillPath()
+
+            // 3. Anchored right stem
+            ctx.setLineCap(.round)
+            ctx.setLineWidth(4.0)
+            ctx.move(to: CGPoint(x: 50.0, y: 22.2))
+            ctx.addLine(to: CGPoint(x: 46.7, y: 53.6))
+            ctx.strokePath()
+
+            // 4. 4-point astral crossbar flare
+            let bar = CGMutablePath()
+            bar.move(to: CGPoint(x: 40.0, y: 43.1))
+            bar.addQuadCurve(to: CGPoint(x: 56.2, y: 41.0), control: CGPoint(x: 47.6, y: 41.6))
+            bar.addQuadCurve(to: CGPoint(x: 40.0, y: 43.1), control: CGPoint(x: 47.8, y: 47.2))
+            bar.closeSubpath()
+            ctx.addPath(bar)
+            ctx.fillPath()
+
+            ctx.restoreGState()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Agnes SkyPilot"
+        return image
     }
 
     func buildStatusMenu(for targetCoordinator: SessionCoordinator? = nil) -> NSMenu {
