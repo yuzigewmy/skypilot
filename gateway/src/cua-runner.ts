@@ -311,6 +311,32 @@ function isUnsupportedEnvironmentError(error: unknown): boolean {
   return msg.includes("environment") && (msg.includes("invalid") || msg.includes("400"));
 }
 
+function normalizeForDeny(text: string): string {
+  return text.toLowerCase().replace(/\\(?:\r\n?|\n)?|['"]/g, "")
+    .replace(/\$(?:\{ifs\}|ifs)/g, " ").replace(/\s+/g, " ").trim();
+}
+
+export function isDeniedCommand(text: string): boolean {
+  const normalized = normalizeForDeny(text);
+  return /(?:^|[ /;&|`()<>])(?:sudo|mkfs(?:\.[\w-]+)?|diskutil erase\w*|csrutil disable)(?=$|[ ;&|`()<>])/.test(normalized) ||
+    /(?:^|[ /;&|`()<>])dd if=/.test(normalized) ||
+    /(?:^|[ /;&|`()<>])rm (?:--no-preserve-root )?(?:-rf|-fr|-r -f|-f -r) (?:[^ ;&|`()<>]+ )*(?:\/+\*?|(?:~|\$home|\$\{home\}|\/+(?:users|home))(?:\/[^ ;&|`()<>]*)?)(?=$|[ ;&|`()<>])/.test(normalized) ||
+    /(?:^|[ /;&|`()<>])(?:curl|wget) [^;|]*\| *(?:\/[-\w./]+\/)?(?:ba|z)?sh(?=$|[ ;&|`()<>])/.test(normalized) ||
+    /: *\( *\) *\{ *: *\| *: *& *;? *\} *;? *:/.test(normalized);
+}
+
+// A partial command is not a denial. Hold it until the next delta disambiguates it or ready arrives.
+const COMMAND_NAMES = ["sudo", "rm", "curl", "wget", "mkfs", "dd", "diskutil", "csrutil", ":"];
+function holdTypingPreview(text: string): boolean {
+  const normalized = normalizeForDeny(text);
+  if (!normalized) return true;
+  if (/(?:^|[ /;&|`()<>])(?:sudo|rm|curl|wget|mkfs|dd|diskutil|csrutil)\b|: *\(/.test(normalized)) return true;
+  const tail = /(?:^|[ /;&|`()<>])([a-z]+|:)$/.exec(normalized)?.[1];
+  return !!tail && COMMAND_NAMES.some(name => name.startsWith(tail));
+}
+
+const MODEL_REFUSAL = /^\s*(?:(?:i(?:['’]m| am) sorry[,!.\s]+)?i (?:cannot|can['’]t)\b|(?:很?抱歉|对不起)[，,！。\s]*我(?:无法|不能))/i;
+
 const HIGH_RISK_KEYWORD_PATTERN =
   /\b(delet(?:e|ing)|remov(?:e|ing)|trash(?:ing)?|eras(?:e|ing)|pay(?:ing|ment)?|purchas(?:e|ing)|checkout|transfer(?:ring)?|send(?:ing)?|submit(?:ting)?|publish(?:ing)?|format(?:ting)?|quit(?:ting)?)\b|rm\s+-rf/i;
 
@@ -660,6 +686,9 @@ function mapCuaCallToDesktopActionsInner(
         return { actions: [], intent, unsupportedReason: "Invalid typing controls, target or text." };
       }
       const { text } = parsed.data;
+      if (isDeniedCommand(text)) {
+        return { actions: [], safetyDecision: { decision: "block", explanation: "Blocked a dangerous shell command." } };
+      }
       const hasCoords = args.x !== undefined || args.point !== undefined;
       const pressEnter = parsed.data.press_enter ?? parsed.data.pressEnter;
       const clearFirst = parsed.data.clear_before_typing ?? parsed.data.clearFirst;
@@ -1175,6 +1204,7 @@ export class CuaRunner {
       result: Promise<CommandResultEnvelope>;
       ready: boolean;
       text: string;
+      sent: number;
       deferred: boolean;
     } | undefined;
 
@@ -1237,6 +1267,7 @@ export class CuaRunner {
       const recentConfirmedCommands: string[] = [];
       let guiActionsExecuted = 0;
       let consecutiveMemoryOnlyTurns = 0;
+      let consecutiveRefusals = 0;
 
       let initialAxSnapshot: string | undefined;
       if (this.autoInspectOnStart && !signal.aborted) {
@@ -1270,7 +1301,7 @@ export class CuaRunner {
                 preview: { id, timeout: () => abortController.abort("preview_timeout") },
                 basisFrame, action, intent, signal,
               });
-              preview = { id, result, action, intent, ready: false, text: "", deferred: false };
+              preview = { id, result, action, intent, ready: false, text: "", sent: 0, deferred: false };
               this.previewReceipt = result.then(reply => {
                 this.previewReceipt = undefined;
                 if (reply.partialTypedText !== undefined) this.partialTypedText = reply.partialTypedText;
@@ -1279,10 +1310,13 @@ export class CuaRunner {
             } else if (preview && !preview.deferred) {
               if (action.kind === "type") {
                 preview.text += action.text;
-                if (isHighRiskIntent({ ...action, text: preview.text }, preview.intent).highRisk) {
+                if (/[\x00-\x1f]/.test(action.text) || isHighRiskIntent({ ...action, text: preview.text }, preview.intent).highRisk) {
                   preview.deferred = true;
                   return;
                 }
+                if (holdTypingPreview(preview.text)) return;
+                action = { ...action, text: preview.text.slice(preview.sent) };
+                preview.sent = preview.text.length;
               }
               this.callbacks.updatePreview(preview.id, "delta", action);
             }
@@ -1318,7 +1352,19 @@ export class CuaRunner {
           };
         }
 
-        if (turn.calls.length === 0) {
+        const refused = turn.calls.length === 0 && MODEL_REFUSAL.test(turn.outputText ?? "");
+        consecutiveRefusals = refused ? consecutiveRefusals + 1 : 0;
+        if (refused && (consecutiveRefusals === 3 || stepIdx + 1 >= maxSteps)) {
+          return {
+            status: "blocked_safety",
+            summary: consecutiveRefusals === 3
+              ? "Desktop automation stopped after 3 consecutive model refusals."
+              : "The model refused the request and no automation steps remain.",
+            stepsExecuted,
+            skippedStaleCount,
+          };
+        }
+        if (!refused && turn.calls.length === 0) {
           return {
             status: "ok",
             summary: turn.outputText ?? `Completed desktop automation for: ${params.goal}`,
@@ -1756,7 +1802,7 @@ export class CuaRunner {
           });
         }
 
-        if (sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) {
+        if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) {
           await releaseHeldInputs();
         }
 
@@ -1854,7 +1900,7 @@ export class CuaRunner {
             };
           }
           visualChanged = true;
-        } else if (onlyMemoryCallsThisTurn) {
+        } else if (refused || onlyMemoryCallsThisTurn) {
           nextFrame =
             this.getValidLatestFrame() ??
             (await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)) ??
@@ -1932,6 +1978,7 @@ export class CuaRunner {
         }
         turn = await nextTurn({
           previousInteractionId: turn.interactionId,
+          ...(refused ? { goal: params.goal, screenshot: screenshotPayload } : {}),
           promptMetadata: formatSkydivePromptMetadata({
             frame: basisFrame,
             cursorPosition,

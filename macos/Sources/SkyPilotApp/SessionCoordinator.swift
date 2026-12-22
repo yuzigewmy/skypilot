@@ -1730,6 +1730,7 @@ public final class SessionCoordinator: ObservableObject {
                 }
                 let commandId = payload.commandId
                 let action = resolvedTargetAction
+                let bundleId = typingBundleId(for: action)
                 let confirmTask = Task { @MainActor [weak self] in
                     guard let self else { return }
                     let approved = await self.awaitLocalSafetyConfirmation(
@@ -1765,6 +1766,15 @@ public final class SessionCoordinator: ObservableObject {
                                 axSnapshot: nil
                             )
                         )
+                        return
+                    }
+                    if let detail = self.blockReasonAfterConfirmation(
+                        action, approvedReason: reason, bundleId: bundleId, in: displaySnapshot
+                    ) {
+                        self.inFlightCommandTasks.removeValue(forKey: commandId)
+                        self.sendOutboundAsync(.commandResult(
+                            commandId: commandId, status: .blockedSafety, detail: detail, axSnapshot: nil
+                        ))
                         return
                     }
                     await self.runMutatingControlAction(
@@ -1932,14 +1942,17 @@ public final class SessionCoordinator: ObservableObject {
                 return
             }
             if case let .requireConfirm(reason) = gate, update.userConfirmed != true {
+                let bundleId = typingBundleId(for: action)
                 guard await awaitLocalSafetyConfirmation(
                     commandId: id, action: action, reason: "\(reason): \(literal)", in: display
                 ), !Task.isCancelled else {
                     result = (.cancelledByUser, reason)
                     return
                 }
-                if case let .block(reason) = safetyEvaluator.evaluate(action: action, in: display) {
-                    result = (.blockedSafety, reason)
+                if let detail = blockReasonAfterConfirmation(
+                    action, approvedReason: reason, bundleId: bundleId, in: display
+                ) {
+                    result = (.blockedSafety, detail)
                     return
                 }
             }
@@ -1979,6 +1992,24 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     // MARK: - Control Action Execution & Local Confirmation Helpers
+
+    private func typingBundleId(for action: DesktopAction) -> String? {
+        guard case .type(_, nil, _, _) = action else { return nil }
+        return frontmostBundleId()
+    }
+
+    private func blockReasonAfterConfirmation(
+        _ action: DesktopAction, approvedReason: String, bundleId: String?, in display: DisplayGeometry
+    ) -> String? {
+        switch safetyEvaluator.evaluate(action: action, in: display) {
+        case let .block(reason):
+            return reason
+        case let .requireConfirm(reason) where action.kind == .type && reason != approvedReason:
+            return "Typing risk changed during confirmation: \(reason)"
+        default:
+            return typingBundleId(for: action) == bundleId ? nil : "Typing application changed during confirmation"
+        }
+    }
 
     private func awaitLocalSafetyConfirmation(
         commandId: String,

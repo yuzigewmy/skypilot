@@ -99,6 +99,22 @@ public enum SafetyGuard {
         terminalBundleIDs.map { $0.lowercased() }
     )
 
+    private static let multilineConfirmBundleIDs: Set<String> = [
+        "com.apple.scripteditor2", "com.apple.scripteditor", "com.apple.ichat", "com.apple.messages",
+        "com.tinyspeck.slackmacgap", "com.hnc.discord", "com.tencent.xinwechat", "com.tencent.weworkmac",
+        "com.tencent.qq", "com.bytedance.lark", "com.larksuite.lark", "com.alibaba.dingtalkmac",
+        "com.microsoft.teams", "com.microsoft.teams2", "ru.keepcoder.telegram", "org.telegram.desktop",
+        "net.whatsapp.whatsapp", "org.whispersystems.signal-desktop"
+    ]
+
+    // Keep the normalized command and path boundaries in sync with gateway/src/cua-runner.ts.
+    private static let deniedShellPattern =
+        #"(?:^|[ /;&|`()<>])(?:(?:sudo|mkfs(?:\.[\w-]+)?|diskutil erase\w*|csrutil disable)(?=$|[ ;&|`()<>])"#
+        + #"|dd if=|rm (?:--no-preserve-root )?(?:-rf|-fr|-r -f|-f -r) (?:[^ ;&|`()<>]+ )*"#
+        + #"(?:/+\*?|(?:~|\$home|\$\{home\}|/+(?:users|home))(?:/[^ ;&|`()<>]*)?)(?=$|[ ;&|`()<>])"#
+        + #"|(?:curl|wget) [^;|]*\| *(?:/[-\w./]+/)?(?:ba|z)?sh(?=$|[ ;&|`()<>]))"#
+        + #"|: *\( *\) *\{ *: *\| *: *& *;? *\} *;? *:"#
+
     private static let axMessagingTimeoutSeconds: Float = 0.2
     private static let axParentWalkDepthLimit = 16
 
@@ -390,6 +406,18 @@ public enum SafetyGuard {
             return .block(reason: "The requested browser is not in the foreground.")
         }
 
+        if case let .type(text, _, _, _) = action {
+            if normalizeForDeny(text).range(of: deniedShellPattern, options: .regularExpression) != nil {
+                return .block(reason: "Dangerous shell command")
+            }
+            if containsReturn(text), [context.bundleID, context.targetPointBundleID].contains(where: {
+                guard let id = $0 else { return false }
+                return multilineConfirmBundleIDs.contains(id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            }) {
+                return .requireConfirm(reason: "Type multiple lines in a script or chat app")
+            }
+        }
+
         // 4. Submitting commands in Terminal emulators requires interactive confirmation.
         if isTerminalContext(context), isCommandSubmission(action) {
             return .requireConfirm(reason: "Execute command in terminal")
@@ -412,6 +440,19 @@ public enum SafetyGuard {
     }
 
     // MARK: - Private Classification Helpers
+
+    private static func normalizeForDeny(_ text: String) -> String {
+        text.lowercased()
+            .replacingOccurrences(of: #"\\(?:\r\n?|\n)?|['"]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\$(?:\{ifs\}|ifs)"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func containsReturn(_ text: String) -> Bool {
+        // CRLF is a single Swift Character, so check individual scalars.
+        text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+    }
 
     private static func matchingBlockedBundleID(in context: WindowContextSnapshot) -> String? {
         for candidate in [context.bundleID, context.targetPointBundleID] {
@@ -458,11 +499,7 @@ public enum SafetyGuard {
     private static func isCommandSubmission(_ action: DesktopAction) -> Bool {
         switch action {
         case let .type(text, _, pressEnter, _):
-            if pressEnter {
-                return true
-            }
-            // Check unicodeScalars so CRLF ("\r\n", a single Swift Character cluster) is caught!
-            return text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+            return pressEnter || containsReturn(text)
 
         case let .hotkey(keys, _), let .hold(_, _, keys):
             let tokens = normalizeHotkeyTokens(keys)

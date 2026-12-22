@@ -749,7 +749,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       });
     }
 
-    const outputText = extractAssistantText(message.content);
+    const outputText = extractAssistantText(message.content) ?? extractAssistantText(message.refusal);
     const assistantRecord: ChatMessage = {
       role: "assistant",
       content: outputText ?? null,
@@ -940,6 +940,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     let streamer: IncrementalToolArgStreamer | undefined;
     let id: string | undefined;
     let content = "";
+    let refusal = "";
     let buffer = "";
     let finished = false;
     request.onStreamStart?.();
@@ -970,6 +971,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           }
           const delta = choice.delta;
           content += delta?.content ?? "";
+          refusal += delta?.refusal ?? "";
           for (const part of delta?.tool_calls ?? []) {
             const index = part.index ?? 0;
             const call = calls.get(index) ?? { id: "", type: "function", function: { name: "", arguments: "" } };
@@ -993,7 +995,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       for (const call of tool_calls) {
         JSON.parse(call.function.arguments || "{}");
       }
-      return { id, choices: [{ message: { content, tool_calls } }] };
+      return { id, choices: [{ message: { content, refusal, tool_calls } }] };
     } finally {
       if (!request.abortSignal?.aborted) await reader.cancel();
     }

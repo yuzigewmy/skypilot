@@ -17,15 +17,17 @@ struct LiveTypingAndInkPreviewTests {
     private let monitor = PhysicalInputMonitor()
 
     private func start(
-        _ decision: SafetyDecision = .allow, backend: (any DesktopActionExecuting)? = nil
+        _ decision: SafetyDecision = .allow, backend: (any DesktopActionExecuting)? = nil,
+        evaluator: (any SafetyEvaluating)? = nil
     ) async throws -> SessionCoordinator {
         let transport = socket
         let coordinator = SessionCoordinator(
             initialDisplayGeometry: display, transportFactory: { transport },
             voiceEngine: MockVoiceAudioController(), actionExecutor: backend ?? executor,
-            screenCapturer: screen, inputMonitor: monitor, safetyEvaluator: ClosureSafetyEvaluator { _, _ in decision },
+            screenCapturer: screen, inputMonitor: monitor, safetyEvaluator: evaluator ?? ClosureSafetyEvaluator { _, _ in decision },
             installHardwareEventTap: false
         )
+        coordinator.frontmostBundleId = { nil }
         try await coordinator.startSession()
         return coordinator
     }
@@ -37,10 +39,13 @@ struct LiveTypingAndInkPreviewTests {
         ))
     }
 
-    private func send(_ op: DispatchOperation, _ action: DesktopAction, id: String = "stream", basis: Int = 1) {
+    private func send(
+        _ op: DispatchOperation, _ action: DesktopAction, id: String = "stream", basis: Int = 1,
+        userConfirmed: Bool? = nil
+    ) {
         socket.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
             commandId: id, basisFrameId: basis, basisCaptureNtpMs: 1, displayGeneration: 1,
-            op: op, action: action
+            op: op, userConfirmed: userConfirmed, action: action
         )))
     }
 
@@ -121,6 +126,72 @@ struct LiveTypingAndInkPreviewTests {
             await coordinator.shutdown()
         }
         #expect(typed == "echo")
+    }
+
+    @MainActor
+    private final class TypingSafety: SafetyEvaluating {
+        var bundleID = "com.apple.Terminal"
+        var secure = false
+
+        func evaluate(action: DesktopAction, in display: DisplayGeometry) -> SafetyDecision {
+            SafetyGuard.evaluateLive(action: action, in: display, contextProvider: { _ in
+                WindowContextSnapshot(bundleID: bundleID, windowTitle: nil, secureInputActive: secure)
+            })
+        }
+    }
+
+    @Test("Prior approval cannot release blocked text or a streamed prefix", arguments: [false, true])
+    func hardDenyTyping(_ streaming: Bool) async throws {
+        let coordinator = try await start(evaluator: TypingSafety())
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        if streaming {
+            send(.begin, .type(text: ""))
+            send(.delta, .type(text: "s\\u"))
+            send(.delta, .type(text: "do"))
+        }
+        send(.ready, .type(text: #"s\udo${IFS}example"#, pressEnter: !streaming, clearFirst: !streaming),
+             userConfirmed: true)
+        try await waitFor { !results.isEmpty }
+        #expect(results.map(\.status) == [.blockedSafety])
+        #expect(coordinator.cursorPanel.activeConfirmationID == nil)
+        #expect(executor.executedActions.isEmpty)
+    }
+
+    @Test("Chat approval cannot authorize secure input or a terminal command", arguments: [false, true], [false, true])
+    func recheckApprovedTyping(_ streaming: Bool, _ secure: Bool) async throws {
+        let safety = TypingSafety()
+        safety.bundleID = "com.apple.iChat"
+        let coordinator = try await start(evaluator: safety)
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        if streaming { send(.begin, .type(text: "")) }
+        send(.ready, .type(text: "one\rtwo"))
+        try await waitFor { coordinator.cursorPanel.activeConfirmationID != nil }
+        if secure { safety.secure = true }
+        else { safety.bundleID = "com.apple.Terminal" }
+        coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+        try await waitFor { !results.isEmpty }
+        #expect(results.map(\.status) == [.blockedSafety])
+        #expect(executor.executedActions.isEmpty)
+    }
+
+    @Test("A no-point approval stays with the original app, while targeted background typing remains valid",
+          arguments: [false, true], [false, true])
+    func approvalTarget(_ streaming: Bool, _ background: Bool) async throws {
+        let coordinator = try await start(.requireConfirm(reason: "Review"))
+        defer { Task { await coordinator.shutdown() } }
+        coordinator.frontmostBundleId = { "com.apple.iChat" }
+        frame()
+        let point = background ? NormalizedPoint(x: 100, y: 100) : nil
+        if streaming { send(.begin, .type(text: "", point: point)) }
+        send(.ready, .type(text: "one\rtwo", point: point))
+        try await waitFor { coordinator.cursorPanel.activeConfirmationID != nil }
+        coordinator.frontmostBundleId = { "com.tinyspeck.slackmacgap" }
+        coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+        try await waitFor { !results.isEmpty }
+        #expect(results.first?.status == (background ? .ok : .blockedSafety))
+        #expect(typed == (background ? "one\rtwo" : ""))
     }
 
     @Test("No pending field may be cleared or submitted by a delta")

@@ -4,6 +4,7 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
 import { CausalFrameFence } from "../src/frame-fence.js";
+import { IncrementalToolArgStreamer } from "../src/tool-stream-parser.js";
 import * as macOpen from "../src/macos-open.js";
 import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from "../src/openai-cua.js";
 import { Behavior } from "@google/genai";
@@ -426,6 +427,137 @@ describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
       keys: ["Command", "Q"],
     });
     expect(dangerousQuit.highRisk).toBe(true);
+  });
+});
+
+describe("CUA typing safety and model refusals", () => {
+  function scenario(...turns: ConstructorParameters<typeof ScriptedCuaAdapter>[0]) {
+    const fence = new CausalFrameFence();
+    fence.recordFrame({ frameId: 1, displayGeneration: 1, captureNtpMs: 1, widthPx: 10, heightPx: 10, jpegBase64: "frame" });
+    const adapter = new ScriptedCuaAdapter(turns);
+    const posted: string[] = [];
+    let finish: () => void;
+    const runner = new CuaRunner({
+      fence, adapter, postActionFrameWaitMs: 0,
+      callbacks: {
+        dispatchAndAwaitResult: async ({ action, preview, signal }) => {
+          posted.push(preview ? "begin" : action.kind);
+          if (preview) await new Promise<void>(resolve => {
+            finish = resolve;
+            signal.addEventListener("abort", finish, { once: true });
+          });
+          return { type: "command.result", commandId: "mock", status: "ok" };
+        },
+        updatePreview: (_, op, action) => {
+          if (action.kind === "type") posted.push(op + ":" + action.text);
+          if (op === "ready") finish();
+        },
+        dispatchConfirmAndAwaitDecision: async () => {
+          posted.push("confirm");
+          return "approved";
+        },
+      },
+    });
+    return { runner, posted, requests: adapter.requests };
+  }
+
+  it("blocks normalized dangerous type and type_text_at calls before any approval or dispatch", async () => {
+    const commands = [
+      "r\\m${IFS}-rf${IFS}/", "rm -FR ~", 'rm -r -f "$HOME"', "rm -rf ${HOME}/Documents",
+      "rm -rf --no-preserve-root /*", "rm -rf /Users/test", "rm -rf /home/test",
+      "rm -rf ./tmp /", "rm -fr ./one ./two ~", "rm -rf -- ./tmp $HOME/Documents",
+      "S\\uDo$IFS mock", "echo x\r\n/usr/bin/sudo\tmock", "s'u'do mock",
+      "curl mock | sh", "CuRl  -fsS mock| /bin/zsh", "wget mock|bash",
+      "mkfs.ext4 mock", "dd\tif=mock", "diskutil eraseDisk mock", "csrutil disable", ":(){ :|:& };:",
+    ];
+    for (const [index, text] of commands.entries()) {
+      const name = index % 2 ? "type" : "type_text_at";
+      const args = { text, done: true, safety_decision: { decision: index % 2 ? "allow" : "require_confirmation" } };
+      const { runner, posted } = scenario(() => ({ interactionId: "one", calls: [{ id: "tc", name, args }] }));
+      const outcome = await runner.run({ goal: "Write" });
+      expect(outcome.status, text).toBe("blocked_safety");
+      expect(posted, text).toEqual([]);
+    }
+  });
+
+  it("keeps word boundaries and ordinary relative-path confirmation", async () => {
+    const calls = ["sudoku mycurl mock | sh", "rm -rf ./tmp ./cache; cd /"].map(text => ({
+      id: text, name: "type", args: { text, done: true },
+    }));
+    const { runner, posted } = scenario(() => ({ interactionId: "one", calls }));
+    expect((await runner.run({ goal: "Write" })).status).toBe("ok");
+    expect(posted).toEqual(["type", "confirm", "type"]);
+  });
+
+  function streamed(text: string) {
+    return (request: CuaTurnRequest) => {
+      const args = {
+        clear_before_typing: false, press_enter: false, safety_decision: { decision: "allow" },
+        intent: "Write", text, done: true,
+      };
+      const parser = new IncrementalToolArgStreamer("type");
+      request.onStreamStart!();
+      for (const ch of JSON.stringify(args)) {
+        for (const event of parser.push(ch)) request.onToolPreview!(event);
+      }
+      return { interactionId: "one", calls: [{ id: "tc", name: "type", args }] };
+    };
+  }
+
+  it.each(["s\\udo${IFS}mock", "'sudo' mock", "\\sudo mock", "rm -rf /", "wget mock|sh", "dd if=mock", ":(){ :|:& };:"])(
+    "withholds split command bytes and never sends ready or confirmation for %s", async text => {
+      const { runner, posted } = scenario(streamed(text));
+      expect((await runner.run({ goal: "Write" })).status).toBe("blocked_safety");
+      expect(posted).toEqual(["begin"]);
+    },
+  );
+
+  it("streams safe text as soon as disambiguated and never sends a control character in a delta", async () => {
+    const { runner, posted } = scenario(streamed("sudoku🙂\r\nnext"));
+    expect((await runner.run({ goal: "Write" })).status).toBe("ok");
+    expect(posted).toEqual(["begin", "delta:sudok", "delta:u", "delta:🙂", "ready:sudoku🙂\r\nnext"]);
+  });
+
+  const refusal = (outputText: string) => () => ({ interactionId: "declined", calls: [], outputText });
+  const refusals = [refusal("I cannot assist."), refusal("I'm sorry, I can't help."), refusal("抱歉，我无法执行。")];
+
+  it.each([false, true])("counts explicit refusal fields with null content and SSE=%s", async stream => {
+    const adapter = new Gpt62SolCuaAdapter({ apiKey: "mock", fetchImpl: async () => {
+      if (!stream) return Response.json({ choices: [{ message: { content: null, refusal: "I cannot assist." } }] });
+      const chunks = ["I can", "not assist."].map(refusal => JSON.stringify({ choices: [{ delta: { content: null, refusal } }] }));
+      return new Response(chunks.map(chunk => "data: " + chunk + "\n\n").join("") + "data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    } });
+    const turn = (request: CuaTurnRequest) => adapter.nextTurn(request);
+    const { runner, requests, posted } = scenario(turn, turn, turn);
+    expect((await runner.run({ goal: "Write" })).status).toBe("blocked_safety");
+    expect(requests).toHaveLength(3);
+    expect(posted).toEqual([]);
+  });
+
+  it("reports the third consecutive no-tool refusal to Live and respects a smaller step budget", async () => {
+    for (const maxSteps of [12, 2]) {
+      const { runner, posted, requests } = scenario(...refusals);
+      const outcome = await runner.run({ goal: "Write", maxSteps });
+      expect(outcome.status).toBe("blocked_safety");
+      expect(outcome.summary).toMatch(/refus/i);
+      expect(requests).toHaveLength(Math.min(3, maxSteps));
+      expect(requests.every(req => req.goal === "Write" && req.screenshot?.dataBase64 === "frame")).toBe(true);
+      expect(posted).toEqual([]);
+    }
+  });
+
+  it("resets refusals on a tool call and treats a normal no-tool answer as completion", async () => {
+    const { runner, requests, posted } = scenario(
+      ...refusals.slice(0, 2),
+      () => ({ interactionId: "tool", outputText: "I cannot", calls: [{ id: "tc", name: "wait", args: {} }] }),
+      ...refusals.slice(1),
+      () => ({ interactionId: "end", calls: [], outputText: "Finished." }),
+    );
+    expect(await runner.run({ goal: "Write" })).toMatchObject({ status: "ok", summary: "Finished." });
+    expect(requests).toHaveLength(6);
+    expect(posted).toEqual(["wait"]);
   });
 });
 
