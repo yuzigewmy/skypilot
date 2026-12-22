@@ -25,6 +25,10 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
         if service.status == .enabled { try service.unregister() }
     }
 
+    static func shouldRegister(_ status: SMAppService.Status) -> Bool {
+        status == .notRegistered || status == .notFound
+    }
+
     func start(coordinator: SessionCoordinator, launcherShownOnStartup: Bool) {
         self.coordinator = coordinator
         hotKeys.start(
@@ -36,7 +40,7 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
         applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
             Task { @MainActor in self?.refreshHelper() }
         }
-        if Bundle.main.bundleIdentifier == SkyPilotMain.expectedBundleID, Self.service.status == .notRegistered {
+        if Bundle.main.bundleIdentifier == SkyPilotMain.expectedBundleID, Self.shouldRegister(Self.service.status) {
             try? Self.service.register()
         }
         connect(launcherShownOnStartup: launcherShownOnStartup)

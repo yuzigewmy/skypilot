@@ -1,6 +1,7 @@
 import AppKit
 import Metal
 import QuartzCore
+import ServiceManagement
 import Testing
 import SkyPilotShortcut
 @testable import SkyPilotApp
@@ -252,6 +253,14 @@ struct HotKeyOwnershipTests {
         #expect(toggles == 1 && stops == 2)
         monitor.stop()
         #expect(registered.isEmpty)
+    }
+
+    @Test("Startup registers a missing or unregistered helper and respects pending approval")
+    func helperRegistration() {
+        #expect(ShortcutConnection.shouldRegister(.notFound))
+        #expect(ShortcutConnection.shouldRegister(.notRegistered))
+        #expect(!ShortcutConnection.shouldRegister(.requiresApproval))
+        #expect(!ShortcutConnection.shouldRegister(.enabled))
     }
 
     @Test("Helper approval and KeepAlive replacement reconnect once in either event order")
