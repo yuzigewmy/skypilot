@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Combine
 import CoreGraphics
+import CoreMedia
 import Foundation
 import os
 import SkyPilotCapture
@@ -42,12 +43,16 @@ public protocol ScreenCapturing: AnyObject, Sendable {
     ) async throws
     func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?)
+    func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?)
+    func setSystemAudioEnabled(_ enabled: Bool) async
     func captureNow() async -> CapturedScreenFrame?
     func stop() async
 }
 
 public extension ScreenCapturing {
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?) {}
+    func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?) {}
+    func setSystemAudioEnabled(_ enabled: Bool) async {}
 }
 
 extension ScreenStreamCapturer: ScreenCapturing {}
@@ -221,6 +226,8 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
 @MainActor
 public final class SessionCoordinator: ObservableObject {
     public static let defaultGatewayURL = URL(string: "ws://127.0.0.1:8787/v1/session")!
+    public static let sendSystemAudioDefaultsKey = "skypilot.sendSystemAudio"
+    public static let systemAudioVolumeDefaultsKey = "skypilot.systemAudioVolume"
     private static let defaultLocalConfirmTimeoutMs: Int = 10_000
     private static let serverConfirmFallbackBufferMs: Int = 1_500
 
@@ -239,6 +246,23 @@ public final class SessionCoordinator: ObservableObject {
     @Published public var gatewayURL: URL
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var isMicrophoneActive: Bool = false
+    @Published public var isSystemAudioEnabled: Bool {
+        didSet {
+            guard isSystemAudioEnabled != oldValue else { return }
+            handleSystemAudioEnabledChanged()
+        }
+    }
+    @Published public var systemAudioVolume: Float {
+        didSet {
+            let clamped = ScreenAudioMixer.clampVolume(systemAudioVolume, fallback: oldValue)
+            if systemAudioVolume != clamped {
+                systemAudioVolume = clamped
+                return
+            }
+            guard systemAudioVolume != oldValue else { return }
+            handleSystemAudioVolumeChanged()
+        }
+    }
     @Published public private(set) var interactionStatus: InteractionStatus = .idle
     @Published public private(set) var activeTaskDescription: String?
     @Published public private(set) var latestTranscript: String = ""
@@ -258,11 +282,13 @@ public final class SessionCoordinator: ObservableObject {
     public let cursorPanel: AgentCursorPanel
     public let annotationOverlay: DesktopAnnotationOverlay
     public let frameFence: ClientFrameFence
+    public let screenAudioMixer: ScreenAudioMixer
 
     private let transportFactory: @Sendable () -> any SessionWebSocketTransport
     private let voiceEngine: any VoiceAudioControlling
     private let actionExecutor: any DesktopActionExecuting
     private let screenCapturer: any ScreenCapturing
+    private let userDefaults: UserDefaults
     private let inputMonitor: PhysicalInputMonitor
     private let safetyEvaluator: any SafetyEvaluating
     private let axInspectorWithBaseline: @Sendable (String?) -> (wireOutput: String, newTreeBaseline: String)
@@ -273,6 +299,10 @@ public final class SessionCoordinator: ObservableObject {
     private var isSessionActive: Bool = false
     private var eventLoopTask: Task<Void, Never>?
     private var permissionRecoveryTask: Task<Void, Never>?
+    private var systemAudioDrainTask: Task<Void, Never>?
+    private var lastSystemAudioDrainInstant: ContinuousClock.Instant?
+    private var systemAudioEnvelopeFFT = SpeechEnvelopeFFT()
+    private var microphoneCaptureGeneration: UInt64 = 0
     private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
 
     private var outboundQueue: [ClientEnvelope] = []
@@ -299,6 +329,8 @@ public final class SessionCoordinator: ObservableObject {
         voiceEngine: any VoiceAudioControlling = VoiceAudioEngine(),
         actionExecutor: (any DesktopActionExecuting)? = nil,
         screenCapturer: any ScreenCapturing = ScreenStreamCapturer(),
+        screenAudioMixer: ScreenAudioMixer? = nil,
+        userDefaults: UserDefaults = .standard,
         inputMonitor: PhysicalInputMonitor = PhysicalInputMonitor(),
         safetyEvaluator: any SafetyEvaluating = LiveSafetyEvaluator(),
         axInspector: (@Sendable (String?) -> String)? = nil,
@@ -309,14 +341,39 @@ public final class SessionCoordinator: ObservableObject {
         let resolvedURL = gatewayURL ?? Self.resolveConfiguredGatewayURL()
         let resolvedGeometry = initialDisplayGeometry ?? Self.resolveMainDisplayGeometry()
 
+        let initialSystemAudioEnabled: Bool
+        if let storedEnabled = userDefaults.object(forKey: Self.sendSystemAudioDefaultsKey) as? NSNumber {
+            initialSystemAudioEnabled = storedEnabled.boolValue
+        } else {
+            initialSystemAudioEnabled = false
+        }
+
+        let initialSystemAudioVolume: Float
+        if let storedVolume = userDefaults.object(forKey: Self.systemAudioVolumeDefaultsKey) as? NSNumber {
+            initialSystemAudioVolume = ScreenAudioMixer.clampVolume(storedVolume.floatValue)
+        } else {
+            initialSystemAudioVolume = ScreenAudioMixer.defaultSystemAudioVolume
+        }
+
+        let resolvedMixer = screenAudioMixer ?? ScreenAudioMixer(
+            isEnabled: initialSystemAudioEnabled,
+            systemAudioVolume: initialSystemAudioVolume
+        )
+        resolvedMixer.isEnabled = initialSystemAudioEnabled
+        resolvedMixer.systemAudioVolume = initialSystemAudioVolume
+
         self.gatewayURL = resolvedURL
+        self.isSystemAudioEnabled = initialSystemAudioEnabled
+        self.systemAudioVolume = initialSystemAudioVolume
         self.currentDisplayGeometry = resolvedGeometry
         self.launcherPanel = launcherPanel ?? LauncherPanel()
         self.cursorPanel = cursorPanel ?? AgentCursorPanel()
         self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay()
         self.frameFence = frameFence
+        self.screenAudioMixer = resolvedMixer
         self.transportFactory = transportFactory
         self.voiceEngine = voiceEngine
+        self.userDefaults = userDefaults
         self.inputMonitor = inputMonitor
         self.actionExecutor = actionExecutor ?? DesktopActionExecutor(
             inputMonitor: inputMonitor,
@@ -339,6 +396,15 @@ public final class SessionCoordinator: ObservableObject {
         }
         self.installHardwareEventTap = installHardwareEventTap
         self.localConfirmTimeoutMs = max(500, localConfirmTimeoutMs)
+
+        let voiceRef = self.voiceEngine
+        self.screenCapturer.setAudioSampleBufferHandler { sampleBuffer in
+            if voiceRef.isEchoSuppressionActive {
+                resolvedMixer.flush()
+                return
+            }
+            _ = resolvedMixer.ingestSystemAudioSampleBuffer(sampleBuffer)
+        }
 
         wireLauncherCallbacks()
     }
@@ -436,6 +502,7 @@ public final class SessionCoordinator: ObservableObject {
         self.lastExcludedSyncState = initialSyncState
 
         do {
+            await screenCapturer.setSystemAudioEnabled(isSystemAudioEnabled)
             try await screenCapturer.start(
                 excludedWindowIDs: initialSyncState.windowIDs,
                 maxWidthPx: 1152,
@@ -482,6 +549,7 @@ public final class SessionCoordinator: ObservableObject {
                 let syncState = self.currentExcludedSyncState()
                 self.lastExcludedSyncState = syncState
                 do {
+                    await self.screenCapturer.setSystemAudioEnabled(self.isSystemAudioEnabled)
                     try await self.screenCapturer.start(
                         excludedWindowIDs: syncState.windowIDs,
                         maxWidthPx: 1152,
@@ -528,6 +596,9 @@ public final class SessionCoordinator: ObservableObject {
         inputMonitor.setConfirmationGate(isActive: false, pillScreenFrame: nil)
 
         stopMicrophoneCapture(sendAudioEnd: false)
+        stopSystemOnlyAudioDrainLoop()
+        lastSystemAudioDrainInstant = nil
+        screenAudioMixer.flush()
         voiceEngine.flushPlaybackImmediately()
         inputMonitor.stop()
 
@@ -651,28 +722,210 @@ public final class SessionCoordinator: ObservableObject {
 
     public func startMicrophoneCapture() throws {
         guard !isMicrophoneActive else { return }
-        try voiceEngine.startCapture { [weak self] pcm16Data, level in
-            let base64 = pcm16Data.base64EncodedString()
-            Task { @MainActor [weak self] in
-                guard let self, self.isMicrophoneActive else { return }
-                self.launcherPanel.orbView.speechLevel = level
-                if self.isSessionActive && !base64.isEmpty {
-                    self.sendOutboundAsync(.mediaAudio(pcm16Base64: base64, sampleRate: 16_000))
+        microphoneCaptureGeneration &+= 1
+        let expectedGeneration = microphoneCaptureGeneration
+        isMicrophoneActive = true
+        updateSystemOnlyAudioDrainLoopState()
+        screenAudioMixer.flush()
+
+        do {
+            try voiceEngine.startCapture { [weak self] pcm16Data, level in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isMicrophoneActive,
+                          self.microphoneCaptureGeneration == expectedGeneration
+                    else {
+                        return
+                    }
+                    if self.voiceEngine.isEchoSuppressionActive {
+                        self.screenAudioMixer.flush()
+                        self.launcherPanel.orbView.speechLevel = 0.0
+                        return
+                    }
+
+                    let mixedPCM = pcm16Data.isEmpty
+                        ? Data()
+                        : self.screenAudioMixer.mixMicrophonePCM16(pcm16Data)
+                    var displayLevel = level
+                    if self.isSystemAudioEnabled, !mixedPCM.isEmpty, mixedPCM != pcm16Data {
+                        var mixFFT = SpeechEnvelopeFFT()
+                        displayLevel = max(level, mixFFT.processPCM16(mixedPCM))
+                    }
+                    self.launcherPanel.orbView.speechLevel = displayLevel
+                    if self.isSessionActive, !mixedPCM.isEmpty {
+                        self.sendOutboundAsync(
+                            .mediaAudio(
+                                pcm16Base64: mixedPCM.base64EncodedString(),
+                                sampleRate: 16_000
+                            )
+                        )
+                    }
                 }
             }
+        } catch {
+            if microphoneCaptureGeneration == expectedGeneration {
+                microphoneCaptureGeneration &+= 1
+                isMicrophoneActive = false
+                updateSystemOnlyAudioDrainLoopState()
+            }
+            throw error
         }
-        isMicrophoneActive = true
+
         launcherPanel.updateMicrophoneState(isActive: true)
         launcherPanel.updateStatusText("Listening…")
     }
 
     public func stopMicrophoneCapture(sendAudioEnd: Bool = true) {
         let wasActive = isMicrophoneActive
+        microphoneCaptureGeneration &+= 1
         voiceEngine.stopCapture()
         isMicrophoneActive = false
         launcherPanel.updateMicrophoneState(isActive: false)
         if wasActive && sendAudioEnd && isSessionActive {
             sendOutboundAsync(.mediaAudioEnd)
+        }
+        updateSystemOnlyAudioDrainLoopState()
+    }
+
+    public func setSystemAudioEnabled(_ enabled: Bool) {
+        isSystemAudioEnabled = enabled
+    }
+
+    public func toggleSystemAudio() {
+        isSystemAudioEnabled.toggle()
+    }
+
+    public func setSystemAudioVolume(_ volume: Float) {
+        systemAudioVolume = ScreenAudioMixer.clampVolume(volume, fallback: systemAudioVolume)
+    }
+
+    private func handleSystemAudioEnabledChanged() {
+        userDefaults.set(isSystemAudioEnabled, forKey: Self.sendSystemAudioDefaultsKey)
+        screenAudioMixer.isEnabled = isSystemAudioEnabled
+        if !isSystemAudioEnabled {
+            screenAudioMixer.flush()
+            systemAudioEnvelopeFFT.reset()
+            if !isMicrophoneActive {
+                launcherPanel.orbView.speechLevel = 0.0
+            }
+        }
+        let capturer = self.screenCapturer
+        let enabled = self.isSystemAudioEnabled
+        Task {
+            await capturer.setSystemAudioEnabled(enabled)
+        }
+        updateSystemOnlyAudioDrainLoopState()
+    }
+
+    private func handleSystemAudioVolumeChanged() {
+        userDefaults.set(systemAudioVolume, forKey: Self.systemAudioVolumeDefaultsKey)
+        screenAudioMixer.systemAudioVolume = systemAudioVolume
+    }
+
+    private func stopSystemOnlyAudioDrainLoop() {
+        systemAudioDrainTask?.cancel()
+        systemAudioDrainTask = nil
+        systemAudioEnvelopeFFT.reset()
+    }
+
+    private func updateSystemOnlyAudioDrainLoopState() {
+        let shouldRunDrainLoop = isSessionActive
+            && isConnected
+            && !isMicrophoneActive
+            && isSystemAudioEnabled
+
+        if !shouldRunDrainLoop {
+            stopSystemOnlyAudioDrainLoop()
+            return
+        }
+
+        guard systemAudioDrainTask == nil else {
+            return
+        }
+
+        systemAudioEnvelopeFFT.reset()
+        systemAudioDrainTask = Task { @MainActor [weak self] in
+            let clock = ContinuousClock()
+            var nextDeadline = clock.now
+            if let self, let lastDrain = self.lastSystemAudioDrainInstant {
+                let minNext = lastDrain + .milliseconds(100)
+                if minNext > nextDeadline {
+                    nextDeadline = minNext
+                }
+            }
+            if nextDeadline > clock.now {
+                try? await clock.sleep(until: nextDeadline)
+            }
+
+            while !Task.isCancelled {
+                guard let self,
+                      self.isSessionActive,
+                      self.isConnected,
+                      !self.isMicrophoneActive,
+                      self.isSystemAudioEnabled
+                else {
+                    break
+                }
+                self.lastSystemAudioDrainInstant = clock.now
+                self.drainSystemOnlyAudioTick()
+
+                nextDeadline += .milliseconds(100)
+                let now = clock.now
+                if nextDeadline < now {
+                    nextDeadline = now + .milliseconds(100)
+                }
+                try? await clock.sleep(until: nextDeadline)
+            }
+        }
+    }
+
+    private func drainSystemOnlyAudioTick(
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard isSessionActive, isConnected, !isMicrophoneActive, isSystemAudioEnabled else {
+            return
+        }
+        if voiceEngine.isEchoSuppressionActive {
+            screenAudioMixer.flush()
+            systemAudioEnvelopeFFT.reset()
+            launcherPanel.orbView.speechLevel = 0.0
+            return
+        }
+
+        var drainedAudibleAny = false
+        var audibleChunksThisTick = 0
+        var silentChunksThisTick = 0
+        let maxSilentChunksPerTick = max(4, ScreenAudioMixer.maxQueuedSamples / ScreenAudioMixer.chunkSamples)
+
+        while audibleChunksThisTick < 2 && silentChunksThisTick < maxSilentChunksPerTick {
+            switch screenAudioMixer.drainSystemOnlyChunk(nowUptime: nowUptime) {
+            case .insufficientSamples:
+                if !drainedAudibleAny {
+                    let decayed = systemAudioEnvelopeFFT.processPCM16([Int16]())
+                    launcherPanel.orbView.speechLevel = decayed
+                }
+                return
+
+            case .silentConsumed:
+                silentChunksThisTick += 1
+
+            case let .audible(pcmChunk):
+                audibleChunksThisTick += 1
+                drainedAudibleAny = true
+                let level = systemAudioEnvelopeFFT.processPCM16(pcmChunk)
+                launcherPanel.orbView.speechLevel = level
+                sendOutboundAsync(
+                    .mediaAudio(
+                        pcm16Base64: pcmChunk.base64EncodedString(),
+                        sampleRate: 16_000
+                    )
+                )
+            }
+        }
+
+        if !drainedAudibleAny {
+            let decayed = systemAudioEnvelopeFFT.processPCM16([Int16]())
+            launcherPanel.orbView.speechLevel = decayed
         }
     }
 
@@ -841,14 +1094,20 @@ public final class SessionCoordinator: ObservableObject {
     private func handleServerEnvelope(_ envelope: ServerEnvelope) async {
         switch envelope {
         case let .sessionReady(_, modelLive, _):
+            let wasConnected = isConnected
             lastSessionErrorMessage = nil
             isConnected = true
+            if !wasConnected && !isMicrophoneActive {
+                screenAudioMixer.flush()
+            }
             statusMessage = "Connected (\(modelLive)) · Ready"
             launcherPanel.updateStatusText(statusMessage)
+            updateSystemOnlyAudioDrainLoopState()
 
         case let .voiceAudio(pcm24Base64):
             if let pcmData = Data(base64Encoded: pcm24Base64), !pcmData.isEmpty {
                 voiceEngine.enqueuePlaybackPCM24(pcmData)
+                screenAudioMixer.flush()
             }
 
         case let .voiceTranscript(role, text, _):
@@ -881,6 +1140,8 @@ public final class SessionCoordinator: ObservableObject {
             launcherPanel.updateStatusText(formatted)
             if !isConnected {
                 stopMicrophoneCapture(sendAudioEnd: false)
+                stopSystemOnlyAudioDrainLoop()
+                screenAudioMixer.flush()
                 await screenCapturer.stop()
             }
         }

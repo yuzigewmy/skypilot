@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CoreMedia
 import Foundation
 import Metal
 import Testing
@@ -741,6 +742,9 @@ struct SessionCoordinatorClosedLoopTests {
         let executor = MockDesktopActionExecutor()
         let capturer = MockScreenCapturer()
         let inputMonitor = PhysicalInputMonitor(configuration: quietConfig)
+        let suiteName = "dev.skypilot.tests.harness.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName) ?? .standard
+        isolatedDefaults.removePersistentDomain(forName: suiteName)
 
         let coordinator = SessionCoordinator(
             gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
@@ -749,6 +753,7 @@ struct SessionCoordinatorClosedLoopTests {
             voiceEngine: voice,
             actionExecutor: executor,
             screenCapturer: capturer,
+            userDefaults: isolatedDefaults,
             inputMonitor: inputMonitor,
             safetyEvaluator: ClosureSafetyEvaluator(safetyDecisionProvider),
             axInspector: axInspector,
@@ -1153,6 +1158,9 @@ struct SessionCoordinatorClosedLoopTests {
         let executor = MockDesktopActionExecutor()
         let capturer = MockScreenCapturer()
         let inputMonitor = PhysicalInputMonitor()
+        let inspectSuiteName = "dev.skypilot.tests.inspect.\(UUID().uuidString)"
+        let isolatedInspectDefaults = UserDefaults(suiteName: inspectSuiteName) ?? .standard
+        defer { isolatedInspectDefaults.removePersistentDomain(forName: inspectSuiteName) }
 
         let coordinator = SessionCoordinator(
             gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
@@ -1161,6 +1169,7 @@ struct SessionCoordinatorClosedLoopTests {
             voiceEngine: voice,
             actionExecutor: executor,
             screenCapturer: capturer,
+            userDefaults: isolatedInspectDefaults,
             inputMonitor: inputMonitor,
             safetyEvaluator: ClosureSafetyEvaluator { action, _ in
                 if case .type = action {
@@ -2030,5 +2039,521 @@ struct SessionCoordinatorClosedLoopTests {
             return false
         }
         #expect(afkDecisions.isEmpty)
+    }
+
+    // MARK: - Milestone 3: Planar System Audio Mixing, Echo-Suppression Gate, Silence Sleep & Menu Toggle
+
+    private static func makePlanar48kAudioSampleBuffer(
+        frameCount: Int = 4_800,
+        amplitude: Float,
+        frequencyHz: Double = 440.0,
+        frameOffset: Int = 0
+    ) throws -> CMSampleBuffer {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000.0,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var formatDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        )
+        let resolvedFormat = try #require(fmtStatus == noErr ? formatDesc : nil)
+
+        var sampleBuffer: CMSampleBuffer?
+        let createStatus = CMAudioSampleBufferCreateWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: nil,
+            dataReady: false,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: resolvedFormat,
+            sampleCount: CMItemCount(frameCount),
+            presentationTimeStamp: CMTime(value: CMTimeValue(frameOffset), timescale: 48_000),
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        let resolvedBuffer = try #require(createStatus == noErr ? sampleBuffer : nil)
+
+        var left = [Float](repeating: 0, count: frameCount)
+        var right = [Float](repeating: 0, count: frameCount)
+        for i in 0..<frameCount {
+            let t = Double(frameOffset + i) / 48_000.0
+            let v = Float(sin(2.0 * Double.pi * frequencyHz * t)) * amplitude
+            left[i] = v
+            right[i] = v
+        }
+
+        let ablWrapper = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { ablWrapper.unsafeMutablePointer.deallocate() }
+        let planeBytes = frameCount * MemoryLayout<Float>.size
+
+        let setStatus: OSStatus = left.withUnsafeMutableBytes { lRaw in
+            right.withUnsafeMutableBytes { rRaw in
+                ablWrapper.count = 2
+                ablWrapper[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(planeBytes), mData: lRaw.baseAddress)
+                ablWrapper[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(planeBytes), mData: rRaw.baseAddress)
+                return CMSampleBufferSetDataBufferFromAudioBufferList(
+                    resolvedBuffer,
+                    blockBufferAllocator: kCFAllocatorDefault,
+                    blockBufferMemoryAllocator: kCFAllocatorDefault,
+                    flags: 0,
+                    bufferList: ablWrapper.unsafeMutablePointer
+                )
+            }
+        }
+        #expect(setStatus == noErr)
+        #expect(CMSampleBufferSetDataReady(resolvedBuffer) == noErr)
+        return resolvedBuffer
+    }
+
+    @Test("VoiceAudioEngine noteExternalPlaybackActive extends echo-suppression gate across external remote playback + 360ms tail")
+    func voiceEngineExternalPlaybackEchoSuppression() {
+        // 1. Existing MockVoiceAudioController compiles untouched and inherits safe VoiceAudioControlling defaults!
+        let legacyMock: any VoiceAudioControlling = MockVoiceAudioController()
+        #expect(legacyMock.isEchoSuppressionActive == false)
+        legacyMock.noteExternalPlaybackActive(durationSeconds: 0.5)
+        #expect(legacyMock.isEchoSuppressionActive == false)
+
+        // 2. Real VoiceAudioEngine extends echo suppression across external playback + 360ms tail.
+        let engine = VoiceAudioEngine()
+        defer { engine.shutdown() }
+        #expect(engine.isEchoSuppressionActive == false)
+
+        engine.noteExternalPlaybackActive(durationSeconds: 0.40)
+        let tNow = ProcessInfo.processInfo.systemUptime
+        #expect(engine.isEchoSuppressionActive == true)
+        #expect(engine.isEchoSuppressionActive(nowUptime: tNow + 0.30) == true)
+        // Within 0.40s + 0.36s = 0.76s reverb tail -> still suppressed
+        #expect(engine.isEchoSuppressionActive(nowUptime: tNow + 0.65) == true)
+        // Past 0.76s -> reopened
+        #expect(engine.isEchoSuppressionActive(nowUptime: tNow + 0.90) == false)
+
+        // 3. Defect #2 regression: flushPlaybackImmediately() / local TTS playback completion MUST NOT cancel
+        //    an active external playback echo-suppression window!
+        let tExt = ProcessInfo.processInfo.systemUptime + 10.0
+        engine.noteExternalPlaybackActive(durationSeconds: 1.50, nowUptime: tExt)
+        #expect(engine.isEchoSuppressionActive(nowUptime: tExt + 0.20) == true)
+
+        engine.enqueuePlaybackPCM24(Data(count: 2_400))
+        engine.flushPlaybackImmediately()
+        // Even 0.80s after local TTS flush (> 0.08s flush cooldown), external window (1.50s + 0.36s = 1.86s) MUST remain active!
+        #expect(engine.isEchoSuppressionActive(nowUptime: tExt + 0.80) == true)
+        #expect(engine.isEchoSuppressionActive(nowUptime: tExt + 1.75) == true)
+        #expect(engine.isEchoSuppressionActive(nowUptime: tExt + 2.00) == false)
+    }
+
+    @Test("SessionCoordinator mixes computer audio with mic, gates all upstream media.audio and flushes stale system audio during echo suppression, runs 100ms silence-gated drain when mic is muted, and wires Menu Bar toggle")
+    @MainActor
+    func coordinatorSystemAudioMixingEchoGateSilenceSleepAndMenuToggle() async throws {
+        final class EchoControllableVoiceMock: VoiceAudioControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _echoSuppressed = false
+            private var _externalDurationNoted: TimeInterval = 0
+            private var chunkHandler: (@Sendable (Data, Float) -> Void)?
+
+            var isEchoSuppressionActive: Bool {
+                get { lock.withLock { _echoSuppressed } }
+                set { lock.withLock { _echoSuppressed = newValue } }
+            }
+
+            var externalDurationNoted: TimeInterval {
+                lock.withLock { _externalDurationNoted }
+            }
+
+            func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {
+                lock.withLock { chunkHandler = onPCM16Chunk }
+            }
+
+            func stopCapture() {
+                lock.withLock { chunkHandler = nil }
+            }
+
+            func enqueuePlaybackPCM24(_ pcm24Data: Data) {
+                if !pcm24Data.isEmpty {
+                    lock.withLock { _echoSuppressed = true }
+                }
+            }
+
+            func noteExternalPlaybackActive(durationSeconds: TimeInterval) {
+                lock.withLock {
+                    _externalDurationNoted = durationSeconds
+                    if durationSeconds >= 0 {
+                        _echoSuppressed = true
+                    }
+                }
+            }
+
+            func flushPlaybackImmediately() {
+                lock.withLock { _echoSuppressed = false }
+            }
+
+            func shutdown() {
+                lock.withLock {
+                    chunkHandler = nil
+                    _echoSuppressed = false
+                }
+            }
+
+            func simulateCapturedChunk(_ data: Data, level: Float) {
+                let cb = lock.withLock { chunkHandler }
+                cb?(data, level)
+            }
+        }
+
+        final class AudioSpyScreenCapturer: ScreenCapturing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _systemAudioEnabled = false
+            private var audioHandler: (@Sendable (CMSampleBuffer) -> Void)?
+            private var frameHandler: (@Sendable (CapturedScreenFrame) -> Void)?
+
+            var systemAudioEnabled: Bool {
+                lock.withLock { _systemAudioEnabled }
+            }
+
+            func start(
+                excludedWindowIDs: Set<CGWindowID>,
+                maxWidthPx: Int,
+                fps: Double,
+                jpegQuality: Double,
+                onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
+            ) async throws {
+                lock.withLock { frameHandler = onFrame }
+            }
+
+            func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {}
+            func captureNow() async -> CapturedScreenFrame? { nil }
+            func stop() async {
+                lock.withLock { frameHandler = nil }
+            }
+
+            func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?) {
+                lock.withLock { audioHandler = handler }
+            }
+
+            func setSystemAudioEnabled(_ enabled: Bool) async {
+                lock.withLock { _systemAudioEnabled = enabled }
+            }
+
+            func emitAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+                let cb = lock.withLock { audioHandler }
+                cb?(sampleBuffer)
+            }
+        }
+
+        let suiteName = "dev.skypilot.tests.audio.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockWebSocketTransport()
+        let voice = EchoControllableVoiceMock()
+        let executor = MockDesktopActionExecutor()
+        let capturer = AudioSpyScreenCapturer()
+        let mixer = ScreenAudioMixer()
+
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { transport },
+            voiceEngine: voice,
+            actionExecutor: executor,
+            screenCapturer: capturer,
+            screenAudioMixer: mixer,
+            userDefaults: isolatedDefaults,
+            safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            installHardwareEventTap: false
+        )
+        defer { Task { @MainActor in await coordinator.shutdown() } }
+
+        // 1. Default UserDefaults values: skypilot.sendSystemAudio == false, skypilot.systemAudioVolume == 0.65
+        #expect(coordinator.isSystemAudioEnabled == false)
+        #expect(abs(coordinator.systemAudioVolume - 0.65) < 1e-6)
+        #expect(mixer.isEnabled == false)
+
+        // 2. Verify SkyPilotAppDelegate Menu Bar "Include Computer Audio" checkmark toggle item
+        let appDelegate = SkyPilotAppDelegate()
+        let menu = appDelegate.buildStatusMenu(for: coordinator)
+        let includeAudioItem = try #require(menu.items.first { $0.title == "Include Computer Audio" })
+        #expect(includeAudioItem.state == .off)
+
+        appDelegate.performToggleSystemAudioForTesting()
+        #expect(coordinator.isSystemAudioEnabled == true)
+        #expect(includeAudioItem.state == .on)
+        #expect(isolatedDefaults.bool(forKey: "skypilot.sendSystemAudio") == true)
+
+        coordinator.systemAudioVolume = 1.0
+        #expect(abs(isolatedDefaults.float(forKey: "skypilot.systemAudioVolume") - 1.0) < 1e-6)
+
+        // 3. Connect session and verify capturer receives systemAudioEnabled == true
+        try await coordinator.startSession()
+        let startEnvelopes = await transport.waitForSentCount(1)
+        guard case let .sessionStart(sessionId, _, _, _) = startEnvelopes[0] else {
+            Issue.record("Expected session.start")
+            return
+        }
+        #expect(capturer.systemAudioEnabled == true)
+
+        transport.simulateServerEnvelope(
+            .sessionReady(sessionId: sessionId, modelLive: "gemini-4-live", modelCua: "gemini-4-hydrogen")
+        )
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        #expect(coordinator.isConnected == true)
+
+        // 4. Mic active + audible system audio -> mixes computer audio into outbound 16kHz mic PCM16!
+        try coordinator.startMicrophoneCapture()
+        for hop in 0..<2 {
+            let sbuf = try Self.makePlanar48kAudioSampleBuffer(
+                frameCount: 4_800,
+                amplitude: 0.5,
+                frameOffset: hop * 4_800
+            )
+            capturer.emitAudioSampleBuffer(sbuf)
+        }
+        #expect(mixer.queuedSampleCount >= 1_600)
+
+        let silentMicChunk = Data(count: 3_200) // 1,600 zero samples
+        let sentBeforeMix = transport.sentEnvelopes.count
+        voice.simulateCapturedChunk(silentMicChunk, level: 0.05)
+
+        let afterMixEnvelopes = await transport.waitForSentCount(sentBeforeMix + 1)
+        let mixedMediaAudio = afterMixEnvelopes.suffix(from: sentBeforeMix).compactMap { env -> Data? in
+            if case let .mediaAudio(b64, rate) = env, rate == 16_000 {
+                return Data(base64Encoded: b64)
+            }
+            return nil
+        }
+        let firstMixedData = try #require(mixedMediaAudio.first)
+        #expect(firstMixedData.count == 3_200)
+        // Must contain non-zero resampled 440Hz system audio mixed onto the silent mic buffer!
+        #expect(firstMixedData != silentMicChunk)
+
+        // 5. Echo-suppression gate: when assistant TTS plays (or external remote playback is noted),
+        //    ALL upstream media.audio (both mic and system audio) is suppressed AND stale queued system audio is flushed!
+        //    Pre-queue system audio before TTS arrives to prove stale pre-TTS audio gets flushed immediately.
+        let staleSysBuf = try Self.makePlanar48kAudioSampleBuffer(frameCount: 9_600, amplitude: 0.6)
+        capturer.emitAudioSampleBuffer(staleSysBuf)
+        #expect(mixer.queuedSampleCount > 0)
+
+        // Assistant TTS voice.audio arrives -> triggers playback & echo suppression and flushes stale mixer queue!
+        transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: Data(count: 4_800).base64EncodedString()))
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        #expect(voice.isEchoSuppressionActive == true)
+        #expect(mixer.queuedSampleCount == 0)
+
+        let sentDuringEchoBaseline = transport.sentEnvelopes.count
+        // Emit system audio AND mic chunk while echo suppression is active -> ZERO media.audio sent & queue remains 0!
+        capturer.emitAudioSampleBuffer(staleSysBuf)
+        voice.simulateCapturedChunk(Data(repeating: 0x12, count: 3_200), level: 0.6)
+        try await Task.sleep(for: .milliseconds(40), clock: .continuous)
+
+        let sentWhileEchoActive = transport.sentEnvelopes.suffix(from: sentDuringEchoBaseline).filter {
+            if case .mediaAudio = $0 { return true }
+            return false
+        }
+        #expect(sentWhileEchoActive.isEmpty)
+        #expect(mixer.queuedSampleCount == 0)
+
+        // Also verify external playback echo suppression while microphone is muted (system-only drain mode):
+        coordinator.stopMicrophoneCapture(sendAudioEnd: false)
+        voice.isEchoSuppressionActive = false
+        voice.noteExternalPlaybackActive(durationSeconds: 0.5)
+        #expect(voice.isEchoSuppressionActive == true)
+
+        let sentBeforeExternalEcho = transport.sentEnvelopes.count
+        capturer.emitAudioSampleBuffer(staleSysBuf)
+        try await Task.sleep(for: .milliseconds(160), clock: .continuous)
+        let sentDuringExternalEcho = transport.sentEnvelopes.suffix(from: sentBeforeExternalEcho).filter {
+            if case .mediaAudio = $0 { return true }
+            return false
+        }
+        #expect(sentDuringExternalEcho.isEmpty)
+        #expect(mixer.queuedSampleCount == 0)
+
+        // 6. Release echo suppression while !isMicrophoneActive && isSystemAudioEnabled:
+        //    - Sustained desktop silence (< -50 dBFS) emits ZERO media.audio (preserving 115s idle watchdog!)
+        //    - Audible desktop audio (>= -50 dBFS) emits 3,200-byte media.audio chunks on the 100ms drain loop!
+        voice.isEchoSuppressionActive = false
+        mixer.flush()
+
+        let sentBeforeSilence = transport.sentEnvelopes.count
+        for hop in 0..<3 {
+            let silentSys = try Self.makePlanar48kAudioSampleBuffer(
+                frameCount: 4_800,
+                amplitude: 0.0,
+                frameOffset: hop * 4_800
+            )
+            capturer.emitAudioSampleBuffer(silentSys)
+        }
+        try await Task.sleep(for: .milliseconds(220), clock: .continuous)
+        let sentDuringDesktopSilence = transport.sentEnvelopes.suffix(from: sentBeforeSilence).filter {
+            if case .mediaAudio = $0 { return true }
+            return false
+        }
+        #expect(sentDuringDesktopSilence.isEmpty)
+
+        // Now play audible 440Hz desktop video/audio while mic remains muted -> 100ms drain loop emits 3200B media.audio!
+        let sentBeforeAudibleSystemOnly = transport.sentEnvelopes.count
+        for hop in 0..<3 {
+            let audibleSys = try Self.makePlanar48kAudioSampleBuffer(
+                frameCount: 4_800,
+                amplitude: 0.5,
+                frameOffset: hop * 4_800
+            )
+            capturer.emitAudioSampleBuffer(audibleSys)
+        }
+        let afterSystemOnlyDrain = await transport.waitForSentCount(sentBeforeAudibleSystemOnly + 1, timeoutMs: 1_000)
+        let drainedSystemChunks = afterSystemOnlyDrain.suffix(from: sentBeforeAudibleSystemOnly).compactMap { env -> Data? in
+            if case let .mediaAudio(b64, rate) = env, rate == 16_000 {
+                return Data(base64Encoded: b64)
+            }
+            return nil
+        }
+        let firstSystemOnlyChunk = try #require(drainedSystemChunks.first)
+        #expect(firstSystemOnlyChunk.count == 3_200)
+    }
+
+    @Test("Defects #1 & #3 regression: SessionCoordinator flushes pre-session.ready audio, fast-forwards 6400+ silent backlog ahead of audible audio, and isolates rapid mic toggle generations across media.audio_end")
+    @MainActor
+    func coordinatorPreReadyFlushSilentBacklogDrainAndRapidMicToggleGeneration() async throws {
+        final class MultiGenVoiceMock: VoiceAudioControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var capturedHandlers: [(@Sendable (Data, Float) -> Void)] = []
+
+            var handlerCount: Int {
+                lock.withLock { capturedHandlers.count }
+            }
+
+            func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {
+                lock.withLock { capturedHandlers.append(onPCM16Chunk) }
+            }
+
+            func stopCapture() {}
+            func enqueuePlaybackPCM24(_ pcm24Data: Data) {}
+            func flushPlaybackImmediately() {}
+            func shutdown() {}
+
+            func invokeHandler(at index: Int, data: Data, level: Float) {
+                let handler = lock.withLock { capturedHandlers[index] }
+                handler(data, level)
+            }
+        }
+
+        let suiteName = "dev.skypilot.tests.defects13.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockWebSocketTransport()
+        let voice = MultiGenVoiceMock()
+        let executor = MockDesktopActionExecutor()
+        let capturer = MockScreenCapturer()
+        let mixer = ScreenAudioMixer()
+
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { transport },
+            voiceEngine: voice,
+            actionExecutor: executor,
+            screenCapturer: capturer,
+            screenAudioMixer: mixer,
+            userDefaults: isolatedDefaults,
+            safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            installHardwareEventTap: false
+        )
+        defer { Task { @MainActor in await coordinator.shutdown() } }
+
+        coordinator.isSystemAudioEnabled = true
+        coordinator.systemAudioVolume = 1.0
+
+        try await coordinator.startSession()
+        let initialSent = await transport.waitForSentCount(1)
+        guard case let .sessionStart(sessionId, _, _, _) = initialSent[0] else {
+            Issue.record("Expected session.start")
+            return
+        }
+
+        // 1. Pre-session.ready audio arrives while connecting (!isConnected && !isMicrophoneActive):
+        let preReadyLoud = try Self.makePlanar48kAudioSampleBuffer(frameCount: 9_600, amplitude: 0.7)
+        #expect(mixer.ingestSystemAudioSampleBuffer(preReadyLoud) == noErr)
+        #expect(mixer.queuedSampleCount > 0)
+
+        // When session.ready arrives, pre-ready backlog MUST be flushed immediately!
+        transport.simulateServerEnvelope(
+            .sessionReady(sessionId: sessionId, modelLive: "gemini-4-live", modelCua: "gemini-4-hydrogen")
+        )
+        try await Task.sleep(for: .milliseconds(35), clock: .continuous)
+        #expect(coordinator.isConnected == true)
+        #expect(mixer.queuedSampleCount == 0)
+
+        // 2. Queue 8,000 silent samples (5 chunks > 6,400) + 1,800 audible 440Hz samples while mic is muted:
+        //    A single 100ms drain tick MUST fast-forward all 5 silent chunks down to < 1,600 and emit the audible chunk!
+        let sentBeforeBacklog = transport.sentEnvelopes.count
+        let silent5Chunks = try Self.makePlanar48kAudioSampleBuffer(frameCount: 24_000, amplitude: 0.0)
+        let audibleHop1 = try Self.makePlanar48kAudioSampleBuffer(frameCount: 4_800, amplitude: 0.6, frameOffset: 0)
+        let audibleHop2 = try Self.makePlanar48kAudioSampleBuffer(frameCount: 4_800, amplitude: 0.6, frameOffset: 4_800)
+        #expect(mixer.ingestSystemAudioSampleBuffer(silent5Chunks) == noErr)
+        #expect(mixer.ingestSystemAudioSampleBuffer(audibleHop1) == noErr)
+        #expect(mixer.ingestSystemAudioSampleBuffer(audibleHop2) == noErr)
+        #expect(mixer.queuedSampleCount >= 8_000)
+
+        let afterSingleDrainWait = await transport.waitForSentCount(sentBeforeBacklog + 1, timeoutMs: 250)
+        let emittedFromBacklog = afterSingleDrainWait.suffix(from: sentBeforeBacklog).filter {
+            if case .mediaAudio = $0 { return true }
+            return false
+        }
+        #expect(!emittedFromBacklog.isEmpty)
+        #expect(mixer.queuedSampleCount < ScreenAudioMixer.chunkSamples)
+
+        // 3. Rapid startMicrophoneCapture() (Gen 1) -> stopMicrophoneCapture(sendAudioEnd: true) -> startMicrophoneCapture() (Gen 2):
+        //    Invoking Gen 1's stale callback MUST NOT steal queued system audio or emit packets after media.audio_end!
+        try coordinator.startMicrophoneCapture()
+        #expect(voice.handlerCount == 1)
+        coordinator.stopMicrophoneCapture(sendAudioEnd: true)
+        try coordinator.startMicrophoneCapture()
+        #expect(voice.handlerCount == 2)
+
+        // Wait for media.audio_end to drain onto transport
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+        let sentAfterAudioEnd = transport.sentEnvelopes.count
+        #expect(transport.sentEnvelopes.last == .mediaAudioEnd)
+
+        // Queue fresh system audio for Gen 2
+        #expect(mixer.ingestSystemAudioSampleBuffer(audibleHop1) == noErr)
+        #expect(mixer.ingestSystemAudioSampleBuffer(audibleHop2) == noErr)
+        let queuedForGen2 = mixer.queuedSampleCount
+        #expect(queuedForGen2 >= 1_600)
+
+        // Fire stale Gen 1 callback (index 0) -> MUST be ignored completely!
+        voice.invokeHandler(at: 0, data: Data(repeating: 0, count: 3_200), level: 0.4)
+        try await Task.sleep(for: .milliseconds(40), clock: .continuous)
+        #expect(transport.sentEnvelopes.count == sentAfterAudioEnd)
+        #expect(mixer.queuedSampleCount == queuedForGen2)
+
+        // Fire active Gen 2 callback (index 1) -> mixes queued system audio and emits media.audio cleanly!
+        let zeroMic = Data(repeating: 0, count: 3_200)
+        voice.invokeHandler(at: 1, data: zeroMic, level: 0.1)
+        let afterGen2 = await transport.waitForSentCount(sentAfterAudioEnd + 1, timeoutMs: 500)
+        guard case let .mediaAudio(gen2B64, gen2Rate) = afterGen2.last,
+              let gen2Data = Data(base64Encoded: gen2B64)
+        else {
+            Issue.record("Expected Gen 2 media.audio")
+            return
+        }
+        #expect(gen2Rate == 16_000)
+        #expect(gen2Data.count == 3_200)
+        #expect(gen2Data != zeroMic)
     }
 }

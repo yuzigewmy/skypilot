@@ -8,11 +8,18 @@ public enum VoiceAudioEngineError: Error, Sendable, Equatable {
 
 /// Injectable full-duplex audio interface for 16kHz PCM16 mic capture and 24kHz PCM16 barge-in playback.
 public protocol VoiceAudioControlling: AnyObject, Sendable {
+    var isEchoSuppressionActive: Bool { get }
     func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws
     func stopCapture()
     func enqueuePlaybackPCM24(_ pcm24Data: Data)
+    func noteExternalPlaybackActive(durationSeconds: TimeInterval)
     func flushPlaybackImmediately()
     func shutdown()
+}
+
+public extension VoiceAudioControlling {
+    var isEchoSuppressionActive: Bool { false }
+    func noteExternalPlaybackActive(durationSeconds: TimeInterval) {}
 }
 
 /// Production `AVAudioEngine` pipeline:
@@ -57,9 +64,11 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     private var playerNodeAttached = false
     private var pendingPlaybackCarryByte: UInt8?
     private var playbackGeneration: UInt64 = 0
+    private var pendingPlaybackEnqueues: Int = 0
     private var activePlaybackBuffers: Int = 0
     private var scheduledPlaybackEndUptime: TimeInterval = -.infinity
     private var echoTailDeadlineUptime: TimeInterval = -.infinity
+    private var externalEchoTailDeadlineUptime: TimeInterval = -.infinity
 
     public init() {
         self.playbackFormat = AVAudioFormat(
@@ -224,17 +233,42 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         return combined
     }
 
+    public var isEchoSuppressionActive: Bool {
+        isEchoSuppressionActive(nowUptime: ProcessInfo.processInfo.systemUptime)
+    }
+
     public func isEchoSuppressionActive(
-        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+        nowUptime: TimeInterval
     ) -> Bool {
         playbackGenerationLock.lock()
         defer { playbackGenerationLock.unlock() }
-        if activePlaybackBuffers > 0 &&
+        if nowUptime < externalEchoTailDeadlineUptime {
+            return true
+        }
+        if (activePlaybackBuffers > 0 || pendingPlaybackEnqueues > 0) &&
             nowUptime < scheduledPlaybackEndUptime + Self.echoSuppressionTailSeconds + 0.5
         {
             return true
         }
         return nowUptime < echoTailDeadlineUptime
+    }
+
+    public func noteExternalPlaybackActive(durationSeconds: TimeInterval) {
+        noteExternalPlaybackActive(
+            durationSeconds: durationSeconds,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    public func noteExternalPlaybackActive(
+        durationSeconds: TimeInterval,
+        nowUptime: TimeInterval
+    ) {
+        guard durationSeconds.isFinite, durationSeconds >= 0 else { return }
+        playbackGenerationLock.lock()
+        defer { playbackGenerationLock.unlock() }
+        let externalDeadline = nowUptime + durationSeconds + Self.echoSuppressionTailSeconds
+        externalEchoTailDeadlineUptime = max(externalEchoTailDeadlineUptime, externalDeadline)
     }
 
     public func enqueuePlaybackPCM24(_ pcm24Data: Data) {
@@ -250,11 +284,23 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
                 echoTailDeadlineUptime,
                 scheduledPlaybackEndUptime + Self.echoSuppressionTailSeconds
             )
+            pendingPlaybackEnqueues += 1
             return playbackGeneration
         }()
 
         playbackQueue.async { [weak self] in
             guard let self else { return }
+            var didAccountForPendingEnqueue = false
+            defer {
+                if !didAccountForPendingEnqueue {
+                    self.playbackGenerationLock.lock()
+                    if self.playbackGeneration == expectedGeneration {
+                        self.pendingPlaybackEnqueues = max(0, self.pendingPlaybackEnqueues - 1)
+                    }
+                    self.playbackGenerationLock.unlock()
+                }
+            }
+
             let currentGen: UInt64 = {
                 self.playbackGenerationLock.lock()
                 defer { self.playbackGenerationLock.unlock() }
@@ -282,9 +328,11 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             let shouldSchedule: Bool = {
                 self.playbackGenerationLock.lock()
                 defer { self.playbackGenerationLock.unlock() }
+                didAccountForPendingEnqueue = true
                 guard self.playbackGeneration == expectedGeneration else {
                     return false
                 }
+                self.pendingPlaybackEnqueues = max(0, self.pendingPlaybackEnqueues - 1)
                 self.activePlaybackBuffers += 1
                 return true
             }()
@@ -299,7 +347,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
                 defer { self.playbackGenerationLock.unlock() }
                 guard self.playbackGeneration == expectedGeneration else { return }
                 self.activePlaybackBuffers = max(0, self.activePlaybackBuffers - 1)
-                if self.activePlaybackBuffers == 0 {
+                if self.activePlaybackBuffers == 0 && self.pendingPlaybackEnqueues == 0 {
                     let now = ProcessInfo.processInfo.systemUptime
                     self.scheduledPlaybackEndUptime = -.infinity
                     self.echoTailDeadlineUptime = now + Self.echoSuppressionTailSeconds
@@ -314,6 +362,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     public func flushPlaybackImmediately() {
         playbackGenerationLock.lock()
         playbackGeneration &+= 1
+        pendingPlaybackEnqueues = 0
         activePlaybackBuffers = 0
         scheduledPlaybackEndUptime = -.infinity
         echoTailDeadlineUptime = ProcessInfo.processInfo.systemUptime + 0.08
@@ -335,9 +384,11 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
 
         playbackGenerationLock.lock()
         playbackGeneration &+= 1
+        pendingPlaybackEnqueues = 0
         activePlaybackBuffers = 0
         scheduledPlaybackEndUptime = -.infinity
         echoTailDeadlineUptime = -.infinity
+        externalEchoTailDeadlineUptime = -.infinity
         playbackGenerationLock.unlock()
 
         let engine = playbackEngine
@@ -419,7 +470,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         targetFormat: AVAudioFormat,
         onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void
     ) {
-        if isEchoSuppressionActive() {
+        if isEchoSuppressionActive {
             var shouldEmitZeroLevel = false
             captureLock.lock()
             if captureTapInstalled {

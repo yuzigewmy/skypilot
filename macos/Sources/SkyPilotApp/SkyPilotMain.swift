@@ -18,6 +18,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private var connectMenuItem: NSMenuItem?
     private var micMenuItem: NSMenuItem?
+    private var systemAudioMenuItem: NSMenuItem?
     private var startupConnectTask: Task<Void, Never>?
     private var isTerminating = false
 
@@ -105,6 +106,19 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             button.toolTip = "SkyPilot AI Co-Pilot"
         }
 
+        if let coordinator {
+            item.menu = buildStatusMenu(for: coordinator)
+        } else {
+            item.menu = buildStatusMenu()
+        }
+        self.statusItem = item
+    }
+
+    func buildStatusMenu(for targetCoordinator: SessionCoordinator? = nil) -> NSMenu {
+        if let targetCoordinator {
+            self.coordinator = targetCoordinator
+        }
+
         let menu = NSMenu(title: "SkyPilot")
         menu.delegate = self
 
@@ -134,6 +148,16 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         micItem.target = self
         menu.addItem(micItem)
         self.micMenuItem = micItem
+
+        let systemAudioItem = NSMenuItem(
+            title: "Include Computer Audio",
+            action: #selector(handleToggleSystemAudio),
+            keyEquivalent: ""
+        )
+        systemAudioItem.target = self
+        systemAudioItem.state = (coordinator?.isSystemAudioEnabled == true) ? .on : .off
+        menu.addItem(systemAudioItem)
+        self.systemAudioMenuItem = systemAudioItem
 
         menu.addItem(.separator())
 
@@ -182,8 +206,8 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         quitItem.target = self
         menu.addItem(quitItem)
 
-        item.menu = menu
-        self.statusItem = item
+        refreshMenuTitles()
+        return menu
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -195,6 +219,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let activeOrConnected = coordinator.isConnected || coordinator.hasActiveSession
         connectMenuItem?.title = activeOrConnected ? "Disconnect Gateway" : "Connect to Gateway"
         micMenuItem?.title = coordinator.isMicrophoneActive ? "Mute Microphone" : "Start Microphone"
+        systemAudioMenuItem?.state = coordinator.isSystemAudioEnabled ? .on : .off
     }
 
     private func connectWithStartupBackoff(coordinator: SessionCoordinator) async {
@@ -260,6 +285,15 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     @objc private func handleToggleMicrophone() {
         coordinator?.toggleMicrophone()
         refreshMenuTitles()
+    }
+
+    @objc private func handleToggleSystemAudio() {
+        coordinator?.toggleSystemAudio()
+        refreshMenuTitles()
+    }
+
+    func performToggleSystemAudioForTesting() {
+        handleToggleSystemAudio()
     }
 
     @objc private func handleClearAnnotations() {

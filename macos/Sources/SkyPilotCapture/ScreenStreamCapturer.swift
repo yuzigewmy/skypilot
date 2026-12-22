@@ -59,6 +59,14 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         var jpegQuality: Double = 0.72
         var compositeModelCursor: Bool = true
         var modelCursorNormalizedPoint: NormalizedPoint?
+        var systemAudioEnabled: Bool = false
+        var systemAudioRevision: UInt64 = 0
+        var audioOutputAttached: Bool = false
+        var onAudioSampleBuffer: (@Sendable (CMSampleBuffer) -> Void)?
+
+        var configRevision: UInt64 = 0
+        var appliedConfigRevision: UInt64 = 0
+        var configUpdateChainTask: Task<Void, Never>?
 
         var activeStreamGeneration: UInt64 = 0
         var stream: SCStream?
@@ -73,6 +81,10 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         label: "dev.skypilot.mac.capture.sample-queue",
         qos: .userInitiated
     )
+    private let audioSampleQueue = DispatchQueue(
+        label: "dev.skypilot.mac.capture.audio-sample-queue",
+        qos: .userInteractive
+    )
     private let ciContext = CIContext(options: [
         .useSoftwareRenderer: false,
         .cacheIntermediates: false
@@ -80,6 +92,17 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     var excludedRevisionForTesting: UInt64 {
         stateLock.withLockUnchecked { $0.excludedRevision }
+    }
+
+    var systemAudioEnabledForTesting: Bool {
+        stateLock.withLockUnchecked { $0.systemAudioEnabled }
+    }
+
+    static func effectiveCapturesSystemAudio(
+        requested: Bool,
+        audioOutputAttached: Bool
+    ) -> Bool {
+        requested && audioOutputAttached
     }
 
     public override init() {
@@ -160,13 +183,24 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             throw ScreenStreamCaptureError.noShareableDisplayAvailable
         }
 
-        let postShareableSnapshot = stateLock.withLockUnchecked { state -> (Set<CGWindowID>, UInt64)? in
+        let postShareableSnapshot = stateLock.withLockUnchecked {
+            state -> (Set<CGWindowID>, UInt64, Bool, UInt64)? in
             guard state.activeStreamGeneration == streamGeneration else {
                 return nil
             }
-            return (state.excludedWindowIDs, state.excludedRevision)
+            return (
+                state.excludedWindowIDs,
+                state.excludedRevision,
+                state.systemAudioEnabled,
+                state.systemAudioRevision
+            )
         }
-        guard let (currentExcluded, capturedExcludedRevision) = postShareableSnapshot else {
+        guard let (
+            currentExcluded,
+            capturedExcludedRevision,
+            currentSystemAudioEnabled,
+            capturedAudioRevision
+        ) = postShareableSnapshot else {
             return
         }
 
@@ -176,12 +210,6 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             excludedWindowIDs: currentExcluded
         )
         let geometry = Self.resolveDisplayGeometry(for: scDisplay)
-        let configuration = Self.makeStreamConfiguration(
-            geometry: geometry,
-            maxWidthPx: clampedMaxWidth,
-            fps: clampedFps
-        )
-
         let handler = StreamOutputHandler(
             capturer: self,
             displayID: scDisplay.displayID,
@@ -189,29 +217,33 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             streamGeneration: streamGeneration
         )
 
-        let newStream = SCStream(
+        let built = try buildLiveStream(
             filter: filter,
-            configuration: configuration,
-            delegate: handler
+            geometry: geometry,
+            maxWidthPx: clampedMaxWidth,
+            fps: clampedFps,
+            requestAudio: currentSystemAudioEnabled,
+            handler: handler
         )
-        try newStream.addStreamOutput(
-            handler,
-            type: .screen,
-            sampleHandlerQueue: sampleQueue
-        )
+        var activeNewStream = built.stream
 
         let installResult = stateLock.withLockUnchecked { state -> (installed: Bool, displacedStream: SCStream?) in
             guard state.activeStreamGeneration == streamGeneration else {
                 return (false, nil)
             }
             let displaced = state.stream
-            state.stream = newStream
+            state.stream = activeNewStream
             state.outputHandler = handler
+            state.audioOutputAttached = built.audioAttached
+            state.configRevision = 0
+            state.appliedConfigRevision = 0
+            state.configUpdateChainTask?.cancel()
+            state.configUpdateChainTask = nil
             state.onFrame = onFrame
             return (true, displaced)
         }
 
-        if let displaced = installResult.displacedStream, displaced !== newStream {
+        if let displaced = installResult.displacedStream, displaced !== activeNewStream {
             try? await displaced.stopCapture()
         }
         guard installResult.installed else {
@@ -219,42 +251,102 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         }
 
         do {
-            try await newStream.startCapture()
+            try await activeNewStream.startCapture()
         } catch {
-            stateLock.withLockUnchecked { state in
-                if state.activeStreamGeneration == streamGeneration, state.stream === newStream {
-                    state.stream = nil
-                    state.outputHandler = nil
-                    state.onFrame = nil
+            if built.capturesAudio {
+                // Safe audio fallback: never let an audio capture failure kill screen video capture.
+                do {
+                    let fallbackBuilt = try buildLiveStream(
+                        filter: filter,
+                        geometry: geometry,
+                        maxWidthPx: clampedMaxWidth,
+                        fps: clampedFps,
+                        requestAudio: false,
+                        handler: handler
+                    )
+                    let swapped = stateLock.withLockUnchecked { state -> Bool in
+                        guard state.activeStreamGeneration == streamGeneration,
+                              state.stream === activeNewStream
+                        else {
+                            return false
+                        }
+                        state.stream = fallbackBuilt.stream
+                        state.audioOutputAttached = fallbackBuilt.audioAttached
+                        return true
+                    }
+                    guard swapped else {
+                        return
+                    }
+                    activeNewStream = fallbackBuilt.stream
+                    try await activeNewStream.startCapture()
+                } catch {
+                    let failedStream = activeNewStream
+                    stateLock.withLockUnchecked { state in
+                        if state.activeStreamGeneration == streamGeneration, state.stream === failedStream {
+                            state.stream = nil
+                            state.outputHandler = nil
+                            state.audioOutputAttached = false
+                            state.configUpdateChainTask?.cancel()
+                            state.configUpdateChainTask = nil
+                            state.onFrame = nil
+                        }
+                    }
+                    throw error
                 }
+            } else {
+                let failedStream = activeNewStream
+                stateLock.withLockUnchecked { state in
+                    if state.activeStreamGeneration == streamGeneration, state.stream === failedStream {
+                        state.stream = nil
+                        state.outputHandler = nil
+                        state.audioOutputAttached = false
+                        state.configUpdateChainTask?.cancel()
+                        state.configUpdateChainTask = nil
+                        state.onFrame = nil
+                    }
+                }
+                throw error
             }
-            throw error
         }
 
+        let startedStream = activeNewStream
         let postStartCheck = stateLock.withLockUnchecked {
-            state -> (isCurrent: Bool, pendingSync: (UInt64, Set<CGWindowID>)?) in
-            guard state.activeStreamGeneration == streamGeneration, state.stream === newStream else {
-                return (false, nil)
+            state -> (
+                isCurrent: Bool,
+                pendingSync: (UInt64, Set<CGWindowID>)?,
+                pendingConfigTask: Task<Void, Never>?
+            ) in
+            guard state.activeStreamGeneration == streamGeneration, state.stream === startedStream else {
+                return (false, nil, nil)
             }
-            if state.excludedRevision != capturedExcludedRevision {
-                return (true, (state.excludedRevision, state.excludedWindowIDs))
-            }
-            return (true, nil)
+            let excludedSync: (UInt64, Set<CGWindowID>)? =
+                state.excludedRevision != capturedExcludedRevision
+                ? (state.excludedRevision, state.excludedWindowIDs)
+                : nil
+            let configTask: Task<Void, Never>? =
+                state.systemAudioRevision != capturedAudioRevision
+                ? scheduleSerializedConfigSyncLocked(&state, expectedGeneration: streamGeneration)
+                : nil
+            return (true, excludedSync, configTask)
         }
 
         if !postStartCheck.isCurrent {
-            try? await newStream.stopCapture()
+            try? await startedStream.stopCapture()
             return
         }
 
         if let (pendingRevision, pendingExcluded) = postStartCheck.pendingSync {
             await pushExcludedFilterIfCurrent(
-                expectedStream: newStream,
+                expectedStream: startedStream,
                 expectedGeneration: streamGeneration,
                 expectedRevision: pendingRevision,
                 windowIDs: pendingExcluded,
                 activeDisplayID: scDisplay.displayID
             )
+        }
+
+        if let pendingConfigTask = postStartCheck.pendingConfigTask {
+            await pendingConfigTask.value
         }
     }
 
@@ -325,6 +417,193 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     public func setCompositeModelCursorEnabled(_ enabled: Bool) {
         stateLock.withLockUnchecked { state in
             state.compositeModelCursor = enabled
+        }
+    }
+
+    public func setAudioSampleBufferHandler(
+        _ handler: (@Sendable (CMSampleBuffer) -> Void)?
+    ) {
+        stateLock.withLockUnchecked { state in
+            state.onAudioSampleBuffer = handler
+        }
+    }
+
+    public func setSystemAudioEnabled(_ enabled: Bool) async {
+        let syncTask = stateLock.withLockUnchecked { state -> Task<Void, Never>? in
+            state.systemAudioEnabled = enabled
+            state.systemAudioRevision &+= 1
+            guard state.stream != nil, state.outputHandler != nil else {
+                return nil
+            }
+            return scheduleSerializedConfigSyncLocked(
+                &state,
+                expectedGeneration: state.activeStreamGeneration
+            )
+        }
+
+        if let syncTask {
+            await syncTask.value
+        }
+    }
+
+    private func buildLiveStream(
+        filter: SCContentFilter,
+        geometry: DisplayGeometry,
+        maxWidthPx: Int,
+        fps: Double,
+        requestAudio: Bool,
+        handler: StreamOutputHandler
+    ) throws -> (stream: SCStream, audioAttached: Bool, capturesAudio: Bool) {
+        if requestAudio {
+            let audioConfig = Self.makeStreamConfiguration(
+                geometry: geometry,
+                maxWidthPx: maxWidthPx,
+                fps: fps,
+                capturesSystemAudio: true
+            )
+            let candidate = SCStream(
+                filter: filter,
+                configuration: audioConfig,
+                delegate: handler
+            )
+            try candidate.addStreamOutput(
+                handler,
+                type: .screen,
+                sampleHandlerQueue: sampleQueue
+            )
+            if (try? candidate.addStreamOutput(
+                handler,
+                type: .audio,
+                sampleHandlerQueue: audioSampleQueue
+            )) != nil {
+                return (candidate, true, true)
+            }
+        }
+
+        let videoOnlyConfig = Self.makeStreamConfiguration(
+            geometry: geometry,
+            maxWidthPx: maxWidthPx,
+            fps: fps,
+            capturesSystemAudio: false
+        )
+        let videoStream = SCStream(
+            filter: filter,
+            configuration: videoOnlyConfig,
+            delegate: handler
+        )
+        try videoStream.addStreamOutput(
+            handler,
+            type: .screen,
+            sampleHandlerQueue: sampleQueue
+        )
+        let attachedAudio = (try? videoStream.addStreamOutput(
+            handler,
+            type: .audio,
+            sampleHandlerQueue: audioSampleQueue
+        )) != nil
+        return (videoStream, attachedAudio, false)
+    }
+
+    private func scheduleSerializedConfigSyncLocked(
+        _ state: inout State,
+        expectedGeneration: UInt64
+    ) -> Task<Void, Never> {
+        state.configRevision &+= 1
+        let targetRevision = state.configRevision
+        let previousTask = state.configUpdateChainTask
+        let nextTask = Task { [weak self] in
+            _ = await previousTask?.result
+            await self?.applyLatestStreamConfiguration(
+                expectedGeneration: expectedGeneration,
+                minimumRevision: targetRevision
+            )
+        }
+        state.configUpdateChainTask = nextTask
+        return nextTask
+    }
+
+    private func applyLatestStreamConfiguration(
+        expectedGeneration: UInt64,
+        minimumRevision: UInt64
+    ) async {
+        while !Task.isCancelled {
+            let snapshot = stateLock.withLockUnchecked {
+                state -> (
+                    stream: SCStream,
+                    handler: StreamOutputHandler,
+                    revision: UInt64,
+                    geometry: DisplayGeometry,
+                    maxWidthPx: Int,
+                    fps: Double,
+                    requestedAudio: Bool,
+                    audioAttached: Bool
+                )? in
+                guard state.activeStreamGeneration == expectedGeneration,
+                      let activeStream = state.stream,
+                      let handler = state.outputHandler,
+                      state.appliedConfigRevision < state.configRevision,
+                      state.appliedConfigRevision < minimumRevision || state.configRevision > state.appliedConfigRevision
+                else {
+                    return nil
+                }
+                let geometry = state.currentGeometry ?? handler.fallbackGeometry
+                return (
+                    activeStream,
+                    handler,
+                    state.configRevision,
+                    geometry,
+                    state.maxWidthPx,
+                    state.fps,
+                    state.systemAudioEnabled,
+                    state.audioOutputAttached
+                )
+            }
+
+            guard let snapshot else {
+                return
+            }
+
+            var effectiveAudioAttached = snapshot.audioAttached
+            if snapshot.requestedAudio && !effectiveAudioAttached {
+                if (try? snapshot.stream.addStreamOutput(
+                    snapshot.handler,
+                    type: .audio,
+                    sampleHandlerQueue: audioSampleQueue
+                )) != nil {
+                    effectiveAudioAttached = true
+                    stateLock.withLockUnchecked { state in
+                        if state.activeStreamGeneration == expectedGeneration,
+                           state.stream === snapshot.stream {
+                            state.audioOutputAttached = true
+                        }
+                    }
+                }
+            }
+
+            let effectiveCapturesAudio = Self.effectiveCapturesSystemAudio(
+                requested: snapshot.requestedAudio,
+                audioOutputAttached: effectiveAudioAttached
+            )
+            let updatedConfig = Self.makeStreamConfiguration(
+                geometry: snapshot.geometry,
+                maxWidthPx: snapshot.maxWidthPx,
+                fps: snapshot.fps,
+                capturesSystemAudio: effectiveCapturesAudio
+            )
+            try? await snapshot.stream.updateConfiguration(updatedConfig)
+
+            let shouldContinue = stateLock.withLockUnchecked { state -> Bool in
+                guard state.activeStreamGeneration == expectedGeneration,
+                      state.stream === snapshot.stream
+                else {
+                    return false
+                }
+                state.appliedConfigRevision = max(state.appliedConfigRevision, snapshot.revision)
+                return state.configRevision > state.appliedConfigRevision
+            }
+            if !shouldContinue {
+                return
+            }
         }
     }
 
@@ -465,7 +744,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             excludedWindowIDs: excludedWindowIDs
         )
         let geometry = Self.resolveDisplayGeometry(for: scDisplay)
-        let configuration = Self.makeStreamConfiguration(
+        let configuration = makeScreenshotConfiguration(
             geometry: geometry,
             maxWidthPx: maxWidthPx,
             fps: fps
@@ -505,17 +784,24 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     }
 
     public func stop() async {
-        let streamToStop = stateLock.withLockUnchecked { state -> SCStream? in
+        let (streamToStop, chainTask) = stateLock.withLockUnchecked {
+            state -> (SCStream?, Task<Void, Never>?) in
             state.activeStreamGeneration &+= 1
             let active = state.stream
+            let task = state.configUpdateChainTask
             state.stream = nil
             state.outputHandler = nil
+            state.audioOutputAttached = false
+            state.configRevision = 0
+            state.appliedConfigRevision = 0
+            state.configUpdateChainTask = nil
             state.onFrame = nil
             state.latestFrame = nil
             state.latestFrameCapturedAt = nil
-            return active
+            return (active, task)
         }
 
+        chainTask?.cancel()
         if let streamToStop {
             try? await streamToStop.stopCapture()
         }
@@ -544,13 +830,39 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     }
 
     fileprivate func handleStreamDidStop(streamGeneration: UInt64) {
-        stateLock.withLockUnchecked { state in
+        let chainTask = stateLock.withLockUnchecked { state -> Task<Void, Never>? in
             guard state.activeStreamGeneration == streamGeneration else {
-                return
+                return nil
             }
+            let task = state.configUpdateChainTask
             state.stream = nil
             state.outputHandler = nil
+            state.audioOutputAttached = false
+            state.configRevision = 0
+            state.appliedConfigRevision = 0
+            state.configUpdateChainTask = nil
+            return task
         }
+        chainTask?.cancel()
+    }
+
+    fileprivate func handleAudioSampleBuffer(
+        _ sampleBuffer: CMSampleBuffer,
+        streamGeneration: UInt64
+    ) {
+        guard CMSampleBufferIsValid(sampleBuffer) else {
+            return
+        }
+        let callback = stateLock.withLockUnchecked { state -> (@Sendable (CMSampleBuffer) -> Void)? in
+            guard state.activeStreamGeneration == streamGeneration,
+                  state.stream != nil,
+                  state.systemAudioEnabled
+            else {
+                return nil
+            }
+            return state.onAudioSampleBuffer
+        }
+        callback?(sampleBuffer)
     }
 
     fileprivate func handleSampleBuffer(
@@ -599,11 +911,10 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         let outcome = stateLock.withLockUnchecked {
             state -> (
                 callback: (@Sendable (CapturedScreenFrame) -> Void),
-                frame: CapturedScreenFrame,
-                configUpdate: (SCStream, SCStreamConfiguration)?
+                frame: CapturedScreenFrame
             )? in
             guard state.activeStreamGeneration == streamGeneration,
-                  let activeStream = state.stream,
+                  state.stream != nil,
                   let callback = state.onFrame
             else {
                 return nil
@@ -623,32 +934,21 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             state.latestFrame = frame
             state.latestFrameCapturedAt = capturedInstant
 
-            let configUpdate: (SCStream, SCStreamConfiguration)?
             if let previousGeometry,
                (previousGeometry.widthPoints != liveGeometry.widthPoints
                 || previousGeometry.heightPoints != liveGeometry.heightPoints
                 || previousGeometry.scaleFactor != liveGeometry.scaleFactor) {
-                let newConfig = Self.makeStreamConfiguration(
-                    geometry: liveGeometry,
-                    maxWidthPx: state.maxWidthPx,
-                    fps: state.fps
+                _ = scheduleSerializedConfigSyncLocked(
+                    &state,
+                    expectedGeneration: streamGeneration
                 )
-                configUpdate = (activeStream, newConfig)
-            } else {
-                configUpdate = nil
             }
 
-            return (callback, frame, configUpdate)
+            return (callback, frame)
         }
 
         guard let outcome else {
             return
-        }
-
-        if let (activeStream, updatedConfig) = outcome.configUpdate {
-            Task {
-                try? await activeStream.updateConfiguration(updatedConfig)
-            }
         }
 
         outcome.callback(outcome.frame)
@@ -743,10 +1043,24 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         )
     }
 
-    private static func makeStreamConfiguration(
+    func makeScreenshotConfiguration(
         geometry: DisplayGeometry,
         maxWidthPx: Int,
         fps: Double
+    ) -> SCStreamConfiguration {
+        Self.makeStreamConfiguration(
+            geometry: geometry,
+            maxWidthPx: maxWidthPx,
+            fps: fps,
+            capturesSystemAudio: false
+        )
+    }
+
+    public static func makeStreamConfiguration(
+        geometry: DisplayGeometry,
+        maxWidthPx: Int,
+        fps: Double,
+        capturesSystemAudio: Bool = false
     ) -> SCStreamConfiguration {
         let sourceWidthPx = max(2, Int((geometry.widthPoints * geometry.scaleFactor).rounded()))
         let sourceHeightPx = max(2, Int((geometry.heightPoints * geometry.scaleFactor).rounded()))
@@ -761,7 +1075,14 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         config.height = targetSize.heightPx
         // Hide system cursor so neither physical cursor nor AI overlay flickers into model frames.
         config.showsCursor = false
-        config.capturesAudio = false
+        config.capturesAudio = capturesSystemAudio
+        if capturesSystemAudio {
+            config.excludesCurrentProcessAudio = true
+            config.sampleRate = 48_000
+            config.channelCount = 2
+        } else {
+            config.excludesCurrentProcessAudio = false
+        }
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 3
         let clampedFps = max(0.1, min(60.0, fps.isFinite ? fps : 2.0))
@@ -827,7 +1148,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private weak var capturer: ScreenStreamCapturer?
     let displayID: CGDirectDisplayID
-    private let fallbackGeometry: DisplayGeometry
+    let fallbackGeometry: DisplayGeometry
     private let streamGeneration: UInt64
 
     init(
@@ -848,15 +1169,22 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard type == .screen else {
+        switch type {
+        case .screen:
+            capturer?.handleSampleBuffer(
+                sampleBuffer,
+                displayID: displayID,
+                fallbackGeometry: fallbackGeometry,
+                streamGeneration: streamGeneration
+            )
+        case .audio:
+            capturer?.handleAudioSampleBuffer(
+                sampleBuffer,
+                streamGeneration: streamGeneration
+            )
+        default:
             return
         }
-        capturer?.handleSampleBuffer(
-            sampleBuffer,
-            displayID: displayID,
-            fallbackGeometry: fallbackGeometry,
-            streamGeneration: streamGeneration
-        )
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
