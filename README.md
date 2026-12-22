@@ -77,6 +77,8 @@ open ./build/SkyPilot.app
 
 The build records the Node executable, gateway directory and port in `~/Library/Application Support/SkyPilot/gateway.json`. The checkout and `gateway/.env` stay outside the app. Rerun `./start.sh` after moving the checkout, changing Node installations or changing `PORT`. With `SKYPILOT_STAGING_DIR` set, the build writes `gateway.json` beside the staged app instead.
 
+To keep the same signing identity across local rebuilds, save your code signing certificate’s SHA-1 fingerprint on one line in `~/Library/Application Support/SkyPilot/codesign-identity`. The build checks `SKYPILOT_CODESIGN_IDENTITY`, then `DEVELOPER_ID_CERT`, then this file. With none configured, it signs ad hoc. Set `SKYPILOT_CODESIGN_IDENTITY=-` to force ad-hoc signing.
+
 For production **Developer ID** distribution signing (before `xcrun notarytool submit`):
 
 ```bash

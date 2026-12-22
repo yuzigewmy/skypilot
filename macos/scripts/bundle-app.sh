@@ -19,7 +19,15 @@ ENTITLEMENTS="${MACOS_ROOT}/Resources/SkyPilot.entitlements"
 HELPER_APP="${CONTENTS_DIR}/SharedSupport/SkyPilotHelper.app"
 HELPER_BIN="${HELPER_APP}/Contents/MacOS/SkyPilotHelper"
 AGENTS_DIR="${CONTENTS_DIR}/Library/LaunchAgents"
-SIGN_IDENTITY="${SKYPILOT_CODESIGN_IDENTITY:-${DEVELOPER_ID_CERT:--}}"
+SIGN_IDENTITY="${SKYPILOT_CODESIGN_IDENTITY:-${DEVELOPER_ID_CERT:-}}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+    IDENTITY_FILE="${HOME}/Library/Application Support/SkyPilot/codesign-identity"
+    if [[ -f "${IDENTITY_FILE}" ]]; then
+        SIGN_IDENTITY="$(<"${IDENTITY_FILE}")"
+    else
+        SIGN_IDENTITY="-"
+    fi
+fi
 
 "${SCRIPT_DIR}/build-gateway.sh"
 
@@ -34,15 +42,16 @@ if [[ ! -x "${BUILT_BINARY}" ]]; then
     exit 1
 fi
 
-if [[ -z "${SKYPILOT_STAGING_DIR:-}" ]]; then
-    PREVIOUS_APP="${INSTALLED_APP}"
-    if [[ ! -d "${PREVIOUS_APP}" ]]; then
-        PREVIOUS_APP="${APP_BUNDLE}"
-    fi
+unregister_helper() {
+    local PREVIOUS_APP="$1"
     # A rebuilt ad-hoc app and agent have new designated requirements.
     if [[ -f "${PREVIOUS_APP}/Contents/Library/LaunchAgents/SkyPilotHelper.plist" ]]; then
         "${PREVIOUS_APP}/Contents/MacOS/SkyPilot" --unregister-helper
     fi
+}
+
+if [[ -z "${SKYPILOT_STAGING_DIR:-}" && ! -d "${INSTALLED_APP}" ]]; then
+    unregister_helper "${APP_BUNDLE}"
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."
@@ -88,6 +97,7 @@ fi
 
 if [[ -w "/Applications" ]]; then
     echo "==> Installing ${INSTALLED_APP}..."
+    unregister_helper "${INSTALLED_APP}"
     rm -rf "${INSTALLED_APP}"
     mv "${APP_BUNDLE}" "${INSTALLED_APP}"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "${APP_BUNDLE}" >/dev/null 2>&1 || true
