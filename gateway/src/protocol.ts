@@ -43,7 +43,9 @@ export type CursorSpeedPreset = z.infer<typeof CursorSpeedPresetSchema>;
 export const MouseButtonSchema = z.enum(["left", "right", "middle"]);
 export type MouseButton = z.infer<typeof MouseButtonSchema>;
 
-export const InkToolSchema = z.enum(["pen", "highlighter", "eraser"]);
+export const InkToolSchema = z.enum([
+  "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "highlighter", "eraser", "selection", "bg", "text1",
+]);
 export type InkTool = z.infer<typeof InkToolSchema>;
 
 export const ShapeKindSchema = z.enum([
@@ -52,6 +54,10 @@ export const ShapeKindSchema = z.enum([
   "arrow",
   "line",
   "polyline",
+  "rect",
+  "fill",
+  "arc",
+  "spotlight",
 ]);
 export type ShapeKind = z.infer<typeof ShapeKindSchema>;
 
@@ -177,19 +183,48 @@ export const ConfirmActionSchema = z.object({
   timeoutMs: z.number().int().safe().positive(),
 });
 
+export const LABEL_STYLES = [
+  "largeTitle", "title1", "title2", "title3", "headline", "body",
+  "callout", "subheadline", "footnote", "caption1", "caption2",
+];
+const canvasId = z.string().min(1);
+const drawing = { id: z.string().optional(), canvasId: canvasId.optional() };
+const area = NormalizedRectSchema.refine(
+  r => r.x1 < r.x2 && r.y1 < r.y2, "Use nonempty top-left to bottom-right corners.",
+);
+export const CanvasActionSchema = z.object({
+  kind: z.literal("canvas"),
+  action: z.enum(["open", "close", "clear", "focus"]),
+  canvasId,
+  title: z.string().optional(),
+  rect: area.optional(),
+});
+export const CanvasListActionSchema = z.object({ kind: z.literal("canvas_list") });
+
 export const InkActionSchema = z.object({
   kind: z.literal("ink"),
-  id: z.string().optional(),
+  ...drawing,
   tool: InkToolSchema,
-  points: z.array(NormalizedPointSchema).min(1),
+  points: z.array(NormalizedPointSchema),
+  op: z.enum(["begin", "delta", "ready", "move", "down", "lift", "on", "off"]).optional(),
+  speed: z.number().min(1).max(10000).optional(),
+  text: z.string().optional(),
+  selectionEdit: z.enum(["copy", "cut", "paste"]).optional(),
+  pasteAt: NormalizedPointSchema.optional(),
   colorHex: z.string().optional(),
   lineWidth: z.number().finite().positive().optional(),
 });
 
 export const ShapeActionSchema = z.object({
   kind: z.literal("shape"),
-  id: z.string().optional(),
+  ...drawing,
   shape: ShapeKindSchema,
+  center: NormalizedPointSchema.optional(),
+  radius: z.number().int().positive().max(1000).optional(),
+  startAngleDeg: z.number().finite().optional(),
+  endAngleDeg: z.number().finite().optional(),
+  windowTarget: z.literal("frontmost").optional(),
+  dimOpacity: z.number().min(0).max(1).optional(),
   rect: NormalizedRectSchema.optional(),
   points: z.array(NormalizedPointSchema).min(2).optional(),
   colorHex: z.string().optional(),
@@ -199,7 +234,7 @@ export const ShapeActionSchema = z.object({
 
 export const PlatterActionSchema = z.object({
   kind: z.literal("platter"),
-  id: z.string().optional(),
+  ...drawing,
   rect: NormalizedRectSchema,
   title: z.string(),
   body: z.string(),
@@ -209,20 +244,24 @@ export const PlatterActionSchema = z.object({
 
 export const LabelActionSchema = z.object({
   kind: z.literal("label"),
-  id: z.string().optional(),
+  ...drawing,
   point: NormalizedPointSchema,
   text: z.string(),
-  style: z.string().optional(),
+  style: z.string().transform(style =>
+    LABEL_STYLES.find(s => s.toLowerCase() === style.toLowerCase()) ?? style
+  ).optional(),
+  backgroundHex: z.string().optional(),
   colorHex: z.string().optional(),
   emphasized: z.boolean().optional(),
 });
 
 export const ClearAnnotationsActionSchema = z.object({
   kind: z.literal("clear_annotations"),
+  canvasId: canvasId.optional(),
   targetId: z.string().optional(),
 });
 
-export const DesktopActionSchema = z
+const ActionFields = z
   .discriminatedUnion("kind", [
     MoveActionSchema,
     ClickActionSchema,
@@ -243,34 +282,74 @@ export const DesktopActionSchema = z
     PlatterActionSchema,
     LabelActionSchema,
     ClearAnnotationsActionSchema,
-  ])
-  .superRefine((action, ctx) => {
-    if ((action.kind === "hold" || (action.kind === "hotkey" && action.keys.length > 1)) &&
-        action.keys?.some(isSymbolicHotkey)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Use a symbolic hotkey on its own" });
+    CanvasActionSchema,
+    CanvasListActionSchema,
+  ]);
+
+function validateAction(action: z.infer<typeof ActionFields>, ctx: z.RefinementCtx, op?: CommandDispatchOp): void {
+  const invalid = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+  if ((action.kind === "hold" || (action.kind === "hotkey" && action.keys.length > 1)) &&
+      action.keys?.some(isSymbolicHotkey)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Use a symbolic hotkey on its own" });
+  }
+  if (action.kind === "hold" && !action.button && !action.keys?.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "hold requires a button or keys" });
+  }
+  if (action.kind === "ink") {
+    const background = action.op === "on" || action.op === "off";
+    const marker = background || action.op === "move" || action.op === "down" || action.op === "lift";
+    if (marker && action.tool !== "bg") invalid("Only bg accepts move, down, lift, on and off.");
+    if (background && (action.points.length || action.speed || action.lineWidth || (action.op === "off" && action.colorHex))) {
+      invalid("Use bg on with optional color or bg off without arguments.");
     }
-    if (action.kind === "hold" && !action.button && !action.keys?.length) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "hold requires a button or keys" });
+    if (action.selectionEdit && (action.tool !== "selection" || action.points.length || action.op)) {
+      invalid("Use selection copy, cut or paste without drawing points.");
     }
-    if (action.kind !== "shape") {
-      return;
+    if (action.pasteAt && action.selectionEdit !== "paste") invalid("Only selection paste accepts pasteAt.");
+    if (action.tool === "selection" && (action.colorHex !== undefined || action.speed || action.lineWidth)) {
+      invalid("Selection does not accept color, size or speed.");
     }
-    if (action.shape === "polyline") {
-      if (action.points === undefined && action.rect === undefined) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["points"],
-          message: 'polyline shape requires either "points" (>= 2) or "rect"',
-        });
-      }
-    } else if (action.rect === undefined) {
+    if (action.tool === "text1") {
+      if (action.points.length !== 1 || !action.text || action.speed) invalid("Use text1 with one point and text.");
+    } else if (action.text !== undefined) invalid("Only text1 accepts text.");
+    if (!action.points.length && op !== "begin" && action.op !== "begin" && !action.selectionEdit &&
+        !background && action.op !== "lift" && action.op !== "down") {
+      invalid("Supply at least one drawing point.");
+    }
+  }
+  if (action.kind !== "shape") return;
+  if (action.shape === "arc") {
+    if (!action.center || !action.radius || action.startAngleDeg === undefined || action.endAngleDeg === undefined) {
+      invalid("Arc requires center, radius, startAngleDeg and endAngleDeg.");
+    }
+  } else if (action.shape === "spotlight") {
+    if (action.rect ? !area.safeParse(action.rect).success || action.windowTarget : !action.windowTarget) {
+      invalid("Use a nonempty spotlight rectangle or windowTarget frontmost.");
+    }
+  } else if (action.shape === "rect" || action.shape === "fill") {
+    const [a, b] = action.points ?? [];
+    if (action.rect ? !area.safeParse(action.rect).success :
+        !a || !b || action.points?.length !== 2 || a.x >= b.x || a.y >= b.y) {
+      invalid("Specify a nonempty rect or two top-left to bottom-right points.");
+    }
+  } else if (action.shape === "polyline") {
+    if (action.points === undefined && action.rect === undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ["rect"],
-        message: `${action.shape} shape requires "rect"`,
+        path: ["points"],
+        message: 'polyline shape requires either "points" (>= 2) or "rect"',
       });
     }
-  });
+  } else if (action.rect === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["rect"],
+      message: `${action.shape} shape requires "rect"`,
+    });
+  }
+}
+
+export const DesktopActionSchema = ActionFields.superRefine(validateAction);
 export type DesktopAction = z.infer<typeof DesktopActionSchema>;
 
 export const SessionStartEnvelopeSchema = z.object({
@@ -396,8 +475,8 @@ export const CommandDispatchSchema = z.object({
   op: CommandDispatchOpSchema,
   intent: z.string().optional(),
   userConfirmed: z.boolean().optional(),
-  action: DesktopActionSchema,
-});
+  action: ActionFields,
+}).superRefine((dispatch, ctx) => validateAction(dispatch.action, ctx, dispatch.op));
 export type CommandDispatch = z.infer<typeof CommandDispatchSchema>;
 
 export const SessionErrorEnvelopeSchema = z.object({
@@ -407,7 +486,7 @@ export const SessionErrorEnvelopeSchema = z.object({
 });
 export type SessionErrorEnvelope = z.infer<typeof SessionErrorEnvelopeSchema>;
 
-export const ServerEnvelopeSchema = z.discriminatedUnion("type", [
+export const ServerEnvelopeSchema = z.union([
   SessionReadyEnvelopeSchema,
   VoiceAudioEnvelopeSchema,
   VoiceTranscriptEnvelopeSchema,
@@ -422,11 +501,13 @@ export type ActionFenceCategory = "exempt" | "annotation" | "mutating";
 
 export function getActionFenceCategory(action: DesktopAction): ActionFenceCategory {
   switch (action.kind) {
+    case "canvas_list":
     case "clear_annotations":
     case "inspect":
     case "wait":
     case "release":
       return "exempt";
+    case "canvas":
     case "ink":
     case "shape":
     case "platter":

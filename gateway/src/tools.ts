@@ -5,7 +5,10 @@ import {
   type Schema,
 } from "@google/genai";
 import {
+  CanvasActionSchema,
   DesktopActionSchema,
+  InkToolSchema,
+  LABEL_STYLES,
   ShapeKindSchema,
   type DesktopAction,
   type NormalizedPoint,
@@ -41,18 +44,24 @@ const NORMALIZED_RECT_SCHEMA: Schema = {
   required: ["x1", "y1", "x2", "y2"],
 };
 
-export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
+const CANVAS_ID: Schema = {
+  type: Type.STRING,
+  description: "Open canvas ID for canvas-local 0..1000 coordinates. Omit for the active desktop.",
+};
+
+export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
   {
     name: "draw_screen_annotation",
     behavior: Behavior.NON_BLOCKING,
     description:
-      "Visually guide the user on their macOS screen by drawing a smooth circle, box, arrow, line, polyline, or freehand ink stroke in normalized 0..1000 screen coordinates without moving their mouse.",
+      "Draw on the desktop or a canvas in normalized 0..1000 coordinates. Use two corners or rect for rect/fill. Arc requires center, radius and both angles. Spotlight visually dims outside rect or the frontmost window.",
     parameters: {
       type: Type.OBJECT,
       properties: {
+        canvasId: CANVAS_ID,
         kind: {
           type: Type.STRING,
-          enum: ["circle", "box", "arrow", "line", "polyline", "ink"],
+          enum: [...ShapeKindSchema.options, "ink"],
           description: "Visual annotation geometry to draw.",
         },
         id: {
@@ -67,9 +76,24 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
         },
         tool: {
           type: Type.STRING,
-          enum: ["pen", "highlighter"],
-          description: "Brush style when kind is 'ink'. Defaults to 'pen'.",
+          enum: InkToolSchema.options,
+          description: "Ink defaults to pen. Selection needs a closed lasso back to its first point, no style or speed. Use text1 with one anchor and text.",
         },
+        op: { type: Type.STRING, enum: ["begin", "delta", "ready", "move", "down", "lift", "on", "off"],
+          description: "Optional ink phase. For bg, move to position, down to start marker, move to draw and lift to finish. Use on (optional colorHex) or off for text backgrounds." },
+        selectionEdit: { type: Type.STRING, enum: ["copy", "cut", "paste"],
+          description: "Edit selected ink on the same surface without points. Paste accepts optional pasteAt." },
+        pasteAt: NORMALIZED_POINT_SCHEMA,
+        speed: { type: Type.NUMBER, minimum: 1, maximum: 10000, description: "Pen, marker or eraser playback multiplier 1..10000 (default 4)." },
+        text: { type: Type.STRING, description: "Label text for text1." },
+        center: NORMALIZED_POINT_SCHEMA,
+        radius: { type: Type.INTEGER, description: "Positive arc radius in thousandths of the shorter surface edge." },
+        startAngleDeg: { type: Type.NUMBER },
+        endAngleDeg: { type: Type.NUMBER },
+        windowTarget: { type: Type.STRING, enum: ["frontmost"] },
+        dimOpacity: { type: Type.NUMBER, minimum: 0, maximum: 1 },
+        fillHex: { type: Type.STRING, description: "Optional fill color. colorHex sets the stroke." },
+        lineWidth: { type: Type.NUMBER, description: "Positive stroke width or text1 size in points." },
         colorHex: {
           type: Type.STRING,
           description: "Optional hex color such as '#4DA3FF' or '#FFCC00'.",
@@ -91,6 +115,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        canvasId: CANVAS_ID,
         id: {
           type: Type.STRING,
           description: "Optional platter identifier.",
@@ -121,6 +146,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        canvasId: CANVAS_ID,
         id: {
           type: Type.STRING,
           description: "Optional label identifier.",
@@ -140,12 +166,13 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
         },
         style: {
           type: Type.STRING,
-          description: "Optional typography preset name.",
+          description: "Case-insensitive typography style: " + LABEL_STYLES.join(", "),
         },
         colorHex: {
           type: Type.STRING,
           description: "Optional hex text/accent color.",
         },
+        backgroundHex: { type: Type.STRING, description: "Badge background hex color or off for transparent." },
         emphasized: {
           type: Type.BOOLEAN,
           description: "Whether to emphasize the badge visually.",
@@ -162,6 +189,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
+        canvasId: CANVAS_ID,
         targetId: {
           type: Type.STRING,
           description: "Optional specific annotation/platter ID to dismiss; omit to clear all.",
@@ -169,6 +197,31 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: "canvas",
+    behavior: Behavior.NON_BLOCKING,
+    description: "Open, focus (bring forward), clear or close one of up to 32 floating whiteboards. Use canvasId on subsequent drawing calls.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: { type: Type.STRING, enum: ["open", "close", "clear", "focus"] },
+        canvasId: { type: Type.STRING },
+        title: { type: Type.STRING },
+        rect: NORMALIZED_RECT_SCHEMA,
+      },
+      required: ["action", "canvasId"],
+    },
+  },
+  {
+    name: "canvas_list",
+    behavior: Behavior.NON_BLOCKING,
+    description: "List open whiteboards, IDs, titles and their drawings.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+];
+
+export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
+  ...LIVE_DRAWING_TOOLS,
   {
     name: "inspect_active_window",
     behavior: Behavior.NON_BLOCKING,
@@ -410,6 +463,10 @@ function optionalNonEmptyString(val: unknown): string | undefined {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
 }
 
+function canvasDestination(value: unknown): { canvasId?: string } {
+  return value === undefined ? {} : { canvasId: CanvasActionSchema.shape.canvasId.parse(value) };
+}
+
 function synthesizeRectFromPoints(points: NormalizedPoint[]): NormalizedRect {
   if (points.length >= 2) {
     const p0 = points[0]!;
@@ -437,6 +494,10 @@ export function mapLiveToolCallToDesktopActions(
       return parsed.success ? [parsed.data] : [];
     }
 
+    case "canvas":
+    case "canvas_list":
+      return [DesktopActionSchema.parse({ ...args, kind: name })];
+
     case "draw_screen_annotation": {
       const rawKind = typeof args.kind === "string" ? args.kind.trim() : "circle";
       const id = optionalNonEmptyString(args.id);
@@ -446,59 +507,31 @@ export function mapLiveToolCallToDesktopActions(
       const rect = clampNormalizedRect(args.rect, args);
       const actions: DesktopAction[] = [];
 
-      if (rawKind === "ink") {
-        const inkPoints =
-          points.length > 0
-            ? points
-            : rect
-              ? [
-                  { x: rect.x1, y: rect.y1 },
-                  { x: rect.x2, y: rect.y2 },
-                ]
-              : [{ x: 500, y: 500 }];
-        const tool = args.tool === "highlighter" ? "highlighter" : "pen";
-        actions.push({
-          kind: "ink",
-          ...(id ? { id } : {}),
-          tool,
-          points: inkPoints,
-          ...(colorHex ? { colorHex } : {}),
-        });
+      if (["rect", "fill", "arc", "spotlight"].includes(rawKind)) {
+        actions.push(DesktopActionSchema.parse({ ...args, kind: "shape", shape: rawKind }));
+      } else if (rawKind === "ink" && args.tool !== undefined &&
+                 args.tool !== "pen" && args.tool !== "highlighter" && args.tool !== "eraser") {
+        actions.push(DesktopActionSchema.parse({ points: [], ...args, kind: "ink" }));
+      } else if (rawKind === "ink") {
+        const inkPoints = points.length || !rect ? points : [
+          { x: rect.x1, y: rect.y1 }, { x: rect.x2, y: rect.y2 },
+        ];
+        actions.push(DesktopActionSchema.parse({
+          ...args, kind: "ink", tool: args.tool ?? "pen", points: inkPoints,
+        }));
       } else {
         const parsedShape = ShapeKindSchema.safeParse(rawKind);
         const shape: ShapeKind = parsedShape.success ? parsedShape.data : "circle";
-        if (shape === "polyline") {
-          const polyPoints =
-            points.length >= 2
-              ? points
-              : rect
-                ? [
-                    { x: rect.x1, y: rect.y1 },
-                    { x: rect.x2, y: rect.y2 },
-                  ]
-                : [
-                    { x: 450, y: 500 },
-                    { x: 550, y: 500 },
-                  ];
-          actions.push({
-            kind: "shape",
-            ...(id ? { id } : {}),
-            shape: "polyline",
-            ...(rect ? { rect } : {}),
-            points: polyPoints,
-            ...(colorHex ? { colorHex } : {}),
-          });
-        } else {
-          const effectiveRect = rect ?? synthesizeRectFromPoints(points);
-          actions.push({
-            kind: "shape",
-            ...(id ? { id } : {}),
-            shape,
-            rect: effectiveRect,
-            ...(points.length >= 2 ? { points } : {}),
-            ...(colorHex ? { colorHex } : {}),
-          });
-        }
+        const geometry = shape === "polyline"
+          ? { points: points.length >= 2 ? points : rect
+              ? [{ x: rect.x1, y: rect.y1 }, { x: rect.x2, y: rect.y2 }]
+              : [{ x: 450, y: 500 }, { x: 550, y: 500 }], ...(rect ? { rect } : {}) }
+          : {
+              rect: rect ?? synthesizeRectFromPoints(points),
+              ...(points.length >= 2 ? { points } : {}),
+            };
+        const { points: rawPoints, rect: rawRect, ...style } = args;
+        actions.push(DesktopActionSchema.parse({ ...style, kind: "shape", shape, ...geometry }));
       }
 
       if (caption) {
@@ -508,6 +541,7 @@ export function mapLiveToolCallToDesktopActions(
         actions.push({
           kind: "label",
           ...(id ? { id: `${id}_label` } : {}),
+          ...canvasDestination(args.canvasId),
           point: anchorPoint,
           text: caption,
           ...(colorHex ? { colorHex } : {}),
@@ -531,6 +565,7 @@ export function mapLiveToolCallToDesktopActions(
       return [
         {
           kind: "platter",
+          ...canvasDestination(args.canvasId),
           ...(id ? { id } : {}),
           rect,
           title,
@@ -558,15 +593,17 @@ export function mapLiveToolCallToDesktopActions(
             ? args.label
             : "";
       return [
-        {
+        DesktopActionSchema.parse({
           kind: "label",
+          ...canvasDestination(args.canvasId),
+          ...(typeof args.backgroundHex === "string" ? { backgroundHex: args.backgroundHex } : {}),
           ...(id ? { id } : {}),
           point,
           text,
           ...(style ? { style } : {}),
           ...(colorHex ? { colorHex } : {}),
           ...(typeof args.emphasized === "boolean" ? { emphasized: args.emphasized } : {}),
-        },
+        }),
       ];
     }
 
@@ -575,6 +612,7 @@ export function mapLiveToolCallToDesktopActions(
       return [
         {
           kind: "clear_annotations",
+          ...canvasDestination(args.canvasId),
           ...(targetId ? { targetId } : {}),
         },
       ];

@@ -127,7 +127,7 @@ public enum SafetyGuard {
             points.append(CoordinateMapper.toScreenPoint(to, in: display))
             return points
 
-        case .hotkey, .release, .angle, .wait, .inspect, .ink, .shape, .platter, .label, .clearAnnotations:
+        case .hotkey, .release, .angle, .wait, .inspect, .ink, .shape, .platter, .label, .canvas, .canvasList, .clearAnnotations:
             return []
         }
     }
@@ -343,7 +343,7 @@ public enum SafetyGuard {
     ) -> SafetyDecision {
         // Passive visual co-pilot / inspection / synchronization actions remain allowed.
         switch action {
-        case .clearAnnotations, .inspect, .ink, .shape, .platter, .label, .angle, .release, .wait, .confirm:
+        case .clearAnnotations, .inspect, .ink, .shape, .platter, .label, .canvas, .canvasList, .angle, .release, .wait, .confirm:
             return .allow
         case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold:
             break

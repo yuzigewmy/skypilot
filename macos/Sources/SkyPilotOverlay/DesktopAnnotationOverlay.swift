@@ -20,14 +20,23 @@ public struct DisplayAnnotationSnapshot: Sendable, Equatable {
     }
 }
 
+private final class InkEditingState {
+    var lasso: [NormalizedPoint] = []
+    var selecting = false
+    var drawing = false
+    var clipboard: [(stroke: InkAction, backgroundHex: String?)] = []
+    var markerPoint: NormalizedPoint?
+    var marker: InkAction?
+    var backgroundHex: String?
+    var textBackgrounds: [String: String] = [:]
+}
+
 /// Full-display transparent click-through co-pilot annotation panel excluded from `ScreenCaptureKit`.
 /// Renders `CADisplayLink`-animated Catmull-Rom ink strokes, vector shapes (`circle`, `box`, `arrow`,
 /// `line`, `polyline`), `ProgressiveGlassView` floating platters, and rich `[[sf:...]]` SF Symbol labels.
 /// Click-through everywhere except compact dismiss buttons (`×` on platters and `"× Clear"` floating pill).
 @MainActor
 public final class DesktopAnnotationOverlay: NSPanel {
-    fileprivate static let strokeRevealDuration: CFTimeInterval = 0.25
-
     public var excludedWindowID: CGWindowID? {
         windowNumber > 0 ? CGWindowID(windowNumber) : nil
     }
@@ -51,14 +60,26 @@ public final class DesktopAnnotationOverlay: NSPanel {
     public private(set) var snapshotsByDisplayID: [UInt32: DisplayAnnotationSnapshot] = [:]
 
     private let canvasView: AnnotationOverlayCanvasView
-    private var attachedDisplay: DisplayGeometry?
+    private(set) var attachedDisplay: DisplayGeometry?
+    private var edits: [UInt32: InkEditingState] = [:]
+    var frontmostWindowBounds: @MainActor () -> CGRect? = {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return nil }
+        for window in windows {
+            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary else { continue }
+            return CGRect(dictionaryRepresentation: bounds)
+        }
+        return nil
+    }
     private var attachedPrimaryScreenHeight: CGFloat?
-    private var autoIDCounter: UInt64 = 0
     private var isRestoringDisplaySnapshot = false
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
 
-    public init() {
+    public init(isCanvas: Bool = false) {
         _ = NSApplication.shared
         let initialRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
         let canvas = AnnotationOverlayCanvasView(frame: initialRect)
@@ -66,14 +87,14 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
         super.init(
             contentRect: initialRect,
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: isCanvas ? [.titled, .nonactivatingPanel] : [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
         self.isOpaque = false
-        self.backgroundColor = .clear
-        self.hasShadow = false
+        self.backgroundColor = isCanvas ? .white : .clear
+        self.hasShadow = isCanvas
         self.ignoresMouseEvents = true
         self.level = .floating
         self.sharingType = .none
@@ -100,6 +121,11 @@ public final class DesktopAnnotationOverlay: NSPanel {
         }
     }
 
+    // AppKit otherwise relocates titled panels, shifting the model's requested drawing surface.
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
     public override var canBecomeKey: Bool {
         false
     }
@@ -116,6 +142,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     public override func close() {
         canvasView.clearAll()
         snapshotsByDisplayID.removeAll()
+        edits.removeAll()
         removeMouseHoverMonitors()
         self.ignoresMouseEvents = true
         super.close()
@@ -125,6 +152,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     public func clearAllAnnotationsAcrossDisplays() {
         canvasView.clearAll()
         snapshotsByDisplayID.removeAll()
+        edits.removeAll()
         syncMouseHoverMonitors()
     }
 
@@ -177,7 +205,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
             primaryScreenHeight: screenHeight
         )
 
-        setFrame(appKitFrame, display: true)
+        setFrame(frameRect(forContentRect: appKitFrame), display: true)
         canvasView.frame = NSRect(origin: .zero, size: appKitFrame.size)
 
         if didChangeDisplay {
@@ -188,6 +216,9 @@ public final class DesktopAnnotationOverlay: NSPanel {
             restoreSnapshotIfAvailable(for: display)
         }
 
+        if let state = edits[display.id] {
+            canvasView.showSelection(state.lasso.map { mapPoint($0, in: display) })
+        }
         canvasView.relayoutClearPill()
         canvasView.needsDisplay = true
         syncMouseHoverMonitors()
@@ -195,35 +226,23 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
     /// Applies an overlay `DesktopAction` (`ink`, `shape`, `platter`, `label`, or `clearAnnotations`),
     /// upserting in-place when `id` matches an existing annotation.
-    public func apply(_ action: DesktopAction, in display: DisplayGeometry) {
+    @discardableResult
+    public func apply(_ action: DesktopAction, in display: DisplayGeometry, op: DispatchOperation = .ready) -> String? {
         if attachedDisplay != display {
             attachToDisplay(display, primaryScreenHeight: attachedPrimaryScreenHeight)
         }
 
+        defer { syncMouseHoverMonitors() }
         switch action {
-        case let .ink(id, tool, points, colorHex, lineWidth):
-            applyInk(
-                id: id,
-                tool: tool,
-                points: points,
-                colorHex: colorHex,
-                lineWidth: lineWidth,
-                in: display
-            )
+        case let .ink(ink):
+            if let error = ink.validationError(dispatch: op) { return error }
+            return applyInk(ink, in: display, dispatch: op)
 
-        case let .shape(id, shape, rect, points, colorHex, fillHex, lineWidth):
-            applyShape(
-                id: id,
-                shape: shape,
-                rect: rect,
-                points: points,
-                colorHex: colorHex,
-                fillHex: fillHex,
-                lineWidth: lineWidth,
-                in: display
-            )
+        case let .shape(shape):
+            if let error = shape.validationError { return error }
+            return applyShape(shape, in: display)
 
-        case let .platter(id, rect, title, body, tintHex, cornerRadius):
+        case let .platter(id, rect, title, body, tintHex, cornerRadius, canvasId):
             applyPlatter(
                 id: id,
                 rect: rect,
@@ -231,10 +250,11 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 body: body,
                 tintHex: tintHex,
                 cornerRadius: cornerRadius,
+                canvasId: canvasId,
                 in: display
             )
 
-        case let .label(id, point, text, style, colorHex, emphasized):
+        case let .label(id, point, text, style, colorHex, emphasized, backgroundHex, canvasId):
             applyLabel(
                 id: id,
                 point: point,
@@ -242,10 +262,12 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 style: style,
                 colorHex: colorHex,
                 emphasized: emphasized,
+                backgroundHex: backgroundHex ?? (isRestoringDisplaySnapshot ? nil : edits[display.id]?.backgroundHex),
+                canvasId: canvasId,
                 in: display
             )
 
-        case let .clearAnnotations(targetId):
+        case let .clearAnnotations(targetId, _):
             if let targetId {
                 canvasView.removeAnnotation(id: targetId)
                 removeIDFromCurrentDisplaySnapshot(targetId)
@@ -258,7 +280,23 @@ public final class DesktopAnnotationOverlay: NSPanel {
             break
         }
 
-        syncMouseHoverMonitors()
+        return nil
+    }
+
+    func cancelDrawing(_ action: DesktopAction) {
+        if case let .ink(ink) = action, ink.tool == .selection {
+            if let id = attachedDisplay?.id {
+                edits[id]?.lasso = []
+                edits[id]?.selecting = false
+                canvasView.showSelection([])
+            }
+        } else if let id = action.drawingID {
+            if case .ink = action, let displayID = attachedDisplay?.id {
+                edits[displayID]?.drawing = false
+                if edits[displayID]?.marker?.id == id { edits[displayID]?.marker = nil }
+            }
+            dismissAnnotation(id: id)
+        }
     }
 
     // MARK: - Mouse Hover Monitors (Click-Through Outside Dismiss Pills)
@@ -331,8 +369,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     // MARK: - Action Handlers
 
     private func nextAutoID(prefix: String) -> String {
-        autoIDCounter &+= 1
-        return "\(prefix)_auto_\(autoIDCounter)"
+        "\(prefix)_auto_\(UUID().uuidString)"
     }
 
     private func mapPoint(_ norm: NormalizedPoint, in display: DisplayGeometry) -> CGPoint {
@@ -345,14 +382,131 @@ public final class DesktopAnnotationOverlay: NSPanel {
         return OverlayCoordinateSpace.cgRectToOverlayLocal(cgGlobal, in: display)
     }
 
-    private func applyInk(
-        id: String?,
-        tool: InkTool,
-        points: [NormalizedPoint],
-        colorHex: String?,
-        lineWidth: Double?,
-        in display: DisplayGeometry
+    private func applySelection(
+        _ ink: InkAction, in display: DisplayGeometry, state: InkEditingState, dispatch: DispatchOperation
+    ) -> String? {
+        if state.drawing || state.marker != nil { return "Lift other tools before selecting." }
+        guard let edit = ink.selectionEdit else {
+            let starting = ink.op == .begin || dispatch == .begin
+            if starting && state.selecting { return "Finish the selection first." }
+            let preview = starting || ink.op == .delta || dispatch == .delta
+            let complete = ink.points.count >= 4 && ink.points.first == ink.points.last
+            let cumulative = ink.points.count > 1 && ink.points.first == state.lasso.first
+            if state.selecting && !complete && !cumulative {
+                state.lasso += ink.points
+            } else {
+                state.lasso = ink.points
+            }
+            state.selecting = preview
+            if !preview {
+                let path = state.lasso
+                let area = zip(path, path.dropFirst()).reduce(0) { sum, pair in
+                    sum + pair.0.x * pair.1.y - pair.1.x * pair.0.y
+                }
+                guard path.count >= 4, path.first == path.last, area != 0 else {
+                    state.lasso = []
+                    canvasView.showSelection([])
+                    return "Close the selection at its starting point around a nonempty area."
+                }
+            }
+            canvasView.showSelection(state.lasso.map { mapPoint($0, in: display) })
+            return nil
+        }
+        if state.selecting { return "Lift selection before cutting, copying or pasting." }
+        if edit == .paste {
+            let points = state.clipboard.flatMap { $0.stroke.points }
+            guard let left = points.map(\.x).min(), let top = points.map(\.y).min() else {
+                return "Copy or cut ink on this display or canvas before pasting."
+            }
+            if let id = ink.id, activeAnnotationIDs.contains(id) { return "Use a unique drawing ID for paste." }
+            let dx = (ink.pasteAt?.x ?? left) - left
+            let dy = (ink.pasteAt?.y ?? top) - top
+            if points.contains(where: { !(0...1000).contains($0.x + dx) || !(0...1000).contains($0.y + dy) }) {
+                return "Selection too large to paste there. Move pasteAt inside the drawing area."
+            }
+            for (index, original) in state.clipboard.enumerated() {
+                var copy = original.stroke
+                copy.id = (index == 0 ? ink.id : nil) ?? UUID().uuidString
+                copy.points = copy.points.map { NormalizedPoint(x: $0.x + dx, y: $0.y + dy) }
+                drawStroke(copy, in: display, state: state, textBackground: original.backgroundHex)
+            }
+            return nil
+        }
+
+        let boundary = state.lasso.map { mapPoint($0, in: display) }
+        let path = CGMutablePath()
+        path.addLines(between: boundary)
+        path.closeSubpath()
+        let snapshot = snapshotsByDisplayID[display.id]
+        let selected = activeAnnotationIDs.compactMap { id -> InkAction? in
+            guard case let .ink(stroke) = snapshot?.actionsByID[id],
+                  let start = stroke.points.first, path.contains(mapPoint(start, in: display), using: .evenOdd),
+                  !canvasView.inkIntersectsBoundary(id: id, boundary: boundary)
+            else { return nil }
+            return stroke
+        }
+        guard !selected.isEmpty else { return "Select ink before copying or cutting." }
+        state.clipboard = selected.map { stroke in
+            (stroke, stroke.id.flatMap { state.textBackgrounds[$0] })
+        }
+        if edit == .cut {
+            for stroke in selected {
+                if let id = stroke.id { canvasView.removeAnnotation(id: id) }
+            }
+            syncActiveOrderIntoDisplaySnapshot(displayID: display.id)
+            state.lasso = []
+            canvasView.showSelection([])
+        }
+        return nil
+    }
+
+    private func applyInk(_ ink: InkAction, in display: DisplayGeometry, dispatch: DispatchOperation) -> String? {
+        let state = edits[display.id] ?? InkEditingState()
+        edits[display.id] = state
+        if ink.tool == .selection {
+            return applySelection(ink, in: display, state: state, dispatch: dispatch)
+        }
+        if !isRestoringDisplaySnapshot {
+            if state.selecting { return "Finish the selection first." }
+            state.drawing = ink.op == .begin || ink.op == .delta || dispatch == .begin || dispatch == .delta
+        }
+        if ink.tool == .bg {
+            switch ink.op {
+            case .on, .off:
+                state.backgroundHex = ink.op == .off ? "off" : ink.colorHex
+                return nil
+            case .down:
+                guard let start = state.markerPoint else { return "Position bg with move before down." }
+                var marker = ink
+                marker.id = ink.id ?? nextAutoID(prefix: "marker")
+                marker.op = nil
+                marker.points = [start] + ink.points
+                state.marker = marker
+                drawStroke(marker, in: display, state: state)
+                return nil
+            case .move, .lift:
+                state.markerPoint = ink.points.last ?? state.markerPoint
+                if var marker = state.marker {
+                    marker.points += ink.points
+                    marker.speed = ink.speed ?? marker.speed
+                    drawStroke(marker, in: display, state: state)
+                    state.marker = ink.op == .lift ? nil : marker
+                }
+                return nil
+            default: break
+            }
+        }
+        if !ink.points.isEmpty { drawStroke(ink, in: display, state: state, textBackground: state.backgroundHex) }
+        return nil
+    }
+
+    private func drawStroke(
+        _ ink: InkAction, in display: DisplayGeometry, state: InkEditingState, textBackground: String? = nil
     ) {
+        let tool = ink.tool
+        let points = ink.points
+        let colorHex = ink.colorHex
+        let lineWidth = ink.lineWidth
         let localPoints = points.map { mapPoint($0, in: display) }
         let smoothed = InkInterpolator.smoothCatmullRom(localPoints, subdivisionsPerSegment: 8)
         guard !smoothed.isEmpty else { return }
@@ -363,11 +517,16 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 eraserPolyline: smoothed,
                 eraserRadius: eraserWidth * 0.5
             )
+            canvasView.showEraser(points: smoothed, width: eraserWidth, speed: ink.speed ?? 4)
             syncActiveOrderIntoDisplaySnapshot(displayID: display.id)
             return
         }
 
-        let resolvedID = id ?? nextAutoID(prefix: "ink")
+        let resolvedID = ink.id ?? nextAutoID(prefix: "ink")
+        var stored = ink
+        stored.id = resolvedID
+        stored.op = nil
+        defer { recordActionInDisplaySnapshot(displayID: display.id, id: resolvedID, action: .ink(stored)) }
         let strokeColor: NSColor
         let strokeWidth: CGFloat
 
@@ -377,7 +536,23 @@ public final class DesktopAnnotationOverlay: NSPanel {
             strokeColor = OverlayCoordinateSpace.parseHexColor(colorHex, defaultColor: defaultPen)
             strokeWidth = sanitizedWidth(lineWidth, fallback: 3.5)
 
-        case .highlighter:
+        case .pen2, .pen3, .pen4, .pen5, .pen6, .pen7:
+            let pens: [InkTool: (NSColor, CGFloat)] = [
+                .pen2: (.systemRed, 2), .pen3: (.systemGreen, 3), .pen4: (.systemOrange, 4),
+                .pen5: (.systemPurple, 5), .pen6: (.systemPink, 6), .pen7: (.black, 7)
+            ]
+            let (color, width) = pens[tool]!
+            strokeColor = OverlayCoordinateSpace.parseHexColor(colorHex, defaultColor: color)
+            strokeWidth = sanitizedWidth(lineWidth, fallback: width)
+
+        case .text1:
+            if !isRestoringDisplaySnapshot { state.textBackgrounds[resolvedID] = textBackground }
+            applyLabel(id: resolvedID, point: points[0], text: ink.text!, style: nil, colorHex: colorHex,
+                       emphasized: nil, backgroundHex: state.textBackgrounds[resolvedID], canvasId: ink.canvasId,
+                       size: lineWidth, in: display)
+            return
+
+        case .highlighter, .bg:
             let defaultHighlighter = NSColor(srgbRed: 1.0, green: 0.90, blue: 0.18, alpha: 0.36)
             let parsed = OverlayCoordinateSpace.parseHexColor(colorHex, defaultColor: defaultHighlighter)
             strokeColor = parsed.alphaComponent > 0.55
@@ -385,47 +560,46 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 : parsed
             strokeWidth = sanitizedWidth(lineWidth, fallback: 18.0)
 
-        case .eraser:
+        case .eraser, .selection:
             return
         }
 
         let payload = VectorAnnotationPayload.ink(
             points: smoothed,
             color: strokeColor,
-            lineWidth: strokeWidth
+            lineWidth: strokeWidth,
+            speed: ink.speed ?? 4
         )
         canvasView.upsertVectorAnnotation(
             id: resolvedID,
             payload: payload,
             immediateReveal: isRestoringDisplaySnapshot
         )
-        recordActionInDisplaySnapshot(
-            displayID: display.id,
-            id: resolvedID,
-            action: .ink(
-                id: resolvedID,
-                tool: tool,
-                points: points,
-                colorHex: colorHex,
-                lineWidth: lineWidth
-            )
-        )
     }
 
-    private func applyShape(
-        id: String?,
-        shape: AnnotationShapeKind,
-        rect: NormalizedRect?,
-        points: [NormalizedPoint]?,
-        colorHex: String?,
-        fillHex: String?,
-        lineWidth: Double?,
-        in display: DisplayGeometry
-    ) {
-        let resolvedID = id ?? nextAutoID(prefix: "shape")
+    private func applyShape(_ input: ShapeAction, in display: DisplayGeometry) -> String? {
+        var action = input
+        let resolvedID = action.id ?? nextAutoID(prefix: "shape")
+        action.id = resolvedID
+        let shape = action.shape
+        if action.windowTarget == .frontmost {
+            let screen = CGRect(x: display.originX, y: display.originY, width: display.widthPoints, height: display.heightPoints)
+            guard let target = frontmostWindowBounds()?.intersection(screen), !target.isEmpty else {
+                return "The frontmost window is not visible on this surface. Specify a spotlight rectangle."
+            }
+            let start = CoordinateMapper.toNormalizedPoint(target.origin, in: display)
+            let end = CoordinateMapper.toNormalizedPoint(CGPoint(x: target.maxX, y: target.maxY), in: display)
+            action.rect = NormalizedRect(x1: start.x, y1: start.y, x2: end.x, y2: end.y)
+            action.windowTarget = nil
+        }
+        let rect = action.rect
+        let points = action.points
+        let colorHex = action.colorHex
+        let fillHex = action.fillHex
+        let lineWidth = action.lineWidth
         let defaultStroke = NSColor(srgbRed: 0.18, green: 0.68, blue: 1.0, alpha: 0.96)
         let strokeColor = OverlayCoordinateSpace.parseHexColor(colorHex, defaultColor: defaultStroke)
-        let fillColor: NSColor? = fillHex.map {
+        var fillColor: NSColor? = fillHex.map {
             OverlayCoordinateSpace.parseHexColor($0, defaultColor: strokeColor.withAlphaComponent(0.14))
         }
         let width = sanitizedWidth(lineWidth, fallback: 3.0)
@@ -435,6 +609,27 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
         let geometry: VectorShapeGeometry?
         switch shape {
+        case .rect, .fill:
+            let bounds = mappedRect ?? boundingRect(of: mappedPoints)!
+            if shape == .fill { fillColor = fillColor ?? strokeColor }
+            geometry = .rect(rect: bounds, stroke: shape == .rect || (fillHex != nil && colorHex != nil))
+
+        case .arc:
+            let center = mapPoint(action.center!, in: display)
+            let radius = CGFloat(action.radius!) * min(display.widthPoints, display.heightPoints) / 1000
+            let start = action.startAngleDeg!.truncatingRemainder(dividingBy: 360)
+            let end = action.endAngleDeg!.truncatingRemainder(dividingBy: 360)
+            let delta = (end - start).truncatingRemainder(dividingBy: 360)
+            let sweep = delta > 0 ? delta : delta + 360
+            let arc = (0...180).map { index -> CGPoint in
+                let angle = (start + sweep * Double(index) / 180) * .pi / 180
+                return CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
+            }
+            geometry = .polyline(points: arc)
+
+        case .spotlight:
+            geometry = .spotlight(cutout: mappedRect!, opacity: action.dimOpacity ?? 0.55, bounds: canvasView.bounds)
+
         case .circle:
             if let bounds = mappedRect ?? boundingRect(of: mappedPoints) {
                 geometry = .circle(rect: bounds)
@@ -478,7 +673,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
             }
         }
 
-        guard let geometry else { return }
+        guard let geometry else { return "Supply the requested shape geometry." }
         let payload = VectorAnnotationPayload.shape(
             geometry: geometry,
             strokeColor: strokeColor,
@@ -490,19 +685,8 @@ public final class DesktopAnnotationOverlay: NSPanel {
             payload: payload,
             immediateReveal: isRestoringDisplaySnapshot
         )
-        recordActionInDisplaySnapshot(
-            displayID: display.id,
-            id: resolvedID,
-            action: .shape(
-                id: resolvedID,
-                shape: shape,
-                rect: rect,
-                points: points,
-                colorHex: colorHex,
-                fillHex: fillHex,
-                lineWidth: lineWidth
-            )
-        )
+        recordActionInDisplaySnapshot(displayID: display.id, id: resolvedID, action: .shape(action))
+        return nil
     }
 
     private func applyPlatter(
@@ -512,6 +696,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         body: String,
         tintHex: String?,
         cornerRadius: Double?,
+        canvasId: String?,
         in display: DisplayGeometry
     ) {
         let resolvedID = id ?? nextAutoID(prefix: "platter")
@@ -568,7 +753,8 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 title: title,
                 body: body,
                 tintHex: tintHex,
-                cornerRadius: cornerRadius
+                cornerRadius: cornerRadius,
+                canvasId: canvasId
             )
         )
     }
@@ -580,12 +766,17 @@ public final class DesktopAnnotationOverlay: NSPanel {
         style: String?,
         colorHex: String?,
         emphasized: Bool?,
+        backgroundHex: String?,
+        canvasId: String?,
+        size: Double? = nil,
         in display: DisplayGeometry
     ) {
         let resolvedID = id ?? nextAutoID(prefix: "label")
         let anchor = mapPoint(point, in: display)
-        let font = Self.resolveTypographyFont(style: style, emphasized: emphasized ?? false)
-        let textColor = OverlayCoordinateSpace.parseHexColor(colorHex, defaultColor: .white)
+        let font = size.map { NSFont.systemFont(ofSize: $0) } ??
+            Self.resolveTypographyFont(style: style, emphasized: emphasized ?? false)
+        let background = backgroundHex.map { OverlayCoordinateSpace.parseHexColor($0, defaultColor: .clear) }
+        let textColor = OverlayCoordinateSpace.parseHexColor(colorHex, defaultColor: background == .clear ? .black : .white)
         let attributed = SFSymbolLabelParser.buildAttributedString(
             text,
             font: font,
@@ -614,6 +805,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
             id: resolvedID,
             frame: clampedFrame,
             attributedText: attributed,
+            background: background,
             padding: NSEdgeInsets(top: padY, left: padX, bottom: padY, right: padX)
         )
         recordActionInDisplaySnapshot(
@@ -625,7 +817,9 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 text: text,
                 style: style,
                 colorHex: colorHex,
-                emphasized: emphasized
+                emphasized: emphasized,
+                backgroundHex: backgroundHex,
+                canvasId: canvasId
             )
         )
     }
@@ -675,6 +869,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     private func clearSnapshotForCurrentDisplay() {
         guard !isRestoringDisplaySnapshot, let displayID = attachedDisplay?.id else { return }
         snapshotsByDisplayID.removeValue(forKey: displayID)
+        edits.removeValue(forKey: displayID)
     }
 
     private func restoreSnapshotIfAvailable(for display: DisplayGeometry) {
@@ -744,8 +939,8 @@ public final class DesktopAnnotationOverlay: NSPanel {
     /// Maps the 11 supported co-pilot typography styles (`largeTitle`, `title1..3`, `headline`,
     /// `body`, `callout`, `subheadline`, `footnote`, `caption1..2`) to crisp macOS system fonts.
     internal static func resolveTypographyFont(style: String?, emphasized: Bool) -> NSFont {
-        switch style {
-        case "largeTitle":
+        switch style?.lowercased() {
+        case "largetitle":
             return .systemFont(ofSize: 26, weight: emphasized ? .bold : .regular)
         case "title1":
             return .systemFont(ofSize: 22, weight: emphasized ? .bold : .regular)
@@ -760,11 +955,11 @@ public final class DesktopAnnotationOverlay: NSPanel {
         case "subheadline":
             return .systemFont(ofSize: 11, weight: emphasized ? .semibold : .regular)
         case "footnote":
-            return .systemFont(ofSize: 10, weight: emphasized ? .semibold : .regular)
+            return .systemFont(ofSize: 10.5, weight: emphasized ? .semibold : .regular)
         case "caption1":
             return .systemFont(ofSize: 10, weight: emphasized ? .semibold : .regular)
         case "caption2":
-            return .systemFont(ofSize: 9, weight: emphasized ? .semibold : .medium)
+            return .systemFont(ofSize: 9.5, weight: emphasized ? .semibold : .medium)
         case "body", nil, _:
             return .systemFont(ofSize: 13, weight: emphasized ? .semibold : .regular)
         }
@@ -774,6 +969,8 @@ public final class DesktopAnnotationOverlay: NSPanel {
 // MARK: - Internal Overlay Representations & CADisplayLink Canvas
 
 private enum VectorShapeGeometry {
+    case rect(rect: CGRect, stroke: Bool)
+    case spotlight(cutout: CGRect, opacity: CGFloat, bounds: CGRect)
     case circle(rect: CGRect)
     case box(rect: CGRect)
     case arrow(from: CGPoint, to: CGPoint)
@@ -782,6 +979,10 @@ private enum VectorShapeGeometry {
 
     func hitTestPolylines() -> [[CGPoint]] {
         switch self {
+        case let .rect(rect, _), let .spotlight(rect, _, _):
+            return [[rect.origin, CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.maxY),
+                     CGPoint(x: rect.minX, y: rect.maxY), rect.origin]]
+
         case let .circle(rect):
             return [Self.sampleEllipsePerimeter(in: rect, segments: 64)]
 
@@ -878,7 +1079,7 @@ private enum VectorShapeGeometry {
 }
 
 private enum VectorAnnotationPayload {
-    case ink(points: [CGPoint], color: NSColor, lineWidth: CGFloat)
+    case ink(points: [CGPoint], color: NSColor, lineWidth: CGFloat, speed: Double)
     case shape(
         geometry: VectorShapeGeometry,
         strokeColor: NSColor,
@@ -886,9 +1087,19 @@ private enum VectorAnnotationPayload {
         lineWidth: CGFloat
     )
 
+    var revealDuration: CFTimeInterval {
+        if case let .ink(_, _, _, speed) = self { return 1 / speed }
+        return 0.25
+    }
+
+    var pulses: Bool {
+        if case .shape(.spotlight, _, _, _) = self { return true }
+        return false
+    }
+
     var lineWidth: CGFloat {
         switch self {
-        case let .ink(_, _, width):
+        case let .ink(_, _, width, _):
             return width
         case let .shape(_, _, _, width):
             return width
@@ -897,7 +1108,7 @@ private enum VectorAnnotationPayload {
 
     func hitTestPolylines() -> [[CGPoint]] {
         switch self {
-        case let .ink(points, _, _):
+        case let .ink(points, _, _, _):
             return [points]
         case let .shape(geometry, _, _, _):
             return geometry.hitTestPolylines()
@@ -1037,27 +1248,39 @@ private final class PlatterCardItem: NSObject {
 
 @MainActor
 private final class LabelPillItem {
-    let glassView: ProgressiveGlassView
+    let glassView: NSView
     let textField: NSTextField
+    let background: NSColor?
 
     init(
         frame: CGRect,
         attributedText: NSAttributedString,
+        background: NSColor?,
         padding: NSEdgeInsets
     ) {
-        let glass = ProgressiveGlassView(
-            frame: frame,
-            cornerRadius: min(18, frame.height * 0.5),
-            tintColor: NSColor(srgbRed: 0.06, green: 0.08, blue: 0.14, alpha: 0.28)
-        )
+        self.background = background
+        let content: NSView
+        if let background {
+            let view = NSView(frame: frame)
+            view.wantsLayer = true
+            view.layer?.backgroundColor = background.cgColor
+            glassView = view
+            content = view
+        } else {
+            let glass = ProgressiveGlassView(
+                frame: frame,
+                cornerRadius: min(18, frame.height * 0.5),
+                tintColor: NSColor(srgbRed: 0.06, green: 0.08, blue: 0.14, alpha: 0.28)
+            )
+            glassView = glass
+            content = glass.contentView
+        }
         let field = NSTextField(wrappingLabelWithString: "")
         field.maximumNumberOfLines = 0
         field.lineBreakMode = .byWordWrapping
         field.cell?.wraps = true
         field.cell?.isScrollable = false
-        glass.contentView.addSubview(field)
-
-        self.glassView = glass
+        content.addSubview(field)
         self.textField = field
         update(frame: frame, attributedText: attributedText, padding: padding)
     }
@@ -1068,7 +1291,11 @@ private final class LabelPillItem {
         padding: NSEdgeInsets
     ) {
         glassView.frame = frame
-        glassView.cornerRadius = min(18, frame.height * 0.5)
+        if let glass = glassView as? ProgressiveGlassView {
+            glass.cornerRadius = min(18, frame.height * 0.5)
+        } else {
+            glassView.layer?.cornerRadius = min(18, frame.height * 0.5)
+        }
         textField.attributedStringValue = attributedText
         textField.frame = NSRect(
             x: padding.left,
@@ -1311,14 +1538,18 @@ private final class AnnotationOverlayCanvasView: NSView {
         id: String,
         frame: CGRect,
         attributedText: NSAttributedString,
+        background: NSColor?,
         padding: NSEdgeInsets
     ) {
         if let existing = entries[id] {
             switch existing {
             case let .label(item):
-                item.update(frame: frame, attributedText: attributedText, padding: padding)
-                relayoutClearPill()
-                return
+                if item.background == background {
+                    item.update(frame: frame, attributedText: attributedText, padding: padding)
+                    relayoutClearPill()
+                    return
+                }
+                item.glassView.removeFromSuperview()
             case .vector:
                 needsDisplay = true
             case let .platter(item):
@@ -1328,7 +1559,7 @@ private final class AnnotationOverlayCanvasView: NSView {
             orderedIDs.append(id)
         }
 
-        let item = LabelPillItem(frame: frame, attributedText: attributedText, padding: padding)
+        let item = LabelPillItem(frame: frame, attributedText: attributedText, background: background, padding: padding)
         if let clearPill = clearAllPillView {
             addSubview(item.glassView, positioned: .below, relativeTo: clearPill)
         } else {
@@ -1337,6 +1568,61 @@ private final class AnnotationOverlayCanvasView: NSView {
         entries[id] = .label(item)
         relayoutClearPill()
         stopDisplayLinkIfIdle()
+    }
+
+    private let selectionOutline = CAShapeLayer()
+    private let selectionAnts = CAShapeLayer()
+    private let eraserCursor = CAShapeLayer()
+
+    func showSelection(_ points: [CGPoint]) {
+        selectionAnts.removeAllAnimations()
+        selectionOutline.removeFromSuperlayer()
+        guard !points.isEmpty else { return }
+        let path = CGMutablePath()
+        path.addLines(between: points)
+        if points.count > 1 && points.first == points.last { path.closeSubpath() }
+        for outline in [selectionOutline, selectionAnts] {
+            outline.frame = bounds
+            outline.path = path
+            outline.lineWidth = 2
+            outline.fillColor = nil
+        }
+        selectionOutline.strokeColor = NSColor.white.cgColor
+        selectionAnts.strokeColor = NSColor.black.cgColor
+        selectionAnts.lineDashPattern = [5, 5]
+        selectionOutline.addSublayer(selectionAnts)
+        layer?.addSublayer(selectionOutline)
+        let march = CABasicAnimation(keyPath: "lineDashPhase")
+        march.fromValue = 0
+        march.toValue = -10
+        march.duration = 0.5
+        march.repeatCount = .infinity
+        selectionAnts.add(march, forKey: "march")
+    }
+
+    func showEraser(points: [CGPoint], width: CGFloat, speed: Double) {
+        let path = CGMutablePath()
+        path.addLines(between: points)
+        eraserCursor.path = CGPath(ellipseIn: CGRect(x: -width / 2, y: -width / 2, width: width, height: width), transform: nil)
+        eraserCursor.strokeColor = NSColor.gray.cgColor
+        eraserCursor.fillColor = NSColor.white.withAlphaComponent(0.5).cgColor
+        eraserCursor.opacity = 0
+        layer?.addSublayer(eraserCursor)
+        let move = CAKeyframeAnimation(keyPath: "position")
+        move.path = path
+        move.calculationMode = .paced
+        let show = CABasicAnimation(keyPath: "opacity")
+        show.fromValue = 1
+        show.toValue = 1
+        let group = CAAnimationGroup()
+        group.animations = [move, show]
+        group.duration = 1 / speed
+        eraserCursor.add(group, forKey: "erase")
+    }
+
+    func inkIntersectsBoundary(id: String, boundary: [CGPoint]) -> Bool {
+        guard case let .vector(.ink(points, _, width, _), _, _) = entries[id] else { return false }
+        return Self.polylinesIntersect(points, boundary, maxDistance: width * 0.5)
     }
 
     func eraseIntersectingVectorAnnotations(eraserPolyline: [CGPoint], eraserRadius: CGFloat) {
@@ -1378,6 +1664,9 @@ private final class AnnotationOverlayCanvasView: NSView {
     }
 
     func clearAll() {
+        showSelection([])
+        eraserCursor.removeAllAnimations()
+        eraserCursor.removeFromSuperlayer()
         for entry in entries.values {
             switch entry {
             case .vector:
@@ -1399,8 +1688,8 @@ private final class AnnotationOverlayCanvasView: NSView {
 
     private var hasIncompleteVectorReveal: Bool {
         entries.values.contains { entry in
-            if case let .vector(_, _, progress) = entry {
-                return progress < 1.0
+            if case let .vector(payload, _, progress) = entry {
+                return payload.pulses || progress < 1.0
             }
             return false
         }
@@ -1444,11 +1733,12 @@ private final class AnnotationOverlayCanvasView: NSView {
             guard case let .vector(payload, startTime, currentProgress) = entries[id] else {
                 continue
             }
+            if payload.pulses { stillAnimating = true }
             if currentProgress >= 1.0 {
                 continue
             }
             let elapsed = max(0, now - startTime)
-            let linear = min(1.0, elapsed / DesktopAnnotationOverlay.strokeRevealDuration)
+            let linear = min(1.0, elapsed / payload.revealDuration)
             // Cubic ease-out for responsive, crisp stroke reveal
             let eased = CGFloat(1.0 - pow(1.0 - linear, 3.0))
             entries[id] = .vector(
@@ -1480,7 +1770,7 @@ private final class AnnotationOverlayCanvasView: NSView {
             let progress = max(0.04, min(1.0, rawProgress))
 
             switch payload {
-            case let .ink(points, color, lineWidth):
+            case let .ink(points, color, lineWidth, _):
                 Self.strokePartialPolyline(
                     points,
                     progress: progress,
@@ -1511,6 +1801,32 @@ private final class AnnotationOverlayCanvasView: NSView {
         in context: CGContext
     ) {
         switch geometry {
+        case let .rect(rect, stroke):
+            context.saveGState()
+            if let fillColor {
+                context.setFillColor(fillColor.cgColor)
+                context.fill(rect)
+            }
+            if stroke {
+                context.setLineWidth(lineWidth)
+                context.setStrokeColor(strokeColor.cgColor)
+                context.stroke(rect)
+            }
+            context.restoreGState()
+
+        case let .spotlight(cutout, opacity, bounds):
+            context.saveGState()
+            context.addRect(bounds)
+            context.addRect(cutout)
+            context.setFillColor(NSColor.black.withAlphaComponent(opacity).cgColor)
+            context.fillPath(using: .evenOdd)
+            let pulse = 0.75 + 0.25 * sin(CACurrentMediaTime() * .pi)
+            context.setLineWidth(lineWidth)
+            context.setStrokeColor(strokeColor.withAlphaComponent(pulse).cgColor)
+            context.setShadow(offset: .zero, blur: 8, color: strokeColor.cgColor)
+            context.stroke(cutout)
+            context.restoreGState()
+
         case let .circle(rect):
             if let fillColor {
                 context.saveGState()

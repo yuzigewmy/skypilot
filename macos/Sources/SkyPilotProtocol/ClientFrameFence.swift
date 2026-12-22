@@ -12,9 +12,9 @@ public enum ActionFenceCategory: Sendable {
 public extension DesktopAction {
     var fenceCategory: ActionFenceCategory {
         switch self {
-        case .clearAnnotations, .inspect, .wait, .release:
+        case .clearAnnotations, .canvasList, .inspect, .wait, .release:
             return .exempt
-        case .ink, .shape, .platter, .label, .angle:
+        case .canvas, .ink, .shape, .platter, .label, .angle:
             return .annotation
         case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold, .confirm:
             return .mutating

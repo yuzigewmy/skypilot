@@ -1213,7 +1213,7 @@ public actor DesktopActionExecutor {
                 generation: executionGeneration
             )
 
-        case .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations:
+        case .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations, .canvas, .canvasList:
             // Visual co-pilot overlay & AX inspection actions are handled by Overlay / Capture modules.
             break
         }

@@ -62,6 +62,8 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       "show_glass_platter",
       "show_screen_label",
       "clear_screen_annotations",
+      "canvas",
+      "canvas_list",
       "inspect_active_window",
       "open_application_or_url",
       "run_desktop_automation",

@@ -4,6 +4,7 @@ import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
   isSymbolicHotkey,
+  isMutatingAction,
   type CommandResultEnvelope,
   type DesktopAction,
   type InputNackEnvelope,
@@ -657,6 +658,18 @@ function mapCuaCallToDesktopActionsInner(
         safetyDecision,
       };
     }
+
+    case "canvas":
+    case "canvas_list":
+    case "draw_screen_annotation":
+    case "show_glass_platter":
+    case "show_screen_label":
+    case "clear_screen_annotations":
+      try {
+        return { actions: mapLiveToolCallToDesktopActions(name, args), intent, safetyDecision };
+      } catch (error) {
+        return { actions: [], intent, safetyDecision, unsupportedReason: String(error) };
+      }
 
     case "hold":
     case "release":
@@ -1564,7 +1577,7 @@ export class CuaRunner {
                 break;
               } else {
                 cursorPosition = cursorAfterDesktopAction(action, cursorPosition, basisFrame);
-                if (action.kind !== "move" && action.kind !== "wait" && action.kind !== "angle" && action.kind !== "release") {
+                if (isMutatingAction(action) && action.kind !== "move") {
                   performedMutatingGuiAction = true;
                 }
                 recentConfirmedCommands.push(

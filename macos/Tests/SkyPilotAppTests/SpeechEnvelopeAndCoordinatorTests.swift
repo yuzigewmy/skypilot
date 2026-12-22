@@ -897,6 +897,67 @@ struct SessionCoordinatorClosedLoopTests {
         )
     }
 
+    @Test("Canvas dispatch uses board coordinates, sends listing details, and updates exclusion and focus snapshots")
+    @MainActor
+    func canvasDispatch() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        let display = DisplayGeometry(id: 2, originX: 16000, widthPoints: 1440, heightPoints: 900, scaleFactor: 2)
+        let layout = MultiDisplayLayout(displays: [Self.sampleDisplay, display], activeDisplayID: display.id)
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 1, captureNtpMs: 1, displayGeneration: 1, geometry: display,
+            widthPx: layout.compositeWidthPx, heightPx: layout.compositeHeightPx,
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]), multiDisplayLayout: layout
+        ))
+        _ = await h.transport.waitForSentCount(2)
+        func dispatch(_ id: String, _ action: DesktopAction) async throws -> CommandResultPayload {
+            var count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: id, basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 1, op: .ready, action: action
+            )))
+            var result: CommandResultPayload?
+            repeat {
+                let sent = await h.transport.waitForSentCount(count + 1)
+                result = sent.compactMap(\.commandResultValue).first { $0.commandId == id }
+                if sent.count == count { break }
+                count = sent.count
+            } while result == nil
+            return try #require(result)
+        }
+        let rect = NormalizedRect(x1: 100, y1: 100, x2: 800, y2: 650)
+        let opened = try await dispatch("open", .canvas(action: .open, canvasId: "a", title: "Board", rect: rect))
+        #expect(opened.status == .ok)
+        let panel = try #require(h.coordinator.canvasWindows.canvases["a"])
+        let windowID = try #require(panel.excludedWindowID)
+        #expect(h.coordinator.currentExcludedWindowIDs().contains(windowID))
+        let point = NormalizedPoint(x: 500, y: 500)
+        let local = DesktopAction.ink(id: "stroke", tool: .pen7, points: [point], speed: 2, canvasId: "a")
+        _ = try await dispatch("ink", local)
+        #expect(h.capturer.excludedWindowIDs.contains(windowID))
+        #expect(panel.snapshotsByDisplayID[display.id]?.actionsByID["stroke"] == local)
+        let dismiss = try #require(panel.dismissHitRectsInOverlay.first)
+        let board = CoordinateMapper.toScreenRect(layout.projectCompositeRectToActiveDisplayLocal(rect), in: display)
+        let content = panel.contentRect(forFrameRect: panel.frame)
+        #expect(abs(content.minX - board.minX) <= 1)
+        #expect(abs((NSScreen.screens.first!.frame.maxY - content.maxY) - board.minY) <= 1)
+        let inside = CGPoint(x: board.minX + dismiss.midX, y: board.minY + dismiss.midY)
+        #expect(!h.inputMonitor.recordMouseClickEvent(userData: 0, location: inside))
+        let result = try await dispatch("listed", .canvasList)
+        #expect(result.detail?.contains("Board") == true && result.detail?.contains("stroke") == true)
+        let conflict = try await dispatch("duplicate", .ink(id: "stroke", points: [point]))
+        #expect(conflict.status == .error && conflict.detail?.contains("unique drawing IDs") == true)
+        _ = try await dispatch("desktop", .ink(points: [point]))
+        let expected = DesktopAction.ink(id: "desktop", points: [layout.projectCompositePointToActiveDisplayLocal(point)])
+        #expect(h.coordinator.annotationOverlay.snapshotsByDisplayID[display.id]?.actionsByID["desktop"] == expected)
+        _ = try await dispatch("close", .canvas(action: .close, canvasId: "a"))
+        #expect(!h.capturer.excludedWindowIDs.contains(windowID))
+        #expect(h.inputMonitor.recordMouseClickEvent(userData: 0, location: inside))
+        let missing = try await dispatch("missing", local)
+        #expect(missing.status == .error && h.coordinator.annotationOverlay.activeAnnotationIDs == ["desktop"])
+        #expect(h.executor.executedActions.isEmpty)
+    }
+
     @Test("Visible launcher and overlay dismiss rects track movement and removal on the main actor")
     @MainActor
     func launcherAndDismissHitTesting() async throws {

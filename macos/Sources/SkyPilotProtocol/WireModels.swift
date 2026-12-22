@@ -263,9 +263,8 @@ public enum MouseButton: String, Codable, Sendable, Equatable, Hashable {
 }
 
 public enum InkTool: String, Codable, Sendable, Equatable, Hashable {
-    case pen
-    case highlighter
-    case eraser
+    case pen, pen2, pen3, pen4, pen5, pen6, pen7
+    case highlighter, eraser, selection, bg, text1
 }
 
 public enum AnnotationShapeKind: String, Codable, Sendable, Equatable, Hashable {
@@ -274,9 +273,123 @@ public enum AnnotationShapeKind: String, Codable, Sendable, Equatable, Hashable 
     case arrow
     case line
     case polyline
+    case rect, fill, arc, spotlight
 }
 
-// MARK: - DesktopAction (19 Discriminated Kinds)
+public enum InkOperation: String, Codable, Sendable {
+    case begin, delta, ready, move, down, lift, on, off
+}
+
+public enum InkSelectionEdit: String, Codable, Sendable {
+    case copy, cut, paste
+}
+
+public enum CanvasAction: String, Codable, Sendable {
+    case open, close, clear, focus
+}
+
+public enum WindowTarget: String, Codable, Sendable {
+    case frontmost
+}
+
+private extension NormalizedPoint {
+    var isInBounds: Bool { (0...1000).contains(x) && (0...1000).contains(y) }
+}
+
+private extension NormalizedRect {
+    var isArea: Bool { x1 >= 0 && y1 >= 0 && x1 < x2 && y1 < y2 && x2 <= 1000 && y2 <= 1000 }
+}
+
+public struct InkAction: Codable, Equatable, Sendable {
+    public var id: String?
+    public var tool: InkTool
+    public var points: [NormalizedPoint]
+    public var colorHex: String?
+    public var lineWidth: Double?
+    public var op: InkOperation?
+    public var speed: Double?
+    public var text: String?
+    public var selectionEdit: InkSelectionEdit?
+    public var pasteAt: NormalizedPoint?
+    public var canvasId: String?
+
+    public func validationError(dispatch: DispatchOperation) -> String? {
+        if let lineWidth, !lineWidth.isFinite || lineWidth <= 0 { return "ink lineWidth must be finite and positive" }
+        if let speed, !(1...10000).contains(speed) { return "Use speed 1 to 10000 on pens, bg or eraser." }
+        if !points.allSatisfy(\.isInBounds) || pasteAt?.isInBounds == false { return "Use coordinates in 0...1000." }
+        let background = op == .on || op == .off
+        let marker = background || op == .move || op == .down || op == .lift
+        if marker && tool != .bg { return "Only bg accepts move, down, lift, on and off." }
+        if background && (!points.isEmpty || speed != nil || lineWidth != nil || (op == .off && colorHex != nil)) {
+            return "Use bg on with optional color or bg off without arguments."
+        }
+        if selectionEdit != nil && (tool != .selection || !points.isEmpty || op != nil) {
+            return "Use selection copy, cut or paste without drawing points."
+        }
+        if pasteAt != nil && selectionEdit != .paste { return "Only selection paste accepts pasteAt." }
+        if tool == .selection && (colorHex != nil || speed != nil || lineWidth != nil) {
+            return "Selection does not accept color, size or speed."
+        }
+        if tool == .text1 {
+            if points.count != 1 || text?.isEmpty != false || speed != nil { return "Use text1 with one point and text." }
+        } else if text != nil {
+            return "Only text1 accepts text."
+        }
+        if points.isEmpty && dispatch != .begin && op != .begin && selectionEdit == nil &&
+            !background && op != .lift && op != .down {
+            return "Supply at least one drawing point."
+        }
+        return nil
+    }
+}
+
+public struct ShapeAction: Codable, Equatable, Sendable {
+    public var id: String?
+    public let shape: AnnotationShapeKind
+    public var rect: NormalizedRect?
+    public var points: [NormalizedPoint]?
+    public let colorHex: String?
+    public let fillHex: String?
+    public let lineWidth: Double?
+    public var center: NormalizedPoint?
+    public let radius: Int?
+    public let startAngleDeg: Double?
+    public let endAngleDeg: Double?
+    public var windowTarget: WindowTarget?
+    public let dimOpacity: Double?
+    public let canvasId: String?
+
+    public var validationError: String? {
+        if let lineWidth, !lineWidth.isFinite || lineWidth <= 0 { return "shape lineWidth must be finite and positive" }
+        if let points, points.count < 2 || !points.allSatisfy(\.isInBounds) { return "Use at least two points in 0...1000." }
+        if let radius, !(1...1000).contains(radius) { return "Use a positive radius up to 1000." }
+        if let dimOpacity, !(0...1).contains(dimOpacity) { return "Use dimOpacity in 0...1." }
+        switch shape {
+        case .arc:
+            guard center?.isInBounds == true, radius != nil, startAngleDeg?.isFinite == true, endAngleDeg?.isFinite == true
+            else { return "Arc requires center, radius, startAngleDeg and endAngleDeg." }
+        case .spotlight:
+            if rect != nil ? (rect?.isArea != true || windowTarget != nil) : windowTarget == nil {
+                return "Use a nonempty spotlight rectangle or windowTarget frontmost."
+            }
+        case .rect, .fill:
+            if let rect {
+                if !rect.isArea { return "Use nonempty top-left to bottom-right corners." }
+            } else if let points, points.count == 2, points[0].x < points[1].x, points[0].y < points[1].y {
+                return nil
+            } else {
+                return "Specify a nonempty rect or two top-left to bottom-right points."
+            }
+        case .polyline:
+            if points == nil && rect == nil { return "polyline shape requires either points or rect" }
+        default:
+            if rect == nil { return "\(shape.rawValue) shape requires rect" }
+        }
+        return nil
+    }
+}
+
+// MARK: - DesktopAction
 
 public enum DesktopActionKind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case move
@@ -298,6 +411,8 @@ public enum DesktopActionKind: String, Codable, Sendable, Equatable, Hashable, C
     case platter
     case label
     case clearAnnotations = "clear_annotations"
+    case canvas
+    case canvasList = "canvas_list"
 }
 
 public enum DesktopAction: Codable, Sendable, Equatable {
@@ -329,29 +444,16 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         title: String,
         timeoutMs: Int
     )
-    case ink(
-        id: String? = nil,
-        tool: InkTool = .pen,
-        points: [NormalizedPoint],
-        colorHex: String? = nil,
-        lineWidth: Double? = nil
-    )
-    case shape(
-        id: String? = nil,
-        shape: AnnotationShapeKind,
-        rect: NormalizedRect? = nil,
-        points: [NormalizedPoint]? = nil,
-        colorHex: String? = nil,
-        fillHex: String? = nil,
-        lineWidth: Double? = nil
-    )
+    case ink(InkAction)
+    case shape(ShapeAction)
     case platter(
         id: String? = nil,
         rect: NormalizedRect,
         title: String = "",
         body: String,
         tintHex: String? = nil,
-        cornerRadius: Double? = nil
+        cornerRadius: Double? = nil,
+        canvasId: String? = nil
     )
     case label(
         id: String? = nil,
@@ -359,9 +461,58 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         text: String,
         style: String? = nil,
         colorHex: String? = nil,
-        emphasized: Bool? = nil
+        emphasized: Bool? = nil,
+        backgroundHex: String? = nil,
+        canvasId: String? = nil
     )
-    case clearAnnotations(targetId: String? = nil)
+    case clearAnnotations(targetId: String? = nil, canvasId: String? = nil)
+    case canvas(action: CanvasAction, canvasId: String, title: String? = nil, rect: NormalizedRect? = nil)
+    case canvasList
+
+    // Keep the original labeled constructors while carrying the complete payload through projection and replay.
+    public static func ink(
+        id: String? = nil, tool: InkTool = .pen, points: [NormalizedPoint],
+        colorHex: String? = nil, lineWidth: Double? = nil, op: InkOperation? = nil, speed: Double? = nil,
+        text: String? = nil, selectionEdit: InkSelectionEdit? = nil, pasteAt: NormalizedPoint? = nil,
+        canvasId: String? = nil
+    ) -> DesktopAction {
+        .ink(InkAction(id: id, tool: tool, points: points, colorHex: colorHex, lineWidth: lineWidth, op: op,
+                       speed: speed, text: text, selectionEdit: selectionEdit, pasteAt: pasteAt, canvasId: canvasId))
+    }
+
+    public static func shape(
+        id: String? = nil, shape: AnnotationShapeKind, rect: NormalizedRect? = nil,
+        points: [NormalizedPoint]? = nil, colorHex: String? = nil, fillHex: String? = nil,
+        lineWidth: Double? = nil, center: NormalizedPoint? = nil, radius: Int? = nil,
+        startAngleDeg: Double? = nil, endAngleDeg: Double? = nil, windowTarget: WindowTarget? = nil,
+        dimOpacity: Double? = nil, canvasId: String? = nil
+    ) -> DesktopAction {
+        .shape(ShapeAction(id: id, shape: shape, rect: rect, points: points, colorHex: colorHex,
+                           fillHex: fillHex, lineWidth: lineWidth, center: center, radius: radius,
+                           startAngleDeg: startAngleDeg, endAngleDeg: endAngleDeg, windowTarget: windowTarget,
+                           dimOpacity: dimOpacity, canvasId: canvasId))
+    }
+
+    public var canvasId: String? {
+        switch self {
+        case let .ink(ink): return ink.canvasId
+        case let .shape(shape): return shape.canvasId
+        case let .platter(_, _, _, _, _, _, canvasId),
+             let .label(_, _, _, _, _, _, _, canvasId),
+             let .clearAnnotations(_, canvasId): return canvasId
+        case let .canvas(_, canvasId, _, _): return canvasId
+        default: return nil
+        }
+    }
+
+    public var drawingID: String? {
+        switch self {
+        case let .ink(ink): return ink.id
+        case let .shape(shape): return shape.id
+        case let .platter(id, _, _, _, _, _, _), let .label(id, _, _, _, _, _, _, _): return id
+        default: return nil
+        }
+    }
 
     public var kind: DesktopActionKind {
         switch self {
@@ -384,6 +535,8 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case .platter: return .platter
         case .label: return .label
         case .clearAnnotations: return .clearAnnotations
+        case .canvas: return .canvas
+        case .canvasList: return .canvasList
         }
     }
 
@@ -408,13 +561,11 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case title
         case timeoutMs
         case id
-        case tool
-        case points
         case colorHex
-        case lineWidth
-        case shape
+        case backgroundHex
+        case action
+        case canvasId
         case rect
-        case fillHex
         case body
         case tintHex
         case cornerRadius
@@ -424,8 +575,16 @@ public enum DesktopAction: Codable, Sendable, Equatable {
     }
 
     public init(from decoder: any Decoder) throws {
+        try self.init(from: decoder, dispatch: .ready)
+    }
+
+    fileprivate init(from decoder: any Decoder, dispatch: DispatchOperation) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let kind = try container.decode(DesktopActionKind.self, forKey: .kind)
+        let canvasId = try container.decodeIfPresent(String.self, forKey: .canvasId)
+        if canvasId?.isEmpty == true {
+            throw DecodingError.dataCorruptedError(forKey: .canvasId, in: container, debugDescription: "Supply a canvas ID.")
+        }
 
         switch kind {
         case .move:
@@ -550,81 +709,18 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             )
 
         case .ink:
-            let id = try container.decodeIfPresent(String.self, forKey: .id)
-            let tool = try container.decode(InkTool.self, forKey: .tool)
-            let points = try container.decode([NormalizedPoint].self, forKey: .points)
-            guard !points.isEmpty else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .points,
-                    in: container,
-                    debugDescription: "ink action requires at least one point"
-                )
+            let ink = try InkAction(from: decoder)
+            if let message = ink.validationError(dispatch: dispatch) {
+                throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: message)
             }
-            let colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
-            let lineWidth = try container.decodeIfPresent(Double.self, forKey: .lineWidth)
-            if let lineWidth {
-                guard lineWidth.isFinite, lineWidth > 0 else {
-                    throw DecodingError.dataCorruptedError(
-                        forKey: .lineWidth,
-                        in: container,
-                        debugDescription: "ink lineWidth must be finite and positive"
-                    )
-                }
-            }
-            self = .ink(id: id, tool: tool, points: points, colorHex: colorHex, lineWidth: lineWidth)
+            self = .ink(ink)
 
         case .shape:
-            let id = try container.decodeIfPresent(String.self, forKey: .id)
-            let shape = try container.decode(AnnotationShapeKind.self, forKey: .shape)
-            let rect = try container.decodeIfPresent(NormalizedRect.self, forKey: .rect)
-            let points = try container.decodeIfPresent([NormalizedPoint].self, forKey: .points)
-            if let points {
-                guard points.count >= 2 else {
-                    throw DecodingError.dataCorruptedError(
-                        forKey: .points,
-                        in: container,
-                        debugDescription: "shape points must contain at least 2 points"
-                    )
-                }
+            let shape = try ShapeAction(from: decoder)
+            if let message = shape.validationError {
+                throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: message)
             }
-            if shape == .polyline {
-                guard points != nil || rect != nil else {
-                    throw DecodingError.dataCorruptedError(
-                        forKey: .points,
-                        in: container,
-                        debugDescription: "polyline shape requires either points or rect"
-                    )
-                }
-            } else {
-                guard rect != nil else {
-                    throw DecodingError.dataCorruptedError(
-                        forKey: .rect,
-                        in: container,
-                        debugDescription: "\(shape.rawValue) shape requires rect"
-                    )
-                }
-            }
-            let colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
-            let fillHex = try container.decodeIfPresent(String.self, forKey: .fillHex)
-            let lineWidth = try container.decodeIfPresent(Double.self, forKey: .lineWidth)
-            if let lineWidth {
-                guard lineWidth.isFinite, lineWidth > 0 else {
-                    throw DecodingError.dataCorruptedError(
-                        forKey: .lineWidth,
-                        in: container,
-                        debugDescription: "shape lineWidth must be finite and positive"
-                    )
-                }
-            }
-            self = .shape(
-                id: id,
-                shape: shape,
-                rect: rect,
-                points: points,
-                colorHex: colorHex,
-                fillHex: fillHex,
-                lineWidth: lineWidth
-            )
+            self = .shape(shape)
 
         case .platter:
             let id = try container.decodeIfPresent(String.self, forKey: .id)
@@ -648,14 +744,18 @@ public enum DesktopAction: Codable, Sendable, Equatable {
                 title: title,
                 body: body,
                 tintHex: tintHex,
-                cornerRadius: cornerRadius
+                cornerRadius: cornerRadius,
+                canvasId: canvasId
             )
 
         case .label:
             let id = try container.decodeIfPresent(String.self, forKey: .id)
             let point = try container.decode(NormalizedPoint.self, forKey: .point)
             let text = try container.decode(String.self, forKey: .text)
-            let style = try container.decodeIfPresent(String.self, forKey: .style)
+            let style = try container.decodeIfPresent(String.self, forKey: .style).map { value in
+                ["largeTitle", "title1", "title2", "title3", "headline", "body", "callout",
+                 "subheadline", "footnote", "caption1", "caption2"].first { $0.lowercased() == value.lowercased() } ?? value
+            }
             let colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
             let emphasized = try container.decodeIfPresent(Bool.self, forKey: .emphasized)
             self = .label(
@@ -664,12 +764,28 @@ public enum DesktopAction: Codable, Sendable, Equatable {
                 text: text,
                 style: style,
                 colorHex: colorHex,
-                emphasized: emphasized
+                emphasized: emphasized,
+                backgroundHex: try container.decodeIfPresent(String.self, forKey: .backgroundHex),
+                canvasId: canvasId
             )
 
         case .clearAnnotations:
             let targetId = try container.decodeIfPresent(String.self, forKey: .targetId)
-            self = .clearAnnotations(targetId: targetId)
+            self = .clearAnnotations(targetId: targetId, canvasId: canvasId)
+
+        case .canvas:
+            guard let canvasId else {
+                throw DecodingError.keyNotFound(CodingKeys.canvasId, .init(codingPath: decoder.codingPath, debugDescription: "Supply a canvas ID."))
+            }
+            let rect = try container.decodeIfPresent(NormalizedRect.self, forKey: .rect)
+            if rect?.isArea == false {
+                throw DecodingError.dataCorruptedError(forKey: .rect, in: container, debugDescription: "Use a nonempty canvas rect.")
+            }
+            self = .canvas(action: try container.decode(CanvasAction.self, forKey: .action), canvasId: canvasId,
+                           title: try container.decodeIfPresent(String.self, forKey: .title), rect: rect)
+
+        case .canvasList:
+            self = .canvasList
         }
     }
 
@@ -737,23 +853,14 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             try container.encode(title, forKey: .title)
             try container.encode(timeoutMs, forKey: .timeoutMs)
 
-        case let .ink(id, tool, points, colorHex, lineWidth):
-            try container.encodeIfPresent(id, forKey: .id)
-            try container.encode(tool, forKey: .tool)
-            try container.encode(points, forKey: .points)
-            try container.encodeIfPresent(colorHex, forKey: .colorHex)
-            try container.encodeIfPresent(lineWidth, forKey: .lineWidth)
+        case let .ink(ink):
+            try ink.encode(to: encoder)
 
-        case let .shape(id, shape, rect, points, colorHex, fillHex, lineWidth):
-            try container.encodeIfPresent(id, forKey: .id)
-            try container.encode(shape, forKey: .shape)
-            try container.encodeIfPresent(rect, forKey: .rect)
-            try container.encodeIfPresent(points, forKey: .points)
-            try container.encodeIfPresent(colorHex, forKey: .colorHex)
-            try container.encodeIfPresent(fillHex, forKey: .fillHex)
-            try container.encodeIfPresent(lineWidth, forKey: .lineWidth)
+        case let .shape(shape):
+            try shape.encode(to: encoder)
 
-        case let .platter(id, rect, title, body, tintHex, cornerRadius):
+        case let .platter(id, rect, title, body, tintHex, cornerRadius, canvasId):
+            try container.encodeIfPresent(canvasId, forKey: .canvasId)
             try container.encodeIfPresent(id, forKey: .id)
             try container.encode(rect, forKey: .rect)
             try container.encode(title, forKey: .title)
@@ -761,7 +868,9 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             try container.encodeIfPresent(tintHex, forKey: .tintHex)
             try container.encodeIfPresent(cornerRadius, forKey: .cornerRadius)
 
-        case let .label(id, point, text, style, colorHex, emphasized):
+        case let .label(id, point, text, style, colorHex, emphasized, backgroundHex, canvasId):
+            try container.encodeIfPresent(canvasId, forKey: .canvasId)
+            try container.encodeIfPresent(backgroundHex, forKey: .backgroundHex)
             try container.encodeIfPresent(id, forKey: .id)
             try container.encode(point, forKey: .point)
             try container.encode(text, forKey: .text)
@@ -769,8 +878,18 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             try container.encodeIfPresent(colorHex, forKey: .colorHex)
             try container.encodeIfPresent(emphasized, forKey: .emphasized)
 
-        case let .clearAnnotations(targetId):
+        case let .clearAnnotations(targetId, canvasId):
+            try container.encodeIfPresent(canvasId, forKey: .canvasId)
             try container.encodeIfPresent(targetId, forKey: .targetId)
+
+        case let .canvas(action, canvasId, title, rect):
+            try container.encode(action, forKey: .action)
+            try container.encode(canvasId, forKey: .canvasId)
+            try container.encodeIfPresent(title, forKey: .title)
+            try container.encodeIfPresent(rect, forKey: .rect)
+
+        case .canvasList:
+            break
         }
     }
 }
@@ -1313,7 +1432,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.op = try container.decode(DispatchOperation.self, forKey: .op)
         self.intent = try container.decodeIfPresent(String.self, forKey: .intent)
         self.userConfirmed = try container.decodeIfPresent(Bool.self, forKey: .userConfirmed)
-        self.action = try container.decode(DesktopAction.self, forKey: .action)
+        self.action = try DesktopAction(from: container.superDecoder(forKey: .action), dispatch: op)
     }
 
     public func encode(to encoder: any Encoder) throws {

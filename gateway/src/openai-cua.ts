@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { LIVE_DRAWING_TOOLS } from "./tools.js";
+import { convertGeminiSchemaToJsonSchema } from "./qwen-omni-live.js";
 import type {
   CuaFunctionCall,
   CuaModelAdapter,
@@ -60,6 +62,11 @@ export interface OpenAiToolDefinition {
 }
 
 export const CUA_INPUT_TOOLS: OpenAiToolDefinition["function"][] = [
+  ...LIVE_DRAWING_TOOLS.map(tool => ({
+    name: tool.name!,
+    description: tool.description!,
+    parameters: convertGeminiSchemaToJsonSchema(tool.parameters),
+  })),
   {
     name: "hold",
     description: "Hold a button and/or keys at normalized (x, y). Call release before typing, shortcuts or finishing.",

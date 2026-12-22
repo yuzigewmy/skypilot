@@ -298,6 +298,7 @@ public final class SessionCoordinator: ObservableObject {
     public let launcherPanel: LauncherPanel
     public let cursorPanel: AgentCursorPanel
     public let annotationOverlay: DesktopAnnotationOverlay
+    public let canvasWindows: DesktopCanvasWindows
     public let frameFence: ClientFrameFence
     public let screenAudioMixer: ScreenAudioMixer
 
@@ -390,6 +391,7 @@ public final class SessionCoordinator: ObservableObject {
         self.launcherPanel = launcherPanel ?? LauncherPanel()
         self.cursorPanel = cursorPanel ?? AgentCursorPanel()
         self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay()
+        self.canvasWindows = DesktopCanvasWindows(desktop: self.annotationOverlay)
         self.frameFence = frameFence
         self.screenAudioMixer = resolvedMixer
         self.transportFactory = transportFactory
@@ -622,6 +624,7 @@ public final class SessionCoordinator: ObservableObject {
         cancelEventLoop: Bool
     ) async {
         isSessionActive = false
+        canvasWindows.closeAll()
         cancelAllInFlightCommandTasks()
         actionExecutor.emergencyReleaseAllHeldInputs()
         cursorPanel.resolveActiveConfirmation(approved: false)
@@ -973,6 +976,7 @@ public final class SessionCoordinator: ObservableObject {
         cursorPanel.resolveActiveConfirmation(approved: false)
         syncConfirmationGateWithCursorPanel()
         annotationOverlay.apply(.clearAnnotations(targetId: nil), in: currentDisplayGeometry)
+        canvasWindows.closeAll()
 
         if isSessionActive {
             eventContinuation?.yield(
@@ -1001,6 +1005,8 @@ public final class SessionCoordinator: ObservableObject {
                 }
             }
         }
+        ids.formUnion(canvasWindows.excludedWindowIDs)
+        visibleIDs.formUnion(canvasWindows.canvases.values.filter(\.isVisible).compactMap(\.excludedWindowID))
         return ExcludedWindowSyncState(windowIDs: ids, visibleWindowIDs: visibleIDs)
     }
 
@@ -1054,9 +1060,11 @@ public final class SessionCoordinator: ObservableObject {
         if let pill = cursorPanel.activeConfirmPillScreenFrame {
             rects.append(pill)
         }
-        if annotationOverlay.isVisible {
-            rects += annotationOverlay.dismissHitRectsInOverlay.map {
-                $0.offsetBy(dx: currentDisplayGeometry.originX, dy: currentDisplayGeometry.originY)
+        for panel in [annotationOverlay] + canvasWindows.canvases.values where panel.isVisible {
+            let content = panel.contentRect(forFrameRect: panel.frame)
+            let height = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
+            rects += panel.dismissHitRectsInOverlay.map {
+                $0.offsetBy(dx: content.minX, dy: height - content.maxY)
             }
         }
         inputMonitor.updateFocusRoutingSnapshot(FocusRoutingSnapshot(
@@ -1177,6 +1185,7 @@ public final class SessionCoordinator: ObservableObject {
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if nowUptime - lastEscapeInterruptionUptime <= 0.5 {
                 annotationOverlay.apply(.clearAnnotations(targetId: nil), in: currentDisplayGeometry)
+                canvasWindows.closeAll()
             }
             lastEscapeInterruptionUptime = nowUptime
 
@@ -1270,11 +1279,11 @@ public final class SessionCoordinator: ObservableObject {
                 cursorPanel.cancelConfirmation(confirmId: confirmId)
                 syncConfirmationGateWithCursorPanel()
             }
-            if let targetAnnotationID = Self.annotationID(
-                for: payload.action,
-                fallbackCommandID: payload.commandId
-            ) {
-                annotationOverlay.dismissAnnotation(id: targetAnnotationID)
+            switch payload.action {
+            case .ink, .shape, .platter, .label:
+                let action = Self.withFallbackAnnotationID(payload.action, defaultID: payload.commandId)
+                canvasWindows.cancelDrawing(action)
+            default: break
             }
             if case .hold = payload.action, inFlightCommandTasks[payload.commandId] == nil {
                 actionExecutor.emergencyReleaseAllHeldInputs()
@@ -1408,26 +1417,30 @@ public final class SessionCoordinator: ObservableObject {
             }
             inFlightCommandTasks[commandId] = inspectTask
 
-        case .ink, .shape, .platter, .label, .clearAnnotations:
-            let withID = Self.withFallbackAnnotationID(
-                payload.action,
-                defaultID: payload.commandId
-            )
-            let resolvedAction = Self.unprojectAnnotationAction(
-                withID,
-                layout: currentMultiDisplayLayout
-            )
-            ensureAnnotationOverlayVisible(for: resolvedAction)
-            annotationOverlay.apply(resolvedAction, in: currentDisplayGeometry)
-            if payload.op == .ready {
-                sendOutboundAsync(
-                    .commandResult(
-                        commandId: payload.commandId,
-                        status: .ok,
-                        detail: nil,
-                        axSnapshot: nil
-                    )
-                )
+        case .ink, .shape, .platter, .label, .clearAnnotations, .canvas, .canvasList:
+            if payload.op != .ready {
+                switch payload.action {
+                case .canvas, .canvasList: return
+                case let .ink(ink) where ink.selectionEdit != nil: return
+                default: break
+                }
+            }
+            let withID = Self.withFallbackAnnotationID(payload.action, defaultID: payload.commandId)
+            let resolvedAction = Self.unprojectAnnotationAction(withID, layout: currentMultiDisplayLayout)
+            do {
+                let detail = try canvasWindows.apply(resolvedAction, in: currentDisplayGeometry, op: payload.op)
+                if resolvedAction.canvasId == nil && resolvedAction != .canvasList {
+                    ensureAnnotationOverlayVisible(for: resolvedAction)
+                }
+                if payload.op == .ready {
+                    sendOutboundAsync(.commandResult(
+                        commandId: payload.commandId, status: .ok, detail: detail, axSnapshot: nil
+                    ))
+                }
+            } catch {
+                sendOutboundAsync(.commandResult(
+                    commandId: payload.commandId, status: .error, detail: error.localizedDescription, axSnapshot: nil
+                ))
             }
 
         case .release:
@@ -1855,7 +1868,7 @@ public final class SessionCoordinator: ObservableObject {
                 return .stripBackgroundRejected
             }
 
-        case .hotkey, .release, .angle, .wait, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations:
+        case .hotkey, .release, .angle, .wait, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations, .canvas, .canvasList:
             return .executeOnActiveDisplay(action)
         }
     }
@@ -1869,27 +1882,23 @@ public final class SessionCoordinator: ObservableObject {
         }
 
         switch action {
-        case let .ink(id, tool, points, colorHex, lineWidth):
-            return .ink(
-                id: id,
-                tool: tool,
-                points: points.map { layout.projectCompositePointToActiveDisplayLocal($0) },
-                colorHex: colorHex,
-                lineWidth: lineWidth
-            )
+        case let .canvas(operation, id, title, rect):
+            return .canvas(action: operation, canvasId: id, title: title, rect: rect.map(layout.projectCompositeRectToActiveDisplayLocal))
+        case _ where action.canvasId != nil:
+            return action
 
-        case let .shape(id, shape, rect, points, colorHex, fillHex, lineWidth):
-            return .shape(
-                id: id,
-                shape: shape,
-                rect: rect.map { layout.projectCompositeRectToActiveDisplayLocal($0) },
-                points: points?.map { layout.projectCompositePointToActiveDisplayLocal($0) },
-                colorHex: colorHex,
-                fillHex: fillHex,
-                lineWidth: lineWidth
-            )
+        case var .ink(ink):
+            ink.points = ink.points.map(layout.projectCompositePointToActiveDisplayLocal)
+            ink.pasteAt = ink.pasteAt.map(layout.projectCompositePointToActiveDisplayLocal)
+            return .ink(ink)
 
-        case let .platter(id, rect, title, body, tintHex, cornerRadius):
+        case var .shape(shape):
+            shape.rect = shape.rect.map(layout.projectCompositeRectToActiveDisplayLocal)
+            shape.points = shape.points?.map(layout.projectCompositePointToActiveDisplayLocal)
+            shape.center = shape.center.map(layout.projectCompositePointToActiveDisplayLocal)
+            return .shape(shape)
+
+        case let .platter(id, rect, title, body, tintHex, cornerRadius, _):
             return .platter(
                 id: id,
                 rect: layout.projectCompositeRectToActiveDisplayLocal(rect),
@@ -1899,14 +1908,15 @@ public final class SessionCoordinator: ObservableObject {
                 cornerRadius: cornerRadius
             )
 
-        case let .label(id, point, text, style, colorHex, emphasized):
+        case let .label(id, point, text, style, colorHex, emphasized, backgroundHex, _):
             return .label(
                 id: id,
                 point: layout.projectCompositePointToActiveDisplayLocal(point),
                 text: text,
                 style: style,
                 colorHex: colorHex,
-                emphasized: emphasized
+                emphasized: emphasized,
+                backgroundHex: backgroundHex
             )
 
         default:
@@ -2059,6 +2069,10 @@ public final class SessionCoordinator: ObservableObject {
             self?.refreshExcludedWindowsIfNeeded()
             self?.refreshFocusRouting()
         }
+        canvasWindows.onWindowsChanged = { [weak self] in
+            self?.refreshExcludedWindowsIfNeeded()
+            self?.refreshFocusRouting()
+        }
         annotationOverlay.onDismissHitRectsChanged = { [weak self] in
             self?.refreshFocusRouting()
         }
@@ -2071,67 +2085,28 @@ public final class SessionCoordinator: ObservableObject {
         defaultID: String
     ) -> DesktopAction {
         switch action {
-        case let .ink(id, tool, points, colorHex, lineWidth):
-            let resolvedID = (id?.isEmpty == false) ? id : defaultID
-            return .ink(
-                id: resolvedID,
-                tool: tool,
-                points: points,
-                colorHex: colorHex,
-                lineWidth: lineWidth
-            )
+        case var .ink(ink):
+            if ink.id?.isEmpty != false { ink.id = defaultID }
+            return .ink(ink)
 
-        case let .shape(id, shape, rect, points, colorHex, fillHex, lineWidth):
-            let resolvedID = (id?.isEmpty == false) ? id : defaultID
-            return .shape(
-                id: resolvedID,
-                shape: shape,
-                rect: rect,
-                points: points,
-                colorHex: colorHex,
-                fillHex: fillHex,
-                lineWidth: lineWidth
-            )
+        case var .shape(shape):
+            if shape.id?.isEmpty != false { shape.id = defaultID }
+            return .shape(shape)
 
-        case let .platter(id, rect, title, body, tintHex, cornerRadius):
-            let resolvedID = (id?.isEmpty == false) ? id : defaultID
+        case let .platter(id, rect, title, body, tintHex, cornerRadius, canvasId):
             return .platter(
-                id: resolvedID,
-                rect: rect,
-                title: title,
-                body: body,
-                tintHex: tintHex,
-                cornerRadius: cornerRadius
+                id: id?.isEmpty == false ? id : defaultID, rect: rect, title: title, body: body,
+                tintHex: tintHex, cornerRadius: cornerRadius, canvasId: canvasId
             )
 
-        case let .label(id, point, text, style, colorHex, emphasized):
-            let resolvedID = (id?.isEmpty == false) ? id : defaultID
+        case let .label(id, point, text, style, colorHex, emphasized, backgroundHex, canvasId):
             return .label(
-                id: resolvedID,
-                point: point,
-                text: text,
-                style: style,
-                colorHex: colorHex,
-                emphasized: emphasized
+                id: id?.isEmpty == false ? id : defaultID, point: point, text: text, style: style,
+                colorHex: colorHex, emphasized: emphasized, backgroundHex: backgroundHex, canvasId: canvasId
             )
 
         default:
             return action
-        }
-    }
-
-    private static func annotationID(
-        for action: DesktopAction,
-        fallbackCommandID: String
-    ) -> String? {
-        switch action {
-        case let .ink(id, _, _, _, _),
-             let .shape(id, _, _, _, _, _, _),
-             let .platter(id, _, _, _, _, _),
-             let .label(id, _, _, _, _, _):
-            return (id?.isEmpty == false) ? id! : fallbackCommandID
-        default:
-            return nil
         }
     }
 
