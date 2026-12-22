@@ -22,6 +22,10 @@ $.NSRunningApplication.runningApplicationsWithBundleIdentifier("dev.skypilot.mac
 JXA
 }
 
+if [[ "${1:-}" == "--setup-signing" ]]; then
+  exec "${MACOS_DIR}/scripts/setup-local-signing.sh"
+fi
+
 if [[ "${1:-}" == "--stop" ]]; then
   stop_all
   echo "SkyPilot stopped."
@@ -38,6 +42,9 @@ if [[ "${1:-}" == "--gateway-only" ]]; then
 fi
 
 if [[ ( ! -x "/Applications/SkyPilot.app/Contents/MacOS/SkyPilot" && ! -x "${APP_BUNDLE}/Contents/MacOS/SkyPilot" ) || "${1:-}" == "--rebuild" ]]; then
+  if [[ -z "${SKYPILOT_CODESIGN_IDENTITY:-${DEVELOPER_ID_CERT:-}}" && ! -f "${HOME}/Library/Application Support/SkyPilot/codesign-identity" ]]; then
+    echo "Tip: Run ./start.sh --setup-signing to keep the same signing identity across rebuilds."
+  fi
   "${MACOS_DIR}/scripts/bundle-app.sh"
 else
   "${MACOS_DIR}/scripts/build-gateway.sh"
