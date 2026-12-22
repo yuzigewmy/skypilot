@@ -736,7 +736,8 @@ struct SessionCoordinatorClosedLoopTests {
         voice: MockVoiceAudioController,
         executor: MockDesktopActionExecutor,
         capturer: MockScreenCapturer,
-        inputMonitor: PhysicalInputMonitor
+        inputMonitor: PhysicalInputMonitor,
+        expectConfirmation: @MainActor (String?) async throws -> Void
     ) {
         let transport = MockWebSocketTransport()
         let voice = MockVoiceAudioController()
@@ -761,7 +762,15 @@ struct SessionCoordinatorClosedLoopTests {
             installHardwareEventTap: false
         )
 
-        return (coordinator, transport, voice, executor, capturer, inputMonitor)
+        func expectConfirmation(_ id: String?) async throws {
+            let deadline = ContinuousClock.now + .milliseconds(1500)
+            while coordinator.cursorPanel.activeConfirmationID != id, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10), clock: .continuous)
+            }
+            #expect(coordinator.cursorPanel.activeConfirmationID == id)
+        }
+
+        return (coordinator, transport, voice, executor, capturer, inputMonitor, expectConfirmation)
     }
 
     @Test("Session handshake, frame forwarding, voice playback, and voice.interrupted flush")
@@ -1177,8 +1186,7 @@ struct SessionCoordinatorClosedLoopTests {
             )
         )
         h.transport.simulateServerEnvelope(.commandDispatch(confirm1))
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_approve")
+        try await h.expectConfirmation("cfm_approve")
 
         h.coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
         let afterApprove = await h.transport.waitForSentCount(3)
@@ -1200,8 +1208,7 @@ struct SessionCoordinatorClosedLoopTests {
             )
         )
         h.transport.simulateServerEnvelope(.commandDispatch(confirm2Ready))
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_cancel_by_server")
+        try await h.expectConfirmation("cfm_cancel_by_server")
 
         let confirm2Cancelled = CommandDispatchPayload(
             commandId: "cmd_confirm_2",
@@ -1212,8 +1219,7 @@ struct SessionCoordinatorClosedLoopTests {
             action: confirm2Ready.action
         )
         h.transport.simulateServerEnvelope(.commandDispatch(confirm2Cancelled))
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+        try await h.expectConfirmation(nil)
         let decisionsForCancelled = h.transport.sentEnvelopes.filter {
             if case let .confirmDecision(cid, _) = $0 { return cid == "cfm_cancel_by_server" }
             return false
@@ -1235,8 +1241,7 @@ struct SessionCoordinatorClosedLoopTests {
             )
         )
         h.transport.simulateServerEnvelope(.commandDispatch(confirm3))
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_escape")
+        try await h.expectConfirmation("cfm_escape")
 
         _ = h.inputMonitor.recordKeyDownEvent(
             userData: 0,
@@ -1494,8 +1499,7 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_hotkey_decline")
+        try await h.expectConfirmation("local_cmd_hotkey_decline")
         h.coordinator.cursorPanel.resolveActiveConfirmation(approved: false)
 
         let afterDecline = await h.transport.waitForSentCount(6)
@@ -1521,8 +1525,7 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_hotkey_approve")
+        try await h.expectConfirmation("local_cmd_hotkey_approve")
         h.coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
 
         let afterLocalApprove = await h.transport.waitForSentCount(7)
@@ -1587,8 +1590,7 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_confirm_gate")
+        try await h.expectConfirmation("local_cmd_confirm_gate")
         let pillRect = try #require(h.coordinator.cursorPanel.activeConfirmPillScreenFrame)
         let pillCenter = CGPoint(x: pillRect.midX, y: pillRect.midY)
 
@@ -1719,8 +1721,7 @@ struct SessionCoordinatorClosedLoopTests {
             action: .hotkey(keys: ["Command", "Q"])
         )
         h.transport.simulateServerEnvelope(.commandDispatch(localConfirmCmd))
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "local_cmd_local_cancel")
+        try await h.expectConfirmation("local_cmd_local_cancel")
 
         h.transport.simulateServerEnvelope(
             .commandDispatch(
@@ -1734,8 +1735,7 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
+        try await h.expectConfirmation(nil)
 
         // 2. Draw an annotation, then trigger double-Escape within 500ms -> clears DesktopAnnotationOverlay!
         h.transport.simulateServerEnvelope(
@@ -2162,8 +2162,7 @@ struct SessionCoordinatorClosedLoopTests {
                 )
             )
         )
-        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
-        #expect(h.coordinator.cursorPanel.activeConfirmationID == "cfm_afk")
+        try await h.expectConfirmation("cfm_afk")
         let afkPillRect = try #require(h.coordinator.cursorPanel.activeConfirmPillScreenFrame)
 
         // Micro-drag finger slip within +8pt of ConfirmPill -> suppressed!
