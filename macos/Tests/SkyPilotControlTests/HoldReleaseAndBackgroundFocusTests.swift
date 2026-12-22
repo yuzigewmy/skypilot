@@ -302,4 +302,31 @@ struct HoldReleaseAndBackgroundFocusTests {
         monitor.updateFocusRoutingSnapshot(.init(launcherIsKey: false, frontmostPID: 30))
         #expect(monitor.recordObservedEvent(userData: 0, scope: .keyboard))
     }
+
+    @Test("Topmost visible non-self layer-0 window is treated as active target while occluded windows remain background")
+    func topmostNonSelfWindowDetection() {
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800).dictionaryRepresentation as NSDictionary
+        let windows: [[String: Any]] = [
+            [
+                kCGWindowOwnerPID as String: NSNumber(value: 999),
+                kCGWindowLayer as String: NSNumber(value: 25),
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowBounds as String: bounds
+            ],
+            [
+                kCGWindowOwnerPID as String: NSNumber(value: 501),
+                kCGWindowLayer as String: NSNumber(value: 0),
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowBounds as String: bounds
+            ],
+            [
+                kCGWindowOwnerPID as String: NSNumber(value: 602),
+                kCGWindowLayer as String: NSNumber(value: 0),
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowBounds as String: bounds
+            ]
+        ]
+        #expect(WindowTargetResolver.isTopmostNonSelfWindowOwner(windows, pid: 501, selfPID: 999) == true)
+        #expect(WindowTargetResolver.isTopmostNonSelfWindowOwner(windows, pid: 602, selfPID: 999) == false)
+    }
 }

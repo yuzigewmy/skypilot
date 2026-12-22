@@ -71,7 +71,7 @@ public enum MultiDisplayCompositor {
             return nil
         }
 
-        ctx.interpolationQuality = .medium
+        ctx.interpolationQuality = .high
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
 
@@ -250,7 +250,7 @@ public enum MultiDisplayCompositor {
         }
 
         var fullSizeQualities: [Double] = [clampedInitial]
-        for candidate in [0.54, 0.38, 0.26] where candidate < clampedInitial - 0.02 {
+        for candidate in [0.62, 0.56, 0.48, 0.40, 0.30] where candidate < clampedInitial - 0.02 {
             fullSizeQualities.append(candidate)
         }
 
@@ -281,7 +281,7 @@ public enum MultiDisplayCompositor {
                 continue
             }
 
-            for q in [0.52, 0.36, 0.22] {
+            for q in [0.60, 0.48, 0.36, 0.22] {
                 if let data = encodeCGImageToJPEG(scaledCG, quality: q), data.count <= maxBytes {
                     return EncodedFrameJPEG(
                         jpegData: data,
@@ -324,7 +324,7 @@ public enum MultiDisplayCompositor {
         ) else {
             return nil
         }
-        ctx.interpolationQuality = .medium
+        ctx.interpolationQuality = .high
         ctx.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
         return ctx.makeImage()
     }

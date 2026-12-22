@@ -38,7 +38,7 @@ const SAFETY_DECISION_SCHEMA = {
   properties: {
     decision: {
       type: "string",
-      enum: ["require_confirmation", "block"],
+      enum: ["allow", "require_confirmation", "block"],
     },
     explanation: {
       type: "string",
@@ -109,7 +109,6 @@ export const CUA_INPUT_TOOLS: OpenAiToolDefinition["function"][] = [
 ];
 
 export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
-  ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, function: tool })),
   {
     type: "function",
     function: {
@@ -269,7 +268,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
     function: {
       name: "type",
       description:
-        "Type text. Supply normalized 0..1000 coordinates {x, y} for the editable field to type into a background app without activating it.",
+        "Type text at optional normalized 0..1000 coordinates {x, y} (focusing/clicking the target field) or into the currently focused field.",
       parameters: {
         type: "object",
         properties: {
@@ -481,6 +480,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       },
     },
   },
+  ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, function: tool })),
 ];
 
 type ChatContentPart =

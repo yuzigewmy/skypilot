@@ -312,6 +312,11 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
             return
         }
         promptTextField.stringValue = ""
+        makeFirstResponder(nil)
+        updateInputWellFocusBorder(isFocused: false)
+        if isKeyWindow {
+            resignKey()
+        }
         onSubmitPrompt?(clamped)
     }
 

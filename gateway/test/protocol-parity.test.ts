@@ -115,5 +115,7 @@ describe("drawing wire parity", () => {
     }
     expect(mapCuaCallToDesktopActions("draw_screen_annotation", { ...selection, points, speed: 1 })
       .unsupportedReason).toMatch(/selection/i);
+    expect(OPENAI_CUA_TOOLS[0]?.function.name).toBe("click");
+    expect(JSON.stringify(OPENAI_CUA_TOOLS[0]?.function.parameters)).toContain('"allow"');
   });
 });

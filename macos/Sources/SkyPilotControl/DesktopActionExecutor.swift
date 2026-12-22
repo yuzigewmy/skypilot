@@ -912,17 +912,31 @@ public final class LiveTypingTarget {
     private let field: AXUIElement
     private var didFocus = false
 
+    init(
+        pid: pid_t,
+        point: CGPoint?,
+        background: Bool,
+        generation: UInt64,
+        field: AXUIElement
+    ) {
+        self.pid = pid
+        self.point = point
+        self.background = background
+        self.generation = generation
+        self.field = field
+    }
+
     init(point: CGPoint?, resolver: WindowTargetResolver, generation: UInt64) throws {
         let backgroundPID = try point.flatMap { try resolver.backgroundPID($0) }
         guard let pid = backgroundPID ?? resolver.foregroundPID() else {
             throw DesktopActionExecutorError.targetWindowUnavailable
         }
+        let original = if let point { resolver.fieldAtPoint(pid, point) } else { resolver.focusedField(pid) }
+        guard let original else { throw DesktopActionExecutorError.targetWindowUnavailable }
         self.pid = pid
         self.point = point
         self.background = backgroundPID != nil
         self.generation = generation
-        let original = if let point { resolver.fieldAtPoint(pid, point) } else { resolver.focusedField(pid) }
-        guard let original else { throw DesktopActionExecutorError.targetWindowUnavailable }
         self.field = original
     }
 
@@ -1100,10 +1114,31 @@ public actor DesktopActionExecutor {
 
     @MainActor
     public func prepareLiveTyping(at point: NormalizedPoint?, in display: DisplayGeometry) throws -> LiveTypingTarget? {
-        try LiveTypingTarget(
-            point: point.map { CoordinateMapper.toScreenPoint($0, in: display) },
+        let screenPoint = point.map { CoordinateMapper.toScreenPoint($0, in: display) }
+        let generation = syncHeldState.withLock { $0.interruptionGeneration }
+        if let screenPoint {
+            let backgroundPID = try windowTargetResolver.backgroundPID(screenPoint)
+            guard let pid = backgroundPID ?? windowTargetResolver.foregroundPID() else {
+                throw DesktopActionExecutorError.targetWindowUnavailable
+            }
+            if let field = windowTargetResolver.fieldAtPoint(pid, screenPoint) {
+                return LiveTypingTarget(
+                    pid: pid,
+                    point: screenPoint,
+                    background: backgroundPID != nil,
+                    generation: generation,
+                    field: field
+                )
+            }
+            if backgroundPID == nil {
+                return nil
+            }
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+        return try LiveTypingTarget(
+            point: nil,
             resolver: windowTargetResolver,
-            generation: syncHeldState.withLock { $0.interruptionGeneration }
+            generation: generation
         )
     }
 
@@ -1112,16 +1147,39 @@ public actor DesktopActionExecutor {
         didType: @escaping @Sendable (Character) -> Void,
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
-        guard let target else { throw DesktopActionExecutorError.targetWindowUnavailable }
-        try ensureActive(generation: target.generation)
-        if let error = preflightError(for: .type(text: text)) { throw error }
-        if point != nil, let position = target.point {
-            currentAICursorPosition = position
-            await cursorUpdater(position, currentCursorAngleDegrees, false)
+        if let target {
+            try ensureActive(generation: target.generation)
+            if let error = preflightError(for: .type(text: text)) { throw error }
+            if point != nil, let position = target.point {
+                currentAICursorPosition = position
+                await cursorUpdater(position, currentCursorAngleDegrees, false)
+            }
+            try await performTyping(
+                text: text, pressEnter: false, clearFirst: false,
+                targetPID: target.pid, generation: target.generation, liveTarget: target, didType: didType
+            )
+            return
+        }
+
+        let executionGeneration = syncHeldState.withLock { $0.interruptionGeneration }
+        try ensureActive(generation: executionGeneration)
+        if let error = preflightError(for: .type(text: text, point: point)) { throw error }
+        if let point {
+            let screenTarget = CoordinateMapper.toScreenPoint(point, in: display)
+            try await performClickSequence(
+                at: screenTarget,
+                button: .left,
+                clickCount: 1,
+                generation: executionGeneration,
+                cursorUpdater: cursorUpdater
+            )
+            if sleepBetweenFrames {
+                try await performCancellableWait(milliseconds: 24, generation: executionGeneration)
+            }
         }
         try await performTyping(
             text: text, pressEnter: false, clearFirst: false,
-            targetPID: target.pid, generation: target.generation, liveTarget: target, didType: didType
+            targetPID: nil, generation: executionGeneration, liveTarget: nil, didType: didType
         )
     }
 
@@ -1664,8 +1722,10 @@ public actor DesktopActionExecutor {
             } else {
                 key = DesktopTextLayout.resolveTypingEvent(for: character, snapshot: typingSnapshot)
             }
-            if let liveTarget, let didType {
-                try await liveTarget.validateField(windowTargetResolver)
+            if let didType {
+                if let liveTarget {
+                    try await liveTarget.validateField(windowTargetResolver)
+                }
                 try pressKey(
                     keyCode: key.keyCode, flags: key.flags, unicodeText: key.unicodeText,
                     generation: generation, targetPID: targetPID, onPosted: { didType(character) }

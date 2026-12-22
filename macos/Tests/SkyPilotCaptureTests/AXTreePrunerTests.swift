@@ -908,4 +908,31 @@ struct AXTreePrunerTests {
         #expect(hasDarkCursorCorePixel == true)
         #expect(farAllUniform == true)
     }
+
+    @Test("Topmost display fallback preserves bundleIdentifier and bundleURL so Chromium/Electron manual AX activates when SkyPilot is regular frontmost")
+    func topmostWindowOwnerSnapshotPreservesBundleMetadataForManualAX() {
+        let chromeURL = URL(fileURLWithPath: "/Applications/Google Chrome.app")
+        let snapshot = AXWindowInspector.makeTopmostWindowOwnerSnapshot(
+            ownerPID: 4242,
+            fallbackOwnerName: "Google Chrome"
+        ) { pid in
+            #expect(pid == 4242)
+            return (
+                launchTime: 123.5,
+                bundleIdentifier: "com.google.Chrome",
+                bundleURL: chromeURL,
+                localizedName: "Google Chrome"
+            )
+        }
+        #expect(snapshot.pid == 4242)
+        #expect(snapshot.launchTime == 123.5)
+        #expect(snapshot.bundleIdentifier == "com.google.Chrome")
+        #expect(snapshot.bundleURL == chromeURL)
+        #expect(
+            AXWindowInspector.shouldEnableManualAccessibility(
+                bundleIdentifier: snapshot.bundleIdentifier,
+                bundleURL: snapshot.bundleURL
+            ) == true
+        )
+    }
 }

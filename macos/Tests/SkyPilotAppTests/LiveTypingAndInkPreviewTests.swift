@@ -440,4 +440,46 @@ struct LiveTypingAndInkPreviewTests {
         )
         #expect(decision == .block(reason: "Secure text field at target point"))
     }
+
+    @Test("Foreground web control without pre-click AXTextField clicks once on first burst and streams deltas cleanly")
+    func foregroundWebControlClickFallbackDuringLiveTyping() async throws {
+        let recorded = OSAllocatedUnfairLock(initialState: [CGEventType]())
+        let backend = CGEventPostingBackend(
+            cursorLocationProvider: { CGPoint(x: 100, y: 100) },
+            warpHandler: { _, _ in },
+            eventSink: { event in
+                let kind = event.type
+                recorded.withLock { $0.append(kind) }
+            },
+            targetedEventSink: { _, _ in Issue.record("Expected foreground HID events after click fallback") }
+        )
+        let resolver = WindowTargetResolver(
+            backgroundPID: { _ in nil },
+            foregroundPID: { 501 },
+            focusedField: { _ in nil },
+            fieldAtPoint: { _, _ in nil }
+        )
+        let realExecutor = DesktopActionExecutor(
+            backend: backend,
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            inputMonitor: monitor,
+            windowTargetResolver: resolver,
+            preserveUserCursor: false,
+            sleepBetweenFrames: false
+        )
+        let coordinator = try await start(backend: realExecutor)
+        defer { Task { await coordinator.shutdown() } }
+        let point = NormalizedPoint(x: 120, y: 580)
+        frame()
+        send(.begin, .type(text: "", point: point))
+        send(.delta, .type(text: "Agnes", point: point))
+        send(.delta, .type(text: "harness", point: point))
+        send(.ready, .type(text: "Agnesharness", point: point))
+        try await waitFor { !results.isEmpty }
+        #expect(results.map(\.status) == [.ok])
+        let posted = recorded.withLock { $0 }
+        #expect(posted.filter { $0 == .leftMouseDown }.count == 1)
+        #expect(posted.filter { $0 == .leftMouseUp }.count == 1)
+        #expect(posted.filter { $0 == .keyDown }.count == "Agnesharness".count)
+    }
 }

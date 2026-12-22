@@ -163,6 +163,8 @@ public enum AXWindowInspector {
         if let scopedDisplay,
            resolvedApp.map({ isValidTargetProcess(pid: $0.pid) && doesProcessHaveWindowOnDisplay(pid: $0.pid, display: scopedDisplay) }) != true {
             resolvedApp = resolveTopmostWindowOwnerOnDisplay(scopedDisplay)
+        } else if resolvedApp.map({ isValidTargetProcess(pid: $0.pid) }) != true {
+            resolvedApp = resolveTopmostWindowOwnerOnDisplay(displayGeometry)
         }
 
         guard let frontApp = resolvedApp else {
@@ -415,6 +417,9 @@ public enum AXWindowInspector {
                 }
                 cache.insert(cacheKey)
             }
+            if status == .success {
+                Thread.sleep(forTimeInterval: 0.08)
+            }
         }
     }
 
@@ -555,16 +560,41 @@ public enum AXWindowInspector {
             let center = CGPoint(x: bounds.midX, y: bounds.midY)
             if displayRect.contains(center) {
                 let ownerName = info[kCGWindowOwnerName as String] as? String
-                return FrontmostAppSnapshot(
-                    pid: ownerPID,
-                    launchTime: nil,
-                    bundleIdentifier: nil,
-                    bundleURL: nil,
-                    localizedName: ownerName
+                return makeTopmostWindowOwnerSnapshot(
+                    ownerPID: ownerPID,
+                    fallbackOwnerName: ownerName
                 )
             }
         }
         return nil
+    }
+
+    static func makeTopmostWindowOwnerSnapshot(
+        ownerPID: pid_t,
+        fallbackOwnerName: String?,
+        runningAppLookup: (pid_t) -> (
+            launchTime: TimeInterval?,
+            bundleIdentifier: String?,
+            bundleURL: URL?,
+            localizedName: String?
+        )? = { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+            return (
+                app.launchDate?.timeIntervalSinceReferenceDate,
+                app.bundleIdentifier,
+                app.bundleURL,
+                app.localizedName
+            )
+        }
+    ) -> FrontmostAppSnapshot {
+        let meta = runningAppLookup(ownerPID)
+        return FrontmostAppSnapshot(
+            pid: ownerPID,
+            launchTime: meta?.launchTime,
+            bundleIdentifier: meta?.bundleIdentifier,
+            bundleURL: meta?.bundleURL,
+            localizedName: meta?.localizedName ?? fallbackOwnerName
+        )
     }
 
     private static func extractNode(

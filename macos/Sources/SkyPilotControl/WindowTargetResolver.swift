@@ -43,8 +43,46 @@ public struct WindowTargetResolver: Sendable {
         guard let pid = context.targetPointPID else {
             throw DesktopActionExecutorError.targetWindowUnavailable
         }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        if NSApp?.keyWindow == nil,
+           context.frontmostPID == selfPID,
+           isTopmostNonSelfApplicationWindow(pid: pid, selfPID: selfPID) {
+            return nil
+        }
         // The nonactivating launcher can own keyboard focus without changing frontmostApplication.
         return pid == context.frontmostPID && NSApp?.keyWindow == nil ? nil : pid
+    }
+
+    private static func isTopmostNonSelfApplicationWindow(pid: pid_t, selfPID: pid_t) -> Bool {
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+        return isTopmostNonSelfWindowOwner(windowList, pid: pid, selfPID: selfPID)
+    }
+
+    internal static func isTopmostNonSelfWindowOwner(
+        _ windowList: [[String: Any]],
+        pid: pid_t,
+        selfPID: pid_t
+    ) -> Bool {
+        for info in windowList {
+            guard let ownerNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let ownerPID = pid_t(ownerNum.int32Value)
+            if ownerPID <= 0 || ownerPID == selfPID { continue }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer != 0 { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            if alpha <= 0.01 { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 16, bounds.height >= 16
+            else { continue }
+            return ownerPID == pid
+        }
+        return false
     }
 
     public static func isSecureField(pid: pid_t, point: CGPoint) -> Bool {
