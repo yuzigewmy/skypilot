@@ -65,6 +65,8 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       "inspect_active_window",
       "open_application_or_url",
       "run_desktop_automation",
+      "vfs_memory",
+      "manage_task",
     ]);
     for (const tool of tools) {
       expect(tool.type).toBe("function");

@@ -19,6 +19,7 @@ const DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION = [
   "2. Prefer inspect_active_window whenever targeting small icons, toolbar buttons, browser tabs, text fields, or dense menus, or if a previous click produced minimal visual change — it returns exact @(x,y) element coordinates in 0..1000 space plus the focused UI element and selected text.",
   "3. Prefer reliable macOS keyboard shortcuts via hotkey (e.g. ['Command', 'l'] to focus browser address bar, ['Command', 't'] for new tab, ['Command', 'f'] for find, ['Spotlight'], ['MissionControl']) when faster than pixel clicking.",
   "4. Never blindly repeat an identical click at the same (x, y) if Confirmed commands show it already ran with minimal visual change; inspect or adjust coordinates using the visible AI cursor arrow.",
+  "5. Use vfs_memory (preferences.md, notes.md, task<N>/<slug>.md) and manage_task to record or consult persistent user preferences and multi-step task progress.",
   "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
   "When a single action (such as opening a URL/app, clicking a clearly visible target, pressing a shortcut, or typing/submitting into a focused field) completely satisfies the user's goal, set done=true on that tool call so execution finishes immediately without an extra verification round-trip. For multi-step workflows where you need to inspect the resulting UI next, omit done or set done=false.",
   "Omit safety_decision for normal safe actions; ONLY set safety_decision to { decision: 'require_confirmation', explanation: '...' } before destructive, financial, external-publishing, application-quitting, or file-deleting actions.",
@@ -338,6 +339,88 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
         properties: {
           intent: { type: "string" },
         },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "vfs_memory",
+      description:
+        "List, read (1-based offset/limit), write, append, search, or patch (*** Begin Patch ... *** End Patch) persistent VFS markdown files such as preferences.md, notes.md, or task1/notes.md.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "read", "write", "append", "search", "patch"],
+            description: "VFS memory operation to perform.",
+          },
+          path: {
+            type: "string",
+            description:
+              "VFS path such as 'preferences.md', 'notes.md', or 'task1/notes.md'.",
+          },
+          contents: {
+            type: "string",
+            description: "Markdown text for write or append.",
+          },
+          offset: {
+            type: "integer",
+            description: "Optional 1-based starting line number for read.",
+          },
+          limit: {
+            type: "integer",
+            description: "Optional max lines for read or max matches for search.",
+          },
+          query: {
+            type: "string",
+            description: "Search query string for action='search'.",
+          },
+          characters: {
+            type: "integer",
+            description: "Optional max snippet length in characters for search.",
+          },
+          patch: {
+            type: "string",
+            description:
+              "Patch enclosed in '*** Begin Patch' and '*** End Patch' for action='patch'.",
+          },
+          intent: { type: "string" },
+        },
+        required: ["action"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "manage_task",
+      description:
+        "Activate, pause, dismiss, or finish persistent tasks in the task checkpoint store.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["activate", "pause", "dismiss", "finish"],
+            description: "Task lifecycle transition.",
+          },
+          taskId: {
+            type: "integer",
+            description: "Optional existing task ID; omit on activate to create a new active task.",
+          },
+          title: {
+            type: "string",
+            description: "Optional task title when activating or updating a task.",
+          },
+          summary: {
+            type: "string",
+            description: "Optional progress or completion summary.",
+          },
+          intent: { type: "string" },
+        },
+        required: ["action"],
       },
     },
   },

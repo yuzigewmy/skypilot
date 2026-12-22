@@ -42,6 +42,11 @@ import {
   type ServerEnvelope,
   type SessionStartEnvelope,
 } from "./protocol.js";
+import {
+  TaskCheckpointStore,
+  executeManageTaskToolCall,
+  executeVfsMemoryToolCall,
+} from "./task-store.js";
 import { mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export const SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
@@ -50,6 +55,8 @@ export interface GatewayServerOptions {
   port: number;
   host?: string;
   apiKey?: string;
+  dbPath?: string;
+  taskStore?: TaskCheckpointStore;
   liveFactory?: () => LiveModelAdapter;
   cuaAdapter?: CuaModelAdapter;
   cuaFactory?: () => CuaModelAdapter;
@@ -220,6 +227,80 @@ export function resolveCuaProvider(
   };
 }
 
+const LOOPBACK_HOST_HEADER_NAMES = new Set([
+  "127.0.0.1",
+  "localhost",
+  "[::1]",
+  "::1",
+]);
+
+function extractHostHeaderHostname(rawHost: string): string {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return "";
+  }
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx < 0) {
+      return "";
+    }
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.length > 0 && !/^:\d+$/.test(rest)) {
+      return "";
+    }
+    return trimmed.slice(0, closeIdx + 1);
+  }
+  if (trimmed === "::1") {
+    return "::1";
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx < 0) {
+    return trimmed;
+  }
+  const rest = trimmed.slice(colonIdx + 1);
+  if (!/^\d+$/.test(rest)) {
+    return "";
+  }
+  return trimmed.slice(0, colonIdx);
+}
+
+export function isTrustedLocalNonBrowserRequest(
+  req: http.IncomingMessage,
+): boolean {
+  const remoteAddr = req.socket.remoteAddress ?? "";
+  const isLoopback =
+    remoteAddr === "127.0.0.1" ||
+    remoteAddr === "::1" ||
+    remoteAddr === "::ffff:127.0.0.1";
+  if (!isLoopback) {
+    return false;
+  }
+
+  if (req.headers.origin !== undefined) {
+    return false;
+  }
+
+  const secFetchSite = req.headers["sec-fetch-site"];
+  if (secFetchSite !== undefined) {
+    if (Array.isArray(secFetchSite)) {
+      if (secFetchSite.some((v) => v.trim().toLowerCase() !== "none")) {
+        return false;
+      }
+    } else if (secFetchSite.trim().toLowerCase() !== "none") {
+      return false;
+    }
+  }
+
+  if (req.headers.host !== undefined) {
+    const hostname = extractHostHeaderHostname(req.headers.host);
+    if (!LOOPBACK_HOST_HEADER_NAMES.has(hostname)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function safeParsePathname(rawUrl: string | undefined): string | null {
   if (rawUrl === undefined) {
     return "/";
@@ -271,6 +352,7 @@ class GatewaySessionConnection {
   private readonly ws: WebSocket;
   private readonly supervisor: LiveSessionSupervisor;
   private readonly createCuaAdapter: () => CuaModelAdapter;
+  private readonly taskStore: TaskCheckpointStore;
   private cuaAdapter: CuaModelAdapter | null = null;
   private readonly fence = new CausalFrameFence();
   private cuaRunner: CuaRunner | null = null;
@@ -297,6 +379,7 @@ class GatewaySessionConnection {
 
   public constructor(params: {
     ws: WebSocket;
+    taskStore: TaskCheckpointStore;
     liveFactory: () => LiveModelAdapter;
     cuaFactory: () => CuaModelAdapter;
     requireGeminiApiKey: boolean;
@@ -309,6 +392,7 @@ class GatewaySessionConnection {
     commandTimeoutMs: number;
   }) {
     this.ws = params.ws;
+    this.taskStore = params.taskStore;
     this.createCuaAdapter = params.cuaFactory;
     this.requireGeminiApiKey = params.requireGeminiApiKey;
     this.configuredApiKey = params.configuredApiKey;
@@ -334,6 +418,7 @@ class GatewaySessionConnection {
       this.cuaRunner = new CuaRunner({
         adapter: this.cuaAdapter,
         fence: this.fence,
+        taskStore: this.taskStore,
         freshFrameTimeoutMs: this.cuaFreshFrameTimeoutMs,
         postActionFrameWaitMs: this.cuaPostActionFrameWaitMs,
         confirmTimeoutMs: this.confirmTimeoutMs,
@@ -801,8 +886,11 @@ class GatewaySessionConnection {
 
     try {
       const { adapter: cuaAdapter } = this.ensureCuaRunner();
+      const bootstrapMemory = this.taskStore.buildBootstrapMemoryContext();
       await this.supervisor.start({
         customInstructions: msg.customInstructions,
+        ...(bootstrapMemory.length > 0 ? { memoryContext: bootstrapMemory } : {}),
+        getMemoryContext: () => this.taskStore.buildBootstrapMemoryContext(),
         voiceName: msg.voiceName,
         callbacks: {
           onAudio: (pcm24Base64) => {
@@ -986,6 +1074,43 @@ class GatewaySessionConnection {
               type: "session.status",
               interactionStatus: this.lastLiveStatus,
             });
+          }
+        }
+        return;
+      }
+
+      if (call.name === "vfs_memory" || call.name === "manage_task") {
+        this.pushTrace({
+          kind: call.name,
+          action: call.args.action,
+          ...(typeof call.args.path === "string" ? { path: call.args.path } : {}),
+        });
+        try {
+          const response =
+            call.name === "vfs_memory"
+              ? executeVfsMemoryToolCall(this.taskStore, call.args)
+              : executeManageTaskToolCall(this.taskStore, call.args);
+          if (canSendToolResponse()) {
+            await this.supervisor.sendToolResponse([
+              {
+                id: call.id,
+                name: call.name,
+                response,
+              },
+            ]);
+          }
+        } catch (err) {
+          if (canSendToolResponse()) {
+            await this.supervisor.sendToolResponse([
+              {
+                id: call.id,
+                name: call.name,
+                response: {
+                  status: "error",
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              },
+            ]);
           }
         }
         return;
@@ -1323,6 +1448,13 @@ export function createGatewayServer(
   const liveFrameMinIntervalMs = opts.liveFrameMinIntervalMs ?? 1000;
   const commandTimeoutMs = opts.commandTimeoutMs ?? 15000;
   const maxPayload = opts.maxPayloadBytes ?? SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES;
+  const ownsTaskStore = opts.taskStore === undefined;
+  const taskStore =
+    opts.taskStore ??
+    new TaskCheckpointStore({
+      dbPath: opts.dbPath,
+      ephemeralPort: opts.port === 0,
+    });
 
   const usesDefaultLiveAdapter = opts.liveFactory === undefined;
 
@@ -1391,26 +1523,59 @@ export function createGatewayServer(
       return;
     }
 
-    const remoteAddr = req.socket.remoteAddress ?? "";
-    const isLoopback =
-      remoteAddr === "127.0.0.1" ||
-      remoteAddr === "::1" ||
-      remoteAddr === "::ffff:127.0.0.1";
+    const isProtectedLocalRoute =
+      (method === "GET" && pathname === "/v1/memory/files") ||
+      (method === "GET" && pathname === "/v1/session/status") ||
+      (method === "POST" &&
+        (pathname === "/v1/session/prompt" ||
+          pathname === "/v1/session/input"));
 
-    if (isLoopback && method === "GET" && pathname === "/v1/session/status") {
+    if (isProtectedLocalRoute && !isTrustedLocalNonBrowserRequest(req)) {
+      const forbidden = JSON.stringify({ ok: false, error: "Forbidden" });
+      res.writeHead(403, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Length": Buffer.byteLength(forbidden),
+      });
+      res.end(forbidden);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/v1/memory/files") {
+      const snapshot = taskStore.getDiagnosticSnapshot();
       const payload = JSON.stringify({
         ok: true,
-        sessions: [...activeConnections].map((c) => c.getDebugSnapshot()),
+        generation: snapshot.generation,
+        activeTask: snapshot.activeTask,
+        files: snapshot.files,
       });
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
         "Content-Length": Buffer.byteLength(payload),
       });
       res.end(payload);
       return;
     }
 
-    if (isLoopback && method === "POST" && pathname === "/v1/session/prompt") {
+    if (method === "GET" && pathname === "/v1/session/status") {
+      const payload = JSON.stringify({
+        ok: true,
+        sessions: [...activeConnections].map((c) => c.getDebugSnapshot()),
+      });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Length": Buffer.byteLength(payload),
+      });
+      res.end(payload);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/session/prompt") {
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       req.on("data", (chunk: Buffer) => {
@@ -1505,6 +1670,7 @@ export function createGatewayServer(
     rawSockets.add(ws);
     const sessionConn = new GatewaySessionConnection({
       ws,
+      taskStore,
       liveFactory,
       cuaFactory: resolveCuaAdapter,
       requireGeminiApiKey: usesDefaultLiveAdapter,
@@ -1528,6 +1694,13 @@ export function createGatewayServer(
   const ready = new Promise<number>((resolve, reject) => {
     const onError = (err: Error): void => {
       server.off("listening", onListening);
+      if (ownsTaskStore) {
+        try {
+          taskStore.close();
+        } catch {
+          // Ignore close errors during failed server bind.
+        }
+      }
       reject(err);
     };
     const onListening = (): void => {
@@ -1579,6 +1752,10 @@ export function createGatewayServer(
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
+    }
+
+    if (ownsTaskStore) {
+      taskStore.close();
     }
   };
 

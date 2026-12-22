@@ -8,6 +8,11 @@ import {
   type InputNackEnvelope,
   type NormalizedPoint,
 } from "./protocol.js";
+import {
+  TaskCheckpointStore,
+  executeManageTaskToolCall,
+  executeVfsMemoryToolCall,
+} from "./task-store.js";
 import { clampNormalizedCoord, clampNormalizedPoint } from "./tools.js";
 
 export interface CuaFunctionCall {
@@ -73,10 +78,56 @@ export type CuaAbortReason =
 const DEFAULT_CUA_SYSTEM_INSTRUCTION = [
   "You are SkyPilot's macOS background GUI automation specialist powered by Gemini 4 Hydrogen.",
   "All screen coordinates use integer normalized 0..1000 space (0,0 top-left; 1000,1000 bottom-right).",
+  "Use vfs_memory and manage_task to read or update persistent user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
   "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
   "Never interact with password managers, system authentication prompts, or destructive actions without clear intent.",
   "When the user's requested goal is satisfied on screen, stop calling tools and summarize what you completed.",
 ].join(" ");
+
+export const GEMINI_CUA_MEMORY_TOOLS: Interactions.Tool[] = [
+  {
+    type: "function",
+    name: "vfs_memory",
+    description:
+      "List, read (1-based offset/limit), write, append, search, or patch (*** Begin Patch ... *** End Patch) persistent VFS markdown files such as preferences.md, notes.md, or task1/notes.md.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "read", "write", "append", "search", "patch"],
+        },
+        path: { type: "string" },
+        contents: { type: "string" },
+        offset: { type: "integer" },
+        limit: { type: "integer" },
+        query: { type: "string" },
+        characters: { type: "integer" },
+        patch: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    type: "function",
+    name: "manage_task",
+    description:
+      "Activate, pause, dismiss, or finish persistent tasks in the task checkpoint store.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["activate", "pause", "dismiss", "finish"],
+        },
+        taskId: { type: "integer" },
+        title: { type: "string" },
+        summary: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+];
 
 function excludedFunctionsForEnvironment(env: "desktop" | "browser"): string[] {
   return env === "browser"
@@ -124,6 +175,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
                 this.environment,
               ),
             },
+            ...GEMINI_CUA_MEMORY_TOOLS,
           ],
         },
         reqOptions,
@@ -149,6 +201,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
                   "browser",
                 ),
               },
+              ...GEMINI_CUA_MEMORY_TOOLS,
             ],
           },
           reqOptions,
@@ -845,7 +898,9 @@ export function formatSkydivePromptMetadata(params: {
   recentCommands: string[];
   visualChanged?: boolean;
   sawStaleInterruption?: boolean;
+  memoryLoopNudge?: boolean;
   initialAxSnapshot?: string;
+  memoryContext?: string;
 }): string {
   const lines: string[] = [
     "[Desktop State Metadata]",
@@ -864,6 +919,12 @@ export function formatSkydivePromptMetadata(params: {
   if (params.sawStaleInterruption) {
     lines.push(
       "Interruption notice: Earlier commands may already have taken effect. Use this fresh picture to decide what to do next. Do not repeat those actions blindly.",
+    );
+  }
+
+  if (params.memoryLoopNudge) {
+    lines.push(
+      "Memory loop notice: Multiple consecutive turns called only vfs_memory/manage_task without acting on the desktop. Execute the next GUI action on screen or stop calling tools and summarize completion now.",
     );
   }
 
@@ -887,6 +948,10 @@ export function formatSkydivePromptMetadata(params: {
           : trimmedAx;
       lines.push(`Active Window Accessibility Snapshot:\n${boundedAx}`);
     }
+  }
+
+  if (params.memoryContext && params.memoryContext.trim().length > 0) {
+    lines.push(params.memoryContext.trim());
   }
 
   return lines.join("\n");
@@ -914,6 +979,7 @@ export interface CuaRunnerOptions {
   adapter: CuaModelAdapter;
   fence: CausalFrameFence;
   callbacks: DispatchActionCallbacks;
+  taskStore?: TaskCheckpointStore;
   freshFrameTimeoutMs?: number;
   postActionFrameWaitMs?: number;
   confirmTimeoutMs?: number;
@@ -932,6 +998,7 @@ export class CuaRunner {
   private readonly adapter: CuaModelAdapter;
   private readonly fence: CausalFrameFence;
   private readonly callbacks: DispatchActionCallbacks;
+  private readonly taskStore?: TaskCheckpointStore;
   private readonly freshFrameTimeoutMs: number;
   private readonly postActionFrameWaitMs: number;
   private readonly confirmTimeoutMs: number;
@@ -945,6 +1012,7 @@ export class CuaRunner {
     this.adapter = options.adapter;
     this.fence = options.fence;
     this.callbacks = options.callbacks;
+    this.taskStore = options.taskStore;
     this.freshFrameTimeoutMs = options.freshFrameTimeoutMs ?? 3000;
     this.postActionFrameWaitMs = options.postActionFrameWaitMs ?? 650;
     this.confirmTimeoutMs = options.confirmTimeoutMs ?? 10000;
@@ -1021,11 +1089,18 @@ export class CuaRunner {
       let basisFrame: RecordedFrame = initialFrame;
       let cursorPosition: NormalizedPoint | null = null;
       const recentConfirmedCommands: string[] = [];
+      let guiActionsExecuted = 0;
+      let consecutiveMemoryOnlyTurns = 0;
 
       let initialAxSnapshot: string | undefined;
       if (this.autoInspectOnStart && !signal.aborted) {
         initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550);
       }
+
+      let lastInjectedMemoryGeneration = this.taskStore
+        ? this.taskStore.getGeneration()
+        : -1;
+      const bootstrapMemory = this.taskStore?.buildBootstrapMemoryContext();
 
       let turn = await this.adapter.nextTurn({
         goal: params.goal,
@@ -1034,6 +1109,7 @@ export class CuaRunner {
           cursorPosition,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
+          ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
         screenshot: {
           dataBase64: basisFrame.jpegBase64,
@@ -1066,6 +1142,7 @@ export class CuaRunner {
         let allCallsSucceeded = true;
         let terminalDoneRequested = false;
         let performedMutatingGuiAction = false;
+        let onlyMemoryCallsThisTurn = turn.calls.length > 0;
         let lastExecutedIntent: string | undefined;
 
         for (const call of turn.calls) {
@@ -1077,6 +1154,59 @@ export class CuaRunner {
               skippedStaleCount,
             };
           }
+
+          if (call.name === "vfs_memory" || call.name === "manage_task") {
+            const intent =
+              typeof call.args.intent === "string" &&
+              call.args.intent.trim().length > 0
+                ? call.args.intent.trim()
+                : undefined;
+            if (!this.taskStore) {
+              allCallsSucceeded = false;
+              terminalDoneRequested = false;
+              functionResults.push({
+                callId: call.id,
+                name: call.name,
+                isError: true,
+                result: {
+                  status: "error",
+                  error: "TaskCheckpointStore is not configured.",
+                },
+              });
+              continue;
+            }
+            try {
+              const out =
+                call.name === "vfs_memory"
+                  ? executeVfsMemoryToolCall(this.taskStore, call.args)
+                  : executeManageTaskToolCall(this.taskStore, call.args);
+              stepsExecuted += 1;
+              lastExecutedIntent = intent ?? lastExecutedIntent;
+              recentConfirmedCommands.push(
+                `${call.name}(${String(call.args.action ?? "")}) [ok]`,
+              );
+              functionResults.push({
+                callId: call.id,
+                name: call.name,
+                result: out,
+              });
+            } catch (err) {
+              allCallsSucceeded = false;
+              terminalDoneRequested = false;
+              functionResults.push({
+                callId: call.id,
+                name: call.name,
+                isError: true,
+                result: {
+                  status: "error",
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              });
+            }
+            continue;
+          }
+
+          onlyMemoryCallsThisTurn = false;
 
           if (call.name === "open_application_or_url") {
             const appName =
@@ -1094,6 +1224,7 @@ export class CuaRunner {
               }
               await new Promise((r) => setTimeout(r, 450));
               stepsExecuted += 1;
+              guiActionsExecuted += 1;
               performedMutatingGuiAction = true;
               lastExecutedIntent = intent ?? lastExecutedIntent;
               terminalDoneRequested = call.args.done === true;
@@ -1188,6 +1319,7 @@ export class CuaRunner {
               callDetail = inspectResult.detail;
               callAxSnapshot = inspectResult.axSnapshot;
               if (inspectResult.status === "ok") {
+                guiActionsExecuted += 1;
                 recentConfirmedCommands.push("inspect_active_window() [ok]");
               }
               continue;
@@ -1306,6 +1438,7 @@ export class CuaRunner {
 
             if (execResult.status === "ok") {
               stepsExecuted += 1;
+              guiActionsExecuted += 1;
               cursorPosition = cursorAfterDesktopAction(action, cursorPosition);
               if (action.kind !== "move" && action.kind !== "wait") {
                 performedMutatingGuiAction = true;
@@ -1378,9 +1511,25 @@ export class CuaRunner {
           }
         }
 
+        if (onlyMemoryCallsThisTurn) {
+          consecutiveMemoryOnlyTurns += 1;
+          if (consecutiveMemoryOnlyTurns > 4) {
+            return {
+              status: "error",
+              summary:
+                "Aborted desktop automation after >4 consecutive memory-only turns without GUI progress.",
+              stepsExecuted,
+              skippedStaleCount,
+            };
+          }
+        } else {
+          consecutiveMemoryOnlyTurns = 0;
+        }
+
         // Fast-path exit when the model flagged a single/final step `done: true` and all actions succeeded!
         if (
           !sawStaleThisTurn &&
+          guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
           terminalDoneRequested
@@ -1432,6 +1581,11 @@ export class CuaRunner {
               skippedStaleCount,
             };
           }
+        } else if (onlyMemoryCallsThisTurn) {
+          nextFrame =
+            this.getValidLatestFrame() ??
+            (await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)) ??
+            basisFrame;
         } else {
           nextFrame =
             (await this.waitForNewerValidFrame(
@@ -1491,6 +1645,15 @@ export class CuaRunner {
           fr.screenshot = screenshotPayload;
         }
 
+        let refreshedMemoryContext: string | undefined;
+        if (this.taskStore) {
+          const currentMemGen = this.taskStore.getGeneration();
+          if (currentMemGen !== lastInjectedMemoryGeneration) {
+            lastInjectedMemoryGeneration = currentMemGen;
+            refreshedMemoryContext = this.taskStore.buildBootstrapMemoryContext();
+          }
+        }
+
         turn = await this.adapter.nextTurn({
           previousInteractionId: turn.interactionId,
           promptMetadata: formatSkydivePromptMetadata({
@@ -1499,10 +1662,28 @@ export class CuaRunner {
             recentCommands: recentConfirmedCommands,
             visualChanged,
             sawStaleInterruption: sawStaleThisTurn,
+            ...(consecutiveMemoryOnlyTurns >= 2
+              ? { memoryLoopNudge: true }
+              : {}),
+            ...(refreshedMemoryContext
+              ? { memoryContext: refreshedMemoryContext }
+              : {}),
           }),
           functionResults,
           abortSignal: signal,
         });
+      }
+
+      if (
+        guiActionsExecuted === 0 &&
+        (!turn.outputText || turn.outputText.trim().length === 0)
+      ) {
+        return {
+          status: "error",
+          summary: `Exhausted step limit (${maxSteps}) without executing any GUI actions for: ${params.goal}`,
+          stepsExecuted,
+          skippedStaleCount,
+        };
       }
 
       return {

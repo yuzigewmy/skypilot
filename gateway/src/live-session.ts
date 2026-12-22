@@ -25,6 +25,9 @@ export const SKYPILOT_LIVE_SYSTEM_INSTRUCTION = [
   "3. BACKGROUND DUAL-CURSOR AUTOMATION (when the user asks you to click, type, navigate, or execute a multi-step GUI workflow for them):",
   "   - For purely launching an app or opening a known http(s) URL, call open_application_or_url directly.",
   "   - For GUI clicking, typing, searching, or multi-step workflows, call run_desktop_automation and pass ALL exact user details verbatim in goal (exact app names, URLs, search queries, button titles, and text to type — never paraphrase away literals) while speaking brief, natural conversational progress updates.",
+  "4. PERSISTENT MEMORY & TASK CHECKPOINTS:",
+  "   - Call vfs_memory to read, write, append, search, or patch durable user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
+  "   - Call manage_task (activate, pause, dismiss, finish) to track multi-step user tasks.",
   "Keep spoken responses warm, concise, and immediately actionable.",
 ].join("\n");
 
@@ -60,6 +63,8 @@ export interface LiveAdapterCallbacks {
 
 export interface LiveConnectOptions {
   customInstructions?: string;
+  memoryContext?: string;
+  getMemoryContext?: () => string;
   voiceName?: string;
   resumptionHandle?: string;
   callbacks: LiveAdapterCallbacks;
@@ -84,11 +89,18 @@ export interface Gemini4LiveAdapterOptions {
   client?: Pick<GoogleGenAI, "live">;
 }
 
-export function buildLiveSystemInstruction(customInstructions?: string): string {
-  if (!customInstructions || customInstructions.trim().length === 0) {
-    return SKYPILOT_LIVE_SYSTEM_INSTRUCTION;
+export function buildLiveSystemInstruction(
+  customInstructions?: string,
+  memoryContext?: string,
+): string {
+  const parts: string[] = [SKYPILOT_LIVE_SYSTEM_INSTRUCTION];
+  if (customInstructions && customInstructions.trim().length > 0) {
+    parts.push(`Additional user session instructions:\n${customInstructions.trim()}`);
   }
-  return `${SKYPILOT_LIVE_SYSTEM_INSTRUCTION}\n\nAdditional user session instructions:\n${customInstructions.trim()}`;
+  if (memoryContext && memoryContext.trim().length > 0) {
+    parts.push(memoryContext.trim());
+  }
+  return parts.join("\n\n");
 }
 
 export class Gemini4LiveAdapter implements LiveModelAdapter {
@@ -248,7 +260,10 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     const epoch = ++this.connectionEpoch;
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
-    const systemText = buildLiveSystemInstruction(options.customInstructions);
+    const systemText = buildLiveSystemInstruction(
+      options.customInstructions,
+      options.getMemoryContext?.() ?? options.memoryContext,
+    );
 
     const connected = await this.ai.live.connect({
       model: this.modelName,
@@ -803,8 +818,16 @@ export class LiveSessionSupervisor {
       },
     };
 
+    const refreshedMemoryContext =
+      baseOptions.getMemoryContext?.() ?? baseOptions.memoryContext;
     await instance.connect({
       customInstructions: baseOptions.customInstructions,
+      ...(refreshedMemoryContext !== undefined
+        ? { memoryContext: refreshedMemoryContext }
+        : {}),
+      ...(baseOptions.getMemoryContext
+        ? { getMemoryContext: baseOptions.getMemoryContext }
+        : {}),
       voiceName: baseOptions.voiceName,
       ...(this.resumptionHandle ? { resumptionHandle: this.resumptionHandle } : {}),
       callbacks: wrappedCallbacks,

@@ -290,7 +290,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.activeCallbacks = options.callbacks;
 
     const epoch = ++this.connectionEpoch;
-    const systemText = buildLiveSystemInstruction(options.customInstructions);
+    const systemText = buildLiveSystemInstruction(
+      options.customInstructions,
+      options.getMemoryContext?.() ?? options.memoryContext,
+    );
     const voice = options.voiceName?.trim() || this.defaultVoice;
 
     const socket = this.webSocketFactory(this.wsUrl, {

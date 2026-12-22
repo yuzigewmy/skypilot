@@ -218,6 +218,83 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
       required: ["goal"],
     },
   },
+  {
+    name: "vfs_memory",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Persist or query durable user preferences (preferences.md, memory.md, preferences/<slug>.md) and per-task markdown notes (notes.md, task<N>/<slug>.md) via list, read, write, append, search, or *** Begin Patch ... *** End Patch.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ["list", "read", "write", "append", "search", "patch"],
+          description: "VFS memory operation to perform.",
+        },
+        path: {
+          type: Type.STRING,
+          description:
+            "VFS file path such as 'preferences.md', 'notes.md', or 'task1/notes.md' (used by read, write, append).",
+        },
+        contents: {
+          type: Type.STRING,
+          description: "Markdown text to write or append.",
+        },
+        offset: {
+          type: Type.INTEGER,
+          description: "Optional 1-based starting line number for read.",
+        },
+        limit: {
+          type: Type.INTEGER,
+          description: "Optional max line count for read or max match count for search.",
+        },
+        query: {
+          type: Type.STRING,
+          description: "Search query text for action='search'.",
+        },
+        characters: {
+          type: Type.INTEGER,
+          description: "Optional maximum snippet excerpt length in characters for search.",
+        },
+        patch: {
+          type: Type.STRING,
+          description:
+            "Patch payload enclosed in '*** Begin Patch' and '*** End Patch' for action='patch'.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "manage_task",
+    behavior: Behavior.NON_BLOCKING,
+    description:
+      "Create, switch, pause, dismiss, or finish persistent user tasks tracked in the checkpoint database.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ["activate", "pause", "dismiss", "finish"],
+          description: "Lifecycle transition to apply.",
+        },
+        taskId: {
+          type: Type.INTEGER,
+          description:
+            "Optional task ID to resume, pause, dismiss, or finish; omit on activate to create a new active task.",
+        },
+        title: {
+          type: Type.STRING,
+          description: "Human-readable task title when activating or renaming a task.",
+        },
+        summary: {
+          type: Type.STRING,
+          description: "Optional progress or completion note recorded in task history.",
+        },
+      },
+      required: ["action"],
+    },
+  },
 ];
 
 export function clampNormalizedCoord(value: unknown, fallback = 500): number {

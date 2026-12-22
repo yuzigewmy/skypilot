@@ -231,6 +231,8 @@ describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
       "inspect_active_window",
       "open_application_or_url",
       "run_desktop_automation",
+      "vfs_memory",
+      "manage_task",
     ]);
 
     for (const declaration of LIVE_COPILOT_TOOLS) {
@@ -1082,6 +1084,14 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           type: "computer_use",
           enable_prompt_injection_detection: true,
         },
+        {
+          type: "function",
+          name: "vfs_memory",
+        },
+        {
+          type: "function",
+          name: "manage_task",
+        },
       ],
     });
   });
@@ -1445,6 +1455,14 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
             "key_down",
             "key_up",
           ],
+        },
+        {
+          type: "function",
+          name: "vfs_memory",
+        },
+        {
+          type: "function",
+          name: "manage_task",
         },
       ],
     });
