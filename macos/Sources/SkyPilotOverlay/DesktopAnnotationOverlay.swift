@@ -24,6 +24,8 @@ private final class InkEditingState {
     var lasso: [NormalizedPoint] = []
     var selecting = false
     var drawing = false
+    var preview: InkAction?
+    var previousDrawing: DesktopAction?
     var clipboard: [(stroke: InkAction, backgroundHex: String?)] = []
     var markerPoint: NormalizedPoint?
     var marker: InkAction?
@@ -293,6 +295,14 @@ public final class DesktopAnnotationOverlay: NSPanel {
         } else if let id = action.drawingID {
             if case .ink = action, let displayID = attachedDisplay?.id {
                 edits[displayID]?.drawing = false
+                if let state = edits[displayID], state.preview?.id == id {
+                    state.preview = nil
+                    if let previous = state.previousDrawing, let display = attachedDisplay {
+                        state.previousDrawing = nil
+                        apply(previous, in: display)
+                        return
+                    }
+                }
                 if edits[displayID]?.marker?.id == id { edits[displayID]?.marker = nil }
             }
             dismissAnnotation(id: id)
@@ -496,7 +506,22 @@ public final class DesktopAnnotationOverlay: NSPanel {
             default: break
             }
         }
-        if !ink.points.isEmpty { drawStroke(ink, in: display, state: state, textBackground: state.backgroundHex) }
+        var stroke = ink
+        if dispatch == .begin {
+            state.preview = ink
+            state.previousDrawing = ink.id.flatMap { snapshotsByDisplayID[display.id]?.actionsByID[$0] }
+        } else if dispatch == .delta, var preview = state.preview {
+            guard preview.id == ink.id && preview.tool == ink.tool else { return "Invalid ink delta." }
+            preview.points += ink.points
+            state.preview = preview
+            stroke = preview
+        } else if dispatch == .ready, let preview = state.preview, preview.id == ink.id {
+            guard ink.points.starts(with: preview.points) else { return "Invalid ink delta." }
+            state.preview = nil
+            state.previousDrawing = nil
+            if ink == preview { return nil }
+        }
+        if !stroke.points.isEmpty { drawStroke(stroke, in: display, state: state, textBackground: state.backgroundHex) }
         return nil
     }
 
@@ -573,7 +598,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         canvasView.upsertVectorAnnotation(
             id: resolvedID,
             payload: payload,
-            immediateReveal: isRestoringDisplaySnapshot
+            immediateReveal: isRestoringDisplaySnapshot || state.preview != nil
         )
     }
 

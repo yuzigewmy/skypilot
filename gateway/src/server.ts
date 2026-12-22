@@ -322,6 +322,7 @@ export function safeParsePathname(rawUrl: string | undefined): string | null {
 
 interface PendingCommandEntry {
   commandId: string;
+  preview?: "begin" | "ready" | "cancelled";
   basisFrameId: number;
   basisCaptureNtpMs: number;
   displayGeneration: number;
@@ -426,7 +427,18 @@ class GatewaySessionConnection {
         commandTimeoutMs: this.commandTimeoutMs,
         autoInspectOnStart: this.requireGeminiApiKey,
         callbacks: {
+          updatePreview: (commandId, op, action, userConfirmed) => {
+            const pending = this.pendingCommands.get(commandId);
+            if (!pending || pending.preview === "cancelled") return;
+            if (op === "ready") pending.preview = op;
+            this.sendEnvelope({
+              type: "command.dispatch", commandId, op, action, userConfirmed,
+              basisFrameId: pending.basisFrameId, basisCaptureNtpMs: pending.basisCaptureNtpMs,
+              displayGeneration: pending.displayGeneration, intent: pending.intent,
+            });
+          },
           dispatchAndAwaitResult: async ({
+            preview,
             basisFrame,
             action,
             intent,
@@ -434,6 +446,7 @@ class GatewaySessionConnection {
             signal,
           }) =>
             await this.dispatchActionAndAwaitResult({
+              preview,
               basisFrameId: basisFrame.frameId,
               basisCaptureNtpMs: basisFrame.captureNtpMs,
               displayGeneration: basisFrame.displayGeneration,
@@ -767,6 +780,14 @@ class GatewaySessionConnection {
         });
         const pending = this.pendingCommands.get(msg.commandId);
         if (pending) {
+          // An interrupted client may report the prefix before its NACK or new display frame.
+          if (pending.preview === "begin" || (pending.preview === "ready" && msg.status !== "ok")) {
+            this.sendEnvelope({
+              type: "command.dispatch", commandId: msg.commandId, op: "cancelled",
+              basisFrameId: pending.basisFrameId, basisCaptureNtpMs: pending.basisCaptureNtpMs,
+              displayGeneration: pending.displayGeneration, action: pending.action, intent: pending.intent,
+            });
+          }
           this.pendingCommands.delete(msg.commandId);
           clearTimeout(pending.timer);
           pending.resolve(msg);
@@ -842,6 +863,8 @@ class GatewaySessionConnection {
     }
 
     for (const [commandId, pending] of [...this.pendingCommands.entries()]) {
+      // Live input needs the client's precise prefix, even after the frame became stale.
+      if (pending.preview) continue;
       const check = this.fence.validateDispatch(
         pending.basisFrameId,
         pending.displayGeneration,
@@ -1280,6 +1303,7 @@ class GatewaySessionConnection {
   }
 
   private async dispatchActionAndAwaitResult(params: {
+    preview?: { id: string; timeout: () => void };
     basisFrameId: number;
     basisCaptureNtpMs: number;
     displayGeneration: number;
@@ -1288,7 +1312,7 @@ class GatewaySessionConnection {
     userConfirmed?: boolean;
     signal?: AbortSignal;
   }): Promise<CommandResultEnvelope> {
-    const commandId = `cmd_${crypto.randomUUID()}`;
+    const commandId = params.preview?.id ?? `cmd_${crypto.randomUUID()}`;
     if (this.closed || params.signal?.aborted) {
       return {
         type: "command.result",
@@ -1305,7 +1329,6 @@ class GatewaySessionConnection {
       const onAbort = (): void => {
         const entry = this.pendingCommands.get(commandId);
         if (entry) {
-          this.pendingCommands.delete(commandId);
           clearTimeout(entry.timer);
           this.sendEnvelope({
             type: "command.dispatch",
@@ -1318,18 +1341,27 @@ class GatewaySessionConnection {
             ...(params.userConfirmed ? { userConfirmed: true } : {}),
             action: params.action,
           });
-          resolve({
-            type: "command.result",
-            commandId,
-            status: "cancelled_by_user",
-            detail: "Command aborted",
-          });
+          const finish = () => {
+            this.pendingCommands.delete(commandId);
+            resolve({ type: "command.result", commandId, status: "cancelled_by_user", detail: "Command aborted" });
+          };
+          if (entry.preview && entry.action.kind === "type") {
+            entry.preview = "cancelled";
+            entry.timer = setTimeout(finish, 1000);
+          } else {
+            finish();
+          }
         }
       };
 
       const timer = setTimeout(() => {
         const entry = this.pendingCommands.get(commandId);
         if (!entry) {
+          return;
+        }
+        if (params.preview) {
+          // The runner aborts SSE immediately. onAbort sends one cancellation and awaits the prefix.
+          params.preview.timeout();
           return;
         }
         this.pendingCommands.delete(commandId);
@@ -1356,6 +1388,7 @@ class GatewaySessionConnection {
 
       this.pendingCommands.set(commandId, {
         commandId,
+        preview: params.preview ? "begin" : undefined,
         basisFrameId: params.basisFrameId,
         basisCaptureNtpMs: params.basisCaptureNtpMs,
         displayGeneration: params.displayGeneration,
@@ -1377,7 +1410,7 @@ class GatewaySessionConnection {
         basisFrameId: params.basisFrameId,
         basisCaptureNtpMs: params.basisCaptureNtpMs,
         displayGeneration: params.displayGeneration,
-        op: "ready",
+        op: params.preview ? "begin" : "ready",
         ...(params.intent ? { intent: params.intent } : {}),
         ...(params.userConfirmed ? { userConfirmed: true } : {}),
         action: params.action,

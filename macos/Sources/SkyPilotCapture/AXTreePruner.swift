@@ -155,6 +155,8 @@ public enum AXTreePruner {
     public static func pruneAndRenderWithBaseline(
         _ root: RawAXNode,
         previousSnapshot: String? = nil,
+        previousLineageID: String? = nil,
+        lineageID: String? = nil,
         maxLines: Int = 250
     ) -> (wireOutput: String, newTreeBaseline: String) {
         let effectiveMaxLines = max(1, maxLines)
@@ -187,7 +189,7 @@ public enum AXTreePruner {
         )
         let fullUntruncatedBody = bodyLines.joined(separator: "\n")
 
-        if let previousBody = extractValidTreeBaseline(previousSnapshot) {
+        if previousLineageID == lineageID, let previousBody = extractValidTreeBaseline(previousSnapshot) {
             if previousSnapshot == fullTreeRendered || previousBody == fullUntruncatedBody {
                 return (wireOutput: "[unchanged]", newTreeBaseline: fullTreeRendered)
             }
@@ -204,13 +206,11 @@ public enum AXTreePruner {
                     contextRadius: 1,
                     effectiveMaxLines: effectiveMaxLines
                 )
+                let diff = (["DIFF:"] + diffLines).joined(separator: "\n")
                 if !diffLines.isEmpty,
-                   diffLines.count * 2 < bodyLines.count,
+                   diff.utf8.count * 5 < fullTreeRendered.utf8.count * 3,
                    1 + diffLines.count <= effectiveMaxLines {
-                    return (
-                        wireOutput: (["DIFF:"] + diffLines).joined(separator: "\n"),
-                        newTreeBaseline: fullTreeRendered
-                    )
+                    return (wireOutput: diff, newTreeBaseline: fullTreeRendered)
                 }
             }
         }
@@ -742,7 +742,6 @@ public enum AXTreePruner {
         effectiveMaxLines: Int
     ) -> [String] {
         guard !newLines.isEmpty,
-              abs(newLines.count - oldLines.count) * 2 < newLines.count,
               max(oldLines.count, newLines.count) <= max(effectiveMaxLines * 2, 1000)
         else {
             return []

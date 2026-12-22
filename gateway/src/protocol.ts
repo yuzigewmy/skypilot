@@ -312,7 +312,7 @@ function validateAction(action: z.infer<typeof ActionFields>, ctx: z.RefinementC
     if (action.tool === "text1") {
       if (action.points.length !== 1 || !action.text || action.speed) invalid("Use text1 with one point and text.");
     } else if (action.text !== undefined) invalid("Only text1 accepts text.");
-    if (!action.points.length && op !== "begin" && action.op !== "begin" && !action.selectionEdit &&
+    if (!action.points.length && op !== "begin" && op !== "cancelled" && action.op !== "begin" && !action.selectionEdit &&
         !background && action.op !== "lift" && action.op !== "down") {
       invalid("Supply at least one drawing point.");
     }
@@ -409,6 +409,7 @@ export const CommandResultEnvelopeSchema = z.object({
   status: CommandResultStatusSchema,
   detail: z.string().optional(),
   axSnapshot: z.string().optional(),
+  partialTypedText: z.string().optional(),
   newDisplayGeneration: z.number().int().safe().positive().optional(),
 });
 export type CommandResultEnvelope = z.infer<typeof CommandResultEnvelopeSchema>;

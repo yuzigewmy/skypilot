@@ -335,7 +335,7 @@ public struct InkAction: Codable, Equatable, Sendable {
         } else if text != nil {
             return "Only text1 accepts text."
         }
-        if points.isEmpty && dispatch != .begin && op != .begin && selectionEdit == nil &&
+        if points.isEmpty && dispatch != .begin && dispatch != .cancelled && op != .begin && selectionEdit == nil &&
             !background && op != .lift && op != .down {
             return "Supply at least one drawing point."
         }
@@ -943,19 +943,22 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
     public let detail: String?
     public let axSnapshot: String?
     public let newDisplayGeneration: Int?
+    public let partialTypedText: String?
 
     public init(
         commandId: String,
         status: CommandResultStatus,
         detail: String? = nil,
         axSnapshot: String? = nil,
-        newDisplayGeneration: Int? = nil
+        newDisplayGeneration: Int? = nil,
+        partialTypedText: String? = nil
     ) {
         self.commandId = commandId
         self.status = status
         self.detail = detail
         self.axSnapshot = axSnapshot
         self.newDisplayGeneration = newDisplayGeneration
+        self.partialTypedText = partialTypedText
     }
 }
 
@@ -1008,7 +1011,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     }
 
     public static func commandResult(_ payload: CommandResultPayload) -> ClientEnvelope {
-        if payload.newDisplayGeneration != nil {
+        if payload.newDisplayGeneration != nil || payload.partialTypedText != nil {
             return .commandResultPayload(payload)
         }
         return .commandResult(
@@ -1116,6 +1119,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case detail
         case axSnapshot
         case newDisplayGeneration
+        case partialTypedText
         case confirmId
         case approved
     }
@@ -1268,7 +1272,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     status: try container.decode(CommandResultStatus.self, forKey: .status),
                     detail: try container.decodeIfPresent(String.self, forKey: .detail),
                     axSnapshot: try container.decodeIfPresent(String.self, forKey: .axSnapshot),
-                    newDisplayGeneration: newDisplayGeneration
+                    newDisplayGeneration: newDisplayGeneration,
+                    partialTypedText: try container.decodeIfPresent(String.self, forKey: .partialTypedText)
                 )
             )
 
@@ -1354,6 +1359,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.detail, forKey: .detail)
             try container.encodeIfPresent(payload.axSnapshot, forKey: .axSnapshot)
             try container.encodeIfPresent(payload.newDisplayGeneration, forKey: .newDisplayGeneration)
+            try container.encodeIfPresent(payload.partialTypedText, forKey: .partialTypedText)
 
         case let .confirmDecision(confirmId, approved):
             try container.encode(MessageType.confirmDecision, forKey: .type)

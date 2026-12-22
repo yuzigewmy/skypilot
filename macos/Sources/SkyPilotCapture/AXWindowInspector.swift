@@ -134,13 +134,29 @@ public enum AXWindowInspector {
         maxDepth: Int = 20,
         maxNodes: Int = 1200
     ) -> (wireOutput: String, newTreeBaseline: String) {
+        let result = inspectFrontmostApplicationWithBaseline(
+            previousSnapshot: previousSnapshot, previousLineageID: nil,
+            activeDisplay: targetDisplay, multiDisplayLayout: multiDisplayLayout,
+            maxDepth: maxDepth, maxNodes: maxNodes
+        )
+        return (result.wireOutput, result.newTreeBaseline)
+    }
+
+    public static func inspectFrontmostApplicationWithBaseline(
+        previousSnapshot: String? = nil,
+        previousLineageID: String? = nil,
+        activeDisplay: DisplayGeometry?,
+        multiDisplayLayout: MultiDisplayLayout? = nil,
+        maxDepth: Int = 20,
+        maxNodes: Int = 1200
+    ) -> (wireOutput: String, newTreeBaseline: String, lineageID: String?) {
         let preservedBaseline = previousSnapshot ?? ""
 
         guard AXIsProcessTrusted() else {
-            return (wireOutput: "[accessibility_permission_required]", newTreeBaseline: preservedBaseline)
+            return (wireOutput: "[accessibility_permission_required]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
         }
 
-        let scopedDisplay = targetDisplay ?? multiDisplayLayout?.activeDisplay
+        let scopedDisplay = activeDisplay ?? multiDisplayLayout?.activeDisplay
         let displayGeometry = scopedDisplay ?? resolveMainDisplayGeometry()
 
         var resolvedApp = currentFrontmostAppSnapshot()
@@ -150,12 +166,12 @@ public enum AXWindowInspector {
         }
 
         guard let frontApp = resolvedApp else {
-            return (wireOutput: "[no_frontmost_application]", newTreeBaseline: preservedBaseline)
+            return (wireOutput: "[no_frontmost_application]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
         }
 
         let pid = frontApp.pid
         guard isValidTargetProcess(pid: pid) else {
-            return (wireOutput: "[frontmost_is_skypilot]", newTreeBaseline: preservedBaseline)
+            return (wireOutput: "[frontmost_is_skypilot]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
         }
 
         let deadline = ContinuousClock.now + inspectionWallClockBudget
@@ -178,7 +194,7 @@ public enum AXWindowInspector {
             appElement: appElement,
             targetDisplay: scopedDisplay
         ) else {
-            return (wireOutput: "[no_window_on_display]", newTreeBaseline: preservedBaseline)
+            return (wireOutput: "[no_window_on_display]", newTreeBaseline: preservedBaseline, lineageID: previousLineageID)
         }
         _ = AXUIElementSetMessagingTimeout(targetRootElement, messagingTimeoutSeconds)
 
@@ -207,6 +223,7 @@ public enum AXWindowInspector {
             visitedNodes: &visitedNodes
         )
 
+        let lineageID = "\(pid):\(rootNode.title ?? "")"
         if let existingWindowTitle = rootNode.title?.trimmingCharacters(in: .whitespacesAndNewlines),
            !existingWindowTitle.isEmpty {
             rootNode.title = "\(appName)\(bundleSuffix) — \(existingWindowTitle)"
@@ -223,15 +240,18 @@ public enum AXWindowInspector {
 
         let pruned = AXTreePruner.pruneAndRenderWithBaseline(
             rootNode,
-            previousSnapshot: previousSnapshot
+            previousSnapshot: previousSnapshot,
+            previousLineageID: previousLineageID,
+            lineageID: previousLineageID == nil ? nil : lineageID
         )
         guard !focusFooterLines.isEmpty, pruned.wireOutput != "[unchanged]" else {
-            return pruned
+            return (pruned.wireOutput, pruned.newTreeBaseline, lineageID)
         }
         let footerBlock = focusFooterLines.joined(separator: "\n")
         return (
             wireOutput: "\(pruned.wireOutput)\n\(footerBlock)",
-            newTreeBaseline: pruned.newTreeBaseline
+            newTreeBaseline: pruned.newTreeBaseline,
+            lineageID: lineageID
         )
     }
 

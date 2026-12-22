@@ -902,6 +902,53 @@ public enum DesktopTextLayout {
     }
 }
 
+/// The same PID and focused control must own every burst, including the final suffix.
+@MainActor
+public final class LiveTypingTarget {
+    let pid: pid_t
+    let point: CGPoint?
+    let background: Bool
+    let generation: UInt64
+    private let field: AXUIElement
+    private var didFocus = false
+
+    init(point: CGPoint?, resolver: WindowTargetResolver, generation: UInt64) throws {
+        let backgroundPID = try point.flatMap { try resolver.backgroundPID($0) }
+        guard let pid = backgroundPID ?? resolver.foregroundPID() else {
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+        self.pid = pid
+        self.point = point
+        self.background = backgroundPID != nil
+        self.generation = generation
+        let original = if let point { resolver.fieldAtPoint(pid, point) } else { resolver.focusedField(pid) }
+        guard let original else { throw DesktopActionExecutorError.targetWindowUnavailable }
+        self.field = original
+    }
+
+    func validateField(_ resolver: WindowTargetResolver) throws {
+        if !background && resolver.foregroundPID() != pid {
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+        if let point {
+            guard try resolver.backgroundPID(point) == (background ? pid : nil) else {
+                throw DesktopActionExecutorError.targetWindowUnavailable
+            }
+            if !didFocus {
+                guard let hit = resolver.fieldAtPoint(pid, point), CFEqual(field, hit) else {
+                    throw DesktopActionExecutorError.targetWindowUnavailable
+                }
+                try Task.checkCancellation()
+                try resolver.focusForTyping(pid, point, false)
+                didFocus = true
+            }
+        }
+        guard let current = resolver.focusedField(pid), CFEqual(field, current) else {
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+    }
+}
+
 /// Executes normalized `DesktopAction` commands using dual-cursor kinematics (driving the visual
 /// AI cursor overlay without moving the user's parked physical pointer, atomic warp/restore around
 /// synthetic clicks/drags, `0x534B5944` event tagging, and `< 2ms` nonisolated emergency release).
@@ -1045,6 +1092,37 @@ public actor DesktopActionExecutor {
                 targetPID: key.targetPID
             )
         }
+    }
+
+    @MainActor
+    public func prepareLiveTyping(at point: NormalizedPoint?, in display: DisplayGeometry) throws -> LiveTypingTarget? {
+        try LiveTypingTarget(
+            point: point.map { CoordinateMapper.toScreenPoint($0, in: display) },
+            resolver: windowTargetResolver,
+            generation: syncHeldState.withLock { $0.interruptionGeneration }
+        )
+    }
+
+    public func executeLiveTyping(
+        _ text: String, point: NormalizedPoint?, target: LiveTypingTarget?, in display: DisplayGeometry,
+        didType: @escaping @Sendable (Character) -> Void,
+        cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
+    ) async throws {
+        guard let target else { throw DesktopActionExecutorError.targetWindowUnavailable }
+        try ensureActive(generation: target.generation)
+        if let error = preflightError(for: .type(text: text)) { throw error }
+        if target.background { inputMonitor?.setAIBackgroundTargetPID(target.pid) }
+        defer {
+            if target.background { inputMonitor?.setAIBackgroundTargetPID(syncHeldState.withLock { $0.backgroundPID }) }
+        }
+        if point != nil, let position = target.point {
+            currentAICursorPosition = position
+            await cursorUpdater(position, currentCursorAngleDegrees, false)
+        }
+        try await performTyping(
+            text: text, pressEnter: false, clearFirst: false,
+            targetPID: target.pid, generation: target.generation, liveTarget: target, didType: didType
+        )
     }
 
     public func execute(
@@ -1538,7 +1616,9 @@ public actor DesktopActionExecutor {
         pressEnter: Bool,
         clearFirst: Bool,
         targetPID: pid_t?,
-        generation: UInt64
+        generation: UInt64,
+        liveTarget: LiveTypingTarget? = nil,
+        didType: (@Sendable (Character) -> Void)? = nil
     ) async throws {
         try ensureActive(generation: generation)
         if targetPID == nil { periodSubstitutionGuard.acquire() }
@@ -1576,38 +1656,33 @@ public actor DesktopActionExecutor {
 
         for character in text {
             try ensureActive(generation: generation)
+            let key: (keyCode: CGKeyCode, flags: CGEventFlags, unicodeText: String?)
             if character == "\n" || character == "\r" || character == "\r\n" {
-                try tapSingleKey(
-                    keyCode: KeyCodeMapper.returnKeyCode,
-                    flags: [],
-                    unicodeText: nil,
-                    generation: generation, targetPID: targetPID
-                )
+                key = (KeyCodeMapper.returnKeyCode, [], nil)
             } else if character == "\t" {
-                try tapSingleKey(
-                    keyCode: KeyCodeMapper.tabKeyCode,
-                    flags: [],
-                    unicodeText: nil,
-                    generation: generation, targetPID: targetPID
-                )
+                key = (KeyCodeMapper.tabKeyCode, [], nil)
             } else {
-                let resolved = DesktopTextLayout.resolveTypingEvent(
-                    for: character,
-                    snapshot: typingSnapshot
+                key = DesktopTextLayout.resolveTypingEvent(for: character, snapshot: typingSnapshot)
+            }
+            if let liveTarget, let didType {
+                try await liveTarget.validateField(windowTargetResolver)
+                try pressKey(
+                    keyCode: key.keyCode, flags: key.flags, unicodeText: key.unicodeText,
+                    generation: generation, targetPID: targetPID, onPosted: { didType(character) }
                 )
+                do {
+                    defer { releaseKey(keyCode: key.keyCode, flags: key.flags) }
+                    if sleepBetweenFrames { try await Task.sleep(nanoseconds: 250_000) }
+                }
+                if sleepBetweenFrames { try await Task.sleep(nanoseconds: 250_000) }
+            } else {
                 try tapSingleKey(
-                    keyCode: resolved.keyCode,
-                    flags: resolved.flags,
-                    unicodeText: resolved.unicodeText,
+                    keyCode: key.keyCode, flags: key.flags, unicodeText: key.unicodeText,
                     generation: generation, targetPID: targetPID
                 )
+                if sleepBetweenFrames { try await Task.sleep(nanoseconds: 300_000) }
             }
-
-            if sleepBetweenFrames {
-                // Skydive DesktopText default 0.25 ms inter-event pacing so fast AppKit/WebKit/Electron inputs never drop characters.
-                try await Task.sleep(nanoseconds: 300_000)
-                try ensureActive(generation: generation)
-            }
+            try ensureActive(generation: generation)
         }
 
         if pressEnter {
@@ -1802,7 +1877,8 @@ public actor DesktopActionExecutor {
         generation: UInt64,
         targetPID: pid_t? = nil,
         explicit: Bool = false,
-        modifier: CGEventFlags = []
+        modifier: CGEventFlags = [],
+        onPosted: (() -> Void)? = nil
     ) throws {
         try ensureActive(generation: generation)
 
@@ -1813,6 +1889,7 @@ public actor DesktopActionExecutor {
             unicodeText: unicodeText,
             userData: kSkyPilotSyntheticEventTag, targetPID: targetPID
         )
+        onPosted?()
 
         let needsImmediateCompensatingRelease = syncHeldState.withLock { state -> Bool in
             guard state.interruptionGeneration == generation && !Task.isCancelled else {

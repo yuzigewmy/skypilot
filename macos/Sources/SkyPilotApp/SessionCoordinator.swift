@@ -28,6 +28,12 @@ public protocol DesktopActionExecuting: AnyObject, Sendable {
         in display: DisplayGeometry,
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws
+    @MainActor func prepareLiveTyping(at point: NormalizedPoint?, in display: DisplayGeometry) throws -> LiveTypingTarget?
+    func executeLiveTyping(
+        _ text: String, point: NormalizedPoint?, target: LiveTypingTarget?, in display: DisplayGeometry,
+        didType: @escaping @Sendable (Character) -> Void,
+        cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
+    ) async throws
     func emergencyReleaseAllHeldInputs()
     func preflightError(for action: DesktopAction) -> DesktopActionExecutorError?
     var hasHeldMouseButtons: Bool { get }
@@ -35,6 +41,15 @@ public protocol DesktopActionExecuting: AnyObject, Sendable {
 }
 
 public extension DesktopActionExecuting {
+    @MainActor func prepareLiveTyping(at point: NormalizedPoint?, in display: DisplayGeometry) throws -> LiveTypingTarget? { nil }
+    func executeLiveTyping(
+        _ text: String, point: NormalizedPoint?, target: LiveTypingTarget?, in display: DisplayGeometry,
+        didType: @escaping @Sendable (Character) -> Void,
+        cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
+    ) async throws {
+        try await execute(.type(text: text, point: point), in: display, cursorUpdater: cursorUpdater)
+        text.forEach(didType)
+    }
     func preflightError(for action: DesktopAction) -> DesktopActionExecutorError? { nil }
     var hasHeldMouseButtons: Bool { false }
     var hasHeldInputs: Bool { hasHeldMouseButtons }
@@ -311,7 +326,7 @@ public final class SessionCoordinator: ObservableObject {
     private var focusObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private let safetyEvaluator: any SafetyEvaluating
     private let axInspectorWithBaseline:
-        @Sendable (String?, DisplayGeometry, MultiDisplayLayout?) -> (wireOutput: String, newTreeBaseline: String)
+        @Sendable (String?, String?, DisplayGeometry, MultiDisplayLayout?) -> (wireOutput: String, newTreeBaseline: String, lineageID: String?)
     private let installHardwareEventTap: Bool
     private let localConfirmTimeoutMs: Int
 
@@ -331,12 +346,32 @@ public final class SessionCoordinator: ObservableObject {
     private var lastRecordedFrameId: Int = 0
     private var lastExcludedSyncState = ExcludedWindowSyncState()
     private var lastAXTreeBaseline: String?
+    private var lastAXLineageID: String?
     private var lastModelCursorCGPoint: CGPoint?
     private var pendingThumbnailPeek: (displayID: UInt32, frame: CapturedScreenFrame?)?
     private var lastEscapeInterruptionUptime: TimeInterval = -.infinity
     private let lastInterruptionScopeLock = OSAllocatedUnfairLock<InterruptionScope?>(initialState: nil)
     private var inFlightCommandTasks: [String: Task<Void, Never>] = [:]
     private var cancelledByServerCommandIDs: Set<String> = []
+
+    private final class ActiveStream {
+        let begin: CommandDispatchPayload
+        let revision: Int
+        let layout: MultiDisplayLayout?
+        let updates = AsyncStream<CommandDispatchPayload>.makeStream()
+        let sent = OSAllocatedUnfairLock(initialState: "")
+        var task: Task<Void, Never>?
+        var interruption: (CommandResultStatus, String)?
+
+        init(_ begin: CommandDispatchPayload, revision: Int, layout: MultiDisplayLayout?) {
+            self.begin = begin
+            self.revision = revision
+            self.layout = layout
+        }
+    }
+
+    private var activeStream: ActiveStream?
+    private var completedStreamIDs: Set<String> = []
 
     public init(
         gatewayURL: URL? = nil,
@@ -405,20 +440,22 @@ public final class SessionCoordinator: ObservableObject {
         self.screenCapturer = screenCapturer
         self.safetyEvaluator = safetyEvaluator
         if let axInspectorWithBaseline {
-            self.axInspectorWithBaseline = { previousSnapshot, _, _ in
-                axInspectorWithBaseline(previousSnapshot)
+            self.axInspectorWithBaseline = { previousSnapshot, _, _, _ in
+                let result = axInspectorWithBaseline(previousSnapshot)
+                return (result.wireOutput, result.newTreeBaseline, nil)
             }
         } else if let axInspector {
-            self.axInspectorWithBaseline = { previousSnapshot, _, _ in
+            self.axInspectorWithBaseline = { previousSnapshot, _, _, _ in
                 let output = axInspector(previousSnapshot)
                 let baseline = output.hasPrefix("TREE:\n") ? output : (previousSnapshot ?? "")
-                return (wireOutput: output, newTreeBaseline: baseline)
+                return (wireOutput: output, newTreeBaseline: baseline, lineageID: nil)
             }
         } else {
-            self.axInspectorWithBaseline = { previousSnapshot, targetDisplay, multiDisplayLayout in
+            self.axInspectorWithBaseline = { previousSnapshot, previousLineageID, targetDisplay, multiDisplayLayout in
                 AXWindowInspector.inspectFrontmostApplicationWithBaseline(
                     previousSnapshot: previousSnapshot,
-                    targetDisplay: targetDisplay,
+                    previousLineageID: previousLineageID,
+                    activeDisplay: targetDisplay,
                     multiDisplayLayout: multiDisplayLayout
                 )
             }
@@ -453,7 +490,9 @@ public final class SessionCoordinator: ObservableObject {
         annotationOverlay.clearAllAnnotationsAcrossDisplays()
         annotationOverlay.attachToDisplay(currentDisplayGeometry)
         lastRecordedFrameId = 0
+        completedStreamIDs.removeAll()
         lastAXTreeBaseline = nil
+        lastAXLineageID = nil
         lastEscapeInterruptionUptime = -.infinity
         lastInterruptionScopeLock.withLock { $0 = nil }
         cancelledByServerCommandIDs.removeAll()
@@ -1126,6 +1165,9 @@ public final class SessionCoordinator: ObservableObject {
 
     private func ingestCapturedFrameNow(_ frame: CapturedScreenFrame, peekCommandId: String? = nil) async {
         lastRecordedFrameId = frame.frameId
+        if currentDisplayGeneration != frame.displayGeneration || currentDisplayGeometry != frame.geometry {
+            interruptStream(.skippedStale, "Display changed during preview.")
+        }
         currentMultiDisplayLayout = frame.multiDisplayLayout
         if currentDisplayGeometry != frame.geometry {
             currentDisplayGeometry = frame.geometry
@@ -1137,6 +1179,7 @@ public final class SessionCoordinator: ObservableObject {
                 cancelAllInFlightCommandTasks(except: peekCommandId)
             }
             lastAXTreeBaseline = nil
+            lastAXLineageID = nil
         }
         currentDisplayGeneration = frame.displayGeneration
         syncModelCursorForCurrentDisplay()
@@ -1179,6 +1222,8 @@ public final class SessionCoordinator: ObservableObject {
         observedAtNtpMs: Int64
     ) async {
         lastInterruptionScopeLock.withLock { $0 = scope }
+        let (status, detail) = resolveInterruptionCommandStatus()
+        interruptStream(status, detail)
         cancelAllInFlightCommandTasks()
 
         if scope == .escape {
@@ -1273,6 +1318,45 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func handleCommandDispatch(_ payload: CommandDispatchPayload) async {
+        if completedStreamIDs.contains(payload.commandId),
+           payload.op != .cancelled || activeStream?.begin.commandId != payload.commandId { return }
+        if let current = activeStream {
+            if current.begin.commandId == payload.commandId {
+                if payload.op == .cancelled {
+                    interruptStream(.cancelledByUser, "Cancelled by gateway.", fromServer: true)
+                    return
+                }
+                guard payload.op != .begin,
+                      payload.action.kind == current.begin.action.kind,
+                      payload.displayGeneration == current.begin.displayGeneration,
+                      payload.basisFrameId == current.begin.basisFrameId,
+                      payload.basisCaptureNtpMs == current.begin.basisCaptureNtpMs,
+                      await frameFence.interruptionRevision == current.revision
+                else {
+                    interruptStream(.error, "Invalid preview update.")
+                    return
+                }
+                if payload.op == .ready { completedStreamIDs.insert(payload.commandId) }
+                if current.task != nil {
+                    current.updates.continuation.yield(payload)
+                    if payload.op == .ready { current.updates.continuation.finish() }
+                } else {
+                    applyInkPreview(payload, stream: current)
+                }
+                return
+            }
+            if payload.action.kind == .release {
+                interruptStream(.cancelledByUser, "Interrupted by release.")
+            } else if payload.op != .cancelled && payload.action.kind != .confirm {
+                rejectStream(payload, .error, "Command before preview completed.")
+                return
+            }
+        }
+        if payload.op == .delta && (payload.action.kind == .type || payload.action.kind == .ink) {
+            rejectStream(payload, .error, "No matching preview.")
+            return
+        }
+
         // 1. Server cancellation handling.
         if payload.op == .cancelled {
             if case let .confirm(confirmId, _, _, _) = payload.action {
@@ -1306,6 +1390,25 @@ public final class SessionCoordinator: ObservableObject {
             dispatch: payload,
             currentDisplayGeneration: currentDisplayGeneration
         )
+        if payload.op == .begin && (payload.action.kind == .type || payload.action.kind == .ink) {
+            guard fenceDecision == .allow, lastRecordedFrameId > 0, payload.basisFrameId <= lastRecordedFrameId else {
+                rejectStream(payload, .skippedStale, "No current image for preview.")
+                return
+            }
+            if let error = actionExecutor.preflightError(for: payload.action) {
+                rejectStream(payload, .error, error.description)
+                return
+            }
+            let stream = ActiveStream(
+                payload, revision: await frameFence.interruptionRevision, layout: currentMultiDisplayLayout
+            )
+            if payload.action.kind == .ink {
+                applyInkPreview(payload, stream: stream)
+            } else {
+                beginLiveTyping(stream)
+            }
+            return
+        }
         if fenceDecision == .rejectStale {
             sendOutboundAsync(
                 .commandResult(
@@ -1392,6 +1495,7 @@ public final class SessionCoordinator: ObservableObject {
             guard payload.op == .ready else { return }
             let commandId = payload.commandId
             let baseline = self.lastAXTreeBaseline
+            let lineageID = self.lastAXLineageID
             let targetDisplay = self.currentDisplayGeometry
             let multiLayout = self.currentMultiDisplayLayout
             let inspector = self.axInspectorWithBaseline
@@ -1399,12 +1503,13 @@ public final class SessionCoordinator: ObservableObject {
 
             let inspectTask = Task { @MainActor [weak self] in
                 let result = await Task.detached(priority: .userInitiated) {
-                    inspector(baseline, targetDisplay, multiLayout)
+                    inspector(baseline, lineageID, targetDisplay, multiLayout)
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 self.inFlightCommandTasks.removeValue(forKey: commandId)
                 if result.newTreeBaseline.hasPrefix("TREE:\n") {
                     self.lastAXTreeBaseline = result.newTreeBaseline
+                    self.lastAXLineageID = result.lineageID
                 }
                 self.sendOutboundAsync(
                     .commandResult(
@@ -1613,6 +1718,185 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Live typing and ink previews
+
+    private func rejectStream(_ payload: CommandDispatchPayload, _ status: CommandResultStatus, _ detail: String) {
+        completedStreamIDs.insert(payload.commandId)
+        sendOutboundAsync(.commandResult(
+            commandId: payload.commandId, status: status, detail: detail, axSnapshot: nil
+        ))
+    }
+
+    private func interruptStream(_ status: CommandResultStatus, _ detail: String, fromServer: Bool = false) {
+        guard let stream = activeStream, stream.interruption == nil else { return }
+        let id = stream.begin.commandId
+        completedStreamIDs.insert(id)
+        if let task = stream.task {
+            stream.interruption = (status, detail)
+            task.cancel()
+            stream.updates.continuation.finish()
+            actionExecutor.emergencyReleaseAllHeldInputs()
+            cursorPanel.resolveConfirmation(confirmId: "local_\(id)", approved: false)
+        } else {
+            activeStream = nil
+            canvasWindows.cancelDrawing(Self.withFallbackAnnotationID(stream.begin.action, defaultID: id))
+            if !fromServer { rejectStream(stream.begin, status, detail) }
+        }
+    }
+
+    private func applyInkPreview(_ payload: CommandDispatchPayload, stream: ActiveStream) {
+        let id = payload.commandId
+        guard case let .ink(start) = stream.begin.action, case let .ink(ink) = payload.action,
+              ink.canvasId == start.canvasId, ink.id == start.id, ink.tool == start.tool,
+              ink.op == nil, ink.selectionEdit == nil,
+              ![InkTool.eraser, .text1, .bg].contains(ink.tool)
+        else {
+            if activeStream != nil { interruptStream(.error, "Invalid ink delta.") }
+            else { rejectStream(payload, .error, "Invalid ink preview.") }
+            return
+        }
+        let withID = Self.withFallbackAnnotationID(payload.action, defaultID: id)
+        let action = Self.unprojectAnnotationAction(withID, layout: stream.layout)
+        do {
+            let detail = try canvasWindows.apply(action, in: currentDisplayGeometry, op: payload.op)
+            if action.canvasId == nil { ensureAnnotationOverlayVisible(for: action) }
+            if payload.op == .ready {
+                activeStream = nil
+                sendOutboundAsync(.commandResult(commandId: id, status: .ok, detail: detail, axSnapshot: nil))
+            } else {
+                activeStream = stream
+            }
+        } catch {
+            if activeStream != nil { interruptStream(.error, error.localizedDescription) }
+            else { rejectStream(payload, .error, error.localizedDescription) }
+        }
+    }
+
+    private func beginLiveTyping(_ stream: ActiveStream) {
+        let begin = stream.begin
+        guard case let .executeOnActiveDisplay(action) = Self.resolveControlActionInMultiDisplayLayout(
+            begin.action, layout: stream.layout
+        ), case let .type("", point, false, false) = action,
+           point != nil || !launcherPanel.isKeyWindow,
+           inFlightCommandTasks.isEmpty, !actionExecutor.hasHeldInputs,
+           !installHardwareEventTap || AXIsProcessTrusted()
+        else {
+            rejectStream(begin, .error, "Invalid or overlapping typing command.")
+            return
+        }
+        if inputMonitor.isInQuietPeriod() {
+            rejectStream(begin, .skippedStale, "User input quiet period active")
+            return
+        }
+        let display = currentDisplayGeometry
+        let decision = safetyEvaluator.evaluate(action: action, in: display)
+        do {
+            let target: LiveTypingTarget?
+            if case .block = decision { target = nil }
+            else { target = try actionExecutor.prepareLiveTyping(at: point, in: display) }
+            activeStream = stream
+            stream.task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.runLiveTyping(stream, point: point, in: display, target: target, decision: decision)
+            }
+        } catch {
+            rejectStream(begin, .error, String(describing: error))
+        }
+    }
+
+    // A single consumer serializes key bursts without blocking frame, NACK or cancellation events.
+    private func runLiveTyping(
+        _ stream: ActiveStream, point: NormalizedPoint?, in display: DisplayGeometry,
+        target: LiveTypingTarget?, decision: SafetyDecision
+    ) async {
+        let id = stream.begin.commandId
+        var result: (CommandResultStatus, String?) = (.error, "Invalid typing delta.")
+        var gate = decision
+        var literal = ""
+        let sent = stream.sent
+        defer {
+            if activeStream === stream {
+                activeStream = nil
+                completedStreamIDs.insert(id)
+                if let interruption = stream.interruption { result = interruption }
+                if isSessionActive {
+                    sendOutboundAsync(.commandResult(CommandResultPayload(
+                        commandId: id, status: result.0, detail: result.1,
+                        partialTypedText: result.0 == .ok ? nil : sent.withLock { $0 }
+                    )))
+                }
+            }
+        }
+        for await update in stream.updates.stream {
+            guard !Task.isCancelled,
+                  case let .type(text, rawPoint, false, false) = update.action,
+                  case let .type(_, original, _, _) = stream.begin.action,
+                  rawPoint == original || (update.op == .delta && rawPoint == nil)
+            else { return }
+            let ready = update.op == .ready
+            if ready {
+                guard text.utf8.starts(with: literal.utf8) else { return }
+                literal = text
+            } else {
+                guard !text.isEmpty, !text.unicodeScalars.contains(where: { $0.value < 32 }) else { return }
+                literal += text
+            }
+            let action = DesktopAction.type(text: literal, point: point)
+            let current = safetyEvaluator.evaluate(action: action, in: display)
+            if case .block = current { gate = current }
+            if gate == .allow { gate = current }
+            if !ready && gate != .allow { continue }
+            if case let .block(reason) = gate {
+                result = (.blockedSafety, reason)
+                return
+            }
+            if ready && gate == .allow && text.unicodeScalars.contains(where: { $0.value < 32 }) {
+                gate = .requireConfirm(reason: "Type text with control characters")
+            }
+            if case let .requireConfirm(reason) = gate, update.userConfirmed != true {
+                guard await awaitLocalSafetyConfirmation(
+                    commandId: id, action: action, reason: "\(reason): \(literal)", in: display
+                ), !Task.isCancelled else {
+                    result = (.cancelledByUser, reason)
+                    return
+                }
+                if case let .block(reason) = safetyEvaluator.evaluate(action: action, in: display) {
+                    result = (.blockedSafety, reason)
+                    return
+                }
+            }
+            let sentBytes = sent.withLock { $0.utf8.count }
+            let suffix = String(decoding: literal.utf8.dropFirst(sentBytes), as: UTF8.self)
+            do {
+                if !suffix.isEmpty {
+                    try await actionExecutor.executeLiveTyping(
+                        suffix, point: sentBytes == 0 ? point : nil, target: target, in: display,
+                        didType: { character in sent.withLock { $0.append(character) } }
+                    ) { [weak self] position, angle, pressed in
+                        guard let self else { return }
+                        self.lastModelCursorCGPoint = position
+                        self.ensureCursorPanelVisible()
+                        self.cursorPanel.updateCursor(cgPoint: position, angleDegrees: angle, isPressed: pressed)
+                        self.syncModelCursorForCurrentDisplay(display)
+                    }
+                }
+                if ready {
+                    result = (.ok, nil)
+                    return
+                }
+            } catch is CancellationError {
+                result = resolveInterruptionCommandStatus()
+                return
+            } catch DesktopActionExecutorError.cancelledByInterruption {
+                result = resolveInterruptionCommandStatus()
+                return
+            } catch {
+                result = (.error, String(describing: error))
+                return
+            }
+        }
+    }
+
     // MARK: - Control Action Execution & Local Confirmation Helpers
 
     private func awaitLocalSafetyConfirmation(
@@ -1747,6 +2031,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func cancelAllInFlightCommandTasks(except preservedID: String? = nil) {
+        interruptStream(.cancelledByUser, "Interrupted preview.")
         for (commandId, task) in inFlightCommandTasks where commandId != preservedID {
             inFlightCommandTasks.removeValue(forKey: commandId)
             task.cancel()

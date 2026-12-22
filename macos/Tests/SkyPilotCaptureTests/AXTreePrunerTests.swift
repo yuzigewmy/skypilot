@@ -334,6 +334,40 @@ struct AXTreePrunerTests {
 
     // MARK: - Snapshot Diffing ([unchanged], DIFF:, TREE:) & maxLines Truncation
 
+    @Test("AX lineage resets by PID or window title and keeps a canonical baseline across ordered changes")
+    func windowLineage() {
+        func render(_ focus: Int, _ lineage: String, _ previous: String? = nil, _ oldID: String? = nil)
+            -> (wireOutput: String, newTreeBaseline: String) {
+            let tree = RawAXNode(role: "AXWindow", children: (0..<32).map {
+                RawAXNode(role: "AXButton", title: "Row \($0)", isFocused: $0 == focus)
+            })
+            return AXTreePruner.pruneAndRenderWithBaseline(
+                tree, previousSnapshot: previous, previousLineageID: oldID, lineageID: lineage
+            )
+        }
+        let first = render(2, "42:Draft")
+        let next = render(18, "42:Draft", first.newTreeBaseline, "42:Draft")
+        #expect(next.wireOutput.hasPrefix("DIFF:\n"))
+        #expect(next.wireOutput == render(18, "42:Draft", first.newTreeBaseline, "42:Draft").wireOutput)
+        #expect(next.newTreeBaseline.hasPrefix("TREE:\n"))
+        #expect(render(18, "42:Draft", next.newTreeBaseline, "42:Draft").wireOutput == "[unchanged]")
+        for id in ["42:Inbox", "99:Draft"] {
+            #expect(render(18, id, next.newTreeBaseline, "42:Draft").wireOutput.hasPrefix("TREE:\n"))
+        }
+    }
+
+    @Test("AX diff budget counts UTF-8 bytes even for one changed line")
+    func byteBudget() {
+        func tree(_ title: String) -> RawAXNode {
+            RawAXNode(role: "AXWindow", children: (0..<20).map {
+                RawAXNode(role: "AXButton", title: $0 == 3 ? title : "Item \($0)")
+            })
+        }
+        let initial = AXTreePruner.pruneAndRender(tree("A"))
+        let full = tree(String(repeating: "界", count: 450))
+        #expect(AXTreePruner.pruneAndRender(full, previousSnapshot: initial).hasPrefix("TREE:\n"))
+    }
+
     @Test("pruneAndRender returns [unchanged] for identical snapshot, DIFF: when <50% lines changed, and falls back to TREE: when >=50% changed")
     func pruneAndRenderDiffBudgetAndUnchangedDetection() {
         func makeWindow(focusedIndex: Int, prefix: String = "Item") -> RawAXNode {

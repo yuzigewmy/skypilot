@@ -143,7 +143,11 @@ public enum SafetyGuard {
     ) -> SafetyDecision {
         var pendingConfirm: SafetyDecision?
 
-        let frontDecision = evaluate(action: action, context: contextProvider(nil))
+        let front = contextProvider(nil)
+        let frontDecision = evaluate(action: action, context: front)
+        if case .type = action, isTerminalContext(front) {
+            pendingConfirm = .requireConfirm(reason: "Execute command in terminal")
+        }
         switch frontDecision {
         case .block:
             return frontDecision
@@ -155,7 +159,11 @@ public enum SafetyGuard {
 
         for point in targetScreenPoints(for: action, in: display) {
             let context = contextProvider(point)
-            if case .hold = action, let pid = context.targetPointPID, secureFieldAtPoint(pid, point) {
+            if case .type = action, isTerminalContext(context) {
+                pendingConfirm = .requireConfirm(reason: "Execute command in terminal")
+            }
+            if action.kind == .hold || action.kind == .type,
+               let pid = context.targetPointPID, secureFieldAtPoint(pid, point) {
                 return .block(reason: "Secure text field at target point")
             }
             let pointDecision = evaluate(action: action, context: context)

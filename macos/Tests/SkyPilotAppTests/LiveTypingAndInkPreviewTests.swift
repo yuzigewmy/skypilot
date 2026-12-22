@@ -1,0 +1,364 @@
+import AppKit
+import Foundation
+import Testing
+import os
+@testable import SkyPilotApp
+import SkyPilotCapture
+import SkyPilotControl
+import SkyPilotProtocol
+
+@Suite("LiveTyping and InkPreview", .serialized)
+@MainActor
+struct LiveTypingAndInkPreviewTests {
+    private let display = DisplayGeometry(id: 1, widthPoints: 1000, heightPoints: 800, scaleFactor: 2)
+    private let socket = MockWebSocketTransport()
+    private let screen = MockScreenCapturer()
+    private let executor = MockDesktopActionExecutor()
+    private let monitor = PhysicalInputMonitor()
+
+    private func start(
+        _ decision: SafetyDecision = .allow, backend: (any DesktopActionExecuting)? = nil
+    ) async throws -> SessionCoordinator {
+        let transport = socket
+        let coordinator = SessionCoordinator(
+            initialDisplayGeometry: display, transportFactory: { transport },
+            voiceEngine: MockVoiceAudioController(), actionExecutor: backend ?? executor,
+            screenCapturer: screen, inputMonitor: monitor, safetyEvaluator: ClosureSafetyEvaluator { _, _ in decision },
+            installHardwareEventTap: false
+        )
+        try await coordinator.startSession()
+        return coordinator
+    }
+
+    private func frame(_ id: Int = 1, generation: Int = 1, layout: MultiDisplayLayout? = nil) {
+        screen.emitFrame(CapturedScreenFrame(
+            frameId: id, captureNtpMs: Int64(id), displayGeneration: generation, geometry: display,
+            widthPx: 1000, heightPx: 800, jpegData: Data([1]), multiDisplayLayout: layout
+        ))
+    }
+
+    private func send(_ op: DispatchOperation, _ action: DesktopAction, id: String = "stream", basis: Int = 1) {
+        socket.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+            commandId: id, basisFrameId: basis, basisCaptureNtpMs: 1, displayGeneration: 1,
+            op: op, action: action
+        )))
+    }
+
+    private var results: [CommandResultPayload] { socket.sentEnvelopes.compactMap(\.commandResultValue) }
+
+    private var typed: String {
+        executor.executedActions.map {
+            if case let .type(text, _, _, _) = $0 { return text }
+            return ""
+        }.joined()
+    }
+
+    private func waitFor(_ predicate: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if predicate() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(predicate())
+    }
+
+    @Test("Ordered deltas survive ordinary frames and full ready consumes the exact UTF-8 prefix once")
+    func orderedDeltas() async throws {
+        let coordinator = try await start()
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        send(.begin, .type(text: ""))
+        send(.delta, .type(text: "🚀e"))
+        try await waitFor { typed == "🚀e" }
+        frame(2)
+        send(.delta, .type(text: "\u{301}"))
+        frame(3)
+        send(.ready, .type(text: "🚀e\u{301}!"))
+        send(.ready, .type(text: "🚀e\u{301}!"))
+        try await waitFor { !results.isEmpty }
+        #expect(Array(typed.utf8) == Array("🚀e\u{301}!".utf8))
+        #expect(results.map(\.status) == [.ok])
+    }
+
+    @Test("All physical interruptions report the exact posted prefix once",
+          arguments: [InterruptionScope.pointer, .keyboard, .click, .escape])
+    func interruptions(_ scope: InterruptionScope) async throws {
+        let coordinator = try await start()
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        send(.begin, .type(text: ""))
+        send(.delta, .type(text: "e\u{301}🚀"))
+        try await waitFor { !typed.isEmpty }
+        monitor.updateFocusRoutingSnapshot(.init(launcherIsKey: false, frontmostPID: nil))
+        #expect(monitor.recordObservedEvent(userData: 0, scope: scope, deltaPoints: 100))
+        send(.cancelled, .type(text: ""))
+        send(.ready, .type(text: "e\u{301}🚀more", pressEnter: true))
+        try await waitFor { !results.isEmpty }
+        let result = try #require(socket.sentEnvelopes.first { $0.commandResultValue != nil })
+        let data = try JSONEncoder().encode(result)
+        let wire = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(wire["partialTypedText"] as? String == "e\u{301}🚀")
+        #expect(try JSONDecoder().decode(ClientEnvelope.self, from: data) == result)
+        #expect(typed == "e\u{301}🚀")
+        #expect(results.count == 1)
+    }
+
+    @Test("Secure input and Terminal preflight defer every speculative character until complete validation")
+    func safetyPreflight() async throws {
+        for decision in [SafetyDecision.block(reason: "secure"), .requireConfirm(reason: "Terminal")] {
+            let coordinator = try await start(decision)
+            frame()
+            let id = decision == .block(reason: "secure") ? "blocked" : "terminal"
+            send(.begin, .type(text: ""), id: id)
+            send(.delta, .type(text: "echo"), id: id)
+            send(.ready, .type(text: "echo"), id: id)
+            if id == "terminal" {
+                try await waitFor { coordinator.cursorPanel.activeConfirmationID == "local_terminal" }
+                #expect(typed.isEmpty)
+                coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+            }
+            try await waitFor { results.contains { $0.commandId == id } }
+            #expect(results.last?.status == (id == "terminal" ? .ok : .blockedSafety))
+            await coordinator.shutdown()
+        }
+        #expect(typed == "echo")
+    }
+
+    @Test("No pending field may be cleared or submitted by a delta")
+    func invalidUpdates() async throws {
+        let coordinator = try await start()
+        defer { Task { await coordinator.shutdown() } }
+        send(.begin, .type(text: ""), id: "missing")
+        frame()
+        send(.begin, .type(text: ""), id: "future", basis: 2)
+        send(.begin, .type(text: ""))
+        send(.begin, .ink(points: []), id: "overlap")
+        send(.delta, .type(text: "wrong stream"), id: "wrong")
+        send(.delta, .type(text: "unsafe\n", pressEnter: true, clearFirst: true))
+        try await waitFor { results.count == 5 }
+        #expect(Set(results.map(\.commandId)) == ["missing", "future", "overlap", "wrong", "stream"])
+        #expect(results.allSatisfy { $0.status != .ok })
+        #expect(executor.executedActions.isEmpty)
+    }
+
+    @Test("Server cancellation can still stop ready while its last burst is queued")
+    func cancelQueuedReady() async throws {
+        let coordinator = try await start()
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        send(.begin, .type(text: ""))
+        send(.delta, .type(text: "first"))
+        try await waitFor { typed == "first" }
+        executor.artificialDelayMs = 250
+        send(.delta, .type(text: "second"))
+        send(.ready, .type(text: "firstsecond!"))
+        send(.cancelled, .type(text: ""))
+        try await waitFor { !results.isEmpty }
+        #expect(results.map(\.status) == [.cancelledByUser])
+        #expect(results.first?.partialTypedText == "first")
+        #expect(typed == "first")
+    }
+
+    @Test("Deferred ready keeps the complete ordinary action after safety approval",
+          arguments: [
+            DesktopAction.type(text: "submit", pressEnter: true),
+            .type(text: "replace", clearFirst: true),
+            .type(text: "\n")
+          ])
+    func ordinaryReadyGate(_ action: DesktopAction) async throws {
+        let coordinator = try await start(.requireConfirm(reason: "Review complete action"))
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        send(.ready, action)
+        try await waitFor { !results.isEmpty || coordinator.cursorPanel.activeConfirmationID != nil }
+        #expect(typed.isEmpty)
+        #expect(coordinator.cursorPanel.activeConfirmationID == "local_stream")
+        coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+        try await waitFor { !results.isEmpty }
+        #expect(results.first?.status == .ok)
+        #expect(executor.executedActions == [action])
+    }
+
+    @Test("Live terminal detection includes empty speculative text for Terminal and iTerm2")
+    func liveTerminal() {
+        for app in ["com.apple.Terminal", "com.googlecode.iterm2"] {
+            let decision = SafetyGuard.evaluateLive(
+                action: .type(text: ""), in: display, contextProvider: { _ in
+                    WindowContextSnapshot(bundleID: app, windowTitle: nil, secureInputActive: false)
+                }
+            )
+            #expect(decision == .requireConfirm(reason: "Execute command in terminal"))
+        }
+    }
+
+    @Test("Late newline needs confirmation and consumes only the untyped suffix")
+    func lateNewline() async throws {
+        let coordinator = try await start()
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        send(.begin, .type(text: ""))
+        send(.delta, .type(text: "e"))
+        send(.ready, .type(text: "e\u{301}\r\nnext"))
+        try await waitFor { coordinator.cursorPanel.activeConfirmationID != nil }
+        #expect(typed == "e")
+        coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+        try await waitFor { results.last?.status == .ok }
+        #expect(Array(typed.utf8) == Array("e\u{301}\r\nnext".utf8))
+    }
+
+    @Test("Incremental ink points are visible before ready and cancelled on a display switch")
+    func inkPreview() async throws {
+        let coordinator = try await start()
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        let points = [NormalizedPoint(x: 10, y: 20), NormalizedPoint(x: 300, y: 900)]
+        let overlay = coordinator.annotationOverlay
+        func stroke(_ id: String) -> DesktopAction? { overlay.snapshotsByDisplayID[1]?.actionsByID[id] }
+        send(.begin, .ink(points: []))
+        send(.delta, .ink(points: [points[0]]))
+        frame(2)
+        send(.delta, .ink(points: [points[1]]))
+        try await waitFor { stroke("stream") == .ink(id: "stream", points: points) }
+        send(.ready, .ink(points: points))
+        try await waitFor { results.last?.status == .ok }
+        #expect(overlay.activeAnnotationIDs == ["stream"])
+        send(.begin, .ink(points: []), id: "next")
+        send(.delta, .ink(points: points), id: "next")
+        try await waitFor { stroke("next") != nil }
+        frame(3, generation: 2)
+        try await waitFor { results.count == 2 }
+        #expect(overlay.activeAnnotationIDs == ["stream"])
+        #expect(results.last?.status == .skippedStale)
+    }
+
+    enum KeyInterruption: CaseIterable { case escape, changedFocus, lostFocusOnReady }
+
+    @Test("Every key-down rechecks the field, records the actual prefix and releases the key",
+          arguments: KeyInterruption.allCases)
+    func interruptedKeyDown(_ interruption: KeyInterruption) async throws {
+        let monitor = self.monitor
+        let events = OSAllocatedUnfairLock(initialState: [CGEventType]())
+        let realExecutor = DesktopActionExecutor(
+            backend: CGEventPostingBackend(
+                cursorLocationProvider: { nil }, warpHandler: { _, _ in Issue.record("Unexpected warp") },
+                eventSink: { _ in Issue.record("Unexpected global event") },
+                targetedEventSink: { event, _ in
+                    let kind = event.type
+                    events.withLock { $0.append(kind) }
+                    if kind == .keyDown && interruption == .escape { monitor.recordObservedEvent(userData: 0, scope: .escape) }
+                }
+            ),
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            inputMonitor: monitor, windowTargetResolver: WindowTargetResolver(
+                foregroundPID: { 12345 }, focusedField: { pid in
+                    if events.withLock({ $0.isEmpty }) { return AXUIElementCreateApplication(pid) }
+                    return interruption == .changedFocus ? AXUIElementCreateApplication(67) : nil
+                }
+            )
+        )
+        let coordinator = try await start(backend: realExecutor)
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        send(.begin, .type(text: ""))
+        if interruption != .lostFocusOnReady { send(.delta, .type(text: "猫e\u{301}")) }
+        send(.ready, .type(text: "猫e\u{301}"))
+        try await waitFor { !results.isEmpty }
+        #expect(results.map(\.status) == [interruption == .escape ? .cancelledByUser : .error])
+        #expect(results.first?.partialTypedText == "猫")
+        #expect(events.withLock { $0 } == [.keyDown, .keyUp])
+    }
+
+    @Test("Coordinate typing pins the original field before approval and verifies focus afterward", arguments: [true, false])
+    func pointIdentity(_ replacedBeforeApproval: Bool) async throws {
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let resolver = WindowTargetResolver(
+            backgroundPID: { _ in 42 },
+            focusForTyping: { _, _, _ in attempts.withLock { $0 += 1 } },
+            focusedField: { _ in AXUIElementCreateApplication(43) },
+            fieldAtPoint: { _, _ in AXUIElementCreateApplication(changed.withLock { $0 } ? 43 : 42) }
+        )
+        let realExecutor = DesktopActionExecutor(
+            backend: CGEventPostingBackend(
+                cursorLocationProvider: { nil }, warpHandler: { _, _ in Issue.record("Unexpected warp") },
+                eventSink: { _ in Issue.record("Unexpected global event") },
+                targetedEventSink: { _, _ in Issue.record("Wrong focused field") }
+            ),
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            inputMonitor: monitor, windowTargetResolver: resolver
+        )
+        let coordinator = try await start(.requireConfirm(reason: "Review"), backend: realExecutor)
+        defer { Task { await coordinator.shutdown() } }
+        let point = NormalizedPoint(x: 100, y: 200)
+        frame()
+        send(.begin, .type(text: "", point: point))
+        send(.delta, .type(text: "a", point: point))
+        send(.ready, .type(text: "ab", point: point))
+        try await waitFor { coordinator.cursorPanel.activeConfirmationID != nil }
+        #expect(attempts.withLock { $0 } == 0)
+        changed.withLock { $0 = replacedBeforeApproval }
+        coordinator.cursorPanel.resolveActiveConfirmation(approved: true)
+        try await waitFor { !results.isEmpty }
+        #expect(results.first?.status == .error)
+        #expect(results.first?.partialTypedText == "")
+        #expect(attempts.withLock { $0 } == (replacedBeforeApproval ? 0 : 1))
+    }
+
+    @Test("Foreground and background typing stay pinned to their PID and field", arguments: [true, false])
+    func pinnedTargets(_ background: Bool) async throws {
+        let pid: pid_t = 12345
+        let front = OSAllocatedUnfairLock(initialState: pid)
+        let focused = OSAllocatedUnfairLock(initialState: [CGPoint]())
+        let posted = OSAllocatedUnfairLock(initialState: [pid_t]())
+        let backend = CGEventPostingBackend(
+            cursorLocationProvider: { nil },
+            warpHandler: { _, _ in Issue.record("Unexpected cursor warp") },
+            eventSink: { _ in Issue.record("Unexpected global event") },
+            targetedEventSink: { event, target in
+                if event.type == .keyDown { posted.withLock { $0.append(target) } }
+            }
+        )
+        let resolver = WindowTargetResolver(
+            backgroundPID: { _ in background ? pid : nil },
+            focusForTyping: { target, point, clear in
+                #expect(target == pid && !clear)
+                focused.withLock { $0.append(point) }
+            },
+            foregroundPID: { front.withLock { $0 } },
+            focusedField: { AXUIElementCreateApplication($0) },
+            fieldAtPoint: { pid, _ in AXUIElementCreateApplication(pid) }
+        )
+        let realExecutor = DesktopActionExecutor(
+            backend: backend, periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            inputMonitor: monitor, windowTargetResolver: resolver, sleepBetweenFrames: false
+        )
+        let coordinator = try await start(backend: realExecutor)
+        defer { Task { await coordinator.shutdown() } }
+        let other = DisplayGeometry(id: 2, originX: 1000, widthPoints: 1000, heightPoints: 800, scaleFactor: 2)
+        let layout = MultiDisplayLayout(displays: [display, other], activeDisplayID: 1)
+        let point = background ? layout.activeDisplayCGPointToCompositeNormalized(CGPoint(x: 500, y: 400)) : nil
+        frame(layout: layout)
+        send(.begin, .type(text: "", point: point))
+        send(.delta, .type(text: "ab", point: point))
+        try await waitFor { posted.withLock { $0.count == 2 } }
+        front.withLock { $0 += 1 }
+        send(.delta, .type(text: "cd", point: point))
+        send(.ready, .type(text: "abcde", point: point))
+        try await waitFor { !results.isEmpty }
+        #expect(posted.withLock { $0 } == Array(repeating: pid, count: background ? 5 : 2))
+        let expectedPoint = CoordinateMapper.toScreenPoint(.init(x: 500, y: 500), in: display)
+        #expect(focused.withLock { $0 } == (background ? [expectedPoint] : []))
+        #expect(results.last?.status == (background ? .ok : .error))
+    }
+
+    @Test("Secure AX hit at an unfocused point blocks typing before activation")
+    func secureField() {
+        let decision = SafetyGuard.evaluateLive(
+            action: .type(text: "", point: .init(x: 100, y: 200)), in: display,
+            contextProvider: { _ in WindowContextSnapshot(
+                bundleID: "test", windowTitle: nil, secureInputActive: false, targetPointPID: 42
+            ) },
+            secureFieldAtPoint: { _, _ in true }
+        )
+        #expect(decision == .block(reason: "Secure text field at target point"))
+    }
+}

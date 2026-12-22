@@ -1,10 +1,14 @@
 import crypto from "node:crypto";
+import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
+import { z } from "zod";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
   isSymbolicHotkey,
   isMutatingAction,
+  NormalizedCoordinateSchema,
+  NormalizedPointSchema,
   type CommandResultEnvelope,
   type DesktopAction,
   type InputNackEnvelope,
@@ -44,6 +48,8 @@ export interface CuaTurnRequest {
   screenshot?: CuaScreenshot;
   functionResults?: CuaFunctionResult[];
   abortSignal?: AbortSignal;
+  onStreamStart?: () => void;
+  onToolPreview?: (preview: ToolPreview) => void;
 }
 
 export interface CuaTurnResponse {
@@ -447,12 +453,30 @@ function parseSafetyDecision(raw: unknown): ModelSafetyDecision | undefined {
   };
 }
 
+const pointPair = z.tuple([NormalizedCoordinateSchema, NormalizedCoordinateSchema]);
+const typeArguments = z.object({
+  text: z.string().regex(/^[^\uD800-\uDFFF]*$/u),
+  x: z.union([NormalizedCoordinateSchema, pointPair]).optional(),
+  y: NormalizedCoordinateSchema.optional(),
+  point: z.union([NormalizedPointSchema, pointPair]).optional(),
+  press_enter: z.boolean().optional(),
+  pressEnter: z.boolean().optional(),
+  clear_before_typing: z.boolean().optional(),
+  clearFirst: z.boolean().optional(),
+  safety_decision: z.object({
+    decision: z.enum(["allow", "require_confirmation", "block", "blocked"]),
+    explanation: z.string().optional(),
+  }).optional(),
+  intent: z.string().optional(),
+  done: z.boolean().optional(),
+}).strict();
+
 export function mapCuaCallToDesktopActions(
   name: string,
   args: Record<string, unknown>,
   options: MapCuaCallOptions = {},
 ): MappedCuaCall {
-  const mapped = mapCuaCallToDesktopActionsInner(name, args, options);
+  const mapped = mapCuaCallToDesktopActionsInner(name.trim(), args, options);
   if (args.done === true && mapped.actions.length > 0 && !mapped.unsupportedReason) {
     return {
       ...mapped,
@@ -627,23 +651,18 @@ function mapCuaCallToDesktopActionsInner(
 
     case "type":
     case "type_text_at": {
-      const hasCoords =
-        args.x !== undefined ||
-        args.y !== undefined ||
-        (args.point !== undefined && typeof args.point === "object");
-      const text = typeof args.text === "string" ? args.text : "";
-      const pressEnter =
-        typeof args.press_enter === "boolean"
-          ? args.press_enter
-          : typeof args.pressEnter === "boolean"
-            ? args.pressEnter
-            : undefined;
-      const clearFirst =
-        typeof args.clear_before_typing === "boolean"
-          ? args.clear_before_typing
-          : typeof args.clearFirst === "boolean"
-            ? args.clearFirst
-            : undefined;
+      const parsed = typeArguments.safeParse(args);
+      if (!parsed.success ||
+          (args.point !== undefined && (args.x !== undefined || args.y !== undefined)) ||
+          (typeof args.x === "number") !== (args.y !== undefined) ||
+          (args.press_enter !== undefined && args.pressEnter !== undefined && args.press_enter !== args.pressEnter) ||
+          (args.clear_before_typing !== undefined && args.clearFirst !== undefined && args.clear_before_typing !== args.clearFirst)) {
+        return { actions: [], intent, unsupportedReason: "Invalid typing controls, target or text." };
+      }
+      const { text } = parsed.data;
+      const hasCoords = args.x !== undefined || args.point !== undefined;
+      const pressEnter = parsed.data.press_enter ?? parsed.data.pressEnter;
+      const clearFirst = parsed.data.clear_before_typing ?? parsed.data.clearFirst;
       return {
         actions: [
           {
@@ -941,6 +960,7 @@ export function formatSkydivePromptMetadata(params: {
   sawStaleInterruption?: boolean;
   memoryLoopNudge?: boolean;
   initialAxSnapshot?: string;
+  partialTypedText?: string;
   memoryContext?: string;
 }): string {
   const lines: string[] = [
@@ -996,6 +1016,10 @@ export function formatSkydivePromptMetadata(params: {
     );
   }
 
+  if (params.partialTypedText !== undefined) {
+    lines.push(`Interrupted typing, partialTypedText=${JSON.stringify(params.partialTypedText)}. This prefix was already inserted. Inspect the field and do not type it again.`);
+  }
+
   if (params.sawStaleInterruption) {
     lines.push(
       "Interruption notice: Earlier commands may already have taken effect. Use this fresh picture to decide what to do next. Do not repeat those actions blindly.",
@@ -1038,7 +1062,9 @@ export function formatSkydivePromptMetadata(params: {
 }
 
 export interface DispatchActionCallbacks {
+  updatePreview?: (commandId: string, op: "delta" | "ready", action: DesktopAction, userConfirmed?: boolean) => void;
   dispatchAndAwaitResult: (params: {
+    preview?: { id: string; timeout: () => void };
     basisFrame: RecordedFrame;
     action: DesktopAction;
     intent?: string;
@@ -1086,6 +1112,9 @@ export class CuaRunner {
   private readonly autoInspectOnStart: boolean;
 
   private activeAbortController: AbortController | null = null;
+  private streamGeneration?: number;
+  private partialTypedText?: string;
+  private previewReceipt?: Promise<void>;
   private readonly frameListeners = new Set<(frame: RecordedFrame) => void>();
 
   public constructor(options: CuaRunnerOptions) {
@@ -1102,14 +1131,17 @@ export class CuaRunner {
   }
 
   public notifyFrameRecorded(frame: RecordedFrame): void {
+    if (this.streamGeneration !== undefined && frame.displayGeneration > this.streamGeneration) {
+      this.activeAbortController?.abort("display_changed");
+    }
     for (const listener of [...this.frameListeners]) {
       listener(frame);
     }
   }
 
   public notifyNack(nack: InputNackEnvelope): void {
-    if (nack.scope === "escape") {
-      this.activeAbortController?.abort("escape" satisfies CuaAbortReason);
+    if (nack.scope === "escape" || this.streamGeneration !== undefined) {
+      this.activeAbortController?.abort(nack.scope);
     }
   }
 
@@ -1129,7 +1161,17 @@ export class CuaRunner {
 
     const abortController = new AbortController();
     this.activeAbortController = abortController;
+    this.streamGeneration = undefined;
     const { signal } = abortController;
+    let preview: {
+      id: string;
+      action: ToolPreview["action"];
+      intent?: string;
+      result: Promise<CommandResultEnvelope>;
+      ready: boolean;
+      text: string;
+      deferred: boolean;
+    } | undefined;
 
     const onExternalAbort = (): void => {
       const reason =
@@ -1163,6 +1205,11 @@ export class CuaRunner {
     };
 
     try {
+      if (this.previewReceipt) {
+        // A superseding run must not build its first prompt before the prior prefix arrives.
+        await this.previewReceipt;
+        signal.throwIfAborted();
+      }
       const initialFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
       if (!initialFrame) {
         if (signal.aborted) {
@@ -1196,13 +1243,57 @@ export class CuaRunner {
         : -1;
       const bootstrapMemory = this.taskStore?.buildBootstrapMemoryContext();
 
-      let turn = await this.adapter.nextTurn({
+      const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
+        const revision = this.fence.getLatestNackRevision();
+        const turn = await this.adapter.nextTurn({
+          ...request,
+          onStreamStart: () => {
+            if (signal.aborted) return;
+            this.streamGeneration = basisFrame.displayGeneration;
+            if (revision !== this.fence.getLatestNackRevision() ||
+                basisFrame.displayGeneration !== this.fence.getCurrentDisplayGeneration()) {
+              abortController.abort("stale_stream");
+            }
+          },
+          onToolPreview: ({ op, action, intent }) => {
+            if (signal.aborted || !this.callbacks.updatePreview) return;
+            if (op === "begin") {
+              if (preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
+                  !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
+              const id = `cmd_${crypto.randomUUID()}`;
+              const result = this.callbacks.dispatchAndAwaitResult({
+                preview: { id, timeout: () => abortController.abort("preview_timeout") },
+                basisFrame, action, intent, signal,
+              });
+              preview = { id, result, action, intent, ready: false, text: "", deferred: false };
+              this.previewReceipt = result.then(reply => {
+                this.previewReceipt = undefined;
+                if (reply.partialTypedText !== undefined) this.partialTypedText = reply.partialTypedText;
+                if (!preview?.ready || reply.status === "skipped_stale") abortController.abort("preview_rejected");
+              });
+            } else if (preview && !preview.deferred) {
+              if (action.kind === "type") {
+                preview.text += action.text;
+                if (isHighRiskIntent({ ...action, text: preview.text }, preview.intent).highRisk) {
+                  preview.deferred = true;
+                  return;
+                }
+              }
+              this.callbacks.updatePreview(preview.id, "delta", action);
+            }
+          },
+        });
+        if (!preview && !signal.aborted) this.streamGeneration = undefined;
+        return turn;
+      };
+      let turn = await nextTurn({
         goal: params.goal,
         promptMetadata: formatSkydivePromptMetadata({
           frame: basisFrame,
           cursorPosition,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
+          partialTypedText: this.takePartialTypedText(),
           ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
         screenshot: {
@@ -1380,6 +1471,21 @@ export class CuaRunner {
             };
           }
 
+          if (preview) {
+            const first = mapped.actions[0];
+            const start = preview.action;
+            if (!first || first.kind !== start.kind ||
+                (first.kind === "type" && start.kind === "type" &&
+                  (mapped.safetyDecision?.decision !== "allow" || mapped.intent !== preview.intent ||
+                    first.clearFirst !== false || first.pressEnter !== false ||
+                    first.point?.x !== start.point?.x || first.point?.y !== start.point?.y ||
+                    !first.text.startsWith(preview.text))) ||
+                (first.kind === "ink" && start.kind === "ink" &&
+                  (first.tool !== start.tool || first.canvasId !== start.canvasId || first.id !== start.id || first.op))) {
+              throw new Error("Tool arguments changed after preview began.");
+            }
+          }
+
           if (mapped.unsupportedReason) {
             allCallsSucceeded = false;
             terminalDoneRequested = false;
@@ -1536,13 +1642,23 @@ export class CuaRunner {
             }
 
             // 3. Dispatch validated action to macOS client
-            const execResult = await this.callbacks.dispatchAndAwaitResult({
-              basisFrame,
-              action,
-              intent: mapped.intent,
-              ...(userConfirmedCall ? { userConfirmed: true } : {}),
-              signal,
-            });
+            let execResult: CommandResultEnvelope;
+            if (preview) {
+              preview.ready = true;
+              this.callbacks.updatePreview!(preview.id, "ready", action, userConfirmedCall);
+              execResult = await preview.result;
+              preview = undefined;
+              signal.throwIfAborted();
+              this.streamGeneration = undefined;
+            } else {
+              execResult = await this.callbacks.dispatchAndAwaitResult({
+                basisFrame,
+                action,
+                intent: mapped.intent,
+                ...(userConfirmedCall ? { userConfirmed: true } : {}),
+                signal,
+              });
+            }
 
             callStatus = execResult.status;
             callDetail = execResult.detail;
@@ -1809,7 +1925,7 @@ export class CuaRunner {
         if (heldFrame && heldFrame.displayGeneration !== basisFrame.displayGeneration) {
           await releaseHeldInputs();
         }
-        turn = await this.adapter.nextTurn({
+        turn = await nextTurn({
           previousInteractionId: turn.interactionId,
           promptMetadata: formatSkydivePromptMetadata({
             frame: basisFrame,
@@ -1818,6 +1934,7 @@ export class CuaRunner {
             recentCommands: recentConfirmedCommands,
             visualChanged,
             sawStaleInterruption: sawStaleThisTurn,
+            partialTypedText: this.takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
               ? { memoryLoopNudge: true }
               : {}),
@@ -1852,9 +1969,10 @@ export class CuaRunner {
       };
     } catch (error) {
       if (signal.aborted) {
+        const timedOut = signal.reason === "preview_timeout";
         return {
-          status: "cancelled_by_user",
-          summary: "Desktop automation aborted.",
+          status: timedOut ? "error" : "cancelled_by_user",
+          summary: timedOut ? "Command timed out waiting for preview result." : "Desktop automation aborted.",
           stepsExecuted,
           skippedStaleCount,
         };
@@ -1867,11 +1985,22 @@ export class CuaRunner {
       };
     } finally {
       params.signal?.removeEventListener("abort", onExternalAbort);
+      if (preview) {
+        abortController.abort("unfinished_preview");
+        await preview.result;
+      }
       await releaseHeldInputs();
       if (this.activeAbortController === abortController) {
+        this.streamGeneration = undefined;
         this.activeAbortController = null;
       }
     }
+  }
+
+  private takePartialTypedText(): string | undefined {
+    const prefix = this.partialTypedText;
+    this.partialTypedText = undefined;
+    return prefix;
   }
 
   private async tryFastInspectSnapshot(

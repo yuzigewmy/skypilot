@@ -69,11 +69,6 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
           description: "Optional annotation identifier so it can be replaced or cleared later.",
         },
         rect: NORMALIZED_RECT_SCHEMA,
-        points: {
-          type: Type.ARRAY,
-          items: NORMALIZED_POINT_SCHEMA,
-          description: "Ordered control points in 0..1000 space for ink or polyline strokes.",
-        },
         tool: {
           type: Type.STRING,
           enum: InkToolSchema.options,
@@ -97,6 +92,11 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
         colorHex: {
           type: Type.STRING,
           description: "Optional hex color such as '#4DA3FF' or '#FFCC00'.",
+        },
+        points: {
+          type: Type.ARRAY,
+          items: NORMALIZED_POINT_SCHEMA,
+          description: "Ordered control points in 0..1000 space for ink or polyline strokes. For a pen or highlighter specify kind, destination, tool and style before points. Omit op for a complete stroke.",
         },
         label: {
           type: Type.STRING,

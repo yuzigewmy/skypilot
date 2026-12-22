@@ -3,7 +3,7 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
 import { CausalFrameFence } from "../src/frame-fence.js";
-import { OPENAI_CUA_TOOLS } from "../src/openai-cua.js";
+import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from "../src/openai-cua.js";
 import { Behavior } from "@google/genai";
 import {
   LIVE_COPILOT_TOOLS,
@@ -447,6 +447,105 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     process.off("unhandledRejection", onUnhandledRejection);
     expect(unhandledRejections).toEqual([]);
   });
+
+  it.each(["pointer", "keyboard", "click", "escape", "ready", "error", "display", "replyFirst", "readyError", "previewTimeout", "readyTimeout"] as const)(
+    "streams real SSE over the socket and settles once on %s",
+    async (end) => {
+      const live = new MockLiveAdapter();
+      let pipe: ReadableStreamDefaultController<Uint8Array>;
+      let signal: AbortSignal;
+      const bodies: string[] = [];
+      const adapter = new Gpt62SolCuaAdapter({ apiKey: "mock", fetchImpl: async (_, init) => {
+        bodies.push(String(init!.body));
+        if (bodies.length > 1) {
+          return Response.json({ choices: [{ message: { content: "ok" } }] });
+        }
+        signal = init!.signal!;
+        return new Response(new ReadableStream({
+          start(controller) {
+            pipe = controller;
+            signal.addEventListener("abort", () => controller.error(new DOMException("cancel", "AbortError")), { once: true });
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      } });
+      gateway = createGatewayServer({
+        port: 0, liveFactory: () => live, cuaAdapter: adapter, cuaPostActionFrameWaitMs: 5,
+        commandTimeoutMs: end.endsWith("Timeout") ? 120 : undefined,
+      });
+      await gateway.ready;
+      const port = (gateway.server.address() as AddressInfo).port;
+      const client = await WsTestClient.connect("ws://127.0.0.1:" + port + "/v1/session");
+      client.send({ type: "session.start", sessionId: "stream",
+        display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+      await client.waitFor("session.ready");
+      const frame = { type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+        widthPx: 1440, heightPx: 900, jpegBase64: "image" } as const;
+      client.send(frame);
+      await waitForCondition(() => live.videoFrames.length === 1);
+      const run = (id: string) => live.callbacks?.onToolCall?.([
+        { id, name: "run_desktop_automation", args: { goal: "draft a note" } },
+      ]);
+      const sendChunk = (fn: object) => pipe.enqueue(new TextEncoder().encode("data: " + JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, function: fn }] } }],
+      }) + "\n\n"));
+      run("first");
+      await waitForCondition(() => bodies.length === 1);
+      sendChunk({ name: "type", arguments:
+        '{"clear_before_typing":false,"press_enter":false,"safety_decision":{"decision":"allow"},"intent":"draft","text":"e\\u0301🚀!!' });
+      const begin = await client.waitFor("command.dispatch");
+      expect(begin).toMatchObject({ op: "begin", action: { kind: "type", text: "" } });
+      const { commandId } = begin;
+      expect(await client.waitFor("command.dispatch")).toMatchObject({
+        commandId, op: "delta", action: { kind: "type", text: "e\u0301🚀!!" },
+      });
+      client.send({ ...frame, frameId: 2, displayGeneration: end === "display" ? 2 : 1 });
+      if (end === "ready" || end === "readyError" || end === "readyTimeout") {
+        sendChunk({ arguments: '","done":true}' });
+        pipe!.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+        pipe!.close();
+        expect(await client.waitFor("command.dispatch")).toMatchObject({
+          op: "ready", commandId, basisFrameId: 1, action: { text: "e\u0301🚀!!", pressEnter: false },
+        });
+        if (end === "ready") {
+          client.send({ type: "command.result", commandId, status: "ok" });
+        } else if (end === "readyError") {
+          client.send({ type: "command.result", commandId, status: "error", partialTypedText: "e\u0301🚀" });
+          expect(await client.waitFor("command.dispatch")).toMatchObject({ op: "cancelled", commandId });
+        }
+      } else if (end !== "previewTimeout") {
+        const result = { type: "command.result", commandId, status: end === "escape" ? "cancelled_by_user" : "skipped_stale",
+          partialTypedText: "e\u0301🚀" } as const;
+        if (end === "replyFirst") client.send(result);
+        if (end === "error") pipe!.close();
+        else if (end !== "display") client.send({ type: "input.nack", revision: 1,
+          scope: end === "replyFirst" ? "pointer" : end, observedAtNtpMs: 2010, latestValidFrameId: 3 });
+        expect(await client.waitFor("command.dispatch")).toMatchObject({ op: "cancelled", commandId });
+        if (end !== "error") expect(signal!.aborted).toBe(true);
+        if (end !== "replyFirst") client.send(result);
+      }
+      if (end === "previewTimeout" || end === "readyTimeout") {
+        expect(await client.waitFor("command.dispatch")).toMatchObject({ op: "cancelled", commandId });
+        expect(signal!.aborted).toBe(true);
+        await new Promise(resolve => setTimeout(resolve, 15));
+        expect(live.toolResponses).toHaveLength(0);
+        client.send({ type: "command.result", commandId, status: "cancelled_by_user", partialTypedText: "e\u0301🚀" });
+      }
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      if (end !== "ready") {
+        if (end !== "readyError") {
+          client.send({ ...frame, frameId: 3, displayGeneration: end === "display" ? 2 : 1 });
+          run("second");
+        }
+        await waitForCondition(() => bodies.length === 2);
+        const prompt = JSON.parse(bodies[1]!).messages.at(-1).content[0].text;
+        expect(prompt).toContain("partialTypedText");
+        expect(prompt).toContain("e\u0301🚀");
+        expect(prompt).not.toContain("🚀!!");
+      }
+      await client.close();
+    },
+  );
 
   it("serves GET /healthz and bridges session.start, frame throttling, show_glass_platter, inspect_active_window, and voice events", async () => {
     const liveAdapter = new MockLiveAdapter();

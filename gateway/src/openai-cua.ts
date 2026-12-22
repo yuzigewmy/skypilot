@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { hasRepeatedTypingKey, IncrementalToolArgStreamer } from "./tool-stream-parser.js";
 import { LIVE_DRAWING_TOOLS } from "./tools.js";
 import { convertGeminiSchemaToJsonSchema } from "./qwen-omni-live.js";
 import type {
@@ -24,7 +25,8 @@ const DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION = [
   "5. Use vfs_memory (preferences.md, notes.md, task<N>/<slug>.md) and manage_task to record or consult persistent user preferences and multi-step task progress.",
   "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
   "When a single action (such as opening a URL/app, clicking a clearly visible target, pressing a shortcut, or typing/submitting into a focused field) completely satisfies the user's goal, set done=true on that tool call so execution finishes immediately without an extra verification round-trip. For multi-step workflows where you need to inspect the resulting UI next, omit done or set done=false.",
-  "Omit safety_decision for normal safe actions; ONLY set safety_decision to { decision: 'require_confirmation', explanation: '...' } before destructive, financial, external-publishing, application-quitting, or file-deleting actions.",
+  "Set safety_decision to { decision: 'require_confirmation', explanation: '...' } before destructive, financial, external-publishing, application-quitting, or file-deleting actions. Omit it for other safe actions except type.",
+  "For safe single-line typing, call type alone in this exact property order: optional x and y, clear_before_typing=false, press_enter=false, safety_decision={decision:'allow'}, intent, text, then optional done. Never append or revise controls after text. Use true for requested clearing or submission.",
   "Never interact with password managers, system authentication dialogs, or terminal privilege prompts unless explicitly confirmed.",
   "When the user's requested goal is visibly satisfied on screen, stop calling tools and reply with a brief summary of what you completed.",
 ].join(" ");
@@ -279,7 +281,6 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
             type: "integer",
             description: "Optional Y coordinate (0..1000) to focus before typing.",
           },
-          text: { type: "string", description: "UTF-8 text to enter." },
           clear_before_typing: {
             type: "boolean",
             description: "Clear the target field first. Background fields must support Accessibility clearing.",
@@ -288,9 +289,17 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
             type: "boolean",
             description: "Press Return/Enter after typing.",
           },
+          safety_decision: {
+            ...SAFETY_DECISION_SCHEMA,
+            description: "Use allow for safe typing. Specify safety and both boolean controls before text.",
+            properties: {
+              ...SAFETY_DECISION_SCHEMA.properties,
+              decision: { type: "string", enum: ["allow", "require_confirmation", "block"] },
+            },
+          },
           intent: { type: "string" },
+          text: { type: "string", description: "UTF-8 text to enter." },
           done: DONE_FLAG_SCHEMA,
-          safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["text", "intent"],
       },
@@ -681,7 +690,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
 
     const responseJson = await this.invokeChatCompletions(
       outboundMessages,
-      request.abortSignal,
+      request,
     );
 
     const choices = Array.isArray(responseJson.choices)
@@ -720,10 +729,15 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           ? fn.arguments
           : JSON.stringify(fn?.arguments ?? {});
 
+      const args = safeParseJsonObject(rawArgsStr);
+      if ((fnName === "type" || fnName === "type_text_at") &&
+          (typeof args.text !== "string" || /[\uD800-\uDFFF]/u.test(args.text) || hasRepeatedTypingKey(rawArgsStr))) {
+        throw new Error("Invalid typing text");
+      }
       parsedCalls.push({
         id: callId,
         name: fnName,
-        args: safeParseJsonObject(rawArgsStr),
+        args,
       });
       wireToolCalls.push({
         id: callId,
@@ -852,8 +866,9 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
 
   private async invokeChatCompletions(
     messages: ChatMessage[],
-    abortSignal?: AbortSignal,
+    request: CuaTurnRequest,
   ): Promise<Record<string, unknown>> {
+    const { abortSignal } = request;
     const sendOnce = async (
       includeReasoningEffort: boolean,
     ): Promise<Response> => {
@@ -862,6 +877,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         messages,
         tools: OPENAI_CUA_TOOLS,
         tool_choice: "auto",
+        stream: true,
       };
       if (this.disableThinking) {
         payload.enable_thinking = false;
@@ -881,7 +897,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     };
 
     let response = await sendOnce(this.supportsReasoningEffort);
-    let bodyText = await response.text();
+    let bodyText = response.ok ? "" : await response.text();
 
     if (
       response.status === 400 &&
@@ -890,7 +906,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     ) {
       this.supportsReasoningEffort = false;
       response = await sendOnce(false);
-      bodyText = await response.text();
+      bodyText = response.ok ? "" : await response.text();
     }
 
     if (!response.ok) {
@@ -910,6 +926,76 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       );
     }
 
-    return JSON.parse(bodyText) as Record<string, unknown>;
+    if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+      return await response.json() as Record<string, unknown>;
+    }
+    return await this.readStream(response, request);
+  }
+
+  private async readStream(response: Response, request: CuaTurnRequest): Promise<Record<string, unknown>> {
+    const reader = response.body!.pipeThrough(
+      new TextDecoderStream("utf-8", { fatal: true }), { signal: request.abortSignal },
+    ).getReader();
+    const calls = new Map<number, ChatToolCallWire>();
+    let streamer: IncrementalToolArgStreamer | undefined;
+    let id: string | undefined;
+    let content = "";
+    let buffer = "";
+    let finished = false;
+    request.onStreamStart?.();
+    try {
+      while (true) {
+        request.abortSignal?.throwIfAborted();
+        const { value, done } = await reader.read();
+        request.abortSignal?.throwIfAborted();
+        buffer += value ?? "";
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = done ? "" : events.pop()!;
+        for (const event of events) {
+          const data = event.split(/\r?\n/).filter(line => line.startsWith("data:"))
+            .map(line => line.slice(5).trimStart()).join("\n");
+          if (!data) continue;
+          if (data.trim() === "[DONE]") {
+            finished = true;
+            break;
+          }
+          const packet = JSON.parse(data);
+          if (packet.error) throw new Error(packet.error.message);
+          id ??= packet.id;
+          const choice = packet.choices?.[0];
+          if (!choice || (choice.index ?? 0) !== 0) continue;
+          if (choice.finish_reason) {
+            if (!["stop", "tool_calls"].includes(choice.finish_reason)) throw new Error("Incomplete CUA stream");
+            finished = true;
+          }
+          const delta = choice.delta;
+          content += delta?.content ?? "";
+          for (const part of delta?.tool_calls ?? []) {
+            const index = part.index ?? 0;
+            const call = calls.get(index) ?? { id: "", type: "function", function: { name: "", arguments: "" } };
+            call.id += part.id ?? "";
+            call.function.name += part.function?.name ?? "";
+            const args = part.function?.arguments ?? "";
+            call.function.arguments += args;
+            calls.set(index, call);
+            // Later calls must wait for all earlier tools and their safety checks.
+            if (index === 0 && request.onToolPreview && args &&
+                ["type", "draw_screen_annotation"].includes(call.function.name)) {
+              streamer ??= new IncrementalToolArgStreamer(call.function.name);
+              for (const preview of streamer.push(args)) request.onToolPreview(preview);
+            }
+          }
+        }
+        if (done || finished) break;
+      }
+      if (!finished) throw new Error("Interrupted CUA stream");
+      const tool_calls = [...calls.keys()].sort((a, b) => a - b).map(index => calls.get(index)!);
+      for (const call of tool_calls) {
+        JSON.parse(call.function.arguments || "{}");
+      }
+      return { id, choices: [{ message: { content, tool_calls } }] };
+    } finally {
+      if (!request.abortSignal?.aborted) await reader.cancel();
+    }
   }
 }

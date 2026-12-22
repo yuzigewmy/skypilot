@@ -8,13 +8,33 @@ import Foundation
 public struct WindowTargetResolver: Sendable {
     let backgroundPID: @MainActor @Sendable (CGPoint) throws -> pid_t?
     let focusForTyping: @Sendable (pid_t, CGPoint, Bool) throws -> Void
+    let foregroundPID: @MainActor @Sendable () -> pid_t?
+    let focusedField: @MainActor @Sendable (pid_t) -> AXUIElement?
+    let fieldAtPoint: @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement?
 
     public init(
         backgroundPID: @escaping @MainActor @Sendable (CGPoint) throws -> pid_t? = WindowTargetResolver.resolve,
-        focusForTyping: @escaping @Sendable (pid_t, CGPoint, Bool) throws -> Void = WindowTargetResolver.focus
+        focusForTyping: @escaping @Sendable (pid_t, CGPoint, Bool) throws -> Void = WindowTargetResolver.focus,
+        foregroundPID: @escaping @MainActor @Sendable () -> pid_t? = {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        },
+        focusedField: @escaping @MainActor @Sendable (pid_t) -> AXUIElement? = WindowTargetResolver.currentField,
+        fieldAtPoint: @escaping @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement? = WindowTargetResolver.editableField
     ) {
         self.backgroundPID = backgroundPID
         self.focusForTyping = focusForTyping
+        self.foregroundPID = foregroundPID
+        self.focusedField = focusedField
+        self.fieldAtPoint = fieldAtPoint
+    }
+
+    public static func currentField(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        guard let field = SafetyGuard.copyAXElementAttribute(kAXFocusedUIElementAttribute as CFString, from: app),
+              SafetyGuard.copyAXStringAttribute(kAXSubroleAttribute as CFString, from: field) != kAXSecureTextFieldSubrole
+        else { return nil }
+        return field
     }
 
     @MainActor
@@ -65,8 +85,13 @@ public struct WindowTargetResolver: Sendable {
         return .unavailable
     }
 
+    public static func editableField(pid: pid_t, point: CGPoint) -> AXUIElement? {
+        guard case let .editable(element) = textField(pid: pid, point: point) else { return nil }
+        return element
+    }
+
     public static func focus(pid: pid_t, point: CGPoint, clearFirst: Bool) throws {
-        guard case let .editable(element) = textField(pid: pid, point: point),
+        guard let element = editableField(pid: pid, point: point),
               AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
         else {
             throw DesktopActionExecutorError.backgroundFocusUnavailable
