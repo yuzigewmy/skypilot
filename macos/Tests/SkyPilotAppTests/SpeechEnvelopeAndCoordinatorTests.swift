@@ -622,6 +622,30 @@ struct BlossomOrbAndLauncherTests {
         #expect(contrastRatio(statusRGB, glassSurfaceOverWhite) >= 7.0)
         #expect(contrastRatio(placeholderRGB, glassSurfaceOverWhite) >= 4.5)
 
+        // Verify responsive capsule resize layout (both horizontal stretch and vertical expansion):
+        // controls must adapt proportionally, right buttons remain anchored to the right edge,
+        // and vertical expansion switches promptTextField into multi-line word-wrapping mode.
+        #expect(launcher.styleMask.contains(.resizable))
+        let initialFieldWidth = launcher.promptTextField.frame.width
+        let initialFieldHeight = launcher.promptTextField.frame.height
+        #expect(launcher.promptTextField.usesSingleLineMode == true)
+
+        launcher.setFrame(NSRect(x: 100, y: 200, width: 820, height: 148), display: false)
+        #expect(launcher.promptTextField.frame.width > initialFieldWidth + 220)
+        #expect(launcher.promptTextField.frame.height > initialFieldHeight + 55)
+        #expect(launcher.promptTextField.usesSingleLineMode == false)
+        #expect(launcher.promptTextField.cell?.wraps == true)
+        #expect(abs(launcher.stopButton.frame.maxX - (820 - 14)) <= 1.5)
+        #expect(launcher.microphoneButton.frame.maxX < launcher.stopButton.frame.minX)
+        #expect(launcher.promptTextField.frame.maxX < launcher.microphoneButton.frame.minX)
+        #expect(launcher.orbView.frame.maxX < launcher.promptTextField.frame.minX)
+
+        // Shrinking back to compact height restores single-line capsule mode and respects minimumPanelSize.
+        launcher.setFrame(NSRect(x: 100, y: 200, width: 240, height: 32), display: false)
+        #expect(launcher.frame.width == LauncherPanel.minimumPanelSize.width)
+        #expect(launcher.frame.height == LauncherPanel.minimumPanelSize.height)
+        #expect(launcher.promptTextField.usesSingleLineMode == true)
+
         var submittedPrompts: [String] = []
         launcher.onSubmitPrompt = { text in
             submittedPrompts.append(text)

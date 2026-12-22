@@ -11,19 +11,16 @@ private final class FallbackGlassDecorationView: NSView {
 }
 
 /// Progressive translucent glass container:
-/// - Forces `.darkAqua` appearance and backs content with a calibrated smoked-obsidian contrast scrim
-///   so bright `.white` typography maintains WCAG AAA (`>= 7:1`) legibility even when floating directly
-///   over pure-white (`#FFFFFF`) web pages under macOS 26 Tahoe's clear `NSGlassEffectView`.
-/// - On macOS 26.0+ (unless `forceFallbackVisualEffect` is `true`), embeds the contrast scrim and
-///   `contentView` inside native `NSGlassEffectView` to preserve Liquid Glass optical edge refraction.
-/// - On macOS 14–15 (or when forced), renders `NSVisualEffectView` (`.hudWindow`, `.behindWindow`, `.active`)
-///   with a sibling decoration view hosting the smoked scrim, tint wash, and dual-contrast perimeter keylines.
+/// - Forces `.darkAqua` appearance so light co-pilot typography stays high-contrast even when macOS is in Light Mode.
+/// - On macOS 26.0+ (unless `forceFallbackVisualEffect` is `true`), embeds `contentView` inside native `NSGlassEffectView`
+///   using high-opacity dark-blended `tintColor` without any unclipped dark `CALayer` that could bleed outside `SDFLayer`.
+/// - When `forceFallbackVisualEffect` is `true` (used for high-contrast smoked-dark HUD capsules like `LauncherPanel`) or on
+///   macOS 14–15, renders `NSVisualEffectView` (`.hudWindow`, `.behindWindow`, `.active`) masked by a stretchable 9-slice
+///   rounded `maskImage` so WindowServer clips both the backdrop blur and window shadow cleanly with zero outer black border.
 @MainActor
 public final class ProgressiveGlassView: NSView {
-    /// Deep smoked obsidian-slate base guaranteeing >= 7:1 primary/secondary and >= 4.5:1 placeholder
-    /// contrast even over a 100% pure-white (`#FFFFFF`) browser background.
     public static let nativeGlassScrimAlpha: CGFloat = 0.85
-    public static let fallbackGlassScrimAlpha: CGFloat = 0.78
+    public static let fallbackGlassScrimAlpha: CGFloat = 0.84
 
     public private(set) var usesNativeGlassEffect: Bool
     public let contentView: NSView
@@ -34,7 +31,9 @@ public final class ProgressiveGlassView: NSView {
 
     public var cornerRadius: CGFloat {
         didSet {
-            applyAppearance()
+            if abs(cornerRadius - oldValue) > 0.01 {
+                applyAppearance()
+            }
         }
     }
 
@@ -45,13 +44,12 @@ public final class ProgressiveGlassView: NSView {
     }
 
     private weak var backingView: NSView?
-    private var nativeGlassHostView: NSView?
     private var fallbackVisualEffectView: NSVisualEffectView?
     private var decorationView: FallbackGlassDecorationView?
     private var contrastScrimLayer: CALayer?
     private var tintOverlayLayer: CALayer?
-    private var outerKeylineLayer: CALayer?
     private var innerSpecularBorderLayer: CALayer?
+    private var lastAppliedMaskRadius: CGFloat = -1
 
     public init(
         frame frameRect: NSRect = .zero,
@@ -71,52 +69,44 @@ public final class ProgressiveGlassView: NSView {
         super.init(frame: frameRect)
         self.appearance = NSAppearance(named: .darkAqua)
         self.wantsLayer = true
-        self.layer?.masksToBounds = false
-
-        let (decoration, scrim, tintOverlay, outerBorder, innerBorder) = Self.makeDecorationStack(
-            bounds: bounds,
-            cornerRadius: clampedRadius
-        )
-        self.decorationView = decoration
-        self.contrastScrimLayer = scrim
-        self.tintOverlayLayer = tintOverlay
-        self.outerKeylineLayer = outerBorder
-        self.innerSpecularBorderLayer = innerBorder
+        self.layer?.masksToBounds = true
+        self.layer?.cornerRadius = clampedRadius
+        self.layer?.cornerCurve = .circular
 
         if !forceFallbackVisualEffect, #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: bounds)
             glass.autoresizingMask = [.width, .height]
             glass.style = .regular
             glass.cornerRadius = clampedRadius
-            glass.tintColor = tintColor
-
-            let host = NSView(frame: bounds)
-            host.autoresizingMask = [.width, .height]
-            host.addSubview(decoration)
-            host.addSubview(container)
-            glass.contentView = host
-
+            glass.tintColor = Self.blendedDarkGlassTint(from: tintColor)
+            glass.contentView = container
             addSubview(glass)
             self.backingView = glass
-            self.nativeGlassHostView = host
             self.usesNativeGlassEffect = true
         } else {
             let vfx = NSVisualEffectView(frame: bounds)
             vfx.autoresizingMask = [.width, .height]
+            vfx.appearance = NSAppearance(named: .darkAqua)
             vfx.material = .hudWindow
             vfx.blendingMode = .behindWindow
             vfx.state = .active
-            vfx.wantsLayer = true
-            vfx.layer?.cornerRadius = clampedRadius
-            vfx.layer?.cornerCurve = .continuous
-            vfx.layer?.masksToBounds = true
+            vfx.maskImage = Self.makeStretchableRoundedMaskImage(cornerRadius: clampedRadius)
+            self.lastAppliedMaskRadius = clampedRadius
             addSubview(vfx)
 
+            let (decoration, scrim, tintOverlay, innerBorder) = Self.makeDecorationStack(
+                bounds: bounds,
+                cornerRadius: clampedRadius
+            )
             addSubview(decoration)
             addSubview(container)
 
             self.backingView = vfx
             self.fallbackVisualEffectView = vfx
+            self.decorationView = decoration
+            self.contrastScrimLayer = scrim
+            self.tintOverlayLayer = tintOverlay
+            self.innerSpecularBorderLayer = innerBorder
             self.usesNativeGlassEffect = false
         }
 
@@ -128,99 +118,178 @@ public final class ProgressiveGlassView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsLayout = true
+    }
+
+    public override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        synchronizeFrames()
+    }
+
     public override func layout() {
         super.layout()
-        backingView?.frame = bounds
-        nativeGlassHostView?.frame = bounds
-        decorationView?.frame = bounds
-        contentView.frame = bounds
+        synchronizeFrames()
+    }
+
+    private func synchronizeFrames() {
+        let currentBounds = bounds
+        let effectiveRadius = effectiveClampedRadius(for: currentBounds.size)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        contrastScrimLayer?.frame = bounds
-        tintOverlayLayer?.frame = bounds
-        outerKeylineLayer?.frame = bounds
-        innerSpecularBorderLayer?.frame = bounds.insetBy(dx: 0.5, dy: 0.5)
+
+        self.layer?.cornerRadius = effectiveRadius
+        self.layer?.cornerCurve = .circular
+
+        backingView?.frame = currentBounds
+        decorationView?.frame = currentBounds
+        contentView.frame = currentBounds
+
+        if usesNativeGlassEffect, #available(macOS 26.0, *), let glass = backingView as? NSGlassEffectView {
+            glass.cornerRadius = effectiveRadius
+        }
+
+        if let vfx = fallbackVisualEffectView, abs(lastAppliedMaskRadius - effectiveRadius) > 0.25 {
+            vfx.maskImage = Self.makeStretchableRoundedMaskImage(cornerRadius: effectiveRadius)
+            lastAppliedMaskRadius = effectiveRadius
+        }
+
+        decorationView?.layer?.cornerRadius = effectiveRadius
+        decorationView?.layer?.cornerCurve = .circular
+
+        contrastScrimLayer?.frame = currentBounds
+        contrastScrimLayer?.cornerRadius = effectiveRadius
+        contrastScrimLayer?.cornerCurve = .circular
+
+        tintOverlayLayer?.frame = currentBounds
+        tintOverlayLayer?.cornerRadius = effectiveRadius
+        tintOverlayLayer?.cornerCurve = .circular
+
+        innerSpecularBorderLayer?.frame = currentBounds
+        innerSpecularBorderLayer?.cornerRadius = effectiveRadius
+        innerSpecularBorderLayer?.cornerCurve = .circular
+
         CATransaction.commit()
+    }
+
+    private func effectiveClampedRadius(for size: NSSize) -> CGFloat {
+        let base = cornerRadius.isFinite ? max(0, cornerRadius) : 18.0
+        guard size.width > 0, size.height > 0 else {
+            return base
+        }
+        return min(base, floor(min(size.width, size.height) * 0.5))
+    }
+
+    private static func blendedDarkGlassTint(from tintColor: NSColor?) -> NSColor {
+        let baseR: CGFloat = 0.055
+        let baseG: CGFloat = 0.072
+        let baseB: CGFloat = 0.115
+        guard let srgb = tintColor?.usingColorSpace(.sRGB) else {
+            return NSColor(srgbRed: baseR, green: baseG, blue: baseB, alpha: nativeGlassScrimAlpha)
+        }
+        let mix = min(max(srgb.alphaComponent, 0.12), 0.28)
+        return NSColor(
+            srgbRed: baseR * (1.0 - mix) + srgb.redComponent * mix,
+            green: baseG * (1.0 - mix) + srgb.greenComponent * mix,
+            blue: baseB * (1.0 - mix) + srgb.blueComponent * mix,
+            alpha: nativeGlassScrimAlpha
+        )
+    }
+
+    /// Creates a 9-slice stretchable alpha mask `NSImage` for `NSVisualEffectView.maskImage` so WindowServer
+    /// clips both `.behindWindow` backdrop blur and transparent `NSPanel` shadow cleanly with zero dark corner bleed.
+    private static func makeStretchableRoundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let r = max(2.0, round(cornerRadius))
+        let edgeLength = r * 2.0 + 2.0
+        let size = NSSize(width: edgeLength, height: edgeLength)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.clear.setFill()
+            rect.fill()
+            NSColor.black.setFill()
+            let path = NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r)
+            path.fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        image.resizingMode = .stretch
+        return image
     }
 
     private static func makeDecorationStack(
         bounds: NSRect,
         cornerRadius: CGFloat
-    ) -> (FallbackGlassDecorationView, CALayer, CALayer, CALayer, CALayer) {
+    ) -> (FallbackGlassDecorationView, CALayer, CALayer, CALayer) {
         let decoration = FallbackGlassDecorationView(frame: bounds)
         decoration.autoresizingMask = [.width, .height]
         decoration.wantsLayer = true
         decoration.layer?.masksToBounds = true
         decoration.layer?.cornerRadius = cornerRadius
-        decoration.layer?.cornerCurve = .continuous
+        decoration.layer?.cornerCurve = .circular
 
         let scrim = CALayer()
         scrim.name = "skypilot.glassScrim"
         scrim.frame = bounds
         scrim.cornerRadius = cornerRadius
-        scrim.cornerCurve = .continuous
+        scrim.cornerCurve = .circular
         decoration.layer?.addSublayer(scrim)
 
         let tintOverlay = CALayer()
         tintOverlay.name = "skypilot.glassTint"
         tintOverlay.frame = bounds
         tintOverlay.cornerRadius = cornerRadius
-        tintOverlay.cornerCurve = .continuous
+        tintOverlay.cornerCurve = .circular
         decoration.layer?.addSublayer(tintOverlay)
-
-        let outerBorder = CALayer()
-        outerBorder.name = "skypilot.glassOuterBorder"
-        outerBorder.frame = bounds
-        outerBorder.cornerRadius = cornerRadius
-        outerBorder.cornerCurve = .continuous
-        outerBorder.borderWidth = 1.0
-        outerBorder.zPosition = 99
-        decoration.layer?.addSublayer(outerBorder)
 
         let innerBorder = CALayer()
         innerBorder.name = "skypilot.glassBorder"
-        innerBorder.frame = bounds.insetBy(dx: 0.5, dy: 0.5)
-        innerBorder.cornerRadius = max(0, cornerRadius - 0.5)
-        innerBorder.cornerCurve = .continuous
+        innerBorder.frame = bounds
+        innerBorder.cornerRadius = cornerRadius
+        innerBorder.cornerCurve = .circular
         innerBorder.borderWidth = 1.0
         innerBorder.zPosition = 100
         decoration.layer?.addSublayer(innerBorder)
 
-        return (decoration, scrim, tintOverlay, outerBorder, innerBorder)
+        return (decoration, scrim, tintOverlay, innerBorder)
     }
 
     private func applyAppearance() {
-        let clampedRadius = cornerRadius.isFinite ? max(0, cornerRadius) : 18.0
+        let effectiveRadius = effectiveClampedRadius(for: bounds.size)
         if usesNativeGlassEffect, #available(macOS 26.0, *), let glass = backingView as? NSGlassEffectView {
-            glass.cornerRadius = clampedRadius
-            glass.tintColor = tintColor
+            glass.cornerRadius = effectiveRadius
+            glass.tintColor = Self.blendedDarkGlassTint(from: tintColor)
+            self.layer?.cornerRadius = effectiveRadius
+            return
         }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        if let vfx = fallbackVisualEffectView {
-            vfx.layer?.cornerRadius = clampedRadius
-            vfx.layer?.cornerCurve = .continuous
+        self.layer?.cornerRadius = effectiveRadius
+        self.layer?.cornerCurve = .circular
+
+        if let vfx = fallbackVisualEffectView, abs(lastAppliedMaskRadius - effectiveRadius) > 0.25 {
+            vfx.maskImage = Self.makeStretchableRoundedMaskImage(cornerRadius: effectiveRadius)
+            lastAppliedMaskRadius = effectiveRadius
         }
 
-        decorationView?.layer?.cornerRadius = clampedRadius
-        decorationView?.layer?.cornerCurve = .continuous
+        decorationView?.layer?.cornerRadius = effectiveRadius
+        decorationView?.layer?.cornerCurve = .circular
 
-        let scrimAlpha = effectiveScrimAlpha
-        contrastScrimLayer?.cornerRadius = clampedRadius
-        contrastScrimLayer?.cornerCurve = .continuous
+        contrastScrimLayer?.cornerRadius = effectiveRadius
+        contrastScrimLayer?.cornerCurve = .circular
         contrastScrimLayer?.backgroundColor = NSColor(
             srgbRed: 0.055,
             green: 0.072,
             blue: 0.115,
-            alpha: scrimAlpha
+            alpha: Self.fallbackGlassScrimAlpha
         ).cgColor
 
-        tintOverlayLayer?.cornerRadius = clampedRadius
-        tintOverlayLayer?.cornerCurve = .continuous
+        tintOverlayLayer?.cornerRadius = effectiveRadius
+        tintOverlayLayer?.cornerCurve = .circular
         if let tintColor {
-            let effectiveAlpha = min(max(tintColor.alphaComponent, 0.10), 0.24)
+            let effectiveAlpha = min(max(tintColor.alphaComponent, 0.10), 0.22)
             tintOverlayLayer?.backgroundColor = tintColor.withAlphaComponent(effectiveAlpha).cgColor
         } else {
             tintOverlayLayer?.backgroundColor = NSColor(
@@ -231,13 +300,10 @@ public final class ProgressiveGlassView: NSView {
             ).cgColor
         }
 
-        outerKeylineLayer?.cornerRadius = clampedRadius
-        outerKeylineLayer?.cornerCurve = .continuous
-        outerKeylineLayer?.borderColor = NSColor.black.withAlphaComponent(0.32).cgColor
-
-        innerSpecularBorderLayer?.cornerRadius = max(0, clampedRadius - 0.5)
-        innerSpecularBorderLayer?.cornerCurve = .continuous
-        innerSpecularBorderLayer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        // Subtle inner light rim only — never a dark outer border that creates a black halo on light pages.
+        innerSpecularBorderLayer?.cornerRadius = effectiveRadius
+        innerSpecularBorderLayer?.cornerCurve = .circular
+        innerSpecularBorderLayer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
 
         CATransaction.commit()
     }

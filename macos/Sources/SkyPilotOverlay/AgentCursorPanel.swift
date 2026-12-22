@@ -184,7 +184,8 @@ public final class AgentCursorPanel: NSPanel {
         let pill = ProgressiveGlassView(
             frame: NSRect(origin: .zero, size: Self.confirmPillSize),
             cornerRadius: 16,
-            tintColor: NSColor(srgbRed: 0.08, green: 0.45, blue: 0.95, alpha: 0.25)
+            tintColor: NSColor(srgbRed: 0.08, green: 0.45, blue: 0.95, alpha: 0.25),
+            forceFallbackVisualEffect: true
         )
 
         let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)

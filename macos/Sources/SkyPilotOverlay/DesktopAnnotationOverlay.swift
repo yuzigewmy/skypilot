@@ -765,7 +765,8 @@ private final class PlatterCardItem: NSObject {
         let glass = ProgressiveGlassView(
             frame: frame,
             cornerRadius: cornerRadius,
-            tintColor: tintColor
+            tintColor: tintColor,
+            forceFallbackVisualEffect: true
         )
         let titleField = NSTextField(labelWithString: "")
         titleField.lineBreakMode = .byTruncatingTail
@@ -1035,7 +1036,8 @@ private final class AnnotationOverlayCanvasView: NSView {
         let pill = ProgressiveGlassView(
             frame: NSRect(origin: .zero, size: pillSize),
             cornerRadius: 14,
-            tintColor: NSColor(srgbRed: 0.08, green: 0.10, blue: 0.16, alpha: 0.30)
+            tintColor: NSColor(srgbRed: 0.08, green: 0.10, blue: 0.16, alpha: 0.30),
+            forceFallbackVisualEffect: true
         )
         pill.isHidden = true
 

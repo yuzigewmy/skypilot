@@ -11,13 +11,36 @@ private final class PassthroughDecorationView: NSView {
     }
 }
 
-/// Compact floating Progressive Glass capsule positioned at top-center below the macOS menu bar safe area.
-/// Hosts the Metal `BlossomOrbView`, a high-contrast recessed prompt input well (`Enter` sends `input.text`
-/// without stealing active app activation), microphone toggle, emergency stop button, and live semantic status line.
+@MainActor
+private final class LauncherResponsiveLayoutView: NSView {
+    var onLayoutSubviews: (@MainActor (NSRect) -> Void)?
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsLayout = true
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        onLayoutSubviews?(bounds)
+    }
+
+    override func layout() {
+        super.layout()
+        onLayoutSubviews?(bounds)
+    }
+}
+
+/// Compact floating smoked-glass capsule positioned at top-center below the macOS menu bar safe area.
+/// Supports smooth edge/corner drag resizing (both wider and taller, automatically switching the prompt well
+/// into multi-line word-wrapped composition when expanded vertically) with zero outer black border bleed.
 @MainActor
 public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
     public static let defaultPanelSize = NSSize(width: 556, height: 68)
+    public static let minimumPanelSize = NSSize(width: 360, height: 64)
+    public static let maximumPanelSize = NSSize(width: 1400, height: 420)
     private static let topSafeMargin: CGFloat = 12
+    private static let multilineWellHeightThreshold: CGFloat = 44
 
     private static let primaryTextColor = NSColor(srgbRed: 0.97, green: 0.985, blue: 1.0, alpha: 0.99)
     private static let placeholderTextColor = NSColor(srgbRed: 0.76, green: 0.82, blue: 0.92, alpha: 0.80)
@@ -36,10 +59,12 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
     public let microphoneButton: NSButton
     public let stopButton: NSButton
 
+    private let layoutContainerView: LauncherResponsiveLayoutView
     private let orbPedestalView: PassthroughDecorationView
     private let inputWellView: PassthroughDecorationView
     private let statusDotView: PassthroughDecorationView
     private var lastInteractionStatus: InteractionStatus = .idle
+    private var isMultilinePromptMode: Bool = false
 
     public var onSubmitPrompt: (@MainActor (String) -> Void)?
     public var onToggleMicrophone: (@MainActor () -> Void)?
@@ -52,11 +77,17 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         _ = NSApplication.shared
         let initialRect = NSRect(origin: .zero, size: Self.defaultPanelSize)
 
+        // Use smoked-dark `.hudWindow` masked glass (`forceFallbackVisualEffect: true`) so WindowServer's
+        // stretchable 9-slice `maskImage` clips blur and shadow cleanly with zero outer black border ring.
         let glass = ProgressiveGlassView(
             frame: initialRect,
             cornerRadius: 22,
-            tintColor: NSColor(srgbRed: 0.08, green: 0.14, blue: 0.26, alpha: 0.20)
+            tintColor: NSColor(srgbRed: 0.08, green: 0.14, blue: 0.26, alpha: 0.20),
+            forceFallbackVisualEffect: true
         )
+
+        let layoutContainer = LauncherResponsiveLayoutView(frame: initialRect)
+        layoutContainer.autoresizingMask = [.width, .height]
 
         let pedestal = PassthroughDecorationView(frame: NSRect(x: 13, y: 13, width: 42, height: 42))
         pedestal.wantsLayer = true
@@ -67,7 +98,7 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
 
         let orb = BlossomOrbView(frame: NSRect(x: 15, y: 15, width: 38, height: 38))
 
-        let inputWell = PassthroughDecorationView(frame: NSRect(x: 64, y: 29, width: 392, height: 28))
+        let inputWell = PassthroughDecorationView(frame: NSRect(x: 65, y: 29, width: 391, height: 28))
         inputWell.wantsLayer = true
         inputWell.layer?.cornerRadius = 9
         inputWell.layer?.cornerCurve = .continuous
@@ -75,7 +106,7 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         inputWell.layer?.borderWidth = 1.0
         inputWell.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
 
-        let promptField = NSTextField(frame: NSRect(x: 73, y: 32, width: 374, height: 21))
+        let promptField = NSTextField(frame: NSRect(x: 74, y: 32, width: 373, height: 21))
         promptField.isEditable = true
         promptField.isSelectable = true
         promptField.isBordered = false
@@ -83,6 +114,7 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         promptField.focusRingType = .none
         promptField.font = .systemFont(ofSize: 14, weight: .medium)
         promptField.textColor = Self.primaryTextColor
+        promptField.usesSingleLineMode = true
         promptField.lineBreakMode = .byTruncatingTail
         promptField.cell?.isScrollable = true
         promptField.cell?.wraps = false
@@ -94,13 +126,13 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
             ]
         )
 
-        let statusDot = PassthroughDecorationView(frame: NSRect(x: 68, y: 12, width: 6, height: 6))
+        let statusDot = PassthroughDecorationView(frame: NSRect(x: 69, y: 12, width: 6, height: 6))
         statusDot.wantsLayer = true
         statusDot.layer?.cornerRadius = 3
         statusDot.layer?.backgroundColor = NSColor(srgbRed: 0.20, green: 0.83, blue: 0.60, alpha: 0.95).cgColor
 
         let status = NSTextField(labelWithString: "Ready · ⌥Space to toggle")
-        status.frame = NSRect(x: 80, y: 7, width: 376, height: 16)
+        status.frame = NSRect(x: 81, y: 7, width: 375, height: 16)
         status.font = .systemFont(ofSize: 11.5, weight: .medium)
         status.textColor = Self.normalStatusTextColor
         status.lineBreakMode = .byTruncatingTail
@@ -138,17 +170,20 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         self.statusLabel = status
         self.microphoneButton = micBtn
         self.stopButton = stopBtn
+        self.layoutContainerView = layoutContainer
         self.orbPedestalView = pedestal
         self.inputWellView = inputWell
         self.statusDotView = statusDot
 
         super.init(
             contentRect: initialRect,
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
+        self.minSize = Self.minimumPanelSize
+        self.maxSize = Self.maximumPanelSize
         self.appearance = NSAppearance(named: .darkAqua)
         self.isOpaque = false
         self.backgroundColor = .clear
@@ -166,15 +201,20 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         self.isMovableByWindowBackground = true
 
         glass.autoresizingMask = [.width, .height]
-        glass.contentView.addSubview(pedestal)
-        glass.contentView.addSubview(orb)
-        glass.contentView.addSubview(inputWell)
-        glass.contentView.addSubview(promptField)
-        glass.contentView.addSubview(statusDot)
-        glass.contentView.addSubview(status)
-        glass.contentView.addSubview(micBtn)
-        glass.contentView.addSubview(stopBtn)
+        layoutContainer.addSubview(pedestal)
+        layoutContainer.addSubview(orb)
+        layoutContainer.addSubview(inputWell)
+        layoutContainer.addSubview(promptField)
+        layoutContainer.addSubview(statusDot)
+        layoutContainer.addSubview(status)
+        layoutContainer.addSubview(micBtn)
+        layoutContainer.addSubview(stopBtn)
+        glass.contentView.addSubview(layoutContainer)
         self.contentView = glass
+
+        layoutContainer.onLayoutSubviews = { [weak self] containerBounds in
+            self?.layoutCapsuleControls(in: containerBounds)
+        }
 
         promptField.delegate = self
         micBtn.target = self
@@ -184,6 +224,22 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
 
         updateMicrophoneState(isActive: false)
         refreshStatusIndicatorAppearance()
+        layoutCapsuleControls(in: initialRect)
+    }
+
+    public override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        let clampedSize = NSSize(
+            width: min(max(frameRect.width, Self.minimumPanelSize.width), Self.maximumPanelSize.width),
+            height: min(max(frameRect.height, Self.minimumPanelSize.height), Self.maximumPanelSize.height)
+        )
+        let clampedRect = NSRect(origin: frameRect.origin, size: clampedSize)
+        let sizeChanged = abs(clampedRect.width - frame.width) > 0.5 || abs(clampedRect.height - frame.height) > 0.5
+        super.setFrame(clampedRect, display: flag)
+        if sizeChanged {
+            glassView.layoutSubtreeIfNeeded()
+            layoutCapsuleControls(in: NSRect(origin: .zero, size: clampedSize))
+            invalidateShadow()
+        }
     }
 
     public override var canBecomeKey: Bool {
@@ -333,8 +389,19 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         doCommandBy commandSelector: Selector
     ) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            if isMultilinePromptMode && (!flags.intersection([.shift, .option]).isEmpty) {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                return true
+            }
             submitCurrentPrompt()
             return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
+            if isMultilinePromptMode {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                return true
+            }
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             onEmergencyStop?()
@@ -351,7 +418,117 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         onEmergencyStop?()
     }
 
-    // MARK: - Visual Styling Helpers
+    // MARK: - Responsive Layout & Visual Styling Helpers
+
+    /// Dynamically adapts all capsule subviews whenever the floating panel is stretched wider or taller:
+    /// - Left Metal Blossom Orb scales gently and stays vertically centered on the left rail.
+    /// - Right Mic & Stop circular buttons scale gently and remain anchored to the right rail.
+    /// - Bottom Status Dot & Status Label stretch across the full center column width.
+    /// - Center Input Well stretches horizontally and expands vertically, seamlessly switching `promptTextField`
+    ///   between single-line scrolling (compact height) and multi-line word-wrapping composition (expanded height).
+    private func layoutCapsuleControls(in rawBounds: NSRect) {
+        let w = max(Self.minimumPanelSize.width, rawBounds.width)
+        let h = max(Self.minimumPanelSize.height, rawBounds.height)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        // 1. Left Orb + Pedestal (gently scales 38..46pt as height expands)
+        let orbSize = min(46.0, max(36.0, round(38.0 + max(0.0, h - 68.0) * 0.10)))
+        let pedestalSize = orbSize + 4.0
+        let pedestalX: CGFloat = 13.0
+        let pedestalY = round((h - pedestalSize) * 0.5)
+        orbPedestalView.frame = NSRect(x: pedestalX, y: pedestalY, width: pedestalSize, height: pedestalSize)
+        orbPedestalView.layer?.cornerRadius = pedestalSize * 0.5
+        orbView.frame = NSRect(
+            x: pedestalX + 2.0,
+            y: pedestalY + 2.0,
+            width: orbSize,
+            height: orbSize
+        )
+
+        // 2. Right Microphone & Emergency Stop circular buttons (pinned to right edge, gently scales 34..40pt)
+        let btnSize = min(40.0, max(34.0, round(34.0 + max(0.0, h - 68.0) * 0.07)))
+        let rightPad: CGFloat = 14.0
+        let btnGap: CGFloat = 6.0
+        let stopX = round(w - rightPad - btnSize)
+        let micX = round(stopX - btnGap - btnSize)
+        let btnY = round((h - btnSize) * 0.5)
+
+        microphoneButton.frame = NSRect(x: micX, y: btnY, width: btnSize, height: btnSize)
+        microphoneButton.layer?.cornerRadius = btnSize * 0.5
+        stopButton.frame = NSRect(x: stopX, y: btnY, width: btnSize, height: btnSize)
+        stopButton.layer?.cornerRadius = btnSize * 0.5
+
+        // 3. Center column horizontal span
+        let centerLeft = round(pedestalX + pedestalSize + 10.0)
+        let centerRight = max(centerLeft + 120.0, round(micX - 10.0))
+        let centerWidth = centerRight - centerLeft
+
+        // 4. Bottom status rail
+        let statusY: CGFloat = 7.0
+        let statusHeight: CGFloat = 16.0
+        statusDotView.frame = NSRect(x: centerLeft + 4.0, y: statusY + 5.0, width: 6.0, height: 6.0)
+        statusLabel.frame = NSRect(
+            x: centerLeft + 16.0,
+            y: statusY,
+            width: max(80.0, centerWidth - 16.0),
+            height: statusHeight
+        )
+
+        // 5. Center recessed Input Well & adaptive single/multi-line prompt text field
+        let wellBottom: CGFloat = 28.0
+        let wellTop = max(wellBottom + 26.0, h - 11.0)
+        let wellHeight = round(wellTop - wellBottom)
+        inputWellView.frame = NSRect(
+            x: centerLeft,
+            y: wellBottom,
+            width: centerWidth,
+            height: wellHeight
+        )
+        inputWellView.layer?.cornerRadius = wellHeight >= Self.multilineWellHeightThreshold ? 11.0 : 9.0
+
+        let shouldUseMultiline = wellHeight >= Self.multilineWellHeightThreshold
+        if shouldUseMultiline != isMultilinePromptMode {
+            isMultilinePromptMode = shouldUseMultiline
+            promptTextField.usesSingleLineMode = !shouldUseMultiline
+            promptTextField.lineBreakMode = shouldUseMultiline ? .byWordWrapping : .byTruncatingTail
+            promptTextField.cell?.wraps = shouldUseMultiline
+            promptTextField.cell?.isScrollable = !shouldUseMultiline
+        }
+
+        let fieldInsetX: CGFloat = 9.0
+        let fieldWidth = max(64.0, centerWidth - fieldInsetX * 2.0)
+        if shouldUseMultiline {
+            let fieldInsetY: CGFloat = 5.0
+            promptTextField.frame = NSRect(
+                x: centerLeft + fieldInsetX,
+                y: wellBottom + fieldInsetY,
+                width: fieldWidth,
+                height: max(21.0, wellHeight - fieldInsetY * 2.0)
+            )
+        } else {
+            let singleLineHeight: CGFloat = 21.0
+            let fieldY = round(wellBottom + (wellHeight - singleLineHeight) * 0.5)
+            promptTextField.frame = NSRect(
+                x: centerLeft + fieldInsetX,
+                y: fieldY,
+                width: fieldWidth,
+                height: singleLineHeight
+            )
+        }
+
+        if let editor = promptTextField.currentEditor() as? NSTextView {
+            editor.insertionPointColor = Self.insertionCaretColor
+            editor.textContainer?.widthTracksTextView = true
+            editor.textContainer?.containerSize = NSSize(
+                width: promptTextField.bounds.width,
+                height: shouldUseMultiline ? .greatestFiniteMagnitude : promptTextField.bounds.height
+            )
+        }
+
+        CATransaction.commit()
+    }
 
     private func applyPromptFieldEditorStyling() {
         if let editor = promptTextField.currentEditor() as? NSTextView {
