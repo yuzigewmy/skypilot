@@ -4,6 +4,22 @@ import Foundation
 import QuartzCore
 import SkyPilotProtocol
 
+public struct DisplayAnnotationSnapshot: Sendable, Equatable {
+    public let displayID: UInt32
+    public var orderedIDs: [String]
+    public var actionsByID: [String: DesktopAction]
+
+    public init(
+        displayID: UInt32,
+        orderedIDs: [String] = [],
+        actionsByID: [String: DesktopAction] = [:]
+    ) {
+        self.displayID = displayID
+        self.orderedIDs = orderedIDs
+        self.actionsByID = actionsByID
+    }
+}
+
 /// Full-display transparent click-through co-pilot annotation panel excluded from `ScreenCaptureKit`.
 /// Renders `CADisplayLink`-animated Catmull-Rom ink strokes, vector shapes (`circle`, `box`, `arrow`,
 /// `line`, `polyline`), `ProgressiveGlassView` floating platters, and rich `[[sf:...]]` SF Symbol labels.
@@ -29,10 +45,14 @@ public final class DesktopAnnotationOverlay: NSPanel {
         canvasView.dismissHitRectsInCanvas()
     }
 
+    /// Per-display annotation storage ("Drawings persist per display" across display switches & Thumbnail Peek).
+    public private(set) var snapshotsByDisplayID: [UInt32: DisplayAnnotationSnapshot] = [:]
+
     private let canvasView: AnnotationOverlayCanvasView
     private var attachedDisplay: DisplayGeometry?
     private var attachedPrimaryScreenHeight: CGFloat?
     private var autoIDCounter: UInt64 = 0
+    private var isRestoringDisplaySnapshot = false
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
 
@@ -72,6 +92,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 self.dismissAnnotation(id: targetID)
             } else {
                 self.canvasView.clearAll()
+                self.clearSnapshotForCurrentDisplay()
                 self.syncMouseHoverMonitors()
             }
         }
@@ -92,14 +113,23 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
     public override func close() {
         canvasView.clearAll()
+        snapshotsByDisplayID.removeAll()
         removeMouseHoverMonitors()
         self.ignoresMouseEvents = true
         super.close()
     }
 
+    /// Clears all annotations across both the active canvas and every stored display snapshot.
+    public func clearAllAnnotationsAcrossDisplays() {
+        canvasView.clearAll()
+        snapshotsByDisplayID.removeAll()
+        syncMouseHoverMonitors()
+    }
+
     /// Dismisses a single annotation by `id` and restores click-through state if no annotations remain.
     public func dismissAnnotation(id: String) {
         canvasView.removeAnnotation(id: id)
+        removeIDFromCurrentDisplaySnapshot(id)
         syncMouseHoverMonitors()
     }
 
@@ -122,11 +152,14 @@ public final class DesktopAnnotationOverlay: NSPanel {
     }
 
     /// Positions and sizes the full-display overlay panel to cover `display` in AppKit global screen space.
-    /// Clears existing annotations when switching across different `DisplayGeometry` configurations.
+    /// Preserves per-display annotations in `snapshotsByDisplayID` and restores `display`'s saved drawings.
     public func attachToDisplay(_ display: DisplayGeometry, primaryScreenHeight: CGFloat? = nil) {
-        if let previousDisplay = attachedDisplay, previousDisplay != display {
-            canvasView.clearAll()
+        let previousDisplay = attachedDisplay
+        let didChangeDisplay = previousDisplay != nil && previousDisplay != display
+        if let prev = previousDisplay {
+            syncActiveOrderIntoDisplaySnapshot(displayID: prev.id)
         }
+
         self.attachedDisplay = display
         self.attachedPrimaryScreenHeight = primaryScreenHeight
 
@@ -144,6 +177,15 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
         setFrame(appKitFrame, display: true)
         canvasView.frame = NSRect(origin: .zero, size: appKitFrame.size)
+
+        if didChangeDisplay {
+            canvasView.clearAll()
+            restoreSnapshotIfAvailable(for: display)
+        } else if previousDisplay == nil, snapshotsByDisplayID[display.id] != nil {
+            canvasView.clearAll()
+            restoreSnapshotIfAvailable(for: display)
+        }
+
         canvasView.relayoutClearPill()
         canvasView.needsDisplay = true
         syncMouseHoverMonitors()
@@ -204,8 +246,10 @@ public final class DesktopAnnotationOverlay: NSPanel {
         case let .clearAnnotations(targetId):
             if let targetId {
                 canvasView.removeAnnotation(id: targetId)
+                removeIDFromCurrentDisplaySnapshot(targetId)
             } else {
                 canvasView.clearAll()
+                clearSnapshotForCurrentDisplay()
             }
 
         default:
@@ -316,6 +360,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 eraserPolyline: smoothed,
                 eraserRadius: eraserWidth * 0.5
             )
+            syncActiveOrderIntoDisplaySnapshot(displayID: display.id)
             return
         }
 
@@ -346,7 +391,22 @@ public final class DesktopAnnotationOverlay: NSPanel {
             color: strokeColor,
             lineWidth: strokeWidth
         )
-        canvasView.upsertVectorAnnotation(id: resolvedID, payload: payload)
+        canvasView.upsertVectorAnnotation(
+            id: resolvedID,
+            payload: payload,
+            immediateReveal: isRestoringDisplaySnapshot
+        )
+        recordActionInDisplaySnapshot(
+            displayID: display.id,
+            id: resolvedID,
+            action: .ink(
+                id: resolvedID,
+                tool: tool,
+                points: points,
+                colorHex: colorHex,
+                lineWidth: lineWidth
+            )
+        )
     }
 
     private func applyShape(
@@ -422,7 +482,24 @@ public final class DesktopAnnotationOverlay: NSPanel {
             fillColor: fillColor,
             lineWidth: width
         )
-        canvasView.upsertVectorAnnotation(id: resolvedID, payload: payload)
+        canvasView.upsertVectorAnnotation(
+            id: resolvedID,
+            payload: payload,
+            immediateReveal: isRestoringDisplaySnapshot
+        )
+        recordActionInDisplaySnapshot(
+            displayID: display.id,
+            id: resolvedID,
+            action: .shape(
+                id: resolvedID,
+                shape: shape,
+                rect: rect,
+                points: points,
+                colorHex: colorHex,
+                fillHex: fillHex,
+                lineWidth: lineWidth
+            )
+        )
     }
 
     private func applyPlatter(
@@ -479,6 +556,18 @@ public final class DesktopAnnotationOverlay: NSPanel {
             tintColor: tintColor,
             cornerRadius: radius
         )
+        recordActionInDisplaySnapshot(
+            displayID: display.id,
+            id: resolvedID,
+            action: .platter(
+                id: resolvedID,
+                rect: rect,
+                title: title,
+                body: body,
+                tintHex: tintHex,
+                cornerRadius: cornerRadius
+            )
+        )
     }
 
     private func applyLabel(
@@ -524,6 +613,78 @@ public final class DesktopAnnotationOverlay: NSPanel {
             attributedText: attributed,
             padding: NSEdgeInsets(top: padY, left: padX, bottom: padY, right: padX)
         )
+        recordActionInDisplaySnapshot(
+            displayID: display.id,
+            id: resolvedID,
+            action: .label(
+                id: resolvedID,
+                point: point,
+                text: text,
+                style: style,
+                colorHex: colorHex,
+                emphasized: emphasized
+            )
+        )
+    }
+
+    // MARK: - Per-Display Annotation Persistence Helpers
+
+    private func recordActionInDisplaySnapshot(
+        displayID: UInt32,
+        id: String,
+        action: DesktopAction
+    ) {
+        guard !isRestoringDisplaySnapshot else { return }
+        var snapshot = snapshotsByDisplayID[displayID] ?? DisplayAnnotationSnapshot(displayID: displayID)
+        if !snapshot.orderedIDs.contains(id) {
+            snapshot.orderedIDs.append(id)
+        }
+        snapshot.actionsByID[id] = action
+        snapshotsByDisplayID[displayID] = snapshot
+    }
+
+    private func syncActiveOrderIntoDisplaySnapshot(displayID: UInt32) {
+        guard !isRestoringDisplaySnapshot else { return }
+        guard var snapshot = snapshotsByDisplayID[displayID] else { return }
+        let liveIDs = canvasView.orderedIDs
+        let liveSet = Set(liveIDs)
+        snapshot.orderedIDs = liveIDs
+        snapshot.actionsByID = snapshot.actionsByID.filter { liveSet.contains($0.key) }
+        if snapshot.orderedIDs.isEmpty {
+            snapshotsByDisplayID.removeValue(forKey: displayID)
+        } else {
+            snapshotsByDisplayID[displayID] = snapshot
+        }
+    }
+
+    private func removeIDFromCurrentDisplaySnapshot(_ id: String) {
+        guard !isRestoringDisplaySnapshot, let displayID = attachedDisplay?.id else { return }
+        guard var snapshot = snapshotsByDisplayID[displayID] else { return }
+        snapshot.orderedIDs.removeAll { $0 == id }
+        snapshot.actionsByID.removeValue(forKey: id)
+        if snapshot.orderedIDs.isEmpty {
+            snapshotsByDisplayID.removeValue(forKey: displayID)
+        } else {
+            snapshotsByDisplayID[displayID] = snapshot
+        }
+    }
+
+    private func clearSnapshotForCurrentDisplay() {
+        guard !isRestoringDisplaySnapshot, let displayID = attachedDisplay?.id else { return }
+        snapshotsByDisplayID.removeValue(forKey: displayID)
+    }
+
+    private func restoreSnapshotIfAvailable(for display: DisplayGeometry) {
+        guard let snapshot = snapshotsByDisplayID[display.id], !snapshot.orderedIDs.isEmpty else {
+            return
+        }
+        isRestoringDisplaySnapshot = true
+        defer { isRestoringDisplaySnapshot = false }
+
+        for id in snapshot.orderedIDs {
+            guard let savedAction = snapshot.actionsByID[id] else { continue }
+            apply(savedAction, in: display)
+        }
     }
 
     // MARK: - Geometry & Typography Helpers
@@ -1062,26 +1223,31 @@ private final class AnnotationOverlayCanvasView: NSView {
         onDismissRequested?(nil)
     }
 
-    func upsertVectorAnnotation(id: String, payload: VectorAnnotationPayload) {
+    func upsertVectorAnnotation(
+        id: String,
+        payload: VectorAnnotationPayload,
+        immediateReveal: Bool = false
+    ) {
         let now = CACurrentMediaTime()
+        let initialProgress: CGFloat = immediateReveal ? 1.0 : 0.0
         if let existing = entries[id] {
             switch existing {
             case let .vector(_, existingStart, existingProgress):
                 entries[id] = .vector(
                     payload: payload,
                     revealStartTime: existingStart,
-                    revealProgress: existingProgress
+                    revealProgress: immediateReveal ? 1.0 : existingProgress
                 )
             case let .platter(item):
                 item.glassView.removeFromSuperview()
-                entries[id] = .vector(payload: payload, revealStartTime: now, revealProgress: 0.0)
+                entries[id] = .vector(payload: payload, revealStartTime: now, revealProgress: initialProgress)
             case let .label(item):
                 item.glassView.removeFromSuperview()
-                entries[id] = .vector(payload: payload, revealStartTime: now, revealProgress: 0.0)
+                entries[id] = .vector(payload: payload, revealStartTime: now, revealProgress: initialProgress)
             }
         } else {
             orderedIDs.append(id)
-            entries[id] = .vector(payload: payload, revealStartTime: now, revealProgress: 0.0)
+            entries[id] = .vector(payload: payload, revealStartTime: now, revealProgress: initialProgress)
         }
 
         relayoutClearPill()

@@ -10,6 +10,7 @@ import {
 } from "../src/tools.js";
 import {
   Gemini4HydrogenCuaAdapter,
+  formatSkydivePromptMetadata,
   isHighRiskIntent,
   mapCuaCallToDesktopActions,
   type CuaModelAdapter,
@@ -2127,5 +2128,230 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     });
 
     await client3.close();
+  });
+
+  it("Milestone 2: injects Skydive multi-display instructions in PromptMetadata and awaits newDisplayGeneration on Thumbnail Peek without moving cursorPosition onto the bottom strip or triggering skipped_stale", async () => {
+    const singleDisplayMeta = formatSkydivePromptMetadata({
+      frame: {
+        frameId: 1,
+        captureNtpMs: 1000,
+        displayGeneration: 1,
+        widthPx: 1280,
+        heightPx: 800,
+        jpegBase64: "SINGLE_FRAME",
+        displays: [
+          {
+            id: 1,
+            originX: 0,
+            originY: 0,
+            widthPoints: 1440,
+            heightPoints: 900,
+          },
+        ],
+      },
+      cursorPosition: null,
+      recentCommands: [],
+    });
+    expect(singleDisplayMeta).not.toContain("The large view follows the mouse by default.");
+
+    const liveAdapter = new MockLiveAdapter();
+    const cuaAdapter = new ScriptedCuaAdapter([
+      // Turn 1: Move inside Display 1 Large View to establish cursorPosition = (310, 360)
+      (req) => {
+        expect(req.promptMetadata).toContain("The large view follows the mouse by default.");
+        expect(req.promptMetadata).toContain("The red thumbnail outline marks the mouse's display");
+        expect(req.promptMetadata).toContain("Click a thumbnail to peek");
+        expect(req.promptMetadata).toContain("display #1");
+        expect(req.promptMetadata).toContain("1440x900");
+        expect(req.promptMetadata).toContain("display #2");
+        expect(req.promptMetadata).toContain("1920x1080");
+        return {
+          interactionId: "ix_m2_1",
+          calls: [
+            {
+              id: "call_move_d1",
+              name: "move",
+              args: { x: 310, y: 360, intent: "Hover toolbar on Display 1" },
+            },
+          ],
+        };
+      },
+      // Turn 2: Click Display 2's thumbnail in the bottom strip (y = 940) to peek without moving cursor
+      (req) => {
+        expect(req.promptMetadata).toContain("AI cursor position: (310, 360)");
+        return {
+          interactionId: "ix_m2_2",
+          calls: [
+            {
+              id: "call_peek_d2",
+              name: "click",
+              args: { x: 640, y: 940, intent: "Click Display 2 thumbnail to peek" },
+            },
+          ],
+        };
+      },
+      // Turn 3: Must receive Display 2's fresh frame (displayGeneration >= 2) AND preserve cursorPosition (310, 360)
+      (req) => {
+        expect(req.promptMetadata).toContain("AI cursor position: (310, 360)");
+        expect(req.promptMetadata).not.toContain("AI cursor position: (640, 940)");
+        expect(req.promptMetadata).toContain("peeking");
+        expect(req.functionResults?.[0]?.screenshot?.dataBase64).toBe("DISPLAY_2_PEEK_FRAME");
+        return {
+          interactionId: "ix_m2_3",
+          calls: [
+            {
+              id: "call_click_d2_btn",
+              name: "click",
+              args: {
+                x: 500,
+                y: 420,
+                intent: "Click Export on Display 2",
+                done: true,
+              },
+            },
+          ],
+        };
+      },
+    ]);
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      // Deliberately short postActionFrameWaitMs (10ms) to prove CuaRunner specifically awaits newDisplayGeneration!
+      cuaPostActionFrameWaitMs: 10,
+      cuaFreshFrameTimeoutMs: 1500,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_multidisplay_peek",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+
+    const multiDisplays = [
+      {
+        id: 1,
+        originX: 0,
+        originY: 0,
+        widthPoints: 1440,
+        heightPoints: 900,
+        scaleFactor: 2,
+        thumbnailRect: { x1: 280, y1: 870, x2: 470, y2: 990 },
+      },
+      {
+        id: 2,
+        originX: 1440,
+        originY: 0,
+        widthPoints: 1920,
+        heightPoints: 1080,
+        scaleFactor: 2,
+        thumbnailRect: { x1: 490, y1: 870, x2: 710, y2: 990 },
+      },
+    ];
+
+    client.send({
+      type: "media.frame",
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1280,
+      heightPx: 932,
+      jpegBase64: "DISPLAY_1_INITIAL_FRAME",
+      displays: multiDisplays,
+      activeDisplayId: 1,
+      mouseDisplayId: 1,
+      isPeekingDisplay: false,
+    });
+    await waitForCondition(() => liveAdapter.videoFrames.length === 1);
+
+    liveAdapter.callbacks?.onToolCall?.([
+      {
+        id: "run_m2_peek",
+        name: "run_desktop_automation",
+        args: { goal: "Peek Display 2 and click Export", maxSteps: 5 },
+      },
+    ]);
+
+    // Step 1: move on Display 1
+    const moveDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "move" && m.op === "ready",
+    );
+    expect(moveDispatch.displayGeneration).toBe(1);
+    client.send({
+      type: "command.result",
+      commandId: moveDispatch.commandId,
+      status: "ok",
+    });
+    client.send({
+      type: "media.frame",
+      frameId: 2,
+      captureNtpMs: 1100,
+      displayGeneration: 1,
+      widthPx: 1280,
+      heightPx: 932,
+      jpegBase64: "DISPLAY_1_AFTER_MOVE",
+      displays: multiDisplays,
+      activeDisplayId: 1,
+      mouseDisplayId: 1,
+      isPeekingDisplay: false,
+    });
+
+    // Step 2: click on Display 2 thumbnail (640, 940) -> client returns newDisplayGeneration: 2 FIRST,
+    // then sends Display 2's fresh media.frame 40ms later (> cuaPostActionFrameWaitMs = 10ms)
+    const peekDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+    expect(peekDispatch.displayGeneration).toBe(1);
+    client.send({
+      type: "command.result",
+      commandId: peekDispatch.commandId,
+      status: "ok",
+      detail: "Peeking display 2.",
+      newDisplayGeneration: 2,
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    client.send({
+      type: "media.frame",
+      frameId: 3,
+      captureNtpMs: 1250,
+      displayGeneration: 2,
+      widthPx: 1280,
+      heightPx: 852,
+      jpegBase64: "DISPLAY_2_PEEK_FRAME",
+      displays: multiDisplays,
+      activeDisplayId: 2,
+      mouseDisplayId: 1,
+      isPeekingDisplay: true,
+    });
+
+    // Step 3: follow-up click inside Display 2 Large View MUST be stamped with displayGeneration: 2 (NOT skipped_stale!)
+    const d2ClickDispatch = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready" && m.displayGeneration === 2,
+    );
+    expect(d2ClickDispatch.basisFrameId).toBe(3);
+    expect(d2ClickDispatch.displayGeneration).toBe(2);
+    client.send({
+      type: "command.result",
+      commandId: d2ClickDispatch.commandId,
+      status: "ok",
+    });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
+      status: "ok",
+      stepsExecuted: 3,
+      skippedStaleCount: 0,
+    });
+
+    await client.close();
   });
 });

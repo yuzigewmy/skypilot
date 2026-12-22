@@ -26,6 +26,17 @@ export const DisplayGeometrySchema = z.object({
 });
 export type DisplayGeometry = z.infer<typeof DisplayGeometrySchema>;
 
+export const DisplaySummarySchema = z.object({
+  id: z.number().int().min(0).max(0xffffffff),
+  originX: z.number().finite().default(0),
+  originY: z.number().finite().default(0),
+  widthPoints: z.number().finite().positive(),
+  heightPoints: z.number().finite().positive(),
+  scaleFactor: z.number().finite().positive().optional(),
+  thumbnailRect: NormalizedRectSchema.optional(),
+});
+export type DisplaySummary = z.infer<typeof DisplaySummarySchema>;
+
 export const CursorSpeedPresetSchema = z.enum(["deliberate", "balanced", "fast"]);
 export type CursorSpeedPreset = z.infer<typeof CursorSpeedPresetSchema>;
 
@@ -254,6 +265,10 @@ export const MediaFrameEnvelopeSchema = z.object({
   widthPx: z.number().int().safe().positive(),
   heightPx: z.number().int().safe().positive(),
   jpegBase64: z.string().min(1),
+  displays: z.array(DisplaySummarySchema).optional(),
+  activeDisplayId: z.number().int().min(0).max(0xffffffff).optional(),
+  mouseDisplayId: z.number().int().min(0).max(0xffffffff).optional(),
+  isPeekingDisplay: z.boolean().optional(),
 });
 export type MediaFrameEnvelope = z.infer<typeof MediaFrameEnvelopeSchema>;
 
@@ -278,6 +293,7 @@ export const CommandResultEnvelopeSchema = z.object({
   status: CommandResultStatusSchema,
   detail: z.string().optional(),
   axSnapshot: z.string().optional(),
+  newDisplayGeneration: z.number().int().safe().positive().optional(),
 });
 export type CommandResultEnvelope = z.infer<typeof CommandResultEnvelopeSchema>;
 

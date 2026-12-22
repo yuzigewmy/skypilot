@@ -678,6 +678,16 @@ class GatewaySessionConnection {
           widthPx: msg.widthPx,
           heightPx: msg.heightPx,
           jpegBase64: msg.jpegBase64,
+          ...(msg.displays ? { displays: msg.displays } : {}),
+          ...(msg.activeDisplayId !== undefined
+            ? { activeDisplayId: msg.activeDisplayId }
+            : {}),
+          ...(msg.mouseDisplayId !== undefined
+            ? { mouseDisplayId: msg.mouseDisplayId }
+            : {}),
+          ...(msg.isPeekingDisplay !== undefined
+            ? { isPeekingDisplay: msg.isPeekingDisplay }
+            : {}),
         };
         // Always record every incoming frame in CausalFrameFence for CuaRunner & visual stamping!
         this.fence.recordFrame(frame);
@@ -750,6 +760,9 @@ class GatewaySessionConnection {
           commandId: msg.commandId,
           status: msg.status,
           ...(msg.detail ? { detail: msg.detail } : {}),
+          ...(msg.newDisplayGeneration !== undefined
+            ? { newDisplayGeneration: msg.newDisplayGeneration }
+            : {}),
         });
         const pending = this.pendingCommands.get(msg.commandId);
         if (pending) {

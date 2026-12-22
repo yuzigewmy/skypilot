@@ -103,16 +103,7 @@ public enum AXWindowInspector {
             Task { @MainActor in
                 _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
             }
-            guard let app = NSWorkspace.shared.frontmostApplication else {
-                return nil
-            }
-            return FrontmostAppSnapshot(
-                pid: app.processIdentifier,
-                launchTime: app.launchDate?.timeIntervalSinceReferenceDate,
-                bundleIdentifier: app.bundleIdentifier,
-                bundleURL: app.bundleURL,
-                localizedName: app.localizedName
-            )
+            return nil
         }
     }
 
@@ -120,11 +111,15 @@ public enum AXWindowInspector {
 
     public static func inspectFrontmostApplication(
         previousSnapshot: String? = nil,
+        targetDisplay: DisplayGeometry? = nil,
+        multiDisplayLayout: MultiDisplayLayout? = nil,
         maxDepth: Int = 20,
         maxNodes: Int = 1200
     ) -> String {
         inspectFrontmostApplicationWithBaseline(
             previousSnapshot: previousSnapshot,
+            targetDisplay: targetDisplay,
+            multiDisplayLayout: multiDisplayLayout,
             maxDepth: maxDepth,
             maxNodes: maxNodes
         ).wireOutput
@@ -132,6 +127,8 @@ public enum AXWindowInspector {
 
     public static func inspectFrontmostApplicationWithBaseline(
         previousSnapshot: String? = nil,
+        targetDisplay: DisplayGeometry? = nil,
+        multiDisplayLayout: MultiDisplayLayout? = nil,
         maxDepth: Int = 20,
         maxNodes: Int = 1200
     ) -> (wireOutput: String, newTreeBaseline: String) {
@@ -141,7 +138,16 @@ public enum AXWindowInspector {
             return (wireOutput: "[accessibility_permission_required]", newTreeBaseline: preservedBaseline)
         }
 
-        guard let frontApp = currentFrontmostAppSnapshot() else {
+        let scopedDisplay = targetDisplay ?? multiDisplayLayout?.activeDisplay
+        let displayGeometry = scopedDisplay ?? resolveMainDisplayGeometry()
+
+        var resolvedApp = currentFrontmostAppSnapshot()
+        if let scopedDisplay,
+           resolvedApp.map({ isValidTargetProcess(pid: $0.pid) && doesProcessHaveWindowOnDisplay(pid: $0.pid, display: scopedDisplay) }) != true {
+            resolvedApp = resolveTopmostWindowOwnerOnDisplay(scopedDisplay)
+        }
+
+        guard let frontApp = resolvedApp else {
             return (wireOutput: "[no_frontmost_application]", newTreeBaseline: preservedBaseline)
         }
 
@@ -166,9 +172,13 @@ public enum AXWindowInspector {
             bundleURL: frontApp.bundleURL
         )
 
-        let targetRootElement = resolveTargetWindowOrApplicationRoot(appElement: appElement)
+        guard let targetRootElement = resolveTargetWindowOrApplicationRoot(
+            appElement: appElement,
+            targetDisplay: scopedDisplay
+        ) else {
+            return (wireOutput: "[no_window_on_display]", newTreeBaseline: preservedBaseline)
+        }
         _ = AXUIElementSetMessagingTimeout(targetRootElement, messagingTimeoutSeconds)
-        let displayGeometry = resolveMainDisplayGeometry()
 
         let clampedMaxDepth = max(0, maxDepth)
         let clampedMaxNodes = max(1, maxNodes)
@@ -190,6 +200,7 @@ public enum AXWindowInspector {
             maxNodes: clampedMaxNodes,
             deadline: deadline,
             displayGeometry: displayGeometry,
+            multiDisplayLayout: multiDisplayLayout,
             visitedElements: visitedElements,
             visitedNodes: &visitedNodes
         )
@@ -203,7 +214,9 @@ public enum AXWindowInspector {
 
         let focusFooterLines = extractFocusedElementAndSelectedTextLines(
             appElement: appElement,
-            displayGeometry: displayGeometry
+            targetWindow: scopedDisplay == nil ? nil : targetRootElement,
+            displayGeometry: displayGeometry,
+            multiDisplayLayout: multiDisplayLayout
         )
 
         let pruned = AXTreePruner.pruneAndRenderWithBaseline(
@@ -217,6 +230,82 @@ public enum AXWindowInspector {
         return (
             wireOutput: "\(pruned.wireOutput)\n\(footerBlock)",
             newTreeBaseline: pruned.newTreeBaseline
+        )
+    }
+
+    // MARK: - Multi-Display Coordinate Projection Helpers (Testable in Headless CI)
+
+    public static func projectElementBoundsToNormalizedCenter(
+        origin: CGPoint,
+        size: CGSize,
+        targetDisplay: DisplayGeometry?,
+        multiDisplayLayout: MultiDisplayLayout?
+    ) -> NormalizedPoint? {
+        guard size.width.isFinite, size.height.isFinite,
+              size.width >= 2.0, size.height >= 2.0,
+              origin.x.isFinite, origin.y.isFinite
+        else {
+            return nil
+        }
+
+        let effectiveDisplay = targetDisplay ?? multiDisplayLayout?.activeDisplay ?? resolveMainDisplayGeometry()
+        let center = CGPoint(
+            x: origin.x + size.width * 0.5,
+            y: origin.y + size.height * 0.5
+        )
+        let displayRect = CGRect(
+            x: effectiveDisplay.originX,
+            y: effectiveDisplay.originY,
+            width: effectiveDisplay.widthPoints,
+            height: effectiveDisplay.heightPoints
+        )
+        guard displayRect.contains(center) else {
+            return nil
+        }
+
+        if let layout = multiDisplayLayout {
+            if layout.activeDisplay.id == effectiveDisplay.id {
+                return layout.activeDisplayCGPointToCompositeNormalized(center)
+            }
+            if layout.isMultiDisplay {
+                let rebound = MultiDisplayLayout(
+                    displays: layout.orderedDisplays,
+                    activeDisplayID: effectiveDisplay.id,
+                    mouseDisplayID: layout.mouseDisplayID,
+                    isPeekingDisplay: layout.isPeekingDisplay
+                )
+                return rebound.activeDisplayCGPointToCompositeNormalized(center)
+            }
+        }
+
+        return CoordinateMapper.toNormalizedPoint(center, in: effectiveDisplay)
+    }
+
+    public static func projectRawWindowTree(
+        _ root: RawAXNode,
+        elementFramesByIdentifier: [String: CGRect],
+        targetDisplay: DisplayGeometry? = nil,
+        multiDisplayLayout: MultiDisplayLayout? = nil,
+        previousSnapshot: String? = nil
+    ) -> (wireOutput: String, newTreeBaseline: String) {
+        func mapCenters(_ node: RawAXNode) -> RawAXNode {
+            var updated = node
+            if let id = node.identifier, let frame = elementFramesByIdentifier[id] {
+                updated.normalizedCenter = projectElementBoundsToNormalizedCenter(
+                    origin: frame.origin,
+                    size: frame.size,
+                    targetDisplay: targetDisplay,
+                    multiDisplayLayout: multiDisplayLayout
+                )
+            }
+            updated.children = node.children.map(mapCenters)
+            return updated
+        }
+
+        let projectedRoot = mapCenters(root)
+        return AXTreePruner.pruneAndRenderWithBaseline(
+            projectedRoot,
+            previousSnapshot: previousSnapshot
         )
     }
 
@@ -309,14 +398,27 @@ public enum AXWindowInspector {
 
     // MARK: - Window & Element Extraction
 
-    private static func resolveTargetWindowOrApplicationRoot(appElement: AXUIElement) -> AXUIElement {
+    static func resolveTargetWindowOrApplicationRoot(
+        appElement: AXUIElement,
+        targetDisplay: DisplayGeometry? = nil
+    ) -> AXUIElement? {
         var aborted = false
+        let targetDisplayRect = targetDisplay.map {
+            CGRect(x: $0.originX, y: $0.originY, width: $0.widthPoints, height: $0.heightPoints)
+        }
+
         if let focusedWindow = copyAXElementAttribute(
             appElement,
             attribute: kAXFocusedWindowAttribute as CFString,
             aborted: &aborted
         ) {
-            return focusedWindow
+            if let rect = targetDisplayRect {
+                if elementIntersectsDisplay(focusedWindow, displayRect: rect) {
+                    return focusedWindow
+                }
+            } else {
+                return focusedWindow
+            }
         }
         if !aborted,
            let mainWindow = copyAXElementAttribute(
@@ -324,18 +426,123 @@ public enum AXWindowInspector {
                attribute: kAXMainWindowAttribute as CFString,
                aborted: &aborted
            ) {
-            return mainWindow
+            if let rect = targetDisplayRect {
+                if elementIntersectsDisplay(mainWindow, displayRect: rect) {
+                    return mainWindow
+                }
+            } else {
+                return mainWindow
+            }
         }
         if !aborted,
            let windows = copyAXElementArrayAttribute(
                appElement,
                attribute: kAXWindowsAttribute as CFString,
                aborted: &aborted
-           ),
-           let firstWindow = windows.first {
-            return firstWindow
+           ) {
+            if let rect = targetDisplayRect {
+                return windows.first(where: { elementIntersectsDisplay($0, displayRect: rect) })
+            }
+            if let firstWindow = windows.first {
+                return firstWindow
+            }
         }
-        return appElement
+        return targetDisplay == nil ? appElement : nil
+    }
+
+    private static func elementIntersectsDisplay(_ element: AXUIElement, displayRect: CGRect) -> Bool {
+        var aborted = false
+        guard let rawPos = copyRawAttribute(element, attribute: kAXPositionAttribute as CFString, aborted: &aborted),
+              CFGetTypeID(rawPos) == AXValueGetTypeID(),
+              let rawSize = copyRawAttribute(element, attribute: kAXSizeAttribute as CFString, aborted: &aborted),
+              CFGetTypeID(rawSize) == AXValueGetTypeID()
+        else {
+            return false
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(rawPos, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(rawSize, to: AXValue.self), .cgSize, &size),
+              size.width > 0, size.height > 0
+        else {
+            return false
+        }
+        let center = CGPoint(x: origin.x + size.width * 0.5, y: origin.y + size.height * 0.5)
+        if displayRect.contains(center) {
+            return true
+        }
+        let intersection = CGRect(origin: origin, size: size).intersection(displayRect)
+        return !intersection.isNull && intersection.width >= 16.0 && intersection.height >= 16.0
+    }
+
+    private static func doesProcessHaveWindowOnDisplay(pid: pid_t, display: DisplayGeometry) -> Bool {
+        let displayRect = CGRect(
+            x: display.originX,
+            y: display.originY,
+            width: display.widthPoints,
+            height: display.heightPoints
+        )
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+        for info in windowList {
+            let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard ownerPID == pid, layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 16, bounds.height >= 16
+            else {
+                continue
+            }
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            if displayRect.contains(center) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func resolveTopmostWindowOwnerOnDisplay(_ display: DisplayGeometry) -> FrontmostAppSnapshot? {
+        let selfPID = getpid()
+        let displayRect = CGRect(
+            x: display.originX,
+            y: display.originY,
+            width: display.widthPoints,
+            height: display.heightPoints
+        )
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        for info in windowList {
+            let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard ownerPID > 0, ownerPID != selfPID, layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 16, bounds.height >= 16
+            else {
+                continue
+            }
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            if displayRect.contains(center) {
+                let ownerName = info[kCGWindowOwnerName as String] as? String
+                return FrontmostAppSnapshot(
+                    pid: ownerPID,
+                    launchTime: nil,
+                    bundleIdentifier: nil,
+                    bundleURL: nil,
+                    localizedName: ownerName
+                )
+            }
+        }
+        return nil
     }
 
     private static func extractNode(
@@ -345,6 +552,7 @@ public enum AXWindowInspector {
         maxNodes: Int,
         deadline: ContinuousClock.Instant,
         displayGeometry: DisplayGeometry,
+        multiDisplayLayout: MultiDisplayLayout?,
         visitedElements: CFMutableSet?,
         visitedNodes: inout Int
     ) -> RawAXNode {
@@ -408,6 +616,7 @@ public enum AXWindowInspector {
         let normalizedCenter = copyNormalizedElementCenter(
             element,
             in: displayGeometry,
+            multiDisplayLayout: multiDisplayLayout,
             aborted: &aborted
         )
 
@@ -464,6 +673,7 @@ public enum AXWindowInspector {
                     maxNodes: maxNodes,
                     deadline: deadline,
                     displayGeometry: displayGeometry,
+                    multiDisplayLayout: multiDisplayLayout,
                     visitedElements: visitedElements,
                     visitedNodes: &visitedNodes
                 )
@@ -508,6 +718,7 @@ public enum AXWindowInspector {
     private static func copyNormalizedElementCenter(
         _ element: AXUIElement,
         in display: DisplayGeometry,
+        multiDisplayLayout: MultiDisplayLayout?,
         aborted: inout Bool
     ) -> NormalizedPoint? {
         guard !aborted,
@@ -532,28 +743,17 @@ public enum AXWindowInspector {
         var origin = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(posVal, .cgPoint, &origin),
-              AXValueGetValue(sizeVal, .cgSize, &size),
-              size.width.isFinite, size.height.isFinite,
-              size.width >= 2.0, size.height >= 2.0,
-              origin.x.isFinite, origin.y.isFinite
+              AXValueGetValue(sizeVal, .cgSize, &size)
         else {
             return nil
         }
 
-        let center = CGPoint(
-            x: origin.x + size.width * 0.5,
-            y: origin.y + size.height * 0.5
+        return projectElementBoundsToNormalizedCenter(
+            origin: origin,
+            size: size,
+            targetDisplay: display,
+            multiDisplayLayout: multiDisplayLayout
         )
-        let displayRect = CGRect(
-            x: display.originX,
-            y: display.originY,
-            width: display.widthPoints,
-            height: display.heightPoints
-        )
-        guard displayRect.contains(center) else {
-            return nil
-        }
-        return CoordinateMapper.toNormalizedPoint(center, in: display)
     }
 
     /// Formats Skydive `ComputerUseCore.AccessibilityTreePresentation` footer lines:
@@ -561,7 +761,9 @@ public enum AXWindowInspector {
     /// - `Selected text: ```...````
     private static func extractFocusedElementAndSelectedTextLines(
         appElement: AXUIElement,
-        displayGeometry: DisplayGeometry
+        targetWindow: AXUIElement?,
+        displayGeometry: DisplayGeometry,
+        multiDisplayLayout: MultiDisplayLayout?
     ) -> [String] {
         var aborted = false
         guard let focusedElem = copyAXElementAttribute(
@@ -572,6 +774,21 @@ public enum AXWindowInspector {
             return []
         }
         _ = AXUIElementSetMessagingTimeout(focusedElem, messagingTimeoutSeconds)
+
+        if let targetWindow {
+            guard let window = copyAXElementAttribute(
+                focusedElem,
+                attribute: kAXWindowAttribute as CFString,
+                aborted: &aborted
+            ), CFEqual(window, targetWindow) else { return [] }
+        }
+        let center = copyNormalizedElementCenter(
+            focusedElem,
+            in: displayGeometry,
+            multiDisplayLayout: multiDisplayLayout,
+            aborted: &aborted
+        )
+        guard targetWindow == nil || center != nil else { return [] }
 
         var lines: [String] = []
         let role = copyStringAttribute(
@@ -592,12 +809,6 @@ public enum AXWindowInspector {
             attribute: kAXPlaceholderValueAttribute as CFString,
             aborted: &aborted
         )
-        let center = copyNormalizedElementCenter(
-            focusedElem,
-            in: displayGeometry,
-            aborted: &aborted
-        )
-
         var focusDesc = "The focused UI element is \(role)"
         if let title {
             let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)

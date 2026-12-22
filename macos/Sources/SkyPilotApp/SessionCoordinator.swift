@@ -45,6 +45,7 @@ public protocol ScreenCapturing: AnyObject, Sendable {
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?)
     func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?)
     func setSystemAudioEnabled(_ enabled: Bool) async
+    func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame?
     func captureNow() async -> CapturedScreenFrame?
     func stop() async
 }
@@ -53,6 +54,9 @@ public extension ScreenCapturing {
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?) {}
     func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?) {}
     func setSystemAudioEnabled(_ enabled: Bool) async {}
+    func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame? {
+        await captureNow()
+    }
 }
 
 extension ScreenStreamCapturer: ScreenCapturing {}
@@ -228,6 +232,8 @@ public final class SessionCoordinator: ObservableObject {
     public static let defaultGatewayURL = URL(string: "ws://127.0.0.1:8787/v1/session")!
     public static let sendSystemAudioDefaultsKey = "skypilot.sendSystemAudio"
     public static let systemAudioVolumeDefaultsKey = "skypilot.systemAudioVolume"
+    public static let stripBackgroundGuidanceMessage =
+        "Move to a thumbnail and click to peek at that display, or move inside the large view."
     private static let defaultLocalConfirmTimeoutMs: Int = 10_000
     private static let serverConfirmFallbackBufferMs: Int = 1_500
 
@@ -270,6 +276,7 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var lastSessionErrorMessage: String?
     @Published public private(set) var currentDisplayGeometry: DisplayGeometry
     @Published public private(set) var currentDisplayGeneration: Int = 0
+    @Published public private(set) var currentMultiDisplayLayout: MultiDisplayLayout?
 
     public var hasActiveSession: Bool {
         isSessionActive
@@ -291,7 +298,8 @@ public final class SessionCoordinator: ObservableObject {
     private let userDefaults: UserDefaults
     private let inputMonitor: PhysicalInputMonitor
     private let safetyEvaluator: any SafetyEvaluating
-    private let axInspectorWithBaseline: @Sendable (String?) -> (wireOutput: String, newTreeBaseline: String)
+    private let axInspectorWithBaseline:
+        @Sendable (String?, DisplayGeometry, MultiDisplayLayout?) -> (wireOutput: String, newTreeBaseline: String)
     private let installHardwareEventTap: Bool
     private let localConfirmTimeoutMs: Int
 
@@ -311,6 +319,8 @@ public final class SessionCoordinator: ObservableObject {
     private var lastRecordedFrameId: Int = 0
     private var lastExcludedSyncState = ExcludedWindowSyncState()
     private var lastAXTreeBaseline: String?
+    private var lastModelCursorCGPoint: CGPoint?
+    private var pendingThumbnailPeek: (displayID: UInt32, frame: CapturedScreenFrame?)?
     private var lastEscapeInterruptionUptime: TimeInterval = -.infinity
     private let lastInterruptionScopeLock = OSAllocatedUnfairLock<InterruptionScope?>(initialState: nil)
     private var inFlightCommandTasks: [String: Task<Void, Never>] = [:]
@@ -382,16 +392,22 @@ public final class SessionCoordinator: ObservableObject {
         self.screenCapturer = screenCapturer
         self.safetyEvaluator = safetyEvaluator
         if let axInspectorWithBaseline {
-            self.axInspectorWithBaseline = axInspectorWithBaseline
+            self.axInspectorWithBaseline = { previousSnapshot, _, _ in
+                axInspectorWithBaseline(previousSnapshot)
+            }
         } else if let axInspector {
-            self.axInspectorWithBaseline = { previousSnapshot in
+            self.axInspectorWithBaseline = { previousSnapshot, _, _ in
                 let output = axInspector(previousSnapshot)
                 let baseline = output.hasPrefix("TREE:\n") ? output : (previousSnapshot ?? "")
                 return (wireOutput: output, newTreeBaseline: baseline)
             }
         } else {
-            self.axInspectorWithBaseline = { previousSnapshot in
-                AXWindowInspector.inspectFrontmostApplicationWithBaseline(previousSnapshot: previousSnapshot)
+            self.axInspectorWithBaseline = { previousSnapshot, targetDisplay, multiDisplayLayout in
+                AXWindowInspector.inspectFrontmostApplicationWithBaseline(
+                    previousSnapshot: previousSnapshot,
+                    targetDisplay: targetDisplay,
+                    multiDisplayLayout: multiDisplayLayout
+                )
             }
         }
         self.installHardwareEventTap = installHardwareEventTap
@@ -416,8 +432,12 @@ public final class SessionCoordinator: ObservableObject {
 
         await frameFence.reset()
         currentDisplayGeneration = 0
+        currentMultiDisplayLayout = nil
+        lastModelCursorCGPoint = nil
+        pendingThumbnailPeek = nil
         isConnected = false
         lastSessionErrorMessage = nil
+        annotationOverlay.clearAllAnnotationsAcrossDisplays()
         annotationOverlay.attachToDisplay(currentDisplayGeometry)
         lastRecordedFrameId = 0
         lastAXTreeBaseline = nil
@@ -1018,36 +1038,63 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func handleCapturedFrame(_ frame: CapturedScreenFrame) async {
-        guard isSessionActive,
-              frame.frameId > lastRecordedFrameId,
-              frame.displayGeneration >= 1,
-              frame.widthPx >= 1,
-              frame.heightPx >= 1,
-              !frame.jpegData.isEmpty
-        else {
+        guard isSessionActive, canIngestCapturedFrame(frame) else { return }
+        if pendingThumbnailPeek != nil {
+            bufferPeekFrame(frame)
             return
         }
+        await ingestCapturedFrameNow(frame)
+    }
 
+    private func canIngestCapturedFrame(_ frame: CapturedScreenFrame) -> Bool {
+        frame.frameId > lastRecordedFrameId
+            && frame.displayGeneration >= max(1, currentDisplayGeneration)
+            && frame.widthPx >= 1 && frame.heightPx >= 1
+            && !frame.jpegData.isEmpty
+    }
+
+    private func ingestCapturedFrameNow(_ frame: CapturedScreenFrame, peekCommandId: String? = nil) async {
         lastRecordedFrameId = frame.frameId
+        currentMultiDisplayLayout = frame.multiDisplayLayout
         if currentDisplayGeometry != frame.geometry {
             currentDisplayGeometry = frame.geometry
             annotationOverlay.attachToDisplay(frame.geometry)
         }
+        if currentDisplayGeneration != frame.displayGeneration {
+            lastAXTreeBaseline = nil
+        }
         currentDisplayGeneration = frame.displayGeneration
+        syncModelCursorForCurrentDisplay()
 
         await frameFence.recordCapturedFrame(
             frameId: frame.frameId,
             displayGeneration: frame.displayGeneration
         )
 
+        // Queue both messages together so the new frame cannot invalidate its own command.
+        if let peekCommandId {
+            sendOutboundAsync(.commandResult(CommandResultPayload(
+                commandId: peekCommandId,
+                status: .ok,
+                detail: "Peeking display \(frame.geometry.id).",
+                axSnapshot: nil,
+                newDisplayGeneration: frame.displayGeneration
+            )))
+        }
         sendOutboundAsync(
-            .mediaFrame(
-                frameId: frame.frameId,
-                captureNtpMs: max(0, frame.captureNtpMs),
-                displayGeneration: frame.displayGeneration,
-                widthPx: frame.widthPx,
-                heightPx: frame.heightPx,
-                jpegBase64: frame.jpegData.base64EncodedString()
+            ClientEnvelope.mediaFrame(
+                MediaFramePayload(
+                    frameId: frame.frameId,
+                    captureNtpMs: max(0, frame.captureNtpMs),
+                    displayGeneration: frame.displayGeneration,
+                    widthPx: frame.widthPx,
+                    heightPx: frame.heightPx,
+                    jpegBase64: frame.jpegData.base64EncodedString(),
+                    displays: frame.displays,
+                    activeDisplayId: frame.activeDisplayId,
+                    mouseDisplayId: frame.mouseDisplayId,
+                    isPeekingDisplay: frame.isPeekingDisplay
+                )
             )
         )
     }
@@ -1207,7 +1254,8 @@ public final class SessionCoordinator: ObservableObject {
                 return
             }
 
-            let probeClick = DesktopAction.click(point: point, button: .left, clickCount: 1)
+            let localPoint = currentMultiDisplayLayout?.projectCompositePointToActiveDisplayLocal(point) ?? point
+            let probeClick = DesktopAction.click(point: localPoint, button: .left, clickCount: 1)
             if case let .block(reason) = safetyEvaluator.evaluate(
                 action: probeClick,
                 in: currentDisplayGeometry
@@ -1224,7 +1272,7 @@ public final class SessionCoordinator: ObservableObject {
             }
 
             ensureCursorPanelVisible()
-            let anchorCG = CoordinateMapper.toScreenPoint(point, in: currentDisplayGeometry)
+            let anchorCG = CoordinateMapper.toScreenPoint(localPoint, in: currentDisplayGeometry)
             let safeDisplayTimeoutMs = max(1, timeoutMs)
             let fallbackTimeoutMs = safeDisplayTimeoutMs + Self.serverConfirmFallbackBufferMs
             cursorPanel.presentConfirmation(
@@ -1256,12 +1304,14 @@ public final class SessionCoordinator: ObservableObject {
             guard payload.op == .ready else { return }
             let commandId = payload.commandId
             let baseline = self.lastAXTreeBaseline
+            let targetDisplay = self.currentDisplayGeometry
+            let multiLayout = self.currentMultiDisplayLayout
             let inspector = self.axInspectorWithBaseline
             _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
 
             let inspectTask = Task { @MainActor [weak self] in
                 let result = await Task.detached(priority: .userInitiated) {
-                    inspector(baseline)
+                    inspector(baseline, targetDisplay, multiLayout)
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 self.inFlightCommandTasks.removeValue(forKey: commandId)
@@ -1280,9 +1330,13 @@ public final class SessionCoordinator: ObservableObject {
             inFlightCommandTasks[commandId] = inspectTask
 
         case .ink, .shape, .platter, .label, .clearAnnotations:
-            let resolvedAction = Self.withFallbackAnnotationID(
+            let withID = Self.withFallbackAnnotationID(
                 payload.action,
                 defaultID: payload.commandId
+            )
+            let resolvedAction = Self.unprojectAnnotationAction(
+                withID,
+                layout: currentMultiDisplayLayout
             )
             ensureAnnotationOverlayVisible(for: resolvedAction)
             annotationOverlay.apply(resolvedAction, in: currentDisplayGeometry)
@@ -1312,6 +1366,39 @@ public final class SessionCoordinator: ObservableObject {
                 return
             }
 
+            let resolvedTargetAction: DesktopAction
+            switch Self.resolveControlActionInMultiDisplayLayout(
+                payload.action,
+                layout: currentMultiDisplayLayout
+            ) {
+            case let .thumbnailPeek(targetDisplayID):
+                let commandId = payload.commandId
+                let peekTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.performThumbnailPeek(
+                        commandId: commandId,
+                        targetDisplayID: targetDisplayID
+                    )
+                    self.inFlightCommandTasks.removeValue(forKey: commandId)
+                }
+                inFlightCommandTasks[commandId] = peekTask
+                return
+
+            case .stripBackgroundRejected:
+                sendOutboundAsync(
+                    .commandResult(
+                        commandId: payload.commandId,
+                        status: .error,
+                        detail: Self.stripBackgroundGuidanceMessage,
+                        axSnapshot: nil
+                    )
+                )
+                return
+
+            case let .executeOnActiveDisplay(unprojected):
+                resolvedTargetAction = unprojected
+            }
+
             if installHardwareEventTap && !AXIsProcessTrusted() {
                 let promptKey = "AXTrustedCheckOptionPrompt" as CFString
                 let options = [promptKey: kCFBooleanTrue!] as CFDictionary
@@ -1330,7 +1417,7 @@ public final class SessionCoordinator: ObservableObject {
 
             let displaySnapshot = currentDisplayGeometry
             var safetyDecision = safetyEvaluator.evaluate(
-                action: payload.action,
+                action: resolvedTargetAction,
                 in: displaySnapshot
             )
             if payload.userConfirmed == true, case .requireConfirm = safetyDecision {
@@ -1350,7 +1437,7 @@ public final class SessionCoordinator: ObservableObject {
 
             case let .requireConfirm(reason):
                 let commandId = payload.commandId
-                let action = payload.action
+                let action = resolvedTargetAction
                 let confirmTask = Task { @MainActor [weak self] in
                     guard let self else { return }
                     let approved = await self.awaitLocalSafetyConfirmation(
@@ -1398,7 +1485,7 @@ public final class SessionCoordinator: ObservableObject {
 
             case .allow:
                 let commandId = payload.commandId
-                let action = payload.action
+                let action = resolvedTargetAction
                 let execTask = Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.runMutatingControlAction(
@@ -1478,12 +1565,13 @@ public final class SessionCoordinator: ObservableObject {
         do {
             try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
                 guard let self else { return }
+                self.lastModelCursorCGPoint = point
                 self.cursorPanel.updateCursor(
                     cgPoint: point,
                     angleDegrees: angle,
                     isPressed: isPressed
                 )
-                let normalizedCursor = CoordinateMapper.toNormalizedPoint(point, in: display)
+                let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
                 self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
             }
             if Task.isCancelled {
@@ -1547,6 +1635,255 @@ public final class SessionCoordinator: ObservableObject {
             )
         }
         syncConfirmationGateWithCursorPanel()
+    }
+
+    // MARK: - Multi-Display Thumbnail Peek & Composite Coordinate Projection
+
+    private enum MultiDisplayActionResolution {
+        case executeOnActiveDisplay(DesktopAction)
+        case thumbnailPeek(displayID: UInt32)
+        case stripBackgroundRejected
+    }
+
+    private static func resolveControlActionInMultiDisplayLayout(
+        _ action: DesktopAction,
+        layout: MultiDisplayLayout?
+    ) -> MultiDisplayActionResolution {
+        guard let layout, layout.isMultiDisplay else {
+            return .executeOnActiveDisplay(action)
+        }
+
+        switch action {
+        case let .click(point, button, clickCount):
+            switch layout.classifyNormalizedPoint(point) {
+            case let .largeView(localNormalized):
+                return .executeOnActiveDisplay(
+                    .click(point: localNormalized, button: button, clickCount: clickCount)
+                )
+            case let .thumbnail(displayID, _):
+                if button == .left && (clickCount ?? 1) == 1 {
+                    return .thumbnailPeek(displayID: displayID)
+                }
+                return .stripBackgroundRejected
+            case .stripBackground:
+                return .stripBackgroundRejected
+            }
+
+        case let .doubleClick(point):
+            switch layout.classifyNormalizedPoint(point) {
+            case let .largeView(localNormalized):
+                return .executeOnActiveDisplay(.doubleClick(point: localNormalized))
+            case let .thumbnail(displayID, _):
+                return .thumbnailPeek(displayID: displayID)
+            case .stripBackground:
+                return .stripBackgroundRejected
+            }
+
+        case let .rightClick(point):
+            switch layout.classifyNormalizedPoint(point) {
+            case let .largeView(localNormalized):
+                return .executeOnActiveDisplay(.rightClick(point: localNormalized))
+            case .thumbnail, .stripBackground:
+                return .stripBackgroundRejected
+            }
+
+        case let .move(point, preset):
+            switch layout.classifyNormalizedPoint(point) {
+            case let .largeView(localNormalized):
+                return .executeOnActiveDisplay(.move(point: localNormalized, preset: preset))
+            case .thumbnail, .stripBackground:
+                return .stripBackgroundRejected
+            }
+
+        case let .scroll(point, deltaX, deltaY):
+            switch layout.classifyNormalizedPoint(point) {
+            case let .largeView(localNormalized):
+                return .executeOnActiveDisplay(
+                    .scroll(point: localNormalized, deltaX: deltaX, deltaY: deltaY)
+                )
+            case .thumbnail, .stripBackground:
+                return .stripBackgroundRejected
+            }
+
+        case let .drag(from, to, waypoints):
+            guard case let .largeView(localFrom) = layout.classifyNormalizedPoint(from),
+                  case let .largeView(localTo) = layout.classifyNormalizedPoint(to)
+            else {
+                return .stripBackgroundRejected
+            }
+            let localWaypoints = waypoints?.compactMap { point -> NormalizedPoint? in
+                guard case let .largeView(local) = layout.classifyNormalizedPoint(point) else { return nil }
+                return local
+            }
+            guard localWaypoints?.count == waypoints?.count else { return .stripBackgroundRejected }
+            return .executeOnActiveDisplay(
+                .drag(from: localFrom, to: localTo, waypoints: localWaypoints)
+            )
+
+        case let .type(text, point, pressEnter, clearFirst):
+            guard let point else {
+                return .executeOnActiveDisplay(action)
+            }
+            switch layout.classifyNormalizedPoint(point) {
+            case let .largeView(localNormalized):
+                return .executeOnActiveDisplay(
+                    .type(
+                        text: text,
+                        point: localNormalized,
+                        pressEnter: pressEnter,
+                        clearFirst: clearFirst
+                    )
+                )
+            case .thumbnail, .stripBackground:
+                return .stripBackgroundRejected
+            }
+
+        case .hotkey, .wait, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations:
+            return .executeOnActiveDisplay(action)
+        }
+    }
+
+    private static func unprojectAnnotationAction(
+        _ action: DesktopAction,
+        layout: MultiDisplayLayout?
+    ) -> DesktopAction {
+        guard let layout, layout.isMultiDisplay else {
+            return action
+        }
+
+        switch action {
+        case let .ink(id, tool, points, colorHex, lineWidth):
+            return .ink(
+                id: id,
+                tool: tool,
+                points: points.map { layout.projectCompositePointToActiveDisplayLocal($0) },
+                colorHex: colorHex,
+                lineWidth: lineWidth
+            )
+
+        case let .shape(id, shape, rect, points, colorHex, fillHex, lineWidth):
+            return .shape(
+                id: id,
+                shape: shape,
+                rect: rect.map { layout.projectCompositeRectToActiveDisplayLocal($0) },
+                points: points?.map { layout.projectCompositePointToActiveDisplayLocal($0) },
+                colorHex: colorHex,
+                fillHex: fillHex,
+                lineWidth: lineWidth
+            )
+
+        case let .platter(id, rect, title, body, tintHex, cornerRadius):
+            return .platter(
+                id: id,
+                rect: layout.projectCompositeRectToActiveDisplayLocal(rect),
+                title: title,
+                body: body,
+                tintHex: tintHex,
+                cornerRadius: cornerRadius
+            )
+
+        case let .label(id, point, text, style, colorHex, emphasized):
+            return .label(
+                id: id,
+                point: layout.projectCompositePointToActiveDisplayLocal(point),
+                text: text,
+                style: style,
+                colorHex: colorHex,
+                emphasized: emphasized
+            )
+
+        default:
+            return action
+        }
+    }
+
+    public func compositeNormalizedModelCursorPoint(
+        for screenPoint: CGPoint,
+        in display: DisplayGeometry? = nil
+    ) -> NormalizedPoint {
+        let targetDisplay = display ?? currentDisplayGeometry
+        if let layout = currentMultiDisplayLayout {
+            if layout.activeDisplay.id == targetDisplay.id {
+                return layout.activeDisplayCGPointToCompositeNormalized(screenPoint)
+            }
+            if layout.isMultiDisplay {
+                let rebound = MultiDisplayLayout(
+                    displays: layout.orderedDisplays,
+                    activeDisplayID: targetDisplay.id,
+                    mouseDisplayID: layout.mouseDisplayID,
+                    isPeekingDisplay: layout.isPeekingDisplay
+                )
+                return rebound.activeDisplayCGPointToCompositeNormalized(screenPoint)
+            }
+        }
+        return CoordinateMapper.toNormalizedPoint(screenPoint, in: targetDisplay)
+    }
+
+    private func syncModelCursorForCurrentDisplay(_ display: DisplayGeometry? = nil) {
+        guard let cursorPt = lastModelCursorCGPoint else {
+            return
+        }
+        let target = display ?? currentDisplayGeometry
+        let activeRect = CGRect(
+            x: target.originX,
+            y: target.originY,
+            width: target.widthPoints,
+            height: target.heightPoints
+        )
+        if activeRect.contains(cursorPt) {
+            let projected = compositeNormalizedModelCursorPoint(for: cursorPt, in: target)
+            screenCapturer.updateModelCursorNormalizedPosition(projected)
+        } else {
+            // Cursor rests on another display while peeking -> do not paint phantom cursor on peeked display
+            screenCapturer.updateModelCursorNormalizedPosition(nil)
+        }
+    }
+
+    private func bufferPeekFrame(_ frame: CapturedScreenFrame) {
+        guard let peek = pendingThumbnailPeek, peek.frame == nil,
+              frame.displayGeneration > currentDisplayGeneration,
+              frame.geometry.id == peek.displayID,
+              (frame.activeDisplayId ?? frame.geometry.id) == peek.displayID,
+              frame.isPeekingDisplay != false
+        else { return }
+        pendingThumbnailPeek?.frame = frame
+    }
+
+    private func performThumbnailPeek(commandId: String, targetDisplayID: UInt32) async {
+        guard pendingThumbnailPeek == nil else {
+            sendOutboundAsync(.commandResult(
+                commandId: commandId, status: .error, detail: "Display switch in progress.", axSnapshot: nil
+            ))
+            return
+        }
+        pendingThumbnailPeek = (targetDisplayID, nil)
+        defer { pendingThumbnailPeek = nil }
+        let target = currentMultiDisplayLayout?.orderedDisplays.first { $0.id == targetDisplayID }
+        syncModelCursorForCurrentDisplay(target)
+        let freshFrame = await screenCapturer.switchActiveDisplay(
+            displayID: targetDisplayID,
+            isPeeking: true
+        )
+
+        if cancelledByServerCommandIDs.remove(commandId) != nil || Task.isCancelled || !isSessionActive {
+            syncModelCursorForCurrentDisplay()
+            return
+        }
+
+        if let freshFrame, canIngestCapturedFrame(freshFrame) {
+            bufferPeekFrame(freshFrame)
+        }
+        guard let frame = pendingThumbnailPeek?.frame else {
+            syncModelCursorForCurrentDisplay()
+            sendOutboundAsync(.commandResult(
+                commandId: commandId,
+                status: .error,
+                detail: "Could not capture display \(targetDisplayID).",
+                axSnapshot: nil
+            ))
+            return
+        }
+        await ingestCapturedFrameNow(frame, peekCommandId: commandId)
     }
 
     // MARK: - Outbound FIFO Serialization & Panel Visibility

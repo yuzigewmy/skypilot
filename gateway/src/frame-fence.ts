@@ -1,6 +1,7 @@
 import {
   getActionFenceCategory,
   type DesktopAction,
+  type DisplaySummary,
   type InterruptionScope,
 } from "./protocol.js";
 
@@ -11,6 +12,10 @@ export interface RecordedFrame {
   jpegBase64: string;
   widthPx: number;
   heightPx: number;
+  displays?: DisplaySummary[];
+  activeDisplayId?: number;
+  mouseDisplayId?: number;
+  isPeekingDisplay?: boolean;
 }
 
 export interface RecordedNack {

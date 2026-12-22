@@ -910,6 +910,42 @@ export function formatSkydivePromptMetadata(params: {
       : "AI cursor position: not yet positioned on screen",
   ];
 
+  if (params.frame.displays && params.frame.displays.length >= 2) {
+    const activeId = params.frame.activeDisplayId;
+    const mouseId = params.frame.mouseDisplayId;
+    const peekingNote = params.frame.isPeekingDisplay ? " (peeking)" : "";
+    lines.push(
+      "Multi-display layout: The frame shows the active display in the top large view and all connected displays as proportional thumbnails in the bottom strip. The large view follows the mouse by default. The red thumbnail outline marks the mouse's display, and the cyan thumbnail outline marks the active large view display. Click a thumbnail to peek at that display without moving the mouse.",
+    );
+    if (activeId !== undefined || mouseId !== undefined) {
+      const stateParts: string[] = [];
+      if (activeId !== undefined) {
+        stateParts.push(`active large view display=#${activeId}${peekingNote}`);
+      }
+      if (mouseId !== undefined) {
+        stateParts.push(`mouse display=#${mouseId}`);
+      }
+      lines.push(`Display state: ${stateParts.join(", ")}`);
+    }
+    lines.push("Displays (in bottom thumbnail strip order):");
+    params.frame.displays.forEach((d, idx) => {
+      const tags: string[] = [];
+      if (activeId !== undefined && d.id === activeId) {
+        tags.push(params.frame.isPeekingDisplay ? "active/peeking" : "active");
+      }
+      if (mouseId !== undefined && d.id === mouseId) {
+        tags.push("mouse");
+      }
+      const tagSuffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+      const thumbSuffix = d.thumbnailRect
+        ? ` thumbnail=(${d.thumbnailRect.x1},${d.thumbnailRect.y1})..(${d.thumbnailRect.x2},${d.thumbnailRect.y2})`
+        : "";
+      lines.push(
+        `  ${idx + 1}. display #${d.id}: bounds=(${Math.round(d.originX)},${Math.round(d.originY)} ${Math.round(d.widthPoints)}x${Math.round(d.heightPoints)} pt)${thumbSuffix}${tagSuffix}`,
+      );
+    });
+  }
+
   if (params.visualChanged === false) {
     lines.push(
       "Visual change since previous frame: minimal/unchanged — the target window or control may not have activated or the click missed slightly. Call inspect_active_window to read exact @(x,y) element coordinates or use a keyboard shortcut rather than blindly repeating the exact same click.",
@@ -1139,6 +1175,7 @@ export class CuaRunner {
 
         const functionResults: CuaFunctionResult[] = [];
         let sawStaleThisTurn = false;
+        let requiredNextDisplayGeneration: number | undefined;
         let allCallsSucceeded = true;
         let terminalDoneRequested = false;
         let performedMutatingGuiAction = false;
@@ -1306,6 +1343,7 @@ export class CuaRunner {
           let callStatus: CommandResultEnvelope["status"] = "ok";
           let callDetail: string | undefined;
           let callAxSnapshot: string | undefined;
+          let callNewDisplayGeneration: number | undefined;
 
           for (const action of mapped.actions) {
             if (action.kind === "inspect") {
@@ -1439,13 +1477,30 @@ export class CuaRunner {
             if (execResult.status === "ok") {
               stepsExecuted += 1;
               guiActionsExecuted += 1;
-              cursorPosition = cursorAfterDesktopAction(action, cursorPosition);
-              if (action.kind !== "move" && action.kind !== "wait") {
-                performedMutatingGuiAction = true;
+              if (
+                typeof execResult.newDisplayGeneration === "number" &&
+                execResult.newDisplayGeneration >= 1
+              ) {
+                // Zero-Move Thumbnail Peek: preserve cursorPosition off the bottom strip
+                // and await a frame from the newly peeked displayGeneration before the next turn!
+                callNewDisplayGeneration = execResult.newDisplayGeneration;
+                requiredNextDisplayGeneration = Math.max(
+                  requiredNextDisplayGeneration ?? 0,
+                  execResult.newDisplayGeneration,
+                );
+                recentConfirmedCommands.push(
+                  `${summarizeExecutedAction(action, mapped.intent)} [peek gen=${execResult.newDisplayGeneration}]`,
+                );
+                break;
+              } else {
+                cursorPosition = cursorAfterDesktopAction(action, cursorPosition);
+                if (action.kind !== "move" && action.kind !== "wait") {
+                  performedMutatingGuiAction = true;
+                }
+                recentConfirmedCommands.push(
+                  `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
+                );
               }
-              recentConfirmedCommands.push(
-                `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
-              );
             } else if (execResult.status === "skipped_stale") {
               skippedStaleCount += 1;
               sawStaleThisTurn = true;
@@ -1472,7 +1527,8 @@ export class CuaRunner {
 
           if (callStatus === "ok") {
             lastExecutedIntent = mapped.intent ?? lastExecutedIntent;
-            terminalDoneRequested = mapped.isTerminalDone === true;
+            terminalDoneRequested =
+              callNewDisplayGeneration === undefined && mapped.isTerminalDone === true;
           } else {
             allCallsSucceeded = false;
             terminalDoneRequested = false;
@@ -1486,11 +1542,31 @@ export class CuaRunner {
               status: callStatus,
               ...(callDetail ? { detail: callDetail } : {}),
               ...(callAxSnapshot !== undefined ? { axSnapshot: callAxSnapshot } : {}),
+              ...(callNewDisplayGeneration !== undefined
+                ? { newDisplayGeneration: callNewDisplayGeneration }
+                : {}),
               ...(acknowledgedModelSafety && callStatus === "ok"
                 ? { safety_acknowledgement: true }
                 : {}),
             },
           });
+
+          if (callNewDisplayGeneration !== undefined) {
+            const remainingIdx = turn.calls.indexOf(call) + 1;
+            for (let j = remainingIdx; j < turn.calls.length; j += 1) {
+              const deferredCall = turn.calls[j]!;
+              functionResults.push({
+                callId: deferredCall.id,
+                name: deferredCall.name,
+                result: {
+                  status: "skipped_stale",
+                  detail:
+                    "Display switched via thumbnail peek; inspect the fresh peeked frame before acting.",
+                },
+              });
+            }
+            break;
+          }
 
           if (sawStaleThisTurn) {
             // Fill any remaining parallel calls from this stale turn as skipped_stale without executing them!
@@ -1581,6 +1657,29 @@ export class CuaRunner {
               skippedStaleCount,
             };
           }
+        } else if (requiredNextDisplayGeneration !== undefined) {
+          nextFrame = await this.waitForDisplayGenerationFrame(
+            requiredNextDisplayGeneration,
+            this.freshFrameTimeoutMs,
+            signal,
+          );
+          if (!nextFrame) {
+            if (signal.aborted) {
+              return {
+                status: "cancelled_by_user",
+                summary: "Automation cancelled while waiting for peeked display frame.",
+                stepsExecuted,
+                skippedStaleCount,
+              };
+            }
+            return {
+              status: "error",
+              summary: `Timed out waiting for peeked display frame (displayGeneration >= ${requiredNextDisplayGeneration}).`,
+              stepsExecuted,
+              skippedStaleCount,
+            };
+          }
+          visualChanged = true;
         } else if (onlyMemoryCallsThisTurn) {
           nextFrame =
             this.getValidLatestFrame() ??
@@ -1797,6 +1896,53 @@ export class CuaRunner {
       const timer = setTimeout(() => {
         cleanup();
         resolve(this.getValidLatestFrame());
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.frameListeners.add(onFrame);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private async waitForDisplayGenerationFrame(
+    minDisplayGeneration: number,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<RecordedFrame | null> {
+    const existing = this.getValidLatestFrame();
+    if (existing && existing.displayGeneration >= minDisplayGeneration) {
+      return existing;
+    }
+    if (signal.aborted || timeoutMs <= 0) {
+      return null;
+    }
+
+    return await new Promise<RecordedFrame | null>((resolve) => {
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        this.frameListeners.delete(onFrame);
+        signal.removeEventListener("abort", onAbort);
+      };
+
+      const onFrame = (): void => {
+        const valid = this.getValidLatestFrame();
+        if (valid && valid.displayGeneration >= minDisplayGeneration) {
+          cleanup();
+          resolve(valid);
+        }
+      };
+
+      const onAbort = (): void => {
+        cleanup();
+        resolve(null);
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        const valid = this.getValidLatestFrame();
+        resolve(
+          valid && valid.displayGeneration >= minDisplayGeneration ? valid : null,
+        );
       }, timeoutMs);
       timer.unref?.();
 

@@ -18,6 +18,11 @@ public struct CapturedScreenFrame: Sendable, Equatable {
     public let widthPx: Int
     public let heightPx: Int
     public let jpegData: Data
+    public let multiDisplayLayout: MultiDisplayLayout?
+    public let displays: [DisplaySummary]?
+    public let activeDisplayId: UInt32?
+    public let mouseDisplayId: UInt32?
+    public let isPeekingDisplay: Bool?
 
     public init(
         frameId: Int,
@@ -26,7 +31,12 @@ public struct CapturedScreenFrame: Sendable, Equatable {
         geometry: DisplayGeometry,
         widthPx: Int,
         heightPx: Int,
-        jpegData: Data
+        jpegData: Data,
+        multiDisplayLayout: MultiDisplayLayout? = nil,
+        displays: [DisplaySummary]? = nil,
+        activeDisplayId: UInt32? = nil,
+        mouseDisplayId: UInt32? = nil,
+        isPeekingDisplay: Bool? = nil
     ) {
         self.frameId = frameId
         self.captureNtpMs = captureNtpMs
@@ -35,6 +45,19 @@ public struct CapturedScreenFrame: Sendable, Equatable {
         self.widthPx = widthPx
         self.heightPx = heightPx
         self.jpegData = jpegData
+        self.multiDisplayLayout = multiDisplayLayout
+
+        if let multiDisplayLayout, multiDisplayLayout.isMultiDisplay {
+            self.displays = displays ?? multiDisplayLayout.displaySummaries
+            self.activeDisplayId = activeDisplayId ?? multiDisplayLayout.activeDisplay.id
+            self.mouseDisplayId = mouseDisplayId ?? multiDisplayLayout.mouseDisplayID
+            self.isPeekingDisplay = isPeekingDisplay ?? multiDisplayLayout.isPeekingDisplay
+        } else {
+            self.displays = displays
+            self.activeDisplayId = activeDisplayId
+            self.mouseDisplayId = mouseDisplayId
+            self.isPeekingDisplay = isPeekingDisplay
+        }
     }
 }
 
@@ -51,6 +74,15 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         var frameCounter: Int = 0
         var displayGeneration: Int = 0
         var currentGeometry: DisplayGeometry?
+        var currentOrderedDisplays: [DisplayGeometry]?
+        var isSwitchingDisplay: Bool = false
+
+        var isPeekingDisplay: Bool = false
+        var mouseDisplayIDAtPeekStart: CGDirectDisplayID?
+        var allDisplayGeometries: [DisplayGeometry] = []
+        var mouseDisplayID: CGDirectDisplayID?
+        var secondaryThumbnails: [UInt32: DisplayThumbnailSnapshot] = [:]
+        var secondaryThumbnailTask: Task<Void, Never>?
 
         var excludedWindowIDs: Set<CGWindowID> = []
         var excludedRevision: UInt64 = 0
@@ -179,7 +211,19 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             false,
             onScreenWindowsOnly: false
         )
-        guard let scDisplay = Self.selectTargetDisplay(from: shareable.displays, preferredID: nil) else {
+        let allInitialGeometries = shareable.displays.map(Self.resolveDisplayGeometry)
+        let initialMouseDisplayID = Self.resolveMouseDisplayID(
+            in: allInitialGeometries,
+            fallbackID: CGMainDisplayID()
+        )
+        stateLock.withLockUnchecked { state in
+            state.allDisplayGeometries = allInitialGeometries
+            state.mouseDisplayID = initialMouseDisplayID
+        }
+        guard let scDisplay = Self.selectTargetDisplay(
+            from: shareable.displays,
+            preferredID: initialMouseDisplayID
+        ) else {
             throw ScreenStreamCaptureError.noShareableDisplayAvailable
         }
 
@@ -348,6 +392,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         if let pendingConfigTask = postStartCheck.pendingConfigTask {
             await pendingConfigTask.value
         }
+
+        startSecondaryThumbnailRefreshLoop(expectedGeneration: streamGeneration)
     }
 
     public func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {
@@ -388,21 +434,25 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
-        let stillCurrent = stateLock.withLockUnchecked { state -> Bool in
-            state.activeStreamGeneration == expectedGeneration
-                && state.stream === expectedStream
-                && state.excludedRevision == expectedRevision
-        }
-        guard stillCurrent else {
-            return
-        }
-
         let updatedFilter = Self.makeSelfExcludingFilter(
             display: scDisplay,
             allWindows: shareable.windows,
             excludedWindowIDs: windowIDs
         )
-        try? await expectedStream.updateContentFilter(updatedFilter)
+        let update = stateLock.withLockUnchecked { state -> Task<Void, Never>? in
+            guard state.activeStreamGeneration == expectedGeneration,
+                  state.stream === expectedStream, !state.isSwitchingDisplay,
+                  state.outputHandler?.displayID == scDisplay.displayID,
+                  state.excludedRevision == expectedRevision else { return nil }
+            let previous = state.configUpdateChainTask
+            let task = Task {
+                await previous?.value
+                try? await expectedStream.updateContentFilter(updatedFilter)
+            }
+            state.configUpdateChainTask = task
+            return task
+        }
+        await update?.value
     }
 
     /// Updates the normalized `0..1000` AI cursor coordinates to composite onto outbound model frames
@@ -709,26 +759,55 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         return sprite.composited(over: image).cropped(to: extent)
     }
 
-    public func captureNow() async -> CapturedScreenFrame? {
-        let nowInstant = ContinuousClock.now
-        let (cachedFrame, cachedAt, preferredDisplayID, excludedWindowIDs, maxWidthPx, fps, jpegQuality, cursorToComposite) =
-            stateLock.withLockUnchecked { state in
-                (
-                    state.latestFrame,
-                    state.latestFrameCapturedAt,
-                    state.outputHandler?.displayID ?? state.currentGeometry?.id,
-                    state.excludedWindowIDs,
-                    state.maxWidthPx,
-                    state.fps,
-                    state.jpegQuality,
-                    state.compositeModelCursor ? state.modelCursorNormalizedPoint : nil
-                )
-            }
+    public func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame? {
+        await captureNow(bypassCache: true, switchTarget: (displayID, isPeeking))
+    }
 
-        if let cachedFrame, let cachedAt, nowInstant - cachedAt < .milliseconds(40) {
+    public func captureNow() async -> CapturedScreenFrame? {
+        await captureNow(bypassCache: false)
+    }
+
+    private func captureNow(
+        bypassCache: Bool,
+        switchTarget: (displayID: UInt32, isPeeking: Bool)? = nil
+    ) async -> CapturedScreenFrame? {
+        guard let snapshot = stateLock.withLockUnchecked({ state -> State? in
+            guard !state.isSwitchingDisplay else { return nil }
+            if switchTarget != nil {
+                guard state.stream != nil, state.outputHandler != nil else { return nil }
+                state.isSwitchingDisplay = true
+            }
+            return state
+        }) else { return nil }
+        defer {
+            if switchTarget != nil {
+                stateLock.withLockUnchecked { state in
+                    if state.activeStreamGeneration == snapshot.activeStreamGeneration {
+                        state.isSwitchingDisplay = false
+                        if state.excludedRevision != snapshot.excludedRevision, let stream = state.stream {
+                            let generation = state.activeStreamGeneration
+                            let revision = state.excludedRevision
+                            let excluded = state.excludedWindowIDs
+                            let displayID = state.outputHandler?.displayID
+                            Task {
+                                await self.pushExcludedFilterIfCurrent(
+                                    expectedStream: stream, expectedGeneration: generation,
+                                    expectedRevision: revision, windowIDs: excluded, activeDisplayID: displayID
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let cachedFrame = bypassCache ? nil : snapshot.latestFrame
+        if let cachedFrame, let cachedAt = snapshot.latestFrameCapturedAt,
+           ContinuousClock.now - cachedAt < .milliseconds(40) {
             return cachedFrame
         }
 
+        let preferredDisplayID = switchTarget?.displayID ?? snapshot.outputHandler?.displayID ?? snapshot.currentGeometry?.id
         guard let shareable = try? await SCShareableContent.excludingDesktopWindows(
             false,
             onScreenWindowsOnly: false
@@ -738,16 +817,31 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return cachedFrame
         }
 
+        let allGeometries = shareable.displays.map(Self.resolveDisplayGeometry)
+        let geometry = Self.resolveDisplayGeometry(for: scDisplay)
+        let mouseDisplayID = Self.resolveMouseDisplayID(in: allGeometries, fallbackID: geometry.id)
+
+        if switchTarget != nil {
+            await refreshSecondaryThumbnailsOnce(
+                shareable: shareable,
+                activeDisplayID: geometry.id,
+                excludedWindowIDs: snapshot.excludedWindowIDs,
+                expectedGeneration: snapshot.activeStreamGeneration
+            )
+        }
+
         let filter = Self.makeSelfExcludingFilter(
             display: scDisplay,
             allWindows: shareable.windows,
-            excludedWindowIDs: excludedWindowIDs
+            excludedWindowIDs: snapshot.excludedWindowIDs
         )
-        let geometry = Self.resolveDisplayGeometry(for: scDisplay)
+        let effectiveCaptureMaxW = allGeometries.count >= 2
+            ? MultiDisplayLayout.defaultMaxLargeDimensionPx
+            : snapshot.maxWidthPx
         let configuration = makeScreenshotConfiguration(
             geometry: geometry,
-            maxWidthPx: maxWidthPx,
-            fps: fps
+            maxWidthPx: effectiveCaptureMaxW,
+            fps: snapshot.fps
         )
 
         guard let cgImage = try? await SCScreenshotManager.captureImage(
@@ -757,51 +851,117 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return cachedFrame
         }
 
-        let rawCIImage = CIImage(cgImage: cgImage)
-        let ciImage = Self.compositeModelCursor(onto: rawCIImage, normalizedPoint: cursorToComposite)
-        guard let jpegData = encodeJPEG(ciImage: ciImage, quality: jpegQuality) else {
+        let thumbnailsSnapshot = stateLock.withLockUnchecked { $0.secondaryThumbnails }
+
+        let layout: MultiDisplayLayout?
+        let baseCIImage: CIImage
+        if allGeometries.count >= 2 {
+            let mdLayout = MultiDisplayLayout(
+                displays: allGeometries,
+                activeDisplayID: geometry.id,
+                mouseDisplayID: mouseDisplayID,
+                isPeekingDisplay: switchTarget?.isPeeking ?? snapshot.isPeekingDisplay
+            )
+            layout = mdLayout
+            guard let compositeCG = MultiDisplayCompositor.renderCompositeImage(
+                activeImage: cgImage,
+                layout: mdLayout,
+                thumbnails: thumbnailsSnapshot,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            ) else { return cachedFrame }
+            baseCIImage = CIImage(cgImage: compositeCG)
+        } else {
+            layout = nil
+            baseCIImage = CIImage(cgImage: cgImage)
+        }
+
+        let cursorToComposite = snapshot.compositeModelCursor && switchTarget?.isPeeking != false
+            ? snapshot.modelCursorNormalizedPoint : nil
+        let ciImage = Self.compositeModelCursor(onto: baseCIImage, normalizedPoint: cursorToComposite)
+        guard let encoded = MultiDisplayCompositor.encodeJPEGWithinBudget(
+            ciImage: ciImage,
+            ciContext: ciContext,
+            initialQuality: snapshot.jpegQuality,
+            maxBytes: Self.maxRealtimeJPEGBytes
+        ) else {
             return cachedFrame
         }
 
         let captureNtpMs = Self.currentNtpMilliseconds()
         let capturedInstant = ContinuousClock.now
-        let meta = allocateFrameMetadata(for: geometry)
-        let captured = CapturedScreenFrame(
-            frameId: meta.frameId,
-            captureNtpMs: captureNtpMs,
-            displayGeneration: meta.displayGeneration,
-            geometry: geometry,
-            widthPx: cgImage.width,
-            heightPx: cgImage.height,
-            jpegData: jpegData
-        )
+        if switchTarget != nil {
+            await snapshot.configUpdateChainTask?.value
+            guard let stream = snapshot.stream, !Task.isCancelled else { return nil }
+            do {
+                try await stream.updateContentFilter(filter)
+            } catch {
+                return nil
+            }
+            // Drain samples queued against the old filter before changing their display label.
+            sampleQueue.sync {}
+        }
 
-        stateLock.withLockUnchecked { state in
+        return stateLock.withLockUnchecked { state in
+            guard state.activeStreamGeneration == snapshot.activeStreamGeneration,
+                  state.stream === snapshot.stream,
+                  state.displayGeneration == snapshot.displayGeneration,
+                  state.isSwitchingDisplay == snapshot.isSwitchingDisplay
+            else { return nil }
+            state.allDisplayGeometries = allGeometries
+            state.mouseDisplayID = mouseDisplayID
+            if let switchTarget {
+                state.outputHandler?.updateTargetDisplay(displayID: geometry.id, fallbackGeometry: geometry)
+                state.isPeekingDisplay = switchTarget.isPeeking
+                state.mouseDisplayIDAtPeekStart = switchTarget.isPeeking ? mouseDisplayID : nil
+                state.modelCursorNormalizedPoint = cursorToComposite
+            }
+            let meta = Self.advanceSequenceLocked(&state, geometry: geometry, layout: layout)
+            let captured = CapturedScreenFrame(
+                frameId: meta.frameId,
+                captureNtpMs: captureNtpMs,
+                displayGeneration: meta.displayGeneration,
+                geometry: geometry,
+                widthPx: encoded.widthPx,
+                heightPx: encoded.heightPx,
+                jpegData: encoded.jpegData,
+                multiDisplayLayout: layout
+            )
             state.latestFrame = captured
             state.latestFrameCapturedAt = capturedInstant
+            if switchTarget != nil {
+                _ = scheduleSerializedConfigSyncLocked(&state, expectedGeneration: snapshot.activeStreamGeneration)
+            }
+            return captured
         }
-        return captured
     }
 
     public func stop() async {
-        let (streamToStop, chainTask) = stateLock.withLockUnchecked {
-            state -> (SCStream?, Task<Void, Never>?) in
+        let (streamToStop, chainTask, thumbTask) = stateLock.withLockUnchecked {
+            state -> (SCStream?, Task<Void, Never>?, Task<Void, Never>?) in
             state.activeStreamGeneration &+= 1
             let active = state.stream
             let task = state.configUpdateChainTask
+            let secondaryTask = state.secondaryThumbnailTask
             state.stream = nil
             state.outputHandler = nil
             state.audioOutputAttached = false
             state.configRevision = 0
             state.appliedConfigRevision = 0
             state.configUpdateChainTask = nil
+            state.secondaryThumbnailTask = nil
+            state.secondaryThumbnails.removeAll()
+            state.isSwitchingDisplay = false
+            state.isPeekingDisplay = false
+            state.mouseDisplayIDAtPeekStart = nil
+            state.modelCursorNormalizedPoint = nil
             state.onFrame = nil
             state.latestFrame = nil
             state.latestFrameCapturedAt = nil
-            return (active, task)
+            return (active, task, secondaryTask)
         }
 
         chainTask?.cancel()
+        thumbTask?.cancel()
         if let streamToStop {
             try? await streamToStop.stopCapture()
         }
@@ -809,41 +969,53 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     // MARK: - Internal Frame Sequence & Sample Buffer Handling
 
-    func allocateFrameMetadata(for geometry: DisplayGeometry) -> (frameId: Int, displayGeneration: Int) {
+    func allocateFrameMetadata(
+        for geometry: DisplayGeometry,
+        layout: MultiDisplayLayout? = nil
+    ) -> (frameId: Int, displayGeneration: Int) {
         stateLock.withLockUnchecked { state in
-            Self.advanceSequenceLocked(&state, geometry: geometry)
+            Self.advanceSequenceLocked(&state, geometry: geometry, layout: layout)
         }
     }
 
     private static func advanceSequenceLocked(
         _ state: inout State,
-        geometry: DisplayGeometry
+        geometry: DisplayGeometry,
+        layout: MultiDisplayLayout?
     ) -> (frameId: Int, displayGeneration: Int) {
         state.frameCounter += 1
 
-        if state.displayGeneration == 0 || state.currentGeometry != geometry {
+        if state.displayGeneration == 0
+            || state.currentGeometry != geometry
+            || state.currentOrderedDisplays != layout?.orderedDisplays
+            || state.isSwitchingDisplay {
             state.displayGeneration += 1
             state.currentGeometry = geometry
+            state.currentOrderedDisplays = layout?.orderedDisplays
         }
 
         return (frameId: state.frameCounter, displayGeneration: state.displayGeneration)
     }
 
     fileprivate func handleStreamDidStop(streamGeneration: UInt64) {
-        let chainTask = stateLock.withLockUnchecked { state -> Task<Void, Never>? in
+        let (chainTask, thumbTask) = stateLock.withLockUnchecked {
+            state -> (Task<Void, Never>?, Task<Void, Never>?) in
             guard state.activeStreamGeneration == streamGeneration else {
-                return nil
+                return (nil, nil)
             }
             let task = state.configUpdateChainTask
+            let secondaryTask = state.secondaryThumbnailTask
             state.stream = nil
             state.outputHandler = nil
             state.audioOutputAttached = false
             state.configRevision = 0
             state.appliedConfigRevision = 0
             state.configUpdateChainTask = nil
-            return task
+            state.secondaryThumbnailTask = nil
+            return (task, secondaryTask)
         }
         chainTask?.cancel()
+        thumbTask?.cancel()
     }
 
     fileprivate func handleAudioSampleBuffer(
@@ -878,14 +1050,30 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
-        let qualityAndCursor = stateLock.withLockUnchecked { state -> (Double, NormalizedPoint?)? in
-            guard state.activeStreamGeneration == streamGeneration, state.stream != nil else {
+        let snapshot = stateLock.withLockUnchecked {
+            state -> (
+                Double,
+                NormalizedPoint?,
+                [DisplayGeometry],
+                Bool,
+                Int,
+                [UInt32: DisplayThumbnailSnapshot]
+            )? in
+            guard state.activeStreamGeneration == streamGeneration,
+                  !state.isSwitchingDisplay, state.stream != nil else {
                 return nil
             }
             let cursorPt = state.compositeModelCursor ? state.modelCursorNormalizedPoint : nil
-            return (state.jpegQuality, cursorPt)
+            return (
+                state.jpegQuality,
+                cursorPt,
+                state.allDisplayGeometries,
+                state.isPeekingDisplay,
+                state.displayGeneration,
+                state.secondaryThumbnails
+            )
         }
-        guard let (jpegQuality, cursorToComposite) = qualityAndCursor else {
+        guard let (jpegQuality, cursorToComposite, cachedDisplays, isPeeking, generation, thumbnails) = snapshot else {
             return
         }
 
@@ -895,16 +1083,58 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
-        let rawCIImage = CIImage(cvPixelBuffer: imageBuffer)
-        let ciImage = Self.compositeModelCursor(onto: rawCIImage, normalizedPoint: cursorToComposite)
-        guard let jpegData = encodeJPEG(ciImage: ciImage, quality: jpegQuality) else {
-            return
-        }
-
         let liveGeometry = Self.resolveLiveDisplayGeometry(
             displayID: displayID,
             fallback: fallbackGeometry
         )
+        var effectiveDisplays = cachedDisplays
+        if let idx = effectiveDisplays.firstIndex(where: { $0.id == liveGeometry.id }) {
+            effectiveDisplays[idx] = liveGeometry
+        } else if !effectiveDisplays.isEmpty {
+            effectiveDisplays.append(liveGeometry)
+        }
+        let liveMouseDisplayID = Self.resolveMouseDisplayID(
+            in: effectiveDisplays.isEmpty ? [liveGeometry] : effectiveDisplays,
+            fallbackID: liveGeometry.id
+        )
+
+        let rawCIImage = CIImage(cvPixelBuffer: imageBuffer)
+        let layout: MultiDisplayLayout?
+        let baseCIImage: CIImage
+        if effectiveDisplays.count >= 2 {
+            guard let activeCG = ciContext.createCGImage(
+                rawCIImage,
+                from: CGRect(x: 0, y: 0, width: widthPx, height: heightPx)
+            ) else { return }
+            let mdLayout = MultiDisplayLayout(
+                displays: effectiveDisplays,
+                activeDisplayID: liveGeometry.id,
+                mouseDisplayID: liveMouseDisplayID,
+                isPeekingDisplay: isPeeking
+            )
+            layout = mdLayout
+            guard let compositeCG = MultiDisplayCompositor.renderCompositeImage(
+                activeImage: activeCG,
+                layout: mdLayout,
+                thumbnails: thumbnails,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            ) else { return }
+            baseCIImage = CIImage(cgImage: compositeCG)
+        } else {
+            layout = nil
+            baseCIImage = rawCIImage
+        }
+
+        let ciImage = Self.compositeModelCursor(onto: baseCIImage, normalizedPoint: cursorToComposite)
+        guard let encoded = MultiDisplayCompositor.encodeJPEGWithinBudget(
+            ciImage: ciImage,
+            ciContext: ciContext,
+            initialQuality: jpegQuality,
+            maxBytes: Self.maxRealtimeJPEGBytes
+        ) else {
+            return
+        }
+
         let captureNtpMs = Self.currentNtpMilliseconds()
         let capturedInstant = ContinuousClock.now
 
@@ -915,21 +1145,25 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             )? in
             guard state.activeStreamGeneration == streamGeneration,
                   state.stream != nil,
+                  state.displayGeneration == generation,
+                  !state.isSwitchingDisplay, state.outputHandler?.displayID == displayID,
                   let callback = state.onFrame
             else {
                 return nil
             }
 
+            state.mouseDisplayID = liveMouseDisplayID
             let previousGeometry = state.currentGeometry
-            let meta = Self.advanceSequenceLocked(&state, geometry: liveGeometry)
+            let meta = Self.advanceSequenceLocked(&state, geometry: liveGeometry, layout: layout)
             let frame = CapturedScreenFrame(
                 frameId: meta.frameId,
                 captureNtpMs: captureNtpMs,
                 displayGeneration: meta.displayGeneration,
                 geometry: liveGeometry,
-                widthPx: widthPx,
-                heightPx: heightPx,
-                jpegData: jpegData
+                widthPx: encoded.widthPx,
+                heightPx: encoded.heightPx,
+                jpegData: encoded.jpegData,
+                multiDisplayLayout: layout
             )
             state.latestFrame = frame
             state.latestFrameCapturedAt = capturedInstant
@@ -982,9 +1216,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         guard !displays.isEmpty else {
             return nil
         }
-        if let preferredID,
-           let matched = displays.first(where: { $0.displayID == preferredID }) {
-            return matched
+        if let preferredID {
+            return displays.first(where: { $0.displayID == preferredID })
         }
         let mainID = CGMainDisplayID()
         return displays.first(where: { $0.displayID == mainID }) ?? displays.first
@@ -1041,6 +1274,203 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             heightPoints: heightPoints,
             scaleFactor: scaleFactor
         )
+    }
+
+    func makeSecondaryThumbnailConfiguration(
+        geometry: DisplayGeometry,
+        maxThumbnailWidthPx: Int = 360
+    ) -> SCStreamConfiguration {
+        Self.makeStreamConfiguration(
+            geometry: geometry,
+            maxWidthPx: maxThumbnailWidthPx,
+            fps: 0.5,
+            capturesSystemAudio: false
+        )
+    }
+
+    private func startSecondaryThumbnailRefreshLoop(expectedGeneration: UInt64) {
+        let newTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                await self.pollDisplaysAndRefreshSecondaryThumbnails(expectedGeneration: expectedGeneration)
+                try? await Task.sleep(for: .seconds(2), clock: .continuous)
+            }
+        }
+
+        let oldTask = stateLock.withLockUnchecked { state -> Task<Void, Never>? in
+            guard state.activeStreamGeneration == expectedGeneration else {
+                newTask.cancel()
+                return nil
+            }
+            let prev = state.secondaryThumbnailTask
+            state.secondaryThumbnailTask = newTask
+            return prev
+        }
+        oldTask?.cancel()
+    }
+
+    static func followDisplayID(
+        activeDisplayID: UInt32,
+        mouseID: UInt32,
+        peekStartMouseID: UInt32?,
+        displays: [DisplayGeometry]
+    ) -> UInt32? {
+        guard displays.contains(where: { $0.id == activeDisplayID }) else { return mouseID }
+        if let peekStartMouseID {
+            return mouseID == peekStartMouseID ? nil : mouseID
+        }
+        return mouseID == activeDisplayID ? nil : mouseID
+    }
+
+    private func pollDisplaysAndRefreshSecondaryThumbnails(expectedGeneration: UInt64) async {
+        let currentState = stateLock.withLockUnchecked {
+            state -> (
+                activeDisplayID: CGDirectDisplayID,
+                displayGeneration: Int,
+                excluded: Set<CGWindowID>,
+                peekStartMouseID: CGDirectDisplayID?
+            )? in
+            guard state.activeStreamGeneration == expectedGeneration,
+                  state.stream != nil, !state.isSwitchingDisplay,
+                  let handler = state.outputHandler
+            else {
+                return nil
+            }
+            return (
+                handler.displayID,
+                state.displayGeneration,
+                state.excludedWindowIDs,
+                state.mouseDisplayIDAtPeekStart
+            )
+        }
+        guard let currentState,
+              let shareable = try? await SCShareableContent.excludingDesktopWindows(
+                  false,
+                  onScreenWindowsOnly: false
+              ),
+              !shareable.displays.isEmpty
+        else {
+            return
+        }
+
+        let geometries = shareable.displays.map(Self.resolveDisplayGeometry)
+        let mouseID = Self.resolveMouseDisplayID(in: geometries, fallbackID: geometries[0].id)
+
+        let shouldFollowMouseToID = Self.followDisplayID(
+            activeDisplayID: currentState.activeDisplayID,
+            mouseID: mouseID,
+            peekStartMouseID: currentState.peekStartMouseID,
+            displays: geometries
+        )
+
+        let stillCurrent = stateLock.withLockUnchecked { state -> Bool in
+            guard state.activeStreamGeneration == expectedGeneration,
+                  state.displayGeneration == currentState.displayGeneration,
+                  !state.isSwitchingDisplay else { return false }
+            if shouldFollowMouseToID == nil {
+                state.allDisplayGeometries = geometries
+                state.mouseDisplayID = mouseID
+            }
+            return true
+        }
+        guard stillCurrent else { return }
+
+        let frame: CapturedScreenFrame?
+        if let followID = shouldFollowMouseToID {
+            frame = await switchActiveDisplay(displayID: followID, isPeeking: false)
+        } else {
+            await refreshSecondaryThumbnailsOnce(
+                shareable: shareable,
+                activeDisplayID: currentState.activeDisplayID,
+                excludedWindowIDs: currentState.excluded,
+                expectedGeneration: expectedGeneration
+            )
+            // ScreenCaptureKit suppresses complete samples while the large view is idle.
+            let needsFrame = stateLock.withLockUnchecked { state -> Bool in
+                guard state.activeStreamGeneration == expectedGeneration,
+                      state.displayGeneration == currentState.displayGeneration,
+                      !state.isSwitchingDisplay else { return false }
+                if (state.currentOrderedDisplays?.count ?? 1) != geometries.count { return true }
+                guard geometries.count >= 2 else { return false }
+                guard let last = state.latestFrameCapturedAt else { return true }
+                return ContinuousClock.now - last >= .seconds(1 / state.fps)
+            }
+            guard needsFrame else { return }
+            frame = await captureNow(bypassCache: true)
+        }
+        guard let frame else { return }
+        let callback = stateLock.withLockUnchecked { state in
+            state.activeStreamGeneration == expectedGeneration && state.latestFrame?.frameId == frame.frameId
+                ? state.onFrame : nil
+        }
+        callback?(frame)
+    }
+
+    private func refreshSecondaryThumbnailsOnce(
+        shareable: SCShareableContent,
+        activeDisplayID: CGDirectDisplayID,
+        excludedWindowIDs: Set<CGWindowID>,
+        expectedGeneration: UInt64
+    ) async {
+        guard shareable.displays.count >= 2 else { return }
+
+        var freshSnapshots: [UInt32: DisplayThumbnailSnapshot] = [:]
+        for scDisplay in shareable.displays where scDisplay.displayID != activeDisplayID {
+            if Task.isCancelled { return }
+            let geometry = Self.resolveDisplayGeometry(for: scDisplay)
+            let filter = Self.makeSelfExcludingFilter(
+                display: scDisplay,
+                allWindows: shareable.windows,
+                excludedWindowIDs: excludedWindowIDs
+            )
+            let thumbConfig = makeSecondaryThumbnailConfiguration(geometry: geometry)
+            if let cgImage = try? await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: thumbConfig
+            ) {
+                freshSnapshots[scDisplay.displayID] = DisplayThumbnailSnapshot(
+                    displayID: scDisplay.displayID,
+                    image: cgImage,
+                    capturedAtUptime: ProcessInfo.processInfo.systemUptime
+                )
+            }
+        }
+
+        guard !freshSnapshots.isEmpty else { return }
+        let activeIDs = Set(shareable.displays.map(\.displayID))
+        stateLock.withLockUnchecked { state in
+            guard state.activeStreamGeneration == expectedGeneration else { return }
+            state.secondaryThumbnails = state.secondaryThumbnails.filter { activeIDs.contains($0.key) }
+            for (id, snap) in freshSnapshots {
+                state.secondaryThumbnails[id] = snap
+            }
+        }
+    }
+
+    private static func resolveMouseDisplayID(
+        in displays: [DisplayGeometry],
+        fallbackID: CGDirectDisplayID
+    ) -> CGDirectDisplayID {
+        guard !displays.isEmpty,
+              let mouseLocation = CGEvent(source: nil)?.location,
+              mouseLocation.x.isFinite,
+              mouseLocation.y.isFinite
+        else {
+            return fallbackID
+        }
+
+        for display in displays {
+            let rect = CGRect(
+                x: display.originX,
+                y: display.originY,
+                width: display.widthPoints,
+                height: display.heightPoints
+            )
+            if rect.contains(mouseLocation) {
+                return display.id
+            }
+        }
+        return fallbackID
     }
 
     func makeScreenshotConfiguration(
@@ -1147,9 +1577,16 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
 private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDelegate {
     private weak var capturer: ScreenStreamCapturer?
-    let displayID: CGDirectDisplayID
-    let fallbackGeometry: DisplayGeometry
+    private let targetLock: OSAllocatedUnfairLock<(displayID: CGDirectDisplayID, fallbackGeometry: DisplayGeometry)>
     private let streamGeneration: UInt64
+
+    var displayID: CGDirectDisplayID {
+        targetLock.withLock { $0.displayID }
+    }
+
+    var fallbackGeometry: DisplayGeometry {
+        targetLock.withLock { $0.fallbackGeometry }
+    }
 
     init(
         capturer: ScreenStreamCapturer,
@@ -1158,10 +1595,15 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
         streamGeneration: UInt64
     ) {
         self.capturer = capturer
-        self.displayID = displayID
-        self.fallbackGeometry = fallbackGeometry
+        self.targetLock = OSAllocatedUnfairLock(initialState: (displayID, fallbackGeometry))
         self.streamGeneration = streamGeneration
         super.init()
+    }
+
+    func updateTargetDisplay(displayID: CGDirectDisplayID, fallbackGeometry: DisplayGeometry) {
+        targetLock.withLock { state in
+            state = (displayID, fallbackGeometry)
+        }
     }
 
     func stream(
@@ -1171,10 +1613,11 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
     ) {
         switch type {
         case .screen:
+            let target = targetLock.withLock { $0 }
             capturer?.handleSampleBuffer(
                 sampleBuffer,
-                displayID: displayID,
-                fallbackGeometry: fallbackGeometry,
+                displayID: target.displayID,
+                fallbackGeometry: target.fallbackGeometry,
                 streamGeneration: streamGeneration
             )
         case .audio:

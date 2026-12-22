@@ -125,6 +125,97 @@ public struct DisplayGeometry: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public struct DisplaySummary: Codable, Sendable, Equatable, Hashable {
+    public let id: UInt32
+    public let originX: Double
+    public let originY: Double
+    public let widthPoints: Double
+    public let heightPoints: Double
+    public let scaleFactor: Double?
+    public let thumbnailRect: NormalizedRect?
+
+    public init(
+        id: UInt32,
+        originX: Double = 0.0,
+        originY: Double = 0.0,
+        widthPoints: Double,
+        heightPoints: Double,
+        scaleFactor: Double? = nil,
+        thumbnailRect: NormalizedRect? = nil
+    ) {
+        self.id = id
+        self.originX = originX
+        self.originY = originY
+        self.widthPoints = widthPoints
+        self.heightPoints = heightPoints
+        self.scaleFactor = scaleFactor
+        self.thumbnailRect = thumbnailRect
+    }
+
+    public init(geometry: DisplayGeometry, thumbnailRect: NormalizedRect? = nil) {
+        self.id = geometry.id
+        self.originX = geometry.originX
+        self.originY = geometry.originY
+        self.widthPoints = geometry.widthPoints
+        self.heightPoints = geometry.heightPoints
+        self.scaleFactor = geometry.scaleFactor
+        self.thumbnailRect = thumbnailRect
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case originX
+        case originY
+        case widthPoints
+        case heightPoints
+        case scaleFactor
+        case thumbnailRect
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UInt32.self, forKey: .id)
+        let originX = try container.decodeIfPresent(Double.self, forKey: .originX) ?? 0.0
+        let originY = try container.decodeIfPresent(Double.self, forKey: .originY) ?? 0.0
+        let widthPoints = try container.decode(Double.self, forKey: .widthPoints)
+        let heightPoints = try container.decode(Double.self, forKey: .heightPoints)
+        let scaleFactor = try container.decodeIfPresent(Double.self, forKey: .scaleFactor)
+        let thumbnailRect = try container.decodeIfPresent(NormalizedRect.self, forKey: .thumbnailRect)
+
+        guard originX.isFinite, originY.isFinite else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .originX,
+                in: container,
+                debugDescription: "DisplaySummary origin must be finite"
+            )
+        }
+        guard widthPoints.isFinite, widthPoints > 0, heightPoints.isFinite, heightPoints > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .widthPoints,
+                in: container,
+                debugDescription: "DisplaySummary dimensions must be finite and positive"
+            )
+        }
+        if let scaleFactor {
+            guard scaleFactor.isFinite, scaleFactor > 0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .scaleFactor,
+                    in: container,
+                    debugDescription: "DisplaySummary.scaleFactor must be finite and positive"
+                )
+            }
+        }
+
+        self.id = id
+        self.originX = originX
+        self.originY = originY
+        self.widthPoints = widthPoints
+        self.heightPoints = heightPoints
+        self.scaleFactor = scaleFactor
+        self.thumbnailRect = thumbnailRect
+    }
+}
+
 // MARK: - Protocol Enumerations
 
 public enum InterruptionScope: String, Codable, Sendable, Equatable, Hashable {
@@ -640,6 +731,69 @@ public enum DesktopAction: Codable, Sendable, Equatable {
 
 // MARK: - Client -> Gateway Envelope
 
+public struct MediaFramePayload: Codable, Sendable, Equatable {
+    public let frameId: Int
+    public let captureNtpMs: Int64
+    public let displayGeneration: Int
+    public let widthPx: Int
+    public let heightPx: Int
+    public let jpegBase64: String
+    public let displays: [DisplaySummary]?
+    public let activeDisplayId: UInt32?
+    public let mouseDisplayId: UInt32?
+    public let isPeekingDisplay: Bool?
+
+    public init(
+        frameId: Int,
+        captureNtpMs: Int64,
+        displayGeneration: Int,
+        widthPx: Int,
+        heightPx: Int,
+        jpegBase64: String,
+        displays: [DisplaySummary]? = nil,
+        activeDisplayId: UInt32? = nil,
+        mouseDisplayId: UInt32? = nil,
+        isPeekingDisplay: Bool? = nil
+    ) {
+        self.frameId = frameId
+        self.captureNtpMs = captureNtpMs
+        self.displayGeneration = displayGeneration
+        self.widthPx = widthPx
+        self.heightPx = heightPx
+        self.jpegBase64 = jpegBase64
+        self.displays = displays
+        self.activeDisplayId = activeDisplayId
+        self.mouseDisplayId = mouseDisplayId
+        self.isPeekingDisplay = isPeekingDisplay
+    }
+
+    public var hasMultiDisplayMetadata: Bool {
+        displays != nil || activeDisplayId != nil || mouseDisplayId != nil || isPeekingDisplay != nil
+    }
+}
+
+public struct CommandResultPayload: Codable, Sendable, Equatable {
+    public let commandId: String
+    public let status: CommandResultStatus
+    public let detail: String?
+    public let axSnapshot: String?
+    public let newDisplayGeneration: Int?
+
+    public init(
+        commandId: String,
+        status: CommandResultStatus,
+        detail: String? = nil,
+        axSnapshot: String? = nil,
+        newDisplayGeneration: Int? = nil
+    ) {
+        self.commandId = commandId
+        self.status = status
+        self.detail = detail
+        self.axSnapshot = axSnapshot
+        self.newDisplayGeneration = newDisplayGeneration
+    }
+}
+
 public enum ClientEnvelope: Codable, Sendable, Equatable {
     case sessionStart(
         sessionId: String,
@@ -657,6 +811,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         heightPx: Int,
         jpegBase64: String
     )
+    case mediaFramePayload(MediaFramePayload)
     case inputText(text: String)
     case inputNack(
         revision: Int,
@@ -670,7 +825,68 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         detail: String? = nil,
         axSnapshot: String? = nil
     )
+    case commandResultPayload(CommandResultPayload)
     case confirmDecision(confirmId: String, approved: Bool)
+
+    public static func mediaFrame(_ payload: MediaFramePayload) -> ClientEnvelope {
+        if payload.hasMultiDisplayMetadata {
+            return .mediaFramePayload(payload)
+        }
+        return .mediaFrame(
+            frameId: payload.frameId,
+            captureNtpMs: payload.captureNtpMs,
+            displayGeneration: payload.displayGeneration,
+            widthPx: payload.widthPx,
+            heightPx: payload.heightPx,
+            jpegBase64: payload.jpegBase64
+        )
+    }
+
+    public static func commandResult(_ payload: CommandResultPayload) -> ClientEnvelope {
+        if payload.newDisplayGeneration != nil {
+            return .commandResultPayload(payload)
+        }
+        return .commandResult(
+            commandId: payload.commandId,
+            status: payload.status,
+            detail: payload.detail,
+            axSnapshot: payload.axSnapshot
+        )
+    }
+
+    public var mediaFrameValue: MediaFramePayload? {
+        switch self {
+        case let .mediaFrame(frameId, captureNtpMs, displayGeneration, widthPx, heightPx, jpegBase64):
+            return MediaFramePayload(
+                frameId: frameId,
+                captureNtpMs: captureNtpMs,
+                displayGeneration: displayGeneration,
+                widthPx: widthPx,
+                heightPx: heightPx,
+                jpegBase64: jpegBase64
+            )
+        case let .mediaFramePayload(payload):
+            return payload
+        default:
+            return nil
+        }
+    }
+
+    public var commandResultValue: CommandResultPayload? {
+        switch self {
+        case let .commandResult(commandId, status, detail, axSnapshot):
+            return CommandResultPayload(
+                commandId: commandId,
+                status: status,
+                detail: detail,
+                axSnapshot: axSnapshot
+            )
+        case let .commandResultPayload(payload):
+            return payload
+        default:
+            return nil
+        }
+    }
 
     /// Truncates `text` strictly along Swift `Character` boundaries so `result.utf16.count <= maxUTF16Units`
     /// (matching JavaScript / Zod `.max(8192)` UTF-16 string length validation without splitting astral emojis).
@@ -721,6 +937,10 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case widthPx
         case heightPx
         case jpegBase64
+        case displays
+        case activeDisplayId
+        case mouseDisplayId
+        case isPeekingDisplay
         case text
         case revision
         case scope
@@ -730,6 +950,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case status
         case detail
         case axSnapshot
+        case newDisplayGeneration
         case confirmId
         case approved
     }
@@ -797,6 +1018,10 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             let widthPx = try container.decode(Int.self, forKey: .widthPx)
             let heightPx = try container.decode(Int.self, forKey: .heightPx)
             let jpegBase64 = try container.decode(String.self, forKey: .jpegBase64)
+            let displays = try container.decodeIfPresent([DisplaySummary].self, forKey: .displays)
+            let activeDisplayId = try container.decodeIfPresent(UInt32.self, forKey: .activeDisplayId)
+            let mouseDisplayId = try container.decodeIfPresent(UInt32.self, forKey: .mouseDisplayId)
+            let isPeekingDisplay = try container.decodeIfPresent(Bool.self, forKey: .isPeekingDisplay)
             guard frameId >= 1,
                   captureNtpMs >= 0,
                   displayGeneration >= 1,
@@ -810,13 +1035,19 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     debugDescription: "media.frame metadata violates positive/non-negative wire bounds"
                 )
             }
-            self = .mediaFrame(
-                frameId: frameId,
-                captureNtpMs: captureNtpMs,
-                displayGeneration: displayGeneration,
-                widthPx: widthPx,
-                heightPx: heightPx,
-                jpegBase64: jpegBase64
+            self = Self.mediaFrame(
+                MediaFramePayload(
+                    frameId: frameId,
+                    captureNtpMs: captureNtpMs,
+                    displayGeneration: displayGeneration,
+                    widthPx: widthPx,
+                    heightPx: heightPx,
+                    jpegBase64: jpegBase64,
+                    displays: displays,
+                    activeDisplayId: activeDisplayId,
+                    mouseDisplayId: mouseDisplayId,
+                    isPeekingDisplay: isPeekingDisplay
+                )
             )
 
         case .inputText:
@@ -858,11 +1089,22 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     debugDescription: "commandId must be non-empty"
                 )
             }
-            self = .commandResult(
-                commandId: commandId,
-                status: try container.decode(CommandResultStatus.self, forKey: .status),
-                detail: try container.decodeIfPresent(String.self, forKey: .detail),
-                axSnapshot: try container.decodeIfPresent(String.self, forKey: .axSnapshot)
+            let newDisplayGeneration = try container.decodeIfPresent(Int.self, forKey: .newDisplayGeneration)
+            if let newDisplayGeneration, newDisplayGeneration < 1 {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .newDisplayGeneration,
+                    in: container,
+                    debugDescription: "newDisplayGeneration must be positive"
+                )
+            }
+            self = Self.commandResult(
+                CommandResultPayload(
+                    commandId: commandId,
+                    status: try container.decode(CommandResultStatus.self, forKey: .status),
+                    detail: try container.decodeIfPresent(String.self, forKey: .detail),
+                    axSnapshot: try container.decodeIfPresent(String.self, forKey: .axSnapshot),
+                    newDisplayGeneration: newDisplayGeneration
+                )
             )
 
         case .confirmDecision:
@@ -909,6 +1151,19 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encode(heightPx, forKey: .heightPx)
             try container.encode(jpegBase64, forKey: .jpegBase64)
 
+        case let .mediaFramePayload(payload):
+            try container.encode(MessageType.mediaFrame, forKey: .type)
+            try container.encode(payload.frameId, forKey: .frameId)
+            try container.encode(payload.captureNtpMs, forKey: .captureNtpMs)
+            try container.encode(payload.displayGeneration, forKey: .displayGeneration)
+            try container.encode(payload.widthPx, forKey: .widthPx)
+            try container.encode(payload.heightPx, forKey: .heightPx)
+            try container.encode(payload.jpegBase64, forKey: .jpegBase64)
+            try container.encodeIfPresent(payload.displays, forKey: .displays)
+            try container.encodeIfPresent(payload.activeDisplayId, forKey: .activeDisplayId)
+            try container.encodeIfPresent(payload.mouseDisplayId, forKey: .mouseDisplayId)
+            try container.encodeIfPresent(payload.isPeekingDisplay, forKey: .isPeekingDisplay)
+
         case let .inputText(text):
             try container.encode(MessageType.inputText, forKey: .type)
             try container.encode(text, forKey: .text)
@@ -926,6 +1181,14 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encode(status, forKey: .status)
             try container.encodeIfPresent(detail, forKey: .detail)
             try container.encodeIfPresent(axSnapshot, forKey: .axSnapshot)
+
+        case let .commandResultPayload(payload):
+            try container.encode(MessageType.commandResult, forKey: .type)
+            try container.encode(payload.commandId, forKey: .commandId)
+            try container.encode(payload.status, forKey: .status)
+            try container.encodeIfPresent(payload.detail, forKey: .detail)
+            try container.encodeIfPresent(payload.axSnapshot, forKey: .axSnapshot)
+            try container.encodeIfPresent(payload.newDisplayGeneration, forKey: .newDisplayGeneration)
 
         case let .confirmDecision(confirmId, approved):
             try container.encode(MessageType.confirmDecision, forKey: .type)
