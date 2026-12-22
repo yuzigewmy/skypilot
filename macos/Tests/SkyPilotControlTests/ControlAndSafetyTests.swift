@@ -1118,7 +1118,7 @@ struct ControlAndSafetyTests {
         )
         // Post >20 UTF-16 string on keyDown
         cgBackend.postKeyEvent(
-            keyCode: 0,
+            keyCode: DesktopTextLayout.unmappedUnicodeKeyCode,
             isDown: true,
             flags: [],
             unicodeText: tricky,
