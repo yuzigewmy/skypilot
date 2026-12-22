@@ -9,6 +9,7 @@ public struct WindowTargetResolver: Sendable {
     let backgroundPID: @MainActor @Sendable (CGPoint) throws -> pid_t?
     let focusForTyping: @Sendable (pid_t, CGPoint, Bool) throws -> Void
     let foregroundPID: @MainActor @Sendable () -> pid_t?
+    let frontmostApplication: @MainActor @Sendable () -> (pid: pid_t, bundleID: String?)?
     let focusedField: @MainActor @Sendable (pid_t) -> AXUIElement?
     let fieldAtPoint: @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement?
 
@@ -18,12 +19,16 @@ public struct WindowTargetResolver: Sendable {
         foregroundPID: @escaping @MainActor @Sendable () -> pid_t? = {
             NSWorkspace.shared.frontmostApplication?.processIdentifier
         },
+        frontmostApplication: @escaping @MainActor @Sendable () -> (pid: pid_t, bundleID: String?)? = {
+            NSWorkspace.shared.frontmostApplication.map { ($0.processIdentifier, $0.bundleIdentifier) }
+        },
         focusedField: @escaping @MainActor @Sendable (pid_t) -> AXUIElement? = WindowTargetResolver.currentField,
         fieldAtPoint: @escaping @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement? = WindowTargetResolver.editableField
     ) {
         self.backgroundPID = backgroundPID
         self.focusForTyping = focusForTyping
         self.foregroundPID = foregroundPID
+        self.frontmostApplication = frontmostApplication
         self.focusedField = focusedField
         self.fieldAtPoint = fieldAtPoint
     }

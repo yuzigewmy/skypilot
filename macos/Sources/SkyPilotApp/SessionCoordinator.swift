@@ -331,6 +331,9 @@ public final class SessionCoordinator: ObservableObject {
     private let inputMonitor: PhysicalInputMonitor
     private var focusObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private let safetyEvaluator: any SafetyEvaluating
+    var frontmostBundleId: @MainActor () -> String? = {
+        AXWindowInspector.refreshFrontmostAppSnapshotOnMain()?.bundleIdentifier
+    }
     private let axInspectorWithBaseline:
         @Sendable (String?, String?, DisplayGeometry, MultiDisplayLayout?) -> (wireOutput: String, newTreeBaseline: String, lineageID: String?)
     private let installHardwareEventTap: Bool
@@ -1274,7 +1277,8 @@ public final class SessionCoordinator: ObservableObject {
                     mouseDisplayId: frame.mouseDisplayId,
                     isPeekingDisplay: frame.isPeekingDisplay,
                     changedRect: frame.changedRect,
-                    busyAnimation: frame.busyAnimation
+                    busyAnimation: frame.busyAnimation,
+                    frontmostBundleId: frontmostBundleId()
                 )
             )
         )
@@ -1626,7 +1630,7 @@ public final class SessionCoordinator: ObservableObject {
                 commandId: payload.commandId, action: payload.action, in: currentDisplayGeometry
             )
 
-        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold, .angle, .wait:
+        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .authorizeOpen, .hold, .angle, .wait:
             guard payload.op == .ready else { return }
 
             let mutating = payload.action.fenceCategory == .mutating
@@ -2037,27 +2041,29 @@ public final class SessionCoordinator: ObservableObject {
             ))
             return
         }
-        if action.kind != .release && action.kind != .wait {
-            ensureCursorPanelVisible()
-        }
-
         let status: CommandResultStatus
         let detail: String?
 
         do {
-            try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
-                guard let self else { return }
-                self.lastModelCursorCGPoint = point
-                self.cursorPanel.updateCursor(
-                    cgPoint: point,
-                    angleDegrees: angle,
-                    isPressed: isPressed
-                )
-                let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
-                self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
-            }
-            if action.kind != .move && action.kind != .wait {
-                invalidatedFrameId = screenCapturer.invalidatePendingFrames()
+            // The gateway opens the application only after receiving an approved result.
+            if action.kind != .authorizeOpen {
+                if action.kind != .release && action.kind != .wait {
+                    ensureCursorPanelVisible()
+                }
+                try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
+                    guard let self else { return }
+                    self.lastModelCursorCGPoint = point
+                    self.cursorPanel.updateCursor(
+                        cgPoint: point,
+                        angleDegrees: angle,
+                        isPressed: isPressed
+                    )
+                    let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
+                    self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
+                }
+                if action.kind != .move && action.kind != .wait {
+                    invalidatedFrameId = screenCapturer.invalidatePendingFrames()
+                }
             }
             if Task.isCancelled {
                 (status, detail) = resolveInterruptionCommandStatus()
@@ -2089,7 +2095,7 @@ public final class SessionCoordinator: ObservableObject {
             )
         )
 
-        if status == .ok {
+        if status == .ok && action.kind != .authorizeOpen {
             let capturer = self.screenCapturer
             let continuation = self.eventContinuation
             let settleMs: Int
@@ -2233,7 +2239,7 @@ public final class SessionCoordinator: ObservableObject {
                 return .stripBackgroundRejected
             }
 
-        case .hotkey, .release, .angle, .wait, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations, .canvas, .canvasList:
+        case .hotkey, .authorizeOpen, .release, .angle, .wait, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations, .canvas, .canvasList:
             return .executeOnActiveDisplay(action)
         }
     }

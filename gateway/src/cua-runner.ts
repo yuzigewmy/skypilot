@@ -2053,7 +2053,7 @@ export class CuaRunner {
     return null;
   }
 
-  private async waitForValidFrame(
+  public async waitForValidFrame(
     timeoutMs: number,
     signal: AbortSignal,
   ): Promise<RecordedFrame | null> {

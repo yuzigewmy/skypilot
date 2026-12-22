@@ -17,6 +17,25 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ClientEnvelope Wire Tests
 
+    @Test("Instant actions and the foreground bundle survive wire round trips")
+    func instantActionWire() throws {
+        let frame = MediaFramePayload(
+            frameId: 1, captureNtpMs: 43, displayGeneration: 1, widthPx: 123, heightPx: 45,
+            jpegBase64: "YWJj", frontmostBundleId: "com.apple.Safari"
+        )
+        let data = try encoder.encode(ClientEnvelope.mediaFrame(frame))
+        #expect(try decoder.decode(ClientEnvelope.self, from: data).mediaFrameValue == frame)
+        let cases: [(String, DesktopAction)] = [
+            (#"{"kind":"hotkey","keys":["Command","r"],"requiredBrowserBundleId":"com.apple.Safari"}"#,
+             .hotkey(keys: ["Command", "r"], requiredBrowserBundleId: "com.apple.Safari")),
+            (#"{"kind":"authorize_open","appName":"Safari"}"#, .authorizeOpen(appName: "Safari"))
+        ]
+        for (json, action) in cases {
+            #expect(try decoder.decode(DesktopAction.self, from: Data(json.utf8)) == action)
+            #expect(try decoder.decode(DesktopAction.self, from: encoder.encode(action)) == action)
+        }
+    }
+
     @Test("Single-display visual hints round-trip, while unannotated frames retain their original wire shape")
     func visualHints() throws {
         let rect = NormalizedRect(x1: 25, y1: 0, x2: 933, y2: 800)
@@ -723,6 +742,7 @@ struct ProtocolAndFenceTests {
             .scroll(point: p, deltaX: 0, deltaY: -120),
             .type(text: "abc", point: nil, pressEnter: false, clearFirst: false),
             .hotkey(keys: ["cmd", "c"]),
+            .authorizeOpen(appName: "Safari"),
             .hold(point: p, button: .left),
 
             .confirm(confirmId: "c1", point: p, title: "Confirm?", timeoutMs: 5000)

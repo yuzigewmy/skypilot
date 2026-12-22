@@ -243,6 +243,12 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     // User barge-in speech_started emits onInterrupted
     createdSocket.serverEmit({ type: "input_audio_buffer.speech_started" });
     expect(interruptedCount).toBe(1);
+    createdSocket.serverEmit({ type: "conversation.item.input_audio_transcription.delta", delta: "往下滚" });
+    createdSocket.serverEmit({ type: "conversation.item.input_audio_transcription.completed", transcript: "往下滚然后阅读" });
+    expect(transcripts.slice(-2)).toEqual([
+      { role: "user", text: "往下滚", final: false },
+      { role: "user", text: "往下滚然后阅读", final: true },
+    ]);
 
     adapter.close();
     expect(adapter.isOpen()).toBe(false);

@@ -15,6 +15,7 @@ export interface RecordedFrame {
   heightPx: number;
   changedRect?: NormalizedRect;
   busyAnimation?: boolean;
+  frontmostBundleId?: string;
   displays?: DisplaySummary[];
   activeDisplayId?: number;
   mouseDisplayId?: number;

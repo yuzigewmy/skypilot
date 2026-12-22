@@ -14,6 +14,7 @@ import {
   type CuaModelAdapter,
 } from "./cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import { InstantRouter, type InstantAction } from "./instant-router.js";
 import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
   Gemini4LiveAdapter,
@@ -350,6 +351,8 @@ interface ActiveToolCallEntry {
   cancelledByServer: boolean;
 }
 
+type InstantResult = Pick<CommandResultEnvelope, "status" | "detail">;
+
 class GatewaySessionConnection {
   private readonly ws: WebSocket;
   private readonly supervisor: LiveSessionSupervisor;
@@ -357,6 +360,9 @@ class GatewaySessionConnection {
   private readonly taskStore: TaskCheckpointStore;
   private cuaAdapter: CuaModelAdapter | null = null;
   private readonly fence = new CausalFrameFence();
+  private readonly instantRouter = new InstantRouter();
+  private liveTurn?: { key: string; toolFirst: boolean; result?: Promise<InstantResult> };
+  private firstFrameWait?: AbortController;
   private cuaRunner: CuaRunner | null = null;
   private readonly liveFrameMinIntervalMs: number;
   private readonly commandTimeoutMs: number;
@@ -494,6 +500,7 @@ class GatewaySessionConnection {
       return;
     }
     this.closed = true;
+    this.firstFrameWait?.abort();
 
     for (const [, toolEntry] of this.activeToolCalls) {
       toolEntry.controller.abort("teardown" satisfies CuaAbortReason);
@@ -567,7 +574,87 @@ class GatewaySessionConnection {
       text: trimmed,
       final: true,
     });
-    await this.supervisor.sendText(trimmed);
+    await this.handleText(trimmed);
+  }
+
+  private async handleText(text: string): Promise<void> {
+    const action = this.instantRouter.route(text, this.fence.latestFrame()?.frontmostBundleId);
+    if (action) {
+      void this.startInstant(action);
+    } else {
+      this.liveTurn = undefined;
+      await this.supervisor.sendText(text);
+    }
+  }
+
+  private handleLiveTranscript(text: string): void {
+    const action = this.instantRouter.route(text, this.fence.latestFrame()?.frontmostBundleId);
+    const key = JSON.stringify(action);
+    if (this.liveTurn?.toolFirst && this.liveTurn.key === key) {
+      this.liveTurn.toolFirst = false;
+      return;
+    }
+    this.liveTurn = action && { key, toolFirst: false, result: this.startInstant(action) };
+  }
+
+  // A Live tool and its input transcription can arrive in either order.
+  private matchLiveTool(call: LiveToolCall, signal: AbortSignal): Promise<InstantResult> | undefined {
+    const text = call.name === "run_desktop_automation" ? call.args.goal
+      : call.name === "open_application_or_url" && !call.args.url && typeof call.args.appName === "string"
+        ? `open ${call.args.appName}` : undefined;
+    if (typeof text !== "string") return;
+    const action = this.instantRouter.route(text, this.fence.latestFrame()?.frontmostBundleId);
+    if (!action) return;
+    const key = JSON.stringify(action);
+    if (this.liveTurn?.key === key) return this.liveTurn.result;
+    const result = action.kind === "authorize_open" ? this.startInstant(action, signal) : undefined;
+    this.liveTurn = { key, toolFirst: true, result };
+    return result;
+  }
+
+  private startInstant(action: InstantAction, signal?: AbortSignal): Promise<InstantResult> {
+    this.supervisor.touchActivity();
+    if (this.activeAutomationToken) this.cuaRunner?.abortActive("superseded");
+    return this.executeInstant(action, signal).then(result => {
+      if (result.status === "ok") {
+        this.instantRouter.recordSuccess(action);
+      } else {
+        this.sendEnvelope({
+          type: "voice.transcript", role: "assistant", final: true,
+          text: result.detail || result.status,
+        });
+      }
+      return result;
+    });
+  }
+
+  private async executeInstant(action: InstantAction, signal?: AbortSignal): Promise<InstantResult> {
+    let frame = this.fence.latestFrame();
+    if (!frame) {
+      const wait = this.firstFrameWait ??= new AbortController();
+      const pending = signal ? AbortSignal.any([wait.signal, signal]) : wait.signal;
+      frame = await this.ensureCuaRunner().runner.waitForValidFrame(this.cuaFreshFrameTimeoutMs ?? 1000, pending);
+      if (pending.aborted) return { status: "cancelled_by_user" };
+    }
+    if (!frame || !this.fence.validateDispatch(frame.frameId, frame.displayGeneration, action).allowed) {
+      return { status: "skipped_stale", detail: "No current screen frame available." };
+    }
+    const { status, detail } = await this.dispatchActionAndAwaitResult({
+      action, signal, basisFrameId: frame.frameId, basisCaptureNtpMs: frame.captureNtpMs,
+      displayGeneration: frame.displayGeneration,
+    });
+    if (status === "ok" && action.kind === "authorize_open") {
+      if (this.closed || signal?.aborted) return { status: "cancelled_by_user" };
+      if (!this.fence.validateDispatch(frame.frameId, frame.displayGeneration, action).allowed) {
+        return { status: "skipped_stale" };
+      }
+      try {
+        await launchMacApplication(action.appName);
+      } catch (error) {
+        return { status: "error", detail: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    return { status, ...(detail ? { detail } : {}) };
   }
 
   private sendEnvelope(envelope: ServerEnvelope): void {
@@ -694,6 +781,7 @@ class GatewaySessionConnection {
           jpegBase64: msg.jpegBase64,
           ...(msg.changedRect ? { changedRect: msg.changedRect } : {}),
           ...(msg.busyAnimation !== undefined ? { busyAnimation: msg.busyAnimation } : {}),
+          ...(msg.frontmostBundleId ? { frontmostBundleId: msg.frontmostBundleId } : {}),
           ...(msg.displays ? { displays: msg.displays } : {}),
           ...(msg.activeDisplayId !== undefined
             ? { activeDisplayId: msg.activeDisplayId }
@@ -751,7 +839,7 @@ class GatewaySessionConnection {
 
       case "input.text": {
         try {
-          await this.supervisor.sendText(msg.text);
+          await this.handleText(msg.text);
         } catch (error) {
           this.reportUpstreamError("LIVE_TEXT_SEND_FAILED", error);
         }
@@ -760,6 +848,8 @@ class GatewaySessionConnection {
 
       case "input.nack": {
         this.supervisor.touchActivity();
+        this.firstFrameWait?.abort();
+        this.firstFrameWait = undefined;
         this.fence.recordNack({
           revision: msg.revision,
           latestValidFrameId: msg.latestValidFrameId,
@@ -935,6 +1025,7 @@ class GatewaySessionConnection {
         getMemoryContext: () => this.taskStore.buildBootstrapMemoryContext(),
         voiceName: msg.voiceName,
         callbacks: {
+          onReady: () => { this.liveTurn = undefined; },
           onAudio: (pcm24Base64) => {
             this.sendEnvelope({
               type: "voice.audio",
@@ -948,8 +1039,13 @@ class GatewaySessionConnection {
               text,
               final,
             });
+            if (role === "user") {
+              if (final) this.handleLiveTranscript(text);
+              else if (!this.liveTurn?.toolFirst) this.liveTurn = undefined;
+            }
           },
           onInterrupted: () => {
+            this.liveTurn = undefined;
             this.sendEnvelope({
               type: "voice.interrupted",
             });
@@ -1034,6 +1130,15 @@ class GatewaySessionConnection {
       !this.closed && !toolEntry.cancelledByServer;
 
     try {
+      const instant = this.matchLiveTool(call, toolEntry.controller.signal);
+      if (instant) {
+        const response = await instant;
+        if (canSendToolResponse()) {
+          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
+        }
+        return;
+      }
+
       if (call.name === "open_application_or_url") {
         const appName =
           typeof call.args.appName === "string" ? call.args.appName.trim() : "";

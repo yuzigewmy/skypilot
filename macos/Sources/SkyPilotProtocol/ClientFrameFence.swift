@@ -16,7 +16,7 @@ public extension DesktopAction {
             return .exempt
         case .canvas, .ink, .shape, .platter, .label, .angle:
             return .annotation
-        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold, .confirm:
+        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .authorizeOpen, .hold, .confirm:
             return .mutating
         }
     }

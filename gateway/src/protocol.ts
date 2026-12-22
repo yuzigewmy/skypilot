@@ -148,6 +148,12 @@ export function isSymbolicHotkey(key: string): boolean {
 export const HotkeyActionSchema = z.object({
   kind: z.literal("hotkey"),
   keys: z.array(z.string()).min(1),
+  requiredBrowserBundleId: z.string().min(1).optional(),
+});
+
+export const AuthorizeOpenActionSchema = z.object({
+  kind: z.literal("authorize_open"),
+  appName: z.string().min(1).max(80),
 });
 
 export const HoldActionSchema = z.object({
@@ -271,6 +277,7 @@ const ActionFields = z
     ScrollActionSchema,
     TypeActionSchema,
     HotkeyActionSchema,
+    AuthorizeOpenActionSchema,
     HoldActionSchema,
     ReleaseActionSchema,
     AngleActionSchema,
@@ -383,6 +390,7 @@ export const MediaFrameEnvelopeSchema = z.object({
   jpegBase64: z.string().min(1),
   changedRect: area.optional(),
   busyAnimation: z.boolean().optional(),
+  frontmostBundleId: z.string().min(1).optional(),
   displays: z.array(DisplaySummarySchema).optional(),
   activeDisplayId: z.number().int().min(0).max(0xffffffff).optional(),
   mouseDisplayId: z.number().int().min(0).max(0xffffffff).optional(),
@@ -525,6 +533,7 @@ export function getActionFenceCategory(action: DesktopAction): ActionFenceCatego
     case "scroll":
     case "type":
     case "hotkey":
+    case "authorize_open":
     case "hold":
     case "confirm":
       return "mutating";

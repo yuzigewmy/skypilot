@@ -115,6 +115,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private idleTimer: NodeJS.Timeout | null = null;
   private connectionEpoch = 0;
   private resumptionHandle: string | undefined;
+  private userTurnTranscriptBuffer = "";
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
   private open = false;
@@ -258,6 +259,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private async openUpstream(options: LiveConnectOptions): Promise<void> {
     this.closeCurrentSessionOnly();
     const epoch = ++this.connectionEpoch;
+    this.userTurnTranscriptBuffer = "";
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     const systemText = buildLiveSystemInstruction(
@@ -392,6 +394,13 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         }
       }
 
+      if (content.interrupted === true) {
+        this.userTurnTranscriptBuffer = "";
+        this.assistantTurnTranscriptBuffer = "";
+        this.pendingAssistantTranscriptOpen = false;
+        callbacks.onInterrupted?.();
+      }
+
       if (
         content.interimInputTranscription?.text !== undefined &&
         content.interimInputTranscription.text.length > 0
@@ -403,17 +412,13 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         });
       }
 
-      if (content.inputTranscription?.text !== undefined) {
-        callbacks.onTranscript?.({
-          role: "user",
-          text: content.inputTranscription.text,
-          final: true,
-        });
-      }
-
-      if (content.interrupted === true) {
-        this.assistantTurnTranscriptBuffer = "";
-        this.pendingAssistantTranscriptOpen = false;
+      if (content.inputTranscription || (content.turnComplete && this.userTurnTranscriptBuffer)) {
+        this.userTurnTranscriptBuffer += content.inputTranscription?.text ?? "";
+        const final = Boolean(content.inputTranscription?.finished || content.turnComplete);
+        if (this.userTurnTranscriptBuffer) {
+          callbacks.onTranscript?.({ role: "user", text: this.userTurnTranscriptBuffer, final });
+        }
+        if (final) this.userTurnTranscriptBuffer = "";
       }
 
       if (content.outputTranscription?.text !== undefined) {
@@ -451,10 +456,6 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
             final: true,
           });
         }
-      }
-
-      if (content.interrupted === true) {
-        callbacks.onInterrupted?.();
       }
 
       if (content.interactionStatus === InteractionStatus.IN_PROGRESS) {

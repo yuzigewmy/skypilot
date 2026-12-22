@@ -584,7 +584,7 @@ public enum KeyCodeMapper {
     static func hasInvalidSymbolicHotkey(_ action: DesktopAction) -> Bool {
         switch action {
         case let .hold(_, _, keys),
-             let .hotkey(keys) where keys.count != 1:
+             let .hotkey(keys, _) where keys.count != 1:
             return keys.contains { expandSymbolicHotKeyName($0) != nil }
         default:
             return false
@@ -1063,7 +1063,7 @@ public actor DesktopActionExecutor {
             if hasKeys || !buttons.isEmpty { return .releaseRequired(.confirm) }
         case .type:
             if hasKeys { return .releaseRequired(.type) }
-        case let .hotkey(keys):
+        case let .hotkey(keys, _):
             if (hasKeys || !buttons.isEmpty), keys.contains(where: { KeyCodeMapper.expandSymbolicHotKeyName($0) != nil }) {
                 return .symbolicHotkeyWhileHeld
             }
@@ -1340,8 +1340,15 @@ public actor DesktopActionExecutor {
                 generation: executionGeneration
             )
 
-        case let .hotkey(keys):
-            try performHotkey(keys: keys, generation: executionGeneration)
+        case let .hotkey(keys, requiredBrowserBundleId):
+            var targetPID: pid_t?
+            if let requiredBrowserBundleId {
+                guard let app = await windowTargetResolver.frontmostApplication(),
+                      SafetyGuard.matchesBrowser(requiredBrowserBundleId, frontmost: app.bundleID)
+                else { throw DesktopActionExecutorError.cancelledByInterruption }
+                targetPID = app.pid
+            }
+            try performHotkey(keys: keys, generation: executionGeneration, targetPID: targetPID)
 
         case let .wait(milliseconds):
             try await performCancellableWait(
@@ -1349,7 +1356,7 @@ public actor DesktopActionExecutor {
                 generation: executionGeneration
             )
 
-        case .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations, .canvas, .canvasList:
+        case .authorizeOpen, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations, .canvas, .canvasList:
             // Visual co-pilot overlay & AX inspection actions are handled by Overlay / Capture modules.
             break
         }
@@ -1796,7 +1803,7 @@ public actor DesktopActionExecutor {
         return (modifiers, primaryKeys)
     }
 
-    private func performHotkey(keys: [String], generation: UInt64) throws {
+    private func performHotkey(keys: [String], generation: UInt64, targetPID: pid_t? = nil) throws {
         try ensureActive(generation: generation)
         let (modifiers, primaryKeys) = try resolveHotkeyKeys(keys)
         var activeFlags: CGEventFlags = []
@@ -1817,7 +1824,7 @@ public actor DesktopActionExecutor {
                 keyCode: modifier.keyCode,
                 flags: activeFlags,
                 unicodeText: nil,
-                generation: generation
+                generation: generation, targetPID: targetPID
             )
         }
 
@@ -1827,7 +1834,7 @@ public actor DesktopActionExecutor {
                 keyCode: key.keyCode,
                 flags: combinedFlags,
                 unicodeText: key.unicodeFallback,
-                generation: generation
+                generation: generation, targetPID: targetPID
             )
         }
     }

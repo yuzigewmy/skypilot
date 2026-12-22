@@ -4,6 +4,7 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
 import { CausalFrameFence } from "../src/frame-fence.js";
+import * as macOpen from "../src/macos-open.js";
 import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from "../src/openai-cua.js";
 import { Behavior } from "@google/genai";
 import {
@@ -447,6 +448,184 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     }
     process.off("unhandledRejection", onUnhandledRejection);
     expect(unhandledRejections).toEqual([]);
+  });
+
+  describe("instant input", () => {
+    const frame = { type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+      widthPx: 1440, heightPx: 900, jpegBase64: "image", frontmostBundleId: "com.apple.Safari" } as const;
+    let live: MockLiveAdapter;
+    let cua: ScriptedCuaAdapter;
+    let client: WsTestClient;
+    let port: number;
+
+    beforeEach(async () => {
+      live = new MockLiveAdapter();
+      cua = new ScriptedCuaAdapter([]);
+      gateway = createGatewayServer({
+        port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: cua,
+      });
+      port = await gateway.ready;
+      client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+      client.send({ type: "session.start", sessionId: "instant",
+        display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+      await client.waitFor("session.ready");
+      client.send(frame);
+      await waitForCondition(() => live.videoFrames.length === 1);
+      vi.spyOn(macOpen, "launchMacApplication").mockResolvedValue(undefined);
+    });
+
+    afterEach(async () => {
+      await client.close();
+      vi.restoreAllMocks();
+    });
+
+    it("routes typed and injected prompts, forwarding ordinary input unchanged", async () => {
+      client.send({ type: "input.text", text: "刷新" });
+      const dispatch = await client.waitFor("command.dispatch");
+      expect(dispatch).toMatchObject({ basisFrameId: 1, basisCaptureNtpMs: 2000, displayGeneration: 1, op: "ready",
+        action: { kind: "hotkey", keys: ["Command", "R"], requiredBrowserBundleId: "com.apple.Safari" } });
+      client.send({ type: "command.result", commandId: dispatch.commandId, status: "ok" });
+      const response = fetch(`http://127.0.0.1:${port}/v1/session/prompt`, {
+        method: "POST", body: JSON.stringify({ text: "again" }),
+      });
+      const repeat = await client.waitFor("command.dispatch");
+      expect(repeat.action).toEqual(dispatch.action);
+      client.send({ type: "command.result", commandId: repeat.commandId, status: "ok" });
+      expect((await response).ok).toBe(true);
+      client.send({ ...frame, frameId: 2, frontmostBundleId: "com.apple.finder" });
+      for (const text of ["again", "刷新", "  open Safari and take notes  "]) client.send({ type: "input.text", text });
+      await waitForCondition(() => live.textInputs.length === 3);
+      expect(live.textInputs).toEqual(["again", "刷新", "  open Safari and take notes  "]);
+    });
+
+    it("never launches or records a rejected or stale app authorization", async () => {
+      client.send({ type: "input.text", text: "open Safari" });
+      const first = await client.waitFor("command.dispatch");
+      expect(first.action).toEqual({ kind: "authorize_open", appName: "Safari" });
+      client.send({ type: "command.result", commandId: first.commandId, status: "blocked_safety" });
+      client.send({ type: "input.text", text: "more" });
+      await waitForCondition(() => live.textInputs.length === 1);
+      client.send({ type: "input.text", text: "打开Safari" });
+      const next = await client.waitFor("command.dispatch");
+      client.send({ type: "input.nack", revision: 1, latestValidFrameId: 2, scope: "escape", observedAtNtpMs: 2010 });
+      expect(await client.waitFor("command.dispatch")).toMatchObject({ commandId: next.commandId, op: "cancelled" });
+      client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+      client.send({ type: "input.text", text: "open Safari" });
+      client.ws.ping();
+      await once(client.ws, "pong");
+      expect(macOpen.launchMacApplication).not.toHaveBeenCalled();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      expect(live.textInputs).toEqual(["more"]);
+    });
+
+    it("uses one result for a final user transcript and its matching Live calls, including after IDLE", async () => {
+      const transcript = live.callbacks!.onTranscript!;
+      transcript({ role: "assistant", text: "往下滚", final: true });
+      transcript({ role: "user", text: "往下滚", final: false });
+      transcript({ role: "user", text: "打开Safari", final: true });
+      live.callbacks!.onInteractionStatus!("IDLE");
+      live.callbacks!.onToolCall!([
+        { id: "open", name: "open_application_or_url", args: { appName: "Safari" } },
+        { id: "auto", name: "run_desktop_automation", args: { goal: "打开 Safari" } },
+      ]);
+      const dispatch = await client.waitFor("command.dispatch");
+      expect(dispatch.action).toEqual({ kind: "authorize_open", appName: "Safari" });
+      expect(macOpen.launchMacApplication).not.toHaveBeenCalled();
+      client.send({ type: "command.result", commandId: dispatch.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.flat().length === 2);
+      expect(live.toolResponses.flat().map(r => [r.id, r.response.status])).toEqual([["open", "ok"], ["auto", "ok"]]);
+      expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith("Safari");
+      expect(cua.requests).toHaveLength(0);
+      transcript({ role: "user", text: "read the menu", final: true });
+      live.callbacks!.onToolCall!([{ id: "next", name: "run_desktop_automation", args: { goal: "read the menu" } }]);
+      await waitForCondition(() => cua.requests.length === 1);
+    });
+
+    it("audits an app tool before its final transcript even after an ordinary turn", async () => {
+      live.callbacks!.onTranscript!({ role: "user", final: true, text: "hello" });
+      live.callbacks!.onToolCall!([{ id: "early", name: "open_application_or_url", args: { appName: "Safari" } }]);
+      expect(macOpen.launchMacApplication).not.toHaveBeenCalled();
+      const first = await client.waitFor("command.dispatch");
+      expect(first.action).toEqual({ kind: "authorize_open", appName: "Safari" });
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      live.callbacks!.onTranscript!({ role: "user", final: true, text: "打开Safari" });
+      live.callbacks!.onToolCall!([{ id: "different", name: "run_desktop_automation", args: { goal: "read menu" } }]);
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(cua.requests).toHaveLength(1);
+      expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith("Safari");
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it("ignores late authorization for a cancelled tool-first launch", async () => {
+      live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args: { appName: "Safari" } }]);
+      const first = await client.waitFor("command.dispatch");
+      live.callbacks!.onToolCallCancellation!(["open"]);
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+      client.ws.ping();
+      await once(client.ws, "pong");
+      expect(macOpen.launchMacApplication).not.toHaveBeenCalled();
+      expect(live.toolResponses).toEqual([]);
+      expect(await client.waitFor("command.dispatch")).toMatchObject({ commandId: first.commandId, op: "cancelled" });
+    });
+
+    it("does not use a settled instant result for a different tool goal", async () => {
+      live.callbacks!.onTranscript!({ role: "user", final: true, text: "scroll down" });
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: first.commandId, status: "blocked_safety" });
+      await client.waitFor("voice.transcript", m => m.role === "assistant");
+      live.callbacks!.onToolCall!([{ id: "different", name: "run_desktop_automation", args: { goal: "read menu" } }]);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(cua.requests).toHaveLength(1);
+    });
+
+    it("cancels active automation before routing an exact new instruction", async () => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValue({
+        interactionId: "busy", calls: [{ id: "click", name: "click", args: { x: 200, y: 200 } }],
+      });
+      live.callbacks!.onToolCall!([{ id: "busy", name: "run_desktop_automation", args: { goal: "click here" } }]);
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "input.text", text: "next tab" });
+      expect(await client.waitFor("command.dispatch")).toMatchObject({ commandId: first.commandId, op: "cancelled" });
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toMatchObject({ kind: "hotkey" });
+      client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+    });
+
+    it("does not execute again when a Live tool precedes its transcript", async () => {
+      live.callbacks!.onToolCall!([{ id: "early", name: "run_desktop_automation", args: { goal: "scroll down" } }]);
+      live.callbacks!.onTranscript!({ role: "user", final: true, text: "scroll down" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(cua.requests).toHaveLength(1);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+  });
+
+  it.each(["frame", "escape"])("handles instant input before the first image followed by %s", async end => {
+    const live = new MockLiveAdapter();
+    gateway = createGatewayServer({
+      port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: new ScriptedCuaAdapter([]),
+    });
+    const port = await gateway.ready;
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({ type: "session.start", sessionId: "start",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+    await client.waitFor("session.ready");
+    client.send({ type: "input.text", text: "往下滚" });
+    if (end === "escape") client.send({ type: "input.nack", revision: 1, latestValidFrameId: 1,
+      scope: "escape", observedAtNtpMs: 1900 });
+    client.send({ type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+      widthPx: 1440, heightPx: 900, jpegBase64: "image" });
+    if (end === "frame") {
+      const first = await client.waitFor("command.dispatch");
+      expect(first).toMatchObject({ basisFrameId: 1, action: { kind: "scroll" } });
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+    } else {
+      await waitForCondition(() => live.videoFrames.length === 1);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    }
+    expect(live.textInputs).toEqual([]);
+    await client.close();
   });
 
   it.each(["pointer", "keyboard", "click", "escape", "ready", "error", "display", "replyFirst", "readyError", "previewTimeout", "readyTimeout"] as const)(
@@ -1701,6 +1880,15 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       text: "All set!",
       final: true,
     });
+
+    onmessageCallbacks[0]!({ serverContent: { inputTranscription: { text: "scroll down", finished: false } } });
+    onmessageCallbacks[0]!({ serverContent: { inputTranscription: { text: " and read", finished: true } } });
+    onmessageCallbacks[0]!({ serverContent: { inputTranscription: { text: "next tab", finished: true } } });
+    expect(transcripts.slice(4)).toEqual([
+      { role: "user", text: "scroll down", final: false },
+      { role: "user", text: "scroll down and read", final: true },
+      { role: "user", text: "next tab", final: true },
+    ]);
 
     // Let idle watchdog pause Session 1
     await waitForCondition(() => !live.isOpen(), 500);

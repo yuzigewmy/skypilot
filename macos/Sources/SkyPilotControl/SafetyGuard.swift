@@ -40,6 +40,15 @@ public enum SafetyDecision: Sendable, Equatable {
 }
 
 public enum SafetyGuard {
+    private static let browserBundleIDs: Set<String> = [
+        "com.apple.safari", "com.google.chrome", "company.thebrowser.browser",
+        "com.microsoft.edgemac", "com.brave.browser", "org.mozilla.firefox"
+    ]
+
+    static func matchesBrowser(_ required: String, frontmost: String?) -> Bool {
+        frontmost == required && browserBundleIDs.contains(required.lowercased())
+    }
+
     public static let blockedBundleIDs: Set<String> = [
         "com.1password.1password",
         "com.1password.safari",
@@ -127,7 +136,7 @@ public enum SafetyGuard {
             points.append(CoordinateMapper.toScreenPoint(to, in: display))
             return points
 
-        case .hotkey, .release, .angle, .wait, .inspect, .ink, .shape, .platter, .label, .canvas, .canvasList, .clearAnnotations:
+        case .hotkey, .authorizeOpen, .release, .angle, .wait, .inspect, .ink, .shape, .platter, .label, .canvas, .canvasList, .clearAnnotations:
             return []
         }
     }
@@ -353,14 +362,14 @@ public enum SafetyGuard {
         switch action {
         case .clearAnnotations, .inspect, .ink, .shape, .platter, .label, .canvas, .canvasList, .angle, .release, .wait, .confirm:
             return .allow
-        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold:
+        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .authorizeOpen, .hold:
             break
         }
 
         // 1. macOS Secure Event Input blocks synthetic keyboard injection.
         if context.secureInputActive {
             switch action {
-            case .type, .hotkey, .hold:
+            case .type, .hotkey, .authorizeOpen, .hold:
                 return .block(reason: "macOS Secure Input is active")
             default:
                 break
@@ -377,6 +386,10 @@ public enum SafetyGuard {
             return .block(reason: "Private/Incognito window is blocked (\(matchedMarker))")
         }
 
+        if case let .hotkey(_, required?) = action, !matchesBrowser(required, frontmost: context.bundleID) {
+            return .block(reason: "The requested browser is not in the foreground.")
+        }
+
         // 4. Submitting commands in Terminal emulators requires interactive confirmation.
         if isTerminalContext(context), isCommandSubmission(action) {
             return .requireConfirm(reason: "Execute command in terminal")
@@ -387,7 +400,7 @@ public enum SafetyGuard {
             return .block(reason: DesktopActionExecutorError.invalidSymbolicHotkey.description)
         }
         switch action {
-        case let .hotkey(keys), let .hold(_, _, keys):
+        case let .hotkey(keys, _), let .hold(_, _, keys):
             if let destructiveReason = classifyDestructiveHotkey(keys) {
                 return .requireConfirm(reason: destructiveReason)
             }
@@ -451,7 +464,7 @@ public enum SafetyGuard {
             // Check unicodeScalars so CRLF ("\r\n", a single Swift Character cluster) is caught!
             return text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
 
-        case let .hotkey(keys), let .hold(_, _, keys):
+        case let .hotkey(keys, _), let .hold(_, _, keys):
             let tokens = normalizeHotkeyTokens(keys)
             return tokens.contains { token in
                 token == "return" || token == "enter" || token == "kp_enter" || token == "numpadenter"

@@ -1,0 +1,86 @@
+import { describe, expect, it } from "vitest";
+import { InstantRouter } from "../src/instant-router.js";
+import { DesktopActionSchema, getActionFenceCategory } from "../src/protocol.js";
+
+describe("InstantRouter", () => {
+  const router = new InstantRouter(() => false);
+
+  it.each([
+    ["往下滚", -300], ["向下翻", -300], [" Scroll DOWN! ", -300], ["page down", -300],
+    ["往上滚。", 300], ["向上翻", 300], ["scroll up", 300], ["page up", 300],
+  ] as const)("scrolls in the correct direction for %s", (text, deltaY) => {
+    expect(router.route(text)).toEqual({ kind: "scroll", point: { x: 500, y: 500 }, deltaX: 0, deltaY });
+  });
+
+  it.each([
+    ["滚到底", "scroll to bottom", ["End"]],
+    ["回到顶部", "scroll to top", ["Home"]],
+    ["下一个标签页", "next tab", ["Command", "Shift", "]"]],
+    ["上一个标签页", "previous tab", ["Command", "Shift", "["]],
+    ["放大一点！", "zoom in", ["Command", "+"]],
+    ["缩小", "zoom out", ["Command", "-"]],
+    ["实际大小", "reset zoom", ["Command", "0"]],
+  ] as const)("maps %s and %s to separate Swift key tokens", (zh, en, keys) => {
+    for (const text of [zh, en]) expect(router.route(text)).toEqual({ kind: "hotkey", keys });
+  });
+
+  it.each([
+    ["刷新", "reload", "R"], ["后退", "go back", "["],
+    ["前进", "go forward", "]"], ["新建标签页", "new tab", "T"],
+  ])("requires the exact foreground browser for %s and %s", (zh, en, key) => {
+    for (const text of [zh, en]) {
+      for (const id of ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser",
+        "com.microsoft.edgemac", "com.brave.Browser", "org.mozilla.firefox"]) {
+        expect(DesktopActionSchema.parse(router.route(text, id))).toEqual({
+          kind: "hotkey", keys: ["Command", key], requiredBrowserBundleId: id,
+        });
+      }
+      for (const id of [undefined, "com.apple.finder", "com.google.Chrome.helper", "fake.Safari"]) {
+        expect(router.route(text, id)).toBeUndefined();
+      }
+    }
+  });
+
+  it("only repeats this session's successful action within 15 seconds, rechecking browser context", () => {
+    const local = new InstantRouter();
+    const down = local.route("往下滚")!;
+    expect(local.route("继续")).toBeUndefined();
+    local.recordSuccess(down, 1000);
+    for (const text of ["再来一次", "再滚一点", "继续", "again", "more"]) {
+      expect(local.route(text, undefined, 15999)).toEqual(down);
+      expect(local.route(text, undefined, 16001)).toBeUndefined();
+      expect(router.route(text, undefined, 1001)).toBeUndefined();
+    }
+    const back = local.route("后退", "com.apple.Safari")!;
+    local.recordSuccess(back, 2000);
+    expect(local.route("再滚一点", "com.apple.Safari", 2001)).toBeUndefined();
+    expect(local.route("again", "org.mozilla.firefox", 2001)).toBeUndefined();
+    expect(local.route("again", "com.apple.finder", 2001)).toBeUndefined();
+    expect(local.route("again", "com.apple.Safari", 2001)).toEqual(back);
+  });
+
+  it("matches exact installed app names outside the shortcuts without treating prose or URLs as names", () => {
+    const local = new InstantRouter(name => ["飞书", "Figma", "Unknown Project", "example.com"].includes(name));
+    expect(local.route("打开飞书")).toEqual({ kind: "authorize_open", appName: "飞书" });
+    expect(local.route("open Figma")).toEqual({ kind: "authorize_open", appName: "Figma" });
+    expect(local.route("open Unknown Project!")).toEqual({ kind: "authorize_open", appName: "Unknown Project" });
+    expect(local.route("open example.com")).toBeUndefined();
+    expect(local.route("open Figma search")).toBeUndefined();
+  });
+
+  it.each([["打开 Safari。", "Safari"], ["open Google Chrome", "Google Chrome"], ["打开备忘录", "Notes"]])(
+    "requires a mutating authorization for %s", (text, appName) => {
+      const action = DesktopActionSchema.parse(router.route(text));
+      expect(action).toEqual({ kind: "authorize_open", appName });
+      expect(getActionFenceCategory(action)).toBe("mutating");
+    },
+  );
+
+  it.each([
+    "往下滚然后放大", "打开 Safari 并且搜索", "打开Safari顺便搜索", "打开Safari再把网页关了",
+    "打开 Safari 之后退出", "open Safari AND Mail", "open Safari then quit", "open Safari after lunch",
+    "open Safari, zoom in", "open Safari search recipes", "open a new tab", "打开我的文件", "open example.com",
+    "open -a", "open ../Safari", "open https://example.com", "scroll down\nmore", "how do I zoom in?",
+    "open " + "A".repeat(100), "open Safari" + "!".repeat(100),
+  ])("passes through ambiguous or compound input %s", text => expect(router.route(text)).toBeUndefined());
+});

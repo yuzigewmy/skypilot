@@ -400,6 +400,7 @@ public enum DesktopActionKind: String, Codable, Sendable, Equatable, Hashable, C
     case scroll
     case type
     case hotkey
+    case authorizeOpen = "authorize_open"
     case hold
     case release
     case angle
@@ -432,7 +433,8 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         pressEnter: Bool = false,
         clearFirst: Bool = false
     )
-    case hotkey(keys: [String])
+    case hotkey(keys: [String], requiredBrowserBundleId: String? = nil)
+    case authorizeOpen(appName: String)
     case hold(point: NormalizedPoint, button: MouseButton? = nil, keys: [String] = [])
     case release
     case angle(degrees: Double)
@@ -524,6 +526,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case .scroll: return .scroll
         case .type: return .type
         case .hotkey: return .hotkey
+        case .authorizeOpen: return .authorizeOpen
         case .hold: return .hold
         case .release: return .release
         case .angle: return .angle
@@ -555,6 +558,8 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case pressEnter
         case clearFirst
         case keys
+        case requiredBrowserBundleId
+        case appName
         case degrees
         case milliseconds
         case confirmId
@@ -643,7 +648,13 @@ public enum DesktopAction: Codable, Sendable, Equatable {
                     debugDescription: "hotkey action requires at least one key"
                 )
             }
-            self = .hotkey(keys: keys)
+            self = .hotkey(
+                keys: keys,
+                requiredBrowserBundleId: try container.decodeIfPresent(String.self, forKey: .requiredBrowserBundleId)
+            )
+
+        case .authorizeOpen:
+            self = .authorizeOpen(appName: try container.decode(String.self, forKey: .appName))
 
         case .hold:
             let point = try container.decode(NormalizedPoint.self, forKey: .point)
@@ -825,8 +836,12 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             try container.encode(pressEnter, forKey: .pressEnter)
             try container.encode(clearFirst, forKey: .clearFirst)
 
-        case let .hotkey(keys):
+        case let .hotkey(keys, requiredBrowserBundleId):
             try container.encode(keys, forKey: .keys)
+            try container.encodeIfPresent(requiredBrowserBundleId, forKey: .requiredBrowserBundleId)
+
+        case let .authorizeOpen(appName):
+            try container.encode(appName, forKey: .appName)
 
         case let .hold(point, button, keys):
             try container.encode(point, forKey: .point)
@@ -909,6 +924,7 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
     public let isPeekingDisplay: Bool?
     public let changedRect: NormalizedRect?
     public let busyAnimation: Bool?
+    public let frontmostBundleId: String?
 
     public init(
         frameId: Int,
@@ -922,7 +938,8 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         mouseDisplayId: UInt32? = nil,
         isPeekingDisplay: Bool? = nil,
         changedRect: NormalizedRect? = nil,
-        busyAnimation: Bool? = nil
+        busyAnimation: Bool? = nil,
+        frontmostBundleId: String? = nil
     ) {
         self.frameId = frameId
         self.captureNtpMs = captureNtpMs
@@ -936,6 +953,7 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         self.isPeekingDisplay = isPeekingDisplay
         self.changedRect = changedRect
         self.busyAnimation = busyAnimation
+        self.frontmostBundleId = frontmostBundleId
     }
 
     public var hasMultiDisplayMetadata: Bool {
@@ -1003,7 +1021,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     case confirmDecision(confirmId: String, approved: Bool)
 
     public static func mediaFrame(_ payload: MediaFramePayload) -> ClientEnvelope {
-        if payload.hasMultiDisplayMetadata || payload.changedRect != nil || payload.busyAnimation != nil {
+        if payload.hasMultiDisplayMetadata || payload.changedRect != nil || payload.busyAnimation != nil || payload.frontmostBundleId != nil {
             return .mediaFramePayload(payload)
         }
         return .mediaFrame(
@@ -1117,6 +1135,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case isPeekingDisplay
         case changedRect
         case busyAnimation
+        case frontmostBundleId
         case text
         case revision
         case scope
@@ -1227,7 +1246,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     mouseDisplayId: mouseDisplayId,
                     isPeekingDisplay: isPeekingDisplay,
                     changedRect: changedRect,
-                    busyAnimation: busyAnimation
+                    busyAnimation: busyAnimation,
+                    frontmostBundleId: try container.decodeIfPresent(String.self, forKey: .frontmostBundleId)
                 )
             )
 
@@ -1347,6 +1367,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.isPeekingDisplay, forKey: .isPeekingDisplay)
             try container.encodeIfPresent(payload.changedRect, forKey: .changedRect)
             try container.encodeIfPresent(payload.busyAnimation, forKey: .busyAnimation)
+            try container.encodeIfPresent(payload.frontmostBundleId, forKey: .frontmostBundleId)
 
         case let .inputText(text):
             try container.encode(MessageType.inputText, forKey: .type)

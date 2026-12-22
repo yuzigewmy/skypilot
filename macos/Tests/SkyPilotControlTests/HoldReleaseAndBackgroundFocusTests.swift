@@ -93,6 +93,7 @@ struct HoldReleaseAndBackgroundFocusTests {
         func executor(
             monitor: PhysicalInputMonitor? = nil,
             pid: pid_t? = 72,
+            frontmostBundleID: String? = nil,
             focus: @escaping @Sendable (pid_t, CGPoint, Bool) throws -> Void = { _, _, _ in }
         ) -> DesktopActionExecutor {
             DesktopActionExecutor(
@@ -110,12 +111,44 @@ struct HoldReleaseAndBackgroundFocusTests {
                 ),
                 periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
                 inputMonitor: monitor,
-                windowTargetResolver: WindowTargetResolver(backgroundPID: { _ in pid }, focusForTyping: focus),
+                windowTargetResolver: WindowTargetResolver(
+                    backgroundPID: { _ in pid }, focusForTyping: focus,
+                    frontmostApplication: { pid.map { ($0, frontmostBundleID) } }
+                ),
                 preserveUserCursor: false,
                 sleepBetweenFrames: false,
                 isInputMethodActiveProvider: { true }
             )
         }
+    }
+
+    @Test("Browser shortcuts recheck the exact foreground app and target only its PID")
+    func instantBrowserGuard() async throws {
+        let recorder = Recorder()
+        let safari = "com.apple.Safari"
+        let action = DesktopAction.hotkey(keys: ["Command", "r"], requiredBrowserBundleId: safari)
+        func evaluate(_ action: DesktopAction, _ bundle: String?, secure: Bool = false) -> SafetyDecision {
+            SafetyGuard.evaluate(action: action, context: WindowContextSnapshot(
+                bundleID: bundle, windowTitle: nil, secureInputActive: secure
+            ))
+        }
+        #expect(evaluate(action, safari) == .allow)
+        for bundle in [nil, "com.apple.TextEdit", "com.google.Chrome"] {
+            #expect(evaluate(action, bundle) != .allow)
+            let executor = recorder.executor(frontmostBundleID: bundle)
+            await #expect(throws: DesktopActionExecutorError.self) {
+                try await executor.execute(action, in: display) { _, _, _ in }
+            }
+        }
+        let fake = "com.apple.Safari.fake"
+        #expect(evaluate(.hotkey(keys: ["Command", "r"], requiredBrowserBundleId: fake), fake) != .allow)
+        #expect(evaluate(.hotkey(keys: ["Command", "r"]), "com.apple.TextEdit") == .allow)
+        #expect(evaluate(.authorizeOpen(appName: "Safari"), "com.apple.Passwords") != .allow)
+        #expect(evaluate(.authorizeOpen(appName: "Safari"), safari, secure: true) != .allow)
+        #expect(recorder.deliveries.isEmpty)
+        try await recorder.executor(frontmostBundleID: safari).execute(action, in: display) { _, _, _ in }
+        #expect(recorder.deliveries.map(\.code) == [55, 15, 15, 55])
+        #expect(recorder.deliveries.allSatisfy { $0.pid == 72 })
     }
 
     @Test("Symbolic shortcuts must be standalone and cannot be held or combined with other keys")

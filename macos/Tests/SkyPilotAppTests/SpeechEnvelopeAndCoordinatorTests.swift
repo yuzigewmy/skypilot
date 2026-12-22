@@ -762,6 +762,7 @@ struct SessionCoordinatorClosedLoopTests {
             installHardwareEventTap: false
         )
 
+        coordinator.frontmostBundleId = { nil }
         func expectConfirmation(_ id: String?) async throws {
             let deadline = ContinuousClock.now + .milliseconds(1500)
             while coordinator.cursorPanel.activeConfirmationID != id, ContinuousClock.now < deadline {
@@ -771,6 +772,35 @@ struct SessionCoordinatorClosedLoopTests {
         }
 
         return (coordinator, transport, voice, executor, capturer, inputMonitor, expectConfirmation)
+    }
+
+    @Test("Frames carry the foreground app and opening requires fresh, safe authorization without local execution")
+    @MainActor
+    func instantOpenAuthorization() async throws {
+        let h = makeHarness(safetyDecisionProvider: { action, _ in
+            action == .authorizeOpen(appName: "Blocked") ? .block(reason: "Blocked") : .allow
+        })
+        h.coordinator.frontmostBundleId = { "com.apple.Safari" }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 2, captureNtpMs: 2, displayGeneration: 1, geometry: Self.sampleDisplay,
+            widthPx: 1440, heightPx: 900, jpegData: Data([1])
+        ))
+        let sent = await h.transport.waitForSentCount(2)
+        #expect(sent.last?.mediaFrameValue?.frontmostBundleId == "com.apple.Safari")
+        func authorize(_ name: String, frameId: Int) async -> CommandResultStatus? {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: name, basisFrameId: frameId, basisCaptureNtpMs: 2, displayGeneration: 1,
+                op: .ready, action: .authorizeOpen(appName: name)
+            )))
+            return await h.transport.waitForSentCount(count + 1).last?.commandResultValue?.status
+        }
+        #expect(await authorize("Stale", frameId: 1) == .skippedStale)
+        #expect(await authorize("Blocked", frameId: 2) == .blockedSafety)
+        #expect(await authorize("Safari", frameId: 2) == .ok)
+        #expect(h.executor.executedActions.isEmpty)
     }
 
     @Test("Session handshake, frame forwarding, voice playback, and voice.interrupted flush")
