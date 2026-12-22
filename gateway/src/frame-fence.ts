@@ -17,6 +17,8 @@ export interface RecordedFrame {
   changedRect?: NormalizedRect;
   busyAnimation?: boolean;
   frontmostBundleId?: string;
+  activeBrowser?: string;
+  supportsApplicationOpened?: boolean;
   displays?: DisplaySummary[];
   activeDisplayId?: number;
   mouseDisplayId?: number;

@@ -669,11 +669,116 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       client.send(frame);
       await waitForCondition(() => live.videoFrames.length === 1);
       vi.spyOn(macOpen, "launchMacApplication").mockResolvedValue(undefined);
+      vi.spyOn(macOpen, "launchMacUrl").mockResolvedValue(undefined);
     });
 
     afterEach(async () => {
       await client.close();
       vi.restoreAllMocks();
+    });
+
+    describe("authorized application opens", () => {
+      const url = "https://example.test/private";
+      const open = (args: Record<string, unknown>) => ({ id: "open", name: "open_application_or_url", args });
+      async function browserFrame(activeBrowser?: string) {
+        client.send({ ...frame, frameId: 2, supportsApplicationOpened: true, activeBrowser });
+        client.ws.ping();
+        await once(client.ws, "pong");
+      }
+
+      it.each([
+        ["Live", "com.google.Chrome", undefined, "Google Chrome"],
+        ["Live", "invalid.bundle", undefined, undefined],
+        ["CUA", "com.microsoft.edgemac", "Firefox", "Firefox"],
+        ["CUA", undefined, undefined, "Safari"],
+      ])("routes %s from %s with explicit choice %s", async (source, active, appName, target) => {
+        await browserFrame(active);
+        const call = open({ url, appName, done: true });
+        if (source === "CUA") {
+          vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "a", calls: [call] });
+          live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation", args: { goal: "visit page" } }]);
+        } else live.callbacks!.onToolCall!([call]);
+        const dispatch = await client.waitFor("command.dispatch");
+        expect(dispatch).toMatchObject({ basisFrameId: 2, action: { kind: "authorize_open", appName: target ?? "Default Browser" } });
+        expect(JSON.stringify(dispatch)).not.toContain(url);
+        expect(macOpen.launchMacUrl).not.toHaveBeenCalled();
+        client.send({ type: "command.result", commandId: dispatch.commandId, status: "ok" });
+        expect(await client.waitFor("application.opened")).toEqual({
+          type: "application.opened", ...(target ? { appName: target } : { urlScheme: "https" }),
+        });
+        expect(macOpen.launchMacUrl).toHaveBeenCalledExactlyOnceWith(url, target);
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(live.toolResponses[0]?.[0]?.response.status).toBe("ok");
+      });
+
+      it("raises an instant app only on a capable client", async () => {
+        for (const modern of [false, true]) {
+          if (modern) await browserFrame();
+          client.send({ type: "input.text", text: "open Safari" });
+          const dispatch = await client.waitFor("command.dispatch");
+          client.send({ type: "command.result", commandId: dispatch.commandId, status: "ok" });
+          await waitForCondition(() => vi.mocked(macOpen.launchMacApplication).mock.calls.length === (modern ? 2 : 1));
+          if (modern) expect(await client.waitFor("application.opened")).toEqual({ type: "application.opened", appName: "Safari" });
+          expect(client.drainReceived().map(m => m.type)).not.toContain("application.opened");
+        }
+      });
+
+      it("reports the correct app when concurrent opens finish in reverse order", async () => {
+        await browserFrame();
+        let complete!: () => void;
+        vi.mocked(macOpen.launchMacUrl).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+        live.callbacks!.onToolCall!([open({ url, appName: "Safari" }), { ...open({ url, appName: "Firefox" }), id: "next" }]);
+        const first = await client.waitFor("command.dispatch");
+        expect(first.action).toMatchObject({ appName: "Safari" });
+        client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+        await waitForCondition(() => vi.mocked(macOpen.launchMacUrl).mock.calls.length === 1);
+        const second = await client.waitFor("command.dispatch");
+        expect(second.action).toMatchObject({ appName: "Firefox" });
+        client.send({ type: "command.result", commandId: second.commandId, status: "ok" });
+        expect(await client.waitFor("application.opened")).toMatchObject({ appName: "Firefox" });
+        complete();
+        expect(await client.waitFor("application.opened")).toMatchObject({ appName: "Safari" });
+      });
+
+      it("keeps legacy typed opens on the usual model channel", async () => {
+        client.send({ ...frame, frameId: 2, frontmostBundleId: undefined });
+        client.send({ type: "input.text", text: "open Safari" });
+        client.ws.ping();
+        await once(client.ws, "pong");
+        expect(live.textInputs).toEqual(["open Safari"]);
+        expect(macOpen.launchMacApplication).not.toHaveBeenCalled();
+        live.callbacks!.onToolCall!([open({ appName: "Safari" })]);
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith("Safari");
+        expect(client.drainReceived().filter(m => m.type === "application.opened" || m.type === "command.dispatch")).toEqual([]);
+      });
+
+      it.each(["blocked", "cancelled", "stale", "failed"])("does not raise a %s URL open", async end => {
+        await browserFrame("org.mozilla.firefox");
+        live.callbacks!.onToolCall!([open({ url })]);
+        const dispatch = await client.waitFor("command.dispatch");
+        if (end === "cancelled") live.callbacks!.onToolCallCancellation!(["open"]);
+        if (end === "stale") client.send({ ...frame, frameId: 3, displayGeneration: 2 });
+        if (end === "failed") vi.mocked(macOpen.launchMacUrl).mockRejectedValueOnce(new Error("failed"));
+        client.send({ type: "command.result", commandId: dispatch.commandId, status: end === "blocked" ? "blocked_safety" : "ok" });
+        if (end === "cancelled") expect(await client.waitFor("command.dispatch")).toMatchObject({ op: "cancelled" });
+        else {
+          await waitForCondition(() => live.toolResponses.length === 1);
+          expect(live.toolResponses[0]?.[0]?.response.status).toBe(
+            end === "blocked" ? "blocked_safety" : end === "stale" ? "skipped_stale" : "error");
+        }
+        expect(macOpen.launchMacUrl).toHaveBeenCalledTimes(end === "failed" ? 1 : 0);
+        expect(client.drainReceived().map(m => m.type)).not.toContain("application.opened");
+      });
+
+      it("validates app name and scheme before authorization", async () => {
+        await browserFrame("org.mozilla.firefox");
+        live.callbacks!.onToolCall!([open({ url, appName: "../Safari" }), { ...open({ url: "file:///test" }), id: "bad" }]);
+        await waitForCondition(() => live.toolResponses.length === 2);
+        expect(live.toolResponses.flat().map(r => r.response.status)).toEqual(["error", "error"]);
+        expect(macOpen.launchMacUrl).not.toHaveBeenCalled();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      });
     });
 
     it("routes typed and injected prompts, forwarding ordinary input unchanged", async () => {
@@ -754,7 +859,8 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
     });
 
-    it("ignores late authorization for a cancelled tool-first launch", async () => {
+    it.each(["tool-first", "transcript-first"])("ignores late authorization for a cancelled %s launch", async order => {
+      if (order === "transcript-first") live.callbacks!.onTranscript!({ role: "user", final: true, text: "open Safari" });
       live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args: { appName: "Safari" } }]);
       const first = await client.waitFor("command.dispatch");
       live.callbacks!.onToolCallCancellation!(["open"]);
@@ -796,6 +902,45 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(cua.requests).toHaveLength(1);
       expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
     });
+  });
+
+  it.each(["typed", "tool-first", "legacy"])("waits for the first frame before an instant open (%s)", async mode => {
+    const live = new MockLiveAdapter();
+    gateway = createGatewayServer({
+      port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: new ScriptedCuaAdapter([]),
+    });
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`);
+    const launch = vi.spyOn(macOpen, "launchMacApplication").mockResolvedValue(undefined);
+    try {
+      client.send({ type: "session.start", sessionId: "cold",
+        display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+      await client.waitFor("session.ready");
+      const text = "打开 Safari";
+      if (mode === "tool-first") {
+        live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args: { appName: "Safari" } }]);
+      } else client.send({ type: "input.text", text });
+      client.ws.ping();
+      await once(client.ws, "pong");
+      expect(live.textInputs).toEqual([]);
+      expect(launch).not.toHaveBeenCalled();
+      client.send({ type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+        widthPx: 1440, heightPx: 900, jpegBase64: "image", supportsApplicationOpened: mode === "legacy" ? undefined : true });
+      await waitForCondition(() => live.videoFrames.length === 1);
+      if (mode === "legacy") {
+        expect(launch).not.toHaveBeenCalled();
+      } else {
+        if (mode === "tool-first") live.callbacks!.onTranscript!({ role: "user", final: true, text });
+        const command = await client.waitFor("command.dispatch");
+        expect(command.action).toEqual({ kind: "authorize_open", appName: "Safari" });
+        client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        expect(await client.waitFor("application.opened")).toEqual({ type: "application.opened", appName: "Safari" });
+        expect(launch).toHaveBeenCalledExactlyOnceWith("Safari");
+      }
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    } finally {
+      await client.close();
+      launch.mockRestore();
+    }
   });
 
   it.each(["frame", "escape"])("handles instant input before the first image followed by %s", async end => {

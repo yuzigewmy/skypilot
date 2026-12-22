@@ -808,6 +808,109 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(h.executor.executedActions.isEmpty)
     }
 
+    @Test("Only the last two distinct foreground applications contribute a browser and approved launches wake once")
+    @MainActor
+    func applicationOpenedRouting() async throws {
+        let h = makeHarness()
+        var attempts: [String] = []
+        h.coordinator.raiseOpenedApplication = { name, scheme in
+            attempts.append(name ?? scheme!)
+            return attempts.count > 1
+        }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        func frame(_ id: Int) -> CapturedScreenFrame {
+            CapturedScreenFrame(frameId: id, captureNtpMs: Int64(id), displayGeneration: 1,
+                                geometry: Self.sampleDisplay, widthPx: 10, heightPx: 10, jpegData: Data([1]))
+        }
+        let chrome = "com.google.Chrome"
+        for (index, app) in [chrome, "dev.test.Writer", "dev.test.Writer", "org.test.Other", "com.apple.Safari"].enumerated() {
+            h.coordinator.frontmostBundleId = { app }
+            h.capturer.emitFrame(frame(index + 1))
+            let sent = await h.transport.waitForSentCount(index + 2)
+            let payload = try #require(sent.last?.mediaFrameValue)
+            #expect(payload.supportsApplicationOpened == true)
+            #expect(payload.activeBrowser == [chrome, chrome, chrome, nil, "com.apple.Safari"][index])
+        }
+        h.transport.simulateServerEnvelope(.applicationOpened(appName: "Safari"))
+        for (index, name) in ["Google Chrome", "Default Browser"].enumerated() {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: name, basisFrameId: 5 + index, basisCaptureNtpMs: 5, displayGeneration: 1,
+                op: .ready, action: .authorizeOpen(appName: name)
+            )))
+            #expect(await h.transport.waitForSentCount(count + 1).last?.commandResultValue?.status == .ok)
+            h.capturer.stubbedCaptureNowFrame = frame(6 + index)
+            let notice = index == 0 ? ServerEnvelope.applicationOpened(appName: name) : .applicationOpened(urlScheme: "https")
+            h.transport.simulateServerEnvelope(notice)
+            h.transport.simulateServerEnvelope(notice)
+            #expect(await h.transport.waitForSentCount(count + 2).last?.mediaFrameValue?.frameId == 6 + index)
+        }
+        #expect(attempts == ["Google Chrome", "Google Chrome", "https"])
+    }
+
+    @Test("Concurrent launches consume matching authorizations once, in completion order, and ignore cancellations")
+    @MainActor
+    func applicationOpenedConcurrent() async throws {
+        let h = makeHarness()
+        var raised: [String] = []
+        h.coordinator.raiseOpenedApplication = { name, _ in raised.append(name!); return true }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 1, captureNtpMs: 1, displayGeneration: 1, geometry: Self.sampleDisplay,
+            widthPx: 10, heightPx: 10, jpegData: Data([1])
+        ))
+        _ = await h.transport.waitForSentCount(2)
+        func authorize(_ name: String, _ op: DispatchOperation = .ready) {
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: name, basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 1,
+                op: op, action: .authorizeOpen(appName: name)
+            )))
+        }
+        for name in ["Calendar", "Safari", "Notes"] { authorize(name) }
+        let responses = await h.transport.waitForSentCount(5)
+        #expect(responses.compactMap(\.commandResultValue).map(\.status) == [.ok, .ok, .ok])
+        authorize("Calendar", .cancelled)
+        for name in ["Calendar", "Notes", "Notes", "Safari"] {
+            h.transport.simulateServerEnvelope(.applicationOpened(appName: name))
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while raised.count < 2 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(raised == ["Notes", "Safari"])
+    }
+
+    @Test("An occluded physical click returns stale, timestamps the raise, and requires a fresh image")
+    @MainActor
+    func clickStackRefresh() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        func frame(_ id: Int) -> CapturedScreenFrame {
+            CapturedScreenFrame(frameId: id, captureNtpMs: Int64(id), displayGeneration: 1,
+                                geometry: Self.sampleDisplay, widthPx: 10, heightPx: 10, jpegData: Data([1]))
+        }
+        h.capturer.emitFrame(frame(1))
+        _ = await h.transport.waitForSentCount(2)
+        h.executor.nextError = DesktopActionExecutorError.targetOccluded
+        h.capturer.stubbedCaptureNowFrame = frame(2)
+        func click(_ id: String) {
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: id, basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 1,
+                op: .ready, action: .click(point: NormalizedPoint(x: 500, y: 500))
+            )))
+        }
+        click("covered")
+        let sent = await h.transport.waitForSentCount(4)
+        let result = try #require(sent[2].commandResultValue)
+        #expect(result.status == .skippedStale && result.detail == "target_occluded")
+        #expect(result.actionCompletedAtNtpMs != nil)
+        #expect(sent.last?.mediaFrameValue?.frameId == 2)
+        click("retry")
+        #expect(await h.transport.waitForSentCount(5).last?.commandResultValue?.status == .skippedStale)
+        #expect(h.executor.executedActions.isEmpty)
+    }
+
     @Test("Session handshake, frame forwarding, voice playback, and voice.interrupted flush")
     @MainActor
     func handshakeFrameForwardingAndVoiceInterruption() async throws {
@@ -854,6 +957,7 @@ struct SessionCoordinatorClosedLoopTests {
                 widthPx: 1440,
                 heightPx: 900,
                 jpegBase64: jpegBytes.base64EncodedString(),
+                supportsApplicationOpened: true,
                 sentAtNtpMs: sentAt
             )
         )

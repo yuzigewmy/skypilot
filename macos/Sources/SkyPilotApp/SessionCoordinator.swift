@@ -336,6 +336,9 @@ public final class SessionCoordinator: ObservableObject {
     var frontmostBundleId: @MainActor () -> String? = {
         AXWindowInspector.refreshFrontmostAppSnapshotOnMain()?.bundleIdentifier
     }
+    private var recentApplications: [String] = []
+    private var authorizedOpens: [(commandId: String, name: String, deadline: ContinuousClock.Instant)] = []
+    var raiseOpenedApplication: @MainActor (String?, String?) -> Bool = WindowTargetResolver.raiseOpenedApplication
     var axInspectorWithBaseline:
         @Sendable (String?, String?, DisplayGeometry, MultiDisplayLayout?) -> AXWindowInspector.Inspection
     private let installHardwareEventTap: Bool
@@ -536,6 +539,7 @@ public final class SessionCoordinator: ObservableObject {
         try Task.checkCancellation()
         currentDisplayGeneration = 0
         currentMultiDisplayLayout = nil
+        recentApplications.removeAll()
         lastModelCursorCGPoint = nil
         pendingThumbnailPeek = nil
         isConnected = false
@@ -1133,6 +1137,11 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func recordForeground(_ bundleId: String?) {
+        guard let bundleId, bundleId != Bundle.main.bundleIdentifier, bundleId != recentApplications.first else { return }
+        recentApplications = [bundleId] + recentApplications.prefix(1)
+    }
+
     private func observeFocusRouting() {
         let center = NotificationCenter.default
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
@@ -1148,6 +1157,7 @@ public final class SessionCoordinator: ObservableObject {
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 MainActor.assumeIsolated {
                     let snapshot = AXWindowInspector.refreshFrontmostAppSnapshotOnMain(activatedApplication: app)
+                    self?.recordForeground(snapshot?.bundleIdentifier)
                     self?.refreshFocusRouting(frontmostPID: snapshot?.pid)
                 }
             }
@@ -1267,6 +1277,8 @@ public final class SessionCoordinator: ObservableObject {
                 newDisplayGeneration: frame.displayGeneration
             )))
         }
+        let foreground = frontmostBundleId()
+        recordForeground(foreground)
         sendOutboundAsync(
             ClientEnvelope.mediaFrame(
                 MediaFramePayload(
@@ -1282,7 +1294,9 @@ public final class SessionCoordinator: ObservableObject {
                     isPeekingDisplay: frame.isPeekingDisplay,
                     changedRect: frame.changedRect,
                     busyAnimation: frame.busyAnimation,
-                    frontmostBundleId: frontmostBundleId()
+                    frontmostBundleId: foreground,
+                    activeBrowser: recentApplications.first { SafetyGuard.browserBundleIDs.contains($0.lowercased()) },
+                    supportsApplicationOpened: true
                 )
             )
         )
@@ -1339,6 +1353,12 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func refreshAfterWindowChange() async {
+        invalidatedFrameId = screenCapturer.invalidatePendingFrames()
+        await frameFence.requireFreshFrame()
+        requestFreshFrame()
+    }
+
     private func handleServerEnvelope(_ envelope: ServerEnvelope) async {
         switch envelope {
         case let .sessionReady(_, modelLive, _):
@@ -1380,6 +1400,22 @@ public final class SessionCoordinator: ObservableObject {
 
         case let .commandDispatch(payload):
             await handleCommandDispatch(payload)
+
+        case let .applicationOpened(name, scheme):
+            guard let index = authorizedOpens.firstIndex(where: {
+                $0.name == (name ?? "Default Browser") && $0.deadline > .now
+            }) else { return }
+            let id = authorizedOpens.remove(at: index).commandId
+            inFlightCommandTasks[id] = Task { @MainActor in
+                defer { inFlightCommandTasks.removeValue(forKey: id) }
+                // /usr/bin/open can return before the launched app exposes an AX window.
+                for attempt in 0...5 {
+                    if attempt > 0 { try? await Task.sleep(for: .milliseconds(80)) }
+                    guard !Task.isCancelled, !inputMonitor.isInQuietPeriod() else { return }
+                    if raiseOpenedApplication(name, scheme) { break }
+                }
+                await refreshAfterWindowChange()
+            }
 
         case let .sessionError(code, message):
             actionExecutor.emergencyReleaseAllHeldInputs()
@@ -1439,6 +1475,7 @@ public final class SessionCoordinator: ObservableObject {
 
         // 1. Server cancellation handling.
         if payload.op == .cancelled {
+            authorizedOpens.removeAll { $0.commandId == payload.commandId }
             if case let .confirm(confirmId, _, _, _) = payload.action {
                 cursorPanel.cancelConfirmation(confirmId: confirmId)
                 syncConfirmationGateWithCursorPanel()
@@ -1928,7 +1965,7 @@ public final class SessionCoordinator: ObservableObject {
                     sendOutboundAsync(.commandResult(CommandResultPayload(
                         commandId: id, status: result.0, detail: result.1,
                         partialTypedText: result.0 == .ok ? nil : sent.withLock { $0 },
-                        actionCompletedAtNtpMs: result.0 == .ok ? actionCompletedAtNtpMs : nil
+                        actionCompletedAtNtpMs: result.0 == .ok || result.1 == "target_occluded" ? actionCompletedAtNtpMs : nil
                     )))
                 }
             }
@@ -2005,6 +2042,11 @@ public final class SessionCoordinator: ObservableObject {
                 return
             } catch DesktopActionExecutorError.cancelledByInterruption {
                 result = resolveInterruptionCommandStatus()
+                return
+            } catch DesktopActionExecutorError.targetOccluded {
+                result = (.skippedStale, "target_occluded")
+                actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
+                await refreshAfterWindowChange()
                 return
             } catch let issue as AXWindowInspector.ClickIssue {
                 result = (.error, clickFeedback(issue, in: display))
@@ -2140,6 +2182,10 @@ public final class SessionCoordinator: ObservableObject {
             }
         } catch DesktopActionExecutorError.cancelledByInterruption {
             (status, detail) = resolveInterruptionCommandStatus()
+        } catch DesktopActionExecutorError.targetOccluded {
+            (status, detail) = (.skippedStale, "target_occluded")
+            actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
+            await refreshAfterWindowChange()
         } catch is CancellationError {
             (status, detail) = resolveInterruptionCommandStatus()
         } catch let issue as AXWindowInspector.ClickIssue {
@@ -2156,9 +2202,14 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
         guard isSessionActive else { return }
+        if status == .ok, case let .authorizeOpen(name) = action {
+            // A failed open has no completion notice. Allow the gateway's 5s timeout plus transit.
+            authorizedOpens.removeAll { $0.deadline <= .now }
+            authorizedOpens.append((commandId, name, .now + .seconds(6)))
+        }
         sendOutboundAsync(.commandResult(CommandResultPayload(
             commandId: commandId, status: status, detail: detail,
-            actionCompletedAtNtpMs: status == .ok ? actionCompletedAtNtpMs : nil
+            actionCompletedAtNtpMs: status == .ok || detail == "target_occluded" ? actionCompletedAtNtpMs : nil
         )))
 
         if status == .ok && action.kind != .authorizeOpen {
@@ -2183,6 +2234,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func cancelAllInFlightCommandTasks(except preservedID: String? = nil) {
+        authorizedOpens.removeAll()
         interruptStream(.cancelledByUser, "Interrupted preview.")
         for (commandId, task) in inFlightCommandTasks where commandId != preservedID {
             inFlightCommandTasks.removeValue(forKey: commandId)

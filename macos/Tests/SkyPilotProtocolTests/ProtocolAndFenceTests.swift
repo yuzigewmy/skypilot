@@ -17,6 +17,27 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ClientEnvelope Wire Tests
 
+    @Test("A launch notice identifies one application or a default HTTP(S) handler")
+    func applicationOpenedWire() throws {
+        let frame = MediaFramePayload(
+            frameId: 1, captureNtpMs: 1, displayGeneration: 1, widthPx: 2, heightPx: 2,
+            jpegBase64: "YQ==", activeBrowser: "com.google.Chrome", supportsApplicationOpened: true
+        )
+        let data = try encoder.encode(ClientEnvelope.mediaFrame(frame))
+        #expect(try decoder.decode(ClientEnvelope.self, from: data).mediaFrameValue == frame)
+        for fields in [#""appName":"Google Chrome""#, #""urlScheme":"http""#, #""urlScheme":"https""#] {
+            let json = Data("{\"type\":\"application.opened\",\(fields)}".utf8)
+            let notice = try decoder.decode(ServerEnvelope.self, from: json)
+            #expect(try decoder.decode(ServerEnvelope.self, from: encoder.encode(notice)) == notice)
+        }
+        let tooLong = String(repeating: "a", count: 81)
+        for fields in [#""appName":"""#, "\"appName\":\"\(tooLong)\"", #""urlScheme":"file""#,
+                       #""appName":"Safari","urlScheme":"http""#] {
+            let json = Data("{\"type\":\"application.opened\",\(fields)}".utf8)
+            #expect(throws: DecodingError.self) { try decoder.decode(ServerEnvelope.self, from: json) }
+        }
+    }
+
     @Test("Inspect preserves optional composite coordinates, client timestamps and reticle JPEG data")
     func reticleWire() throws {
         for json in [

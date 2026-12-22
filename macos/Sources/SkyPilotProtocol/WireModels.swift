@@ -932,6 +932,8 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
     public let changedRect: NormalizedRect?
     public let busyAnimation: Bool?
     public let frontmostBundleId: String?
+    public let activeBrowser: String?
+    public let supportsApplicationOpened: Bool?
     public package(set) var sentAtNtpMs: Int64?
 
     public init(
@@ -948,6 +950,8 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         changedRect: NormalizedRect? = nil,
         busyAnimation: Bool? = nil,
         frontmostBundleId: String? = nil,
+        activeBrowser: String? = nil,
+        supportsApplicationOpened: Bool? = nil,
         sentAtNtpMs: Int64? = nil
     ) {
         self.frameId = frameId
@@ -963,6 +967,8 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         self.changedRect = changedRect
         self.busyAnimation = busyAnimation
         self.frontmostBundleId = frontmostBundleId
+        self.activeBrowser = activeBrowser
+        self.supportsApplicationOpened = supportsApplicationOpened
         self.sentAtNtpMs = sentAtNtpMs
     }
 
@@ -1076,7 +1082,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
 
     public static func mediaFrame(_ payload: MediaFramePayload) -> ClientEnvelope {
         if payload.hasMultiDisplayMetadata || payload.changedRect != nil || payload.busyAnimation != nil
-            || payload.frontmostBundleId != nil || payload.sentAtNtpMs != nil {
+            || payload.frontmostBundleId != nil || payload.activeBrowser != nil
+            || payload.supportsApplicationOpened != nil || payload.sentAtNtpMs != nil {
             return .mediaFramePayload(payload)
         }
         return .mediaFrame(
@@ -1192,6 +1199,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case changedRect
         case busyAnimation
         case frontmostBundleId
+        case activeBrowser
+        case supportsApplicationOpened
         case sentAtNtpMs
         case text
         case revision
@@ -1308,6 +1317,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     changedRect: changedRect,
                     busyAnimation: busyAnimation,
                     frontmostBundleId: try container.decodeIfPresent(String.self, forKey: .frontmostBundleId),
+                    activeBrowser: try container.decodeIfPresent(String.self, forKey: .activeBrowser),
+                    supportsApplicationOpened: try container.decodeIfPresent(Bool.self, forKey: .supportsApplicationOpened),
                     sentAtNtpMs: try container.decodeIfPresent(Int64.self, forKey: .sentAtNtpMs)
                 )
             )
@@ -1432,6 +1443,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.changedRect, forKey: .changedRect)
             try container.encodeIfPresent(payload.busyAnimation, forKey: .busyAnimation)
             try container.encodeIfPresent(payload.frontmostBundleId, forKey: .frontmostBundleId)
+            try container.encodeIfPresent(payload.activeBrowser, forKey: .activeBrowser)
+            try container.encodeIfPresent(payload.supportsApplicationOpened, forKey: .supportsApplicationOpened)
             try container.encodeIfPresent(payload.sentAtNtpMs, forKey: .sentAtNtpMs)
 
         case let .inputText(text):
@@ -1564,6 +1577,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
     case voiceInterrupted
     case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil)
     case commandDispatch(CommandDispatchPayload)
+    case applicationOpened(appName: String? = nil, urlScheme: String? = nil)
     case sessionError(code: String, message: String)
 
     private enum MessageType: String, Codable {
@@ -1573,6 +1587,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case voiceInterrupted = "voice.interrupted"
         case sessionStatus = "session.status"
         case commandDispatch = "command.dispatch"
+        case applicationOpened = "application.opened"
         case sessionError = "session.error"
     }
 
@@ -1587,6 +1602,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case `final`
         case interactionStatus
         case activeTask
+        case appName
+        case urlScheme
         case code
         case message
     }
@@ -1639,6 +1656,17 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case .commandDispatch:
             self = .commandDispatch(try CommandDispatchPayload(from: decoder))
 
+        case .applicationOpened:
+            let name = try container.decodeIfPresent(String.self, forKey: .appName)
+            let scheme = try container.decodeIfPresent(String.self, forKey: .urlScheme)
+            guard ((1...80).contains(name?.utf16.count ?? 0) && !container.contains(.urlScheme))
+                || (!container.contains(.appName) && (scheme == "https" || scheme == "http")) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .appName, in: container, debugDescription: "Expected an application name or HTTP(S) scheme"
+                )
+            }
+            self = .applicationOpened(appName: name, urlScheme: scheme)
+
         case .sessionError:
             let code = try container.decode(String.self, forKey: .code)
             guard !code.isEmpty else {
@@ -1686,6 +1714,11 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case let .commandDispatch(payload):
             try container.encode(MessageType.commandDispatch, forKey: .type)
             try payload.encode(to: encoder)
+
+        case let .applicationOpened(name, scheme):
+            try container.encode(MessageType.applicationOpened, forKey: .type)
+            try container.encodeIfPresent(name, forKey: .appName)
+            try container.encodeIfPresent(scheme, forKey: .urlScheme)
 
         case let .sessionError(code, message):
             try container.encode(MessageType.sessionError, forKey: .type)

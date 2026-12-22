@@ -1491,13 +1491,15 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         activeDisplayID: UInt32,
         mouseID: UInt32,
         peekStartMouseID: UInt32?,
-        displays: [DisplayGeometry]
+        displays: [DisplayGeometry],
+        fullScreenBounds: CGRect? = nil
     ) -> UInt32? {
         guard displays.contains(where: { $0.id == activeDisplayID }) else { return mouseID }
         if let peekStartMouseID {
             return mouseID == peekStartMouseID ? nil : mouseID
         }
-        return mouseID == activeDisplayID ? nil : mouseID
+        let preferred = fullScreenBounds.flatMap { MultiDisplayCompositor.primaryDisplayID(for: $0, in: displays) } ?? mouseID
+        return preferred == activeDisplayID ? nil : preferred
     }
 
     private func pollDisplaysAndRefreshSecondaryThumbnails(expectedGeneration: UInt64) async {
@@ -1538,7 +1540,9 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             activeDisplayID: currentState.activeDisplayID,
             mouseID: mouseID,
             peekStartMouseID: currentState.peekStartMouseID,
-            displays: geometries
+            displays: geometries,
+            fullScreenBounds: geometries.count > 1 && currentState.peekStartMouseID == nil
+                ? AXWindowInspector.focusedFullScreenBounds() : nil
         )
 
         let stillCurrent = stateLock.withLockUnchecked { state -> Bool in

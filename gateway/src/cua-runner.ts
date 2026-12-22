@@ -5,12 +5,13 @@ import { z } from "zod";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { browserForBundleId } from "./instant-router.js";
-import { launchMacApplication, launchMacUrl } from "./macos-open.js";
+import { launchMacApplication, launchMacUrl, resolveMacOpen, supportsAuthorizeOpen } from "./macos-open.js";
 import {
   isSymbolicHotkey,
   isMutatingAction,
   NormalizedCoordinateSchema,
   NormalizedPointSchema,
+  type ApplicationOpenedEnvelope,
   type CommandResultEnvelope,
   type DesktopAction,
   type InputNackEnvelope,
@@ -1144,6 +1145,7 @@ export function formatSkydivePromptMetadata(params: {
 }
 
 export interface DispatchActionCallbacks {
+  applicationOpened?: (event: ApplicationOpenedEnvelope) => void;
   updatePreview?: (commandId: string, op: "delta" | "ready", action: DesktopAction, userConfirmed?: boolean) => void;
   dispatchAndAwaitResult: (params: {
     preview?: { id: string; timeout: () => void };
@@ -1247,6 +1249,30 @@ export class CuaRunner {
     this.activeAbortController = null;
   }
 
+  public async openApplicationOrUrl(
+    args: Record<string, unknown>, basisFrame: RecordedFrame, signal: AbortSignal = new AbortController().signal,
+  ): Promise<Pick<CommandResultEnvelope, "status" | "detail">> {
+    const browser = browserForBundleId(basisFrame.activeBrowser ?? basisFrame.frontmostBundleId);
+    const { appName, url } = resolveMacOpen(args, browser);
+    const action = { kind: "authorize_open", appName: appName ?? "Default Browser" } as const;
+    const valid = () => this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed;
+    if (!valid()) return { status: "skipped_stale" };
+    this.ax.invalidate();
+    if (supportsAuthorizeOpen(basisFrame)) {
+      const { status, detail } = await this.callbacks.dispatchAndAwaitResult({ action, basisFrame, signal });
+      if (status !== "ok") return { status, detail };
+    }
+    if (signal.aborted) return { status: "cancelled_by_user" };
+    if (!valid()) return { status: "skipped_stale" };
+    if (url) await launchMacUrl(url, appName);
+    else await launchMacApplication(action.appName);
+    if (basisFrame.supportsApplicationOpened && !signal.aborted && valid()) {
+      this.callbacks.applicationOpened?.(appName ? { type: "application.opened", appName } :
+        { type: "application.opened", urlScheme: url!.startsWith("https:") ? "https" : "http" });
+    }
+    return { status: "ok" };
+  }
+
   public async run(params: {
     goal: string;
     maxSteps?: number;
@@ -1326,6 +1352,14 @@ export class CuaRunner {
         };
       }
       let basisFrame: RecordedFrame = initialFrame;
+      const recordOcclusion = (result: CommandResultEnvelope) => {
+        if (result.detail === "target_occluded") {
+          this.afterAction = {
+            frameId: basisFrame.frameId,
+            completedAtNtpMs: result.actionCompletedAtNtpMs ?? basisFrame.captureNtpMs,
+          };
+        }
+      };
       let cursorPosition: NormalizedPoint | null = null;
       const recentConfirmedCommands: string[] = [];
       let guiActionsExecuted = 0;
@@ -1389,6 +1423,7 @@ export class CuaRunner {
               preview = { id, result, action, intent, ready: false, text: "", sent: 0, deferred: false };
               this.previewReceipt = result.then(reply => {
                 this.previewReceipt = undefined;
+                recordOcclusion(reply);
                 if (reply.partialTypedText !== undefined) this.partialTypedText = reply.partialTypedText;
                 if (!preview?.ready || reply.status === "skipped_stale") abortController.abort("preview_rejected");
               });
@@ -1560,21 +1595,24 @@ export class CuaRunner {
           onlyMemoryCallsThisTurn = false;
 
           if (call.name === "open_application_or_url") {
-            this.ax.invalidate();
             const appName =
               typeof call.args.appName === "string" ? call.args.appName.trim() : "";
             const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
             const intent =
               typeof call.args.intent === "string" ? call.args.intent.trim() : undefined;
             try {
-              if (url.length > 0) {
-                await launchMacUrl(url, appName || undefined);
-              } else if (appName.length > 0) {
-                await launchMacApplication(appName);
-              } else {
-                throw new Error("Provide appName and/or url.");
+              const { status, detail } = await this.openApplicationOrUrl(call.args, turnBasis, signal);
+              if (status === "blocked_safety" || status === "cancelled_by_user") {
+                return { status, summary: detail ?? "Application open denied.", stepsExecuted, skippedStaleCount };
               }
-              // The local launcher shares the Mac's wall clock but has no command.result.
+              if (status === "skipped_stale") {
+                sawStaleThisTurn = true;
+                skippedStaleCount += 1;
+                functionResults.push({ callId: call.id, name: call.name, result: { status, detail } });
+                continue;
+              }
+              if (status === "error") throw new Error(detail ?? "Application open failed.");
+              // Authorization precedes the launch. Use completion of the local launcher.
               if (basisFrame.sentAtNtpMs !== undefined) {
                 this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: Date.now() };
               }
@@ -1917,7 +1955,9 @@ export class CuaRunner {
                   `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
                 );
               }
-            } else if (execResult.status === "skipped_stale") {
+            } else if (execResult.status === "skipped_stale" ||
+                       (execResult.status === "error" && execResult.detail === "target_occluded")) {
+              recordOcclusion(execResult);
               skippedStaleCount += 1;
               sawStaleThisTurn = true;
               break;

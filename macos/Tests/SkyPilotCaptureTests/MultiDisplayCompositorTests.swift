@@ -274,6 +274,26 @@ struct MultiDisplayCompositorTests {
         ) == 3)
     }
 
+    @Test("Native full screen follows the largest overlap in global points without undoing a manual peek")
+    func fullScreenFollow() {
+        let left = DisplayGeometry(
+            id: 4, originX: -1920, originY: -280, widthPoints: 1920, heightPoints: 1080, scaleFactor: 1
+        )
+        let window = CGRect(x: -1820, y: -280, width: 1920, height: 1080)
+        func follow(_ active: UInt32, _ peek: UInt32? = nil, _ bounds: CGRect? = nil) -> UInt32? {
+            ScreenStreamCapturer.followDisplayID(
+                activeDisplayID: active, mouseID: 1, peekStartMouseID: peek,
+                displays: [display1, left, display2], fullScreenBounds: bounds
+            )
+        }
+        #expect(follow(1, nil, window) == 4)
+        #expect(follow(4, nil, window) == nil)
+        #expect(follow(2, 1, window) == nil)
+        #expect(follow(2, 4, window) == 1)
+        #expect(follow(4) == 1)
+        #expect(follow(4, nil, window.offsetBy(dx: -3000, dy: 0)) == 1)
+    }
+
     @Test("A display with no AX window has no application-wide fallback")
     func absentAXWindow() {
         let absent = DisplayGeometry(

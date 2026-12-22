@@ -394,6 +394,8 @@ export const MediaFrameEnvelopeSchema = z.object({
   changedRect: area.optional(),
   busyAnimation: z.boolean().optional(),
   frontmostBundleId: z.string().min(1).optional(),
+  activeBrowser: z.string().min(1).optional(),
+  supportsApplicationOpened: z.boolean().optional(),
   displays: z.array(DisplaySummarySchema).optional(),
   activeDisplayId: z.number().int().min(0).max(0xffffffff).optional(),
   mouseDisplayId: z.number().int().min(0).max(0xffffffff).optional(),
@@ -499,6 +501,12 @@ export const SessionStatusEnvelopeSchema = z.object({
 });
 export type SessionStatusEnvelope = z.infer<typeof SessionStatusEnvelopeSchema>;
 
+export const ApplicationOpenedEnvelopeSchema = z.union([
+  z.object({ type: z.literal("application.opened"), appName: AuthorizeOpenActionSchema.shape.appName }).strict(),
+  z.object({ type: z.literal("application.opened"), urlScheme: z.enum(["http", "https"]) }).strict(),
+]);
+export type ApplicationOpenedEnvelope = z.infer<typeof ApplicationOpenedEnvelopeSchema>;
+
 export const CommandDispatchSchema = z.object({
   type: z.literal("command.dispatch"),
   commandId: z.string().min(1),
@@ -525,6 +533,7 @@ export const ServerEnvelopeSchema = z.union([
   VoiceTranscriptEnvelopeSchema,
   VoiceInterruptedEnvelopeSchema,
   SessionStatusEnvelopeSchema,
+  ApplicationOpenedEnvelopeSchema,
   CommandDispatchSchema,
   SessionErrorEnvelopeSchema,
 ]);

@@ -109,7 +109,7 @@ describe("IncrementalToolArgStreamer", () => {
     expect(textOf(new IncrementalToolArgStreamer("type").push(prefix + 'whole"}'))).toEqual("whole");
   });
 
-  it.each(["readyStale", "supersede"])("moves the exact prefix into the very next fresh prompt on %s", async end => {
+  it.each(["readyStale", "supersede", "target_occluded"])("moves the exact prefix into the very next fresh prompt on %s", async end => {
     const fence = new CausalFrameFence();
     const frame = { frameId: 1, displayGeneration: 1, captureNtpMs: 1, jpegBase64: "image", widthPx: 10, heightPx: 10 };
     fence.recordFrame(frame);
@@ -146,18 +146,24 @@ describe("IncrementalToolArgStreamer", () => {
       await new Promise(resolve => setTimeout(resolve, 10));
       expect.soft(requests).toHaveLength(1);
     }
-    finish({ type: "command.result", commandId: "id", status: end === "readyStale" ? "skipped_stale" : "cancelled_by_user",
+    finish({ type: "command.result", commandId: "id", status: end === "supersede" ? "cancelled_by_user" : "skipped_stale",
+      ...(end === "target_occluded" ? { detail: end, actionCompletedAtNtpMs: 3 } : {}),
       partialTypedText: "pa" });
     await first;
     expect.soft(requests[0]!.abortSignal!.aborted).toBe(true);
-    if (end === "readyStale") {
+    if (end !== "supersede") {
       expect.soft(requests).toHaveLength(1);
-      fence.recordFrame({ ...frame, frameId: 2 });
+      fence.recordFrame({ ...frame, frameId: 2, captureNtpMs: 2, sentAtNtpMs: 5 });
       second = runner.run({ goal: "continue" });
+      if (end === "target_occluded") {
+        const fresh = { ...frame, frameId: 3, captureNtpMs: 4 };
+        fence.recordFrame(fresh);
+        runner.notifyFrameRecorded(fresh);
+      }
     }
     await second;
     expect.soft(requests[1]!.promptMetadata).toContain('partialTypedText="pa"');
-    expect.soft(requests[1]!.promptMetadata).toContain("Frame: #2");
+    expect.soft(requests[1]!.promptMetadata).toContain(end === "target_occluded" ? "Frame: #3" : "Frame: #2");
     await runner.run({ goal: "finish" });
     expect(requests[2]!.promptMetadata).not.toContain("partialTypedText");
   });

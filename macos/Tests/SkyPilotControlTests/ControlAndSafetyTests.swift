@@ -168,6 +168,88 @@ struct ControlAndSafetyTests {
         #expect(backend.recordedEvents.isEmpty)
     }
 
+    @Test("Click stack keeps foreign popups above a target and ignores SkyPilot, invisible and unrelated windows")
+    @MainActor
+    func clickStackOrder() throws {
+        func info(_ pid: Int, _ layer: Int, x: Int = -100, alpha: Double = 1) -> [String: Any] {
+            [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha,
+             kCGWindowBounds as String: CGRect(x: x, y: 0, width: 100, height: 100).dictionaryRepresentation]
+        }
+        let stack = WindowTargetResolver.clickStack(
+            [info(42, 99), info(10, 3, x: 0), info(15, 2, alpha: 0), info(18, 3), info(72, 0), info(13, 0)],
+            at: CGPoint(x: -20, y: 12), selfPID: 42
+        )
+        #expect(stack.topPID == 18 && stack.targetPID == 72)
+        let resolver = WindowTargetResolver(foregroundPID: { 17 })
+        #expect(try resolver.backgroundClickPID(CGPoint(x: -20, y: 12), stack) == nil)
+        for layer in [CGWindowLevelKey.dockWindow, .mainMenuWindow, .statusWindow, .popUpMenuWindow] {
+            let point = CGPoint(x: -20, y: 12)
+            let menu = WindowTargetResolver.clickStack(
+                [info(17, Int(CGWindowLevelForKey(layer))), info(72, 0)], at: point, selfPID: 42
+            )
+            #expect(menu.topPID == 17 && menu.targetPID == nil)
+            #expect(try resolver.backgroundClickPID(point, menu) == nil)
+        }
+    }
+
+    @Test("Physical clicks wake the original target without posting through a popup before or during flight")
+    func clickStackObstruction() async throws {
+        let point = NormalizedPoint(x: 247, y: 826)
+        for popupAt in [0, 1, 2] {
+            let backend = MockEventPostingBackend()
+            let raised = OSAllocatedUnfairLock(initialState: [pid_t]())
+            let checks = OSAllocatedUnfairLock(initialState: 0)
+            let resolver = WindowTargetResolver(clickStack: { position in
+                #expect(position == CGPoint(x: 247, y: 826))
+                return checks.withLock { count in
+                    defer { count += 1 }
+                    return .init(topPID: count >= popupAt ? 13 : 72, targetPID: 72)
+                }
+            }, activateAndRaise: { pid in raised.withLock { $0.append(pid) } })
+            let executor = DesktopActionExecutor(
+                backend: backend, windowTargetResolver: resolver, preserveUserCursor: false, sleepBetweenFrames: false
+            )
+            await #expect(throws: DesktopActionExecutorError.targetOccluded) {
+                try await executor.execute(.doubleClick(point: point), in: sampleDisplay) { _, _, _ in }
+            }
+            #expect(raised.withLock { $0 } == [72])
+            #expect(backend.recordedEvents.count == (popupAt == 2 ? 2 : 0))
+        }
+    }
+
+    @Test("A resolved background target survives a layer-zero cover and only a validated AX press may proceed")
+    func clickStackKnownTarget() async throws {
+        for (native, visibleTarget) in [(true, 13 as pid_t?), (false, 13), (false, nil)] {
+            let backend = MockEventPostingBackend()
+            let calls = OSAllocatedUnfairLock(initialState: [String]())
+            let resolver = WindowTargetResolver(
+                backgroundPID: { _ in 72 },
+                clickStack: { _ in .init(topPID: 13, targetPID: visibleTarget) },
+                activateAndRaise: { pid in calls.withLock { $0.append("raise \(pid)") } }
+            )
+            let ax = BackgroundAX(control: { pid, _ in
+                #expect(pid == 72)
+                guard native else { return nil }
+                return .init(role: "AXButton", actions: ["AXPress"], buttonAction: nil) { action in
+                    calls.withLock { $0.append(action) }
+                    return .success
+                }
+            })
+            let executor = DesktopActionExecutor(
+                backend: backend, windowTargetResolver: resolver, preserveUserCursor: false,
+                sleepBetweenFrames: false, backgroundAX: ax
+            )
+            do {
+                try await executor.execute(.click(point: NormalizedPoint(x: 100, y: 200)), in: sampleDisplay) { _, _, _ in }
+                #expect(native)
+            } catch DesktopActionExecutorError.targetOccluded {
+                #expect(!native)
+            }
+            #expect(backend.recordedEvents.isEmpty)
+            #expect(calls.withLock { $0 } == (native ? ["AXPress"] : ["raise 72"]))
+        }
+    }
+
     // MARK: - 1. PointerKinematics Tests
 
     @Test("PointerKinematics durationSeconds handles fast, sub-2pt, non-finite, and 600pt logarithmic calibration")

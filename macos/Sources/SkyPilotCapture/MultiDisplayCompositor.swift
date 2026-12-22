@@ -36,6 +36,19 @@ public enum MultiDisplayCompositor {
     public static let staleThumbnailThresholdSeconds: TimeInterval = 6.0
     public static let defaultMaxJPEGBytes: Int = 180_000
 
+    // AX and CGDisplayBounds both report global points, even across different backing scales.
+    static func primaryDisplayID(for window: CGRect, in displays: [DisplayGeometry]) -> UInt32? {
+        var best: (id: UInt32, area: CGFloat)?
+        for display in displays {
+            let overlap = window.intersection(CGRect(
+                x: display.originX, y: display.originY, width: display.widthPoints, height: display.heightPoints
+            ))
+            let area = overlap.width * overlap.height
+            if area > (best?.area ?? 0) { best = (display.id, area) }
+        }
+        return best?.id
+    }
+
     /// Renders a composite `CGImage` combining:
     /// - Top `Large View`: `activeImage` scaled to `(layout.largeViewWidthPx, layout.largeViewHeightPx)`
     /// - Bottom `132px` `#0B0F18` strip (when `layout.isMultiDisplay == true`): proportional display thumbnails

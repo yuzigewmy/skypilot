@@ -14,6 +14,7 @@ public enum DesktopActionExecutorError: Error, Sendable, Equatable {
     case symbolicHotkeyWhileHeld
     case invalidSymbolicHotkey
     case targetWindowUnavailable
+    case targetOccluded
     case backgroundFocusUnavailable
     case backgroundClearUnavailable
 }
@@ -33,6 +34,7 @@ extension DesktopActionExecutorError: CustomStringConvertible {
         case .symbolicHotkeyWhileHeld:
             return "Use release before a symbolic hotkey when keys or mouse buttons are held."
         case .targetWindowUnavailable: return "No target window at this point."
+        case .targetOccluded: return "target_occluded"
         case .backgroundFocusUnavailable: return "Cannot focus an editable background field at this point."
         case .backgroundClearUnavailable: return "Cannot clear the background field through Accessibility."
         }
@@ -1116,6 +1118,7 @@ public actor DesktopActionExecutor {
     nonisolated private let inputMonitor: PhysicalInputMonitor?
     nonisolated private let windowTargetResolver: WindowTargetResolver
     private let clickPreflight: @Sendable (CGPoint) throws -> Void
+    private let clickStack: (@Sendable (CGPoint) -> WindowTargetResolver.ClickStack)?
     private let backgroundAX: BackgroundAX?
     nonisolated private let preserveUserCursor: Bool
     nonisolated private let animationFPS: Double
@@ -1145,6 +1148,7 @@ public actor DesktopActionExecutor {
         self.inputMonitor = inputMonitor
         self.windowTargetResolver = windowTargetResolver
         self.clickPreflight = clickPreflight
+        self.clickStack = windowTargetResolver.clickStack ?? (sleepBetweenFrames ? WindowTargetResolver.clickStack(at:) : nil)
         self.backgroundAX = backgroundAX
         self.preserveUserCursor = preserveUserCursor
         self.animationFPS = (animationFPS.isFinite && animationFPS > 0.0) ? animationFPS : 120.0
@@ -1556,8 +1560,17 @@ public actor DesktopActionExecutor {
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
         try clickPreflight(target)
-        if tryBackgroundAX, button == .left, clickCount == 1, !hasHeldInputs, let backgroundAX,
-           let pid = try? await windowTargetResolver.backgroundPID(target),
+        let initial = clickStack?(target)
+        let backgroundPID: pid_t?
+        if tryBackgroundAX, button == .left, clickCount == 1, !hasHeldInputs, backgroundAX != nil {
+            backgroundPID = try? await windowTargetResolver.backgroundClickPID(target, initial)
+        } else {
+            backgroundPID = nil
+        }
+        // An already resolved background target can be covered even by another normal window.
+        var targetPID = initial?.targetPID
+        if let initial, let backgroundPID, initial.topPID != backgroundPID { targetPID = backgroundPID }
+        if let backgroundAX, let pid = backgroundPID, targetPID == nil || targetPID == pid,
            let control = try backgroundAX.control(pid, target), let action = control.clickAction {
             try ensureActive(generation: generation)
             switch control.perform(action) {
@@ -1565,6 +1578,11 @@ public actor DesktopActionExecutor {
             case .actionUnsupported: break
             default: throw DesktopActionExecutorError.targetWindowUnavailable
             }
+        }
+        if let targetPID, initial?.topPID != targetPID {
+            try ensureActive(generation: generation)
+            await windowTargetResolver.activateAndRaise(targetPID)
+            throw DesktopActionExecutorError.targetOccluded
         }
         try await animateAICursor(
             to: target,
@@ -1577,10 +1595,13 @@ public actor DesktopActionExecutor {
         let parkedCursor = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
 
         if sleepBetweenFrames {
-            try await activateBackgroundTargetApplicationIfNeeded(
-                at: target,
-                generation: generation
-            )
+            if let targetPID {
+                if clickStack?(target).topPID != targetPID {
+                    await windowTargetResolver.activateAndRaise(targetPID)
+                    throw DesktopActionExecutorError.targetOccluded
+                }
+                try await activateBackgroundTargetApplicationIfNeeded(pid: targetPID, generation: generation)
+            }
             inputMonitor?.expectCursorWarp(to: target)
             backend.warpPhysicalCursor(to: target, reassociate: true)
             backend.postMouseEvent(
@@ -1595,6 +1616,13 @@ public actor DesktopActionExecutor {
 
         await cursorUpdater(target, currentCursorAngleDegrees, true)
         for clickIndex in 1...max(1, clickCount) {
+            if let targetPID, clickStack?(target).topPID != targetPID {
+                await cursorUpdater(target, currentCursorAngleDegrees, false)
+                try ensureActive(generation: generation)
+                if let parkedCursor { restoreParkedPhysicalCursor(parkedCursor) }
+                await windowTargetResolver.activateAndRaise(targetPID)
+                throw DesktopActionExecutorError.targetOccluded
+            }
             try pressMouseButton(
                 button,
                 at: target,
@@ -1766,52 +1794,13 @@ public actor DesktopActionExecutor {
     /// solely by window activation (`NSView.acceptsFirstMouse == false`), matching Skydive's
     /// `SyntheticAppFocusEnforcer` behavior.
     private func activateBackgroundTargetApplicationIfNeeded(
-        at target: CGPoint,
+        pid: pid_t,
         generation: UInt64
     ) async throws {
-        guard let windowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return
-        }
-
-        let selfPID = getpid()
-        var targetOwnerPID: pid_t?
-        for entry in windowList {
-            guard let ownerPIDNum = entry[kCGWindowOwnerPID as String] as? NSNumber else {
-                continue
-            }
-            let pid = pid_t(ownerPIDNum.int32Value)
-            if pid <= 0 || pid == selfPID {
-                continue
-            }
-            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            if layer != 0 {
-                continue
-            }
-            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-            if alpha <= 0.01 {
-                continue
-            }
-            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
-                continue
-            }
-            var rect = CGRect.zero
-            if CGRectMakeWithDictionaryRepresentation(boundsDict, &rect), rect.contains(target) {
-                targetOwnerPID = pid
-                break
-            }
-        }
-
-        guard let targetOwnerPID else {
-            return
-        }
-
         let didActivate = await MainActor.run { () -> Bool in
             let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            guard frontPID != targetOwnerPID,
-                  let app = NSRunningApplication(processIdentifier: targetOwnerPID),
+            guard frontPID != pid,
+                  let app = NSRunningApplication(processIdentifier: pid),
                   !app.isTerminated
             else {
                 return false

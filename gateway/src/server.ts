@@ -15,7 +15,7 @@ import {
 } from "./cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { InstantRouter, type InstantAction } from "./instant-router.js";
-import { launchMacApplication, launchMacUrl } from "./macos-open.js";
+import { supportsAuthorizeOpen } from "./macos-open.js";
 import {
   Gemini4LiveAdapter,
   LiveSessionSupervisor,
@@ -362,7 +362,7 @@ class GatewaySessionConnection {
   private cuaAdapter: CuaModelAdapter | null = null;
   private readonly fence = new CausalFrameFence();
   private readonly instantRouter = new InstantRouter();
-  private liveTurn?: { key: string; toolFirst: boolean; result?: Promise<InstantResult> };
+  private liveTurn?: { key: string; toolFirst: boolean; result?: Promise<InstantResult>; controller?: AbortController };
   private firstFrameWait?: AbortController;
   private cuaRunner: CuaRunner | null = null;
   private readonly liveFrameMinIntervalMs: number;
@@ -434,6 +434,7 @@ class GatewaySessionConnection {
         commandTimeoutMs: this.commandTimeoutMs,
         autoInspectOnStart: this.requireGeminiApiKey,
         callbacks: {
+          applicationOpened: event => this.sendEnvelope(event),
           updatePreview: (commandId, op, action, userConfirmed) => {
             const pending = this.pendingCommands.get(commandId);
             if (!pending || pending.preview === "cancelled") return;
@@ -578,8 +579,15 @@ class GatewaySessionConnection {
     await this.handleText(trimmed);
   }
 
+  private routeInstant(text: string): InstantAction | undefined {
+    const frame = this.fence.latestFrame();
+    const action = this.instantRouter.route(text, frame?.frontmostBundleId);
+    if (action?.kind === "authorize_open" && frame && !supportsAuthorizeOpen(frame)) return;
+    return action;
+  }
+
   private async handleText(text: string): Promise<void> {
-    const action = this.instantRouter.route(text, this.fence.latestFrame()?.frontmostBundleId);
+    const action = this.routeInstant(text);
     if (action) {
       void this.startInstant(action);
     } else {
@@ -589,13 +597,14 @@ class GatewaySessionConnection {
   }
 
   private handleLiveTranscript(text: string): void {
-    const action = this.instantRouter.route(text, this.fence.latestFrame()?.frontmostBundleId);
+    const action = this.routeInstant(text);
     const key = JSON.stringify(action);
     if (this.liveTurn?.toolFirst && this.liveTurn.key === key) {
       this.liveTurn.toolFirst = false;
       return;
     }
-    this.liveTurn = action && { key, toolFirst: false, result: this.startInstant(action) };
+    const controller = action?.kind === "authorize_open" ? new AbortController() : undefined;
+    this.liveTurn = action && { key, toolFirst: false, controller, result: this.startInstant(action, controller?.signal) };
   }
 
   // A Live tool and its input transcription can arrive in either order.
@@ -604,10 +613,14 @@ class GatewaySessionConnection {
       : call.name === "open_application_or_url" && !call.args.url && typeof call.args.appName === "string"
         ? `open ${call.args.appName}` : undefined;
     if (typeof text !== "string") return;
-    const action = this.instantRouter.route(text, this.fence.latestFrame()?.frontmostBundleId);
+    const action = this.routeInstant(text);
     if (!action) return;
     const key = JSON.stringify(action);
-    if (this.liveTurn?.key === key) return this.liveTurn.result;
+    if (this.liveTurn?.key === key) {
+      const { controller, result } = this.liveTurn;
+      if (controller) signal.addEventListener("abort", () => controller.abort(), { once: true });
+      return result;
+    }
     const result = action.kind === "authorize_open" ? this.startInstant(action, signal) : undefined;
     this.liveTurn = { key, toolFirst: true, result };
     return result;
@@ -629,7 +642,10 @@ class GatewaySessionConnection {
     });
   }
 
-  private async executeInstant(action: InstantAction, signal?: AbortSignal): Promise<InstantResult> {
+  private async executeInstant(
+    action: InstantAction | { kind: "open_application_or_url"; args: LiveToolCall["args"] },
+    signal?: AbortSignal,
+  ): Promise<InstantResult> {
     let frame = this.fence.latestFrame();
     if (!frame) {
       const wait = this.firstFrameWait ??= new AbortController();
@@ -637,24 +653,25 @@ class GatewaySessionConnection {
       frame = await this.ensureCuaRunner().runner.waitForValidFrame(this.cuaFreshFrameTimeoutMs ?? 1000, pending);
       if (pending.aborted) return { status: "cancelled_by_user" };
     }
-    if (!frame || !this.fence.validateDispatch(frame.frameId, frame.displayGeneration, action).allowed) {
+    if (!frame) return { status: "skipped_stale", detail: "No current screen frame available." };
+    if (action.kind === "authorize_open" && !supportsAuthorizeOpen(frame)) {
+      return { status: "skipped_stale", detail: "Client cannot authorize application opens." };
+    }
+    if (action.kind === "authorize_open" || action.kind === "open_application_or_url") {
+      try {
+        const args = action.kind === "authorize_open" ? action : action.args;
+        return await this.ensureCuaRunner().runner.openApplicationOrUrl(args, frame, signal);
+      } catch (error) {
+        return { status: "error", detail: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    if (!this.fence.validateDispatch(frame.frameId, frame.displayGeneration, action).allowed) {
       return { status: "skipped_stale", detail: "No current screen frame available." };
     }
     const { status, detail } = await this.dispatchActionAndAwaitResult({
       action, signal, basisFrameId: frame.frameId, basisCaptureNtpMs: frame.captureNtpMs,
       displayGeneration: frame.displayGeneration,
     });
-    if (status === "ok" && action.kind === "authorize_open") {
-      if (this.closed || signal?.aborted) return { status: "cancelled_by_user" };
-      if (!this.fence.validateDispatch(frame.frameId, frame.displayGeneration, action).allowed) {
-        return { status: "skipped_stale" };
-      }
-      try {
-        await launchMacApplication(action.appName);
-      } catch (error) {
-        return { status: "error", detail: error instanceof Error ? error.message : String(error) };
-      }
-    }
     return { status, ...(detail ? { detail } : {}) };
   }
 
@@ -784,6 +801,8 @@ class GatewaySessionConnection {
           ...(msg.changedRect ? { changedRect: msg.changedRect } : {}),
           ...(msg.busyAnimation !== undefined ? { busyAnimation: msg.busyAnimation } : {}),
           ...(msg.frontmostBundleId ? { frontmostBundleId: msg.frontmostBundleId } : {}),
+          ...(msg.activeBrowser ? { activeBrowser: msg.activeBrowser } : {}),
+          ...(msg.supportsApplicationOpened ? { supportsApplicationOpened: true } : {}),
           ...(msg.displays ? { displays: msg.displays } : {}),
           ...(msg.activeDisplayId !== undefined
             ? { activeDisplayId: msg.activeDisplayId }
@@ -1145,46 +1164,21 @@ class GatewaySessionConnection {
       }
 
       if (call.name === "open_application_or_url") {
-        this.cuaRunner?.ax.invalidate();
         const appName =
           typeof call.args.appName === "string" ? call.args.appName.trim() : "";
         const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
         this.pushTrace({
           kind: "native.open",
           ...(appName ? { appName } : {}),
-          ...(url ? { url } : {}),
+          ...(url ? { hasUrl: true } : {}),
         });
-        try {
-          if (url.length > 0) {
-            await launchMacUrl(url, appName || undefined);
-          } else if (appName.length > 0) {
-            await launchMacApplication(appName);
-          } else {
-            throw new Error("Provide appName and/or url.");
-          }
-          await new Promise((r) => setTimeout(r, 450));
-          if (canSendToolResponse()) {
-            await this.supervisor.sendToolResponse([
-              {
-                id: call.id,
-                name: call.name,
-                response: { status: "ok" },
-              },
-            ]);
-          }
-        } catch (err) {
-          if (canSendToolResponse()) {
-            await this.supervisor.sendToolResponse([
-              {
-                id: call.id,
-                name: call.name,
-                response: {
-                  status: "error",
-                  error: err instanceof Error ? err.message : String(err),
-                },
-              },
-            ]);
-          }
+        const result = await this.executeInstant(
+          { kind: call.name, args: call.args }, toolEntry.controller.signal,
+        );
+        if (result.status === "ok") await new Promise((r) => setTimeout(r, 450));
+        if (canSendToolResponse()) {
+          const response = result.status === "error" ? { status: "error", error: result.detail } : result;
+          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
         }
         return;
       }

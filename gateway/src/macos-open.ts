@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { RecordedFrame } from "./frame-fence.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -35,6 +36,21 @@ export function validateHttpUrl(rawUrl: unknown): string {
     throw new Error(`Only http:// and https:// URLs are allowed (got ${parsed.protocol}).`);
   }
   return parsed.toString();
+}
+
+// Clients predating authorize_open cannot decode the command.
+export function supportsAuthorizeOpen(frame: RecordedFrame): boolean {
+  return Boolean(frame.supportsApplicationOpened || frame.activeBrowser || frame.frontmostBundleId ||
+    frame.sentAtNtpMs !== undefined);
+}
+
+export function resolveMacOpen(args: Record<string, unknown>, activeBrowser?: string) {
+  const name = typeof args.appName === "string" ? args.appName.trim() : args.appName;
+  const link = typeof args.url === "string" ? args.url.trim() : args.url;
+  const url = link ? validateHttpUrl(link) : undefined;
+  const appName = name ? validateMacAppName(name) : url ? activeBrowser : undefined;
+  if (!appName && !url) throw new Error("Provide appName and/or url.");
+  return { appName, url };
 }
 
 export async function launchMacApplication(appName: string): Promise<void> {

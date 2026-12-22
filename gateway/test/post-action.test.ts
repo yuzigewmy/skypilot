@@ -210,10 +210,53 @@ describe("post-action observations", () => {
     }
   });
 
+  it("stops a blocked CUA launch before opening or executing the next click", async () => {
+    const launch = vi.spyOn(macOpen, "launchMacApplication").mockResolvedValue(undefined);
+    try {
+      const { actions, outcome } = await run([[call("open_application_or_url", { appName: "Notes" }), click()]],
+        action => action.kind === "authorize_open" ? { status: "blocked_safety", detail: "single app" } : {},
+        { ...frame, supportsApplicationOpened: true });
+      expect(actions).toEqual([{ kind: "inspect" }, { kind: "authorize_open", appName: "Notes" }]);
+      expect(outcome).toMatchObject({ status: "blocked_safety", summary: "single app" });
+      expect(launch).not.toHaveBeenCalled();
+    } finally {
+      launch.mockRestore();
+    }
+  });
+
+  it("keeps validated legacy URL opens free of unsupported enum commands", async () => {
+    const launch = vi.spyOn(macOpen, "launchMacUrl").mockResolvedValue(undefined);
+    try {
+      const { actions } = await run([[call("open_application_or_url", { url: "http://example.test/path", done: true })]],
+        undefined, { ...frame, sentAtNtpMs: undefined });
+      expect(actions).toEqual([{ kind: "inspect" }]);
+      expect(launch).toHaveBeenCalledExactlyOnceWith("http://example.test/path", undefined);
+    } finally {
+      launch.mockRestore();
+    }
+  });
+
   it.each(["target_disabled", "target_nearby 210 300"])("forwards AX preflight feedback %s without retry", async detail => {
     const { requests, count } = await run([[click()]], action => action.kind === "click" ? { status: "error", detail } : {});
     expect(count).toBe(1);
     expect(requests[1]?.functionResults?.[0]).toMatchObject({ isError: true, result: { status: "error", detail } });
+  });
+
+  it.each([190, 201])("requires a post-raise capture for target_occluded (%i)", async captureNtpMs => {
+    const { requests, outcome, count } = await run([[click(), click()]], (action, _, fence) => {
+      if (action.kind === "inspect") return {};
+      fence.recordFrame({ ...frame, frameId: 2, captureNtpMs, sentAtNtpMs: 280, jpegBase64: "new" });
+      return { status: "skipped_stale", detail: "target_occluded", actionCompletedAtNtpMs: 200 };
+    });
+    expect(count).toBe(1);
+    if (captureNtpMs <= 200) {
+      expect(outcome.status).toBe("skipped_stale");
+      expect(requests).toHaveLength(1);
+    } else {
+      expect(requests[1]?.functionResults?.[0]).toMatchObject({
+        result: { status: "skipped_stale", detail: "target_occluded" }, screenshot: { dataBase64: "new" },
+      });
+    }
   });
 
   it("offers the optional reticle in both CUA adapters and attaches it alongside the full desktop", async () => {

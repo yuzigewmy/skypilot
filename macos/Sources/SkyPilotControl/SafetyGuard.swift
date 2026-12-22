@@ -40,7 +40,7 @@ public enum SafetyDecision: Sendable, Equatable {
 }
 
 public enum SafetyGuard {
-    private static let browserBundleIDs: Set<String> = [
+    package static let browserBundleIDs: Set<String> = [
         "com.apple.safari", "com.google.chrome", "company.thebrowser.browser",
         "com.microsoft.edgemac", "com.brave.browser", "org.mozilla.firefox"
     ]

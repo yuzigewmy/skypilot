@@ -59,11 +59,15 @@ public actor ClientFrameFence {
         latestCapturedFrameId = frameId
     }
 
+    package func requireFreshFrame() {
+        minimumValidFrameId = max(minimumValidFrameId, latestCapturedFrameId + 1)
+    }
+
     public func recordUserInterruption(
         scope: InterruptionScope
     ) -> (revision: Int, minimumValidFrameId: Int) {
         interruptionRevision += 1
-        minimumValidFrameId = max(minimumValidFrameId, latestCapturedFrameId + 1)
+        requireFreshFrame()
         if scope == .escape {
             lastEscapeMinimumFrameId = max(lastEscapeMinimumFrameId, minimumValidFrameId)
         }

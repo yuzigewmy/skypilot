@@ -525,6 +525,19 @@ public enum AXWindowInspector {
         return isSecureTextField(role: role, subrole: subrole)
     }
 
+    static func focusedFullScreenBounds() -> CGRect? {
+        guard let pid = currentFrontmostAppSnapshot()?.pid, isValidTargetProcess(pid: pid) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        var aborted = false
+        guard let window = copyAXElementAttribute(
+            app, attribute: kAXFocusedWindowAttribute as CFString, aborted: &aborted
+        ) else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.05)
+        guard copyBoolAttribute(window, attribute: "AXFullScreen" as CFString, aborted: &aborted) == true else { return nil }
+        return copyElementBounds(window, aborted: &aborted)
+    }
+
     static func focusedSecureFieldRect(pid: pid_t) -> CGRect? {
         var aborted = false
         let app = AXUIElementCreateApplication(pid)

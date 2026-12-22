@@ -6,6 +6,14 @@ import Foundation
 /// A nil PID is an identified foreground window. An unresolved point must never
 /// fall back to typing in whichever app happens to own the keyboard.
 public struct WindowTargetResolver: Sendable {
+    public struct ClickStack: Sendable {
+        let topPID: pid_t?
+        let targetPID: pid_t?
+    }
+
+    let clickStack: (@Sendable (CGPoint) -> ClickStack)?
+    let activateAndRaise: @MainActor @Sendable (pid_t) -> Void
+    let backgroundClickPID: @MainActor @Sendable (CGPoint, ClickStack?) throws -> pid_t?
     let backgroundPID: @MainActor @Sendable (CGPoint) throws -> pid_t?
     let focusForTyping: @Sendable (pid_t, CGPoint, Bool) throws -> Void
     let foregroundPID: @MainActor @Sendable () -> pid_t?
@@ -14,7 +22,7 @@ public struct WindowTargetResolver: Sendable {
     let fieldAtPoint: @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement?
 
     public init(
-        backgroundPID: @escaping @MainActor @Sendable (CGPoint) throws -> pid_t? = WindowTargetResolver.resolve,
+        backgroundPID: (@MainActor @Sendable (CGPoint) throws -> pid_t?)? = nil,
         focusForTyping: @escaping @Sendable (pid_t, CGPoint, Bool) throws -> Void = WindowTargetResolver.focus,
         foregroundPID: @escaping @MainActor @Sendable () -> pid_t? = {
             NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -23,14 +31,82 @@ public struct WindowTargetResolver: Sendable {
             NSWorkspace.shared.frontmostApplication.map { ($0.processIdentifier, $0.bundleIdentifier) }
         },
         focusedField: @escaping @MainActor @Sendable (pid_t) -> AXUIElement? = WindowTargetResolver.currentField,
-        fieldAtPoint: @escaping @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement? = WindowTargetResolver.editableField
+        fieldAtPoint: @escaping @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement? = WindowTargetResolver.editableField,
+        clickStack: (@Sendable (CGPoint) -> ClickStack)? = nil,
+        activateAndRaise: @escaping @MainActor @Sendable (pid_t) -> Void = { _ = WindowTargetResolver.raiseApplication(pid: $0) }
     ) {
-        self.backgroundPID = backgroundPID
+        self.clickStack = clickStack
+        self.activateAndRaise = activateAndRaise
+        self.backgroundPID = backgroundPID ?? WindowTargetResolver.resolve
+        self.backgroundClickPID = { point, stack in
+            if let backgroundPID { return try backgroundPID(point) }
+            // SafetyGuard also inspects windows behind untitled system menus. They are not click targets.
+            guard let pid = stack?.targetPID, stack?.topPID == pid else { return nil }
+            return Self.backgroundTarget(pid: pid, frontmostPID: foregroundPID())
+        }
         self.focusForTyping = focusForTyping
         self.foregroundPID = foregroundPID
         self.frontmostApplication = frontmostApplication
         self.focusedField = focusedField
         self.fieldAtPoint = fieldAtPoint
+    }
+
+    static func clickStack(at point: CGPoint) -> ClickStack {
+        let windows = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]]
+        return clickStack(windows ?? [], at: point, selfPID: getpid())
+    }
+
+    static func clickStack(_ windows: [[String: Any]], at point: CGPoint, selfPID: pid_t) -> ClickStack {
+        var topPID: pid_t?
+        for info in windows {
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid > 0, pid != selfPID, (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  let raw = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: raw), bounds.contains(point) else { continue }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.int32Value ?? 0
+            if topPID == nil {
+                topPID = pid
+                // A menu or Dock click has no application-window target behind it.
+                if [CGWindowLevelKey.dockWindow, .mainMenuWindow, .statusWindow, .popUpMenuWindow]
+                    .contains(where: { CGWindowLevelForKey($0) == layer }) { break }
+            }
+            if layer == 0 { return ClickStack(topPID: topPID, targetPID: pid) }
+        }
+        return ClickStack(topPID: topPID, targetPID: nil)
+    }
+
+    @MainActor
+    package static func raiseOpenedApplication(appName: String?, urlScheme: String?) -> Bool {
+        let workspace = NSWorkspace.shared
+        let target: NSRunningApplication?
+        if let appName {
+            let name = appName.lowercased()
+            target = workspace.runningApplications.first { app in
+                let bundleName = app.bundleURL?.lastPathComponent.lowercased()
+                return app.localizedName?.lowercased() == name || bundleName == name || bundleName == name + ".app"
+            }
+        } else if let urlScheme, let url = URL(string: "\(urlScheme)://example.invalid"),
+                  let handler = workspace.urlForApplication(toOpen: url) {
+            target = workspace.runningApplications.first { $0.bundleURL == handler }
+        } else {
+            return false
+        }
+        guard let target, target.isFinishedLaunching else { return false }
+        return raiseApplication(pid: target.processIdentifier)
+    }
+
+    @MainActor
+    public static func raiseApplication(pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+        app.activate()
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.05)
+        guard let window = SafetyGuard.copyAXElementAttribute(kAXFocusedWindowAttribute as CFString, from: element)
+            ?? SafetyGuard.copyAXElementAttribute(kAXMainWindowAttribute as CFString, from: element) else { return false }
+        AXUIElementSetMessagingTimeout(window, 0.05)
+        return AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success
     }
 
     public static func currentField(pid: pid_t) -> AXUIElement? {
@@ -48,14 +124,19 @@ public struct WindowTargetResolver: Sendable {
         guard let pid = context.targetPointPID else {
             throw DesktopActionExecutorError.targetWindowUnavailable
         }
+        return backgroundTarget(pid: pid, frontmostPID: context.frontmostPID)
+    }
+
+    @MainActor
+    private static func backgroundTarget(pid: pid_t, frontmostPID: pid_t?) -> pid_t? {
         let selfPID = ProcessInfo.processInfo.processIdentifier
         if NSApp?.keyWindow == nil,
-           context.frontmostPID == selfPID,
+           frontmostPID == selfPID,
            isTopmostNonSelfApplicationWindow(pid: pid, selfPID: selfPID) {
             return nil
         }
         // The nonactivating launcher can own keyboard focus without changing frontmostApplication.
-        return pid == context.frontmostPID && NSApp?.keyWindow == nil ? nil : pid
+        return pid == frontmostPID && NSApp?.keyWindow == nil ? nil : pid
     }
 
     private static func isTopmostNonSelfApplicationWindow(pid: pid_t, selfPID: pid_t) -> Bool {
