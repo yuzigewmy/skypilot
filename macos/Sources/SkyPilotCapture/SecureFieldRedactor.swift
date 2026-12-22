@@ -5,14 +5,15 @@ import CoreText
 import SkyPilotProtocol
 
 actor SecureFieldMonitor {
-    func snapshot(for displays: [DisplayGeometry]) async -> SecureFieldRedactor? {
+    func snapshot(for displays: [DisplayGeometry], targetPID: pid_t? = nil) async -> SecureFieldRedactor? {
         let (secureInput, pid) = await MainActor.run {
-            (IsSecureEventInputEnabled(), AXWindowInspector.refreshFrontmostAppSnapshotOnMain()?.pid)
+            (IsSecureEventInputEnabled(), targetPID ?? AXWindowInspector.refreshFrontmostAppSnapshotOnMain()?.pid)
         }
         let trusted = AXIsProcessTrusted()
-        let focused = trusted ? pid.flatMap { AXWindowInspector.focusedSecureFieldRect(pid: $0) } : nil
+        if targetPID != nil && !trusted { return nil }
+        let focused = trusted ? pid.flatMap { AXWindowInspector.focusedSecureFieldRect(pid: $0, targetPID: targetPID) } : nil
         if secureInput && focused == nil { return nil }
-        guard let rects = trusted ? AXWindowInspector.visibleSecureFieldRects() : [] else { return nil }
+        guard let rects = trusted ? AXWindowInspector.visibleSecureFieldRects(targetPID: targetPID) : [] else { return nil }
         return SecureFieldRedactor(rects: rects, focusedRect: focused, secureInput: secureInput, displays: displays)
     }
 }

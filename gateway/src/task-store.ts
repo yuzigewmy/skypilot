@@ -39,6 +39,12 @@ const CJK_CHAR_RE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const NON_WORD_SYMBOL_RE = /[^\p{L}\p{N}_\s]/u;
 
+export interface RoutineStep {
+  bundleId: string;
+  role: string;
+  title: string;
+}
+
 export type TaskStatus = "active" | "paused" | "dismissed" | "finished";
 export type ManageTaskAction = "activate" | "pause" | "dismiss" | "finish";
 export type VfsMemoryAction =
@@ -894,6 +900,11 @@ export class TaskCheckpointStore {
         updated_at_ms INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS routines (
+        name TEXT PRIMARY KEY,
+        steps TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS history_entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id INTEGER NOT NULL,
@@ -1004,6 +1015,17 @@ export class TaskCheckpointStore {
       .prepare("SELECT int_value FROM store_meta WHERE key = 'generation'")
       .get() as { int_value: number } | undefined;
     return row ? Number(row.int_value) : 0;
+  }
+
+  public saveRoutine(name: string, steps: RoutineStep[]): void {
+    this.db.prepare(`INSERT INTO routines(name, steps) VALUES (?, ?)
+      ON CONFLICT(name) DO UPDATE SET steps = excluded.steps`)
+      .run(name, JSON.stringify(steps, ["bundleId", "role", "title"]));
+  }
+
+  public getRoutine(name: string): RoutineStep[] | undefined {
+    const row = this.db.prepare("SELECT steps FROM routines WHERE name = ?").get(name);
+    return row && JSON.parse(row.steps as string);
   }
 
   public getActiveTask(): TaskRecord | null {

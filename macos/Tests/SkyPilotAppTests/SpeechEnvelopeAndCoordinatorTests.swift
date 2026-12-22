@@ -175,6 +175,7 @@ final class MockDesktopActionExecutor: DesktopActionExecuting, @unchecked Sendab
     private var _emergencyReleaseCount = 0
     var nextError: (any Error)?
     var artificialDelayMs: Int = 0
+    var onExecute: (@Sendable () -> Void)?
 
     var executedActions: [DesktopAction] {
         lock.lock()
@@ -204,6 +205,7 @@ final class MockDesktopActionExecutor: DesktopActionExecuting, @unchecked Sendab
             throw injectedError
         }
 
+        onExecute?()
         let delayMs = lock.withLock { artificialDelayMs }
         if delayMs > 0 {
             try await Task.sleep(for: .milliseconds(delayMs), clock: .continuous)

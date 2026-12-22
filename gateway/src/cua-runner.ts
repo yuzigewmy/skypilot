@@ -4,6 +4,7 @@ import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { SemanticResolver } from "./ax-resolver.js";
+import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
 import { browserForBundleId } from "./instant-router.js";
 import { launchMacApplication, launchMacUrl, resolveMacOpen, supportsAuthorizeOpen } from "./macos-open.js";
 import {
@@ -1153,6 +1154,7 @@ export interface DispatchActionCallbacks {
     action: DesktopAction;
     intent?: string;
     userConfirmed?: boolean;
+    requiredBundleId?: string;
     signal: AbortSignal;
   }) => Promise<CommandResultEnvelope>;
   dispatchConfirmAndAwaitDecision: (params: {
@@ -1197,6 +1199,7 @@ export class CuaRunner {
   private readonly autoInspectOnStart: boolean;
 
   private activeAbortController: AbortController | null = null;
+  private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
   private partialTypedText?: string;
@@ -1229,6 +1232,10 @@ export class CuaRunner {
   }
 
   public notifyFrameRecorded(frame: RecordedFrame): void {
+    if (this.routineTarget?.bundleId && (frame.frontmostBundleId !== this.routineTarget.bundleId ||
+        frame.displayGeneration !== this.routineTarget.displayGeneration || frame.isPeekingDisplay)) {
+      this.activeAbortController?.abort("application_changed");
+    }
     if (this.streamGeneration !== undefined && frame.displayGeneration > this.streamGeneration) {
       this.activeAbortController?.abort("display_changed");
     }
@@ -1239,7 +1246,7 @@ export class CuaRunner {
 
   public notifyNack(nack: InputNackEnvelope): void {
     this.ax.invalidate();
-    if (nack.scope === "escape" || this.streamGeneration !== undefined) {
+    if (nack.scope === "escape" || this.streamGeneration !== undefined || this.routineTarget) {
       this.activeAbortController?.abort(nack.scope);
     }
   }
@@ -1275,6 +1282,7 @@ export class CuaRunner {
 
   public async run(params: {
     goal: string;
+    routine?: RoutineCommand;
     maxSteps?: number;
     signal?: AbortSignal;
   }): Promise<CuaRunOutcome> {
@@ -1284,6 +1292,7 @@ export class CuaRunner {
 
     const abortController = new AbortController();
     this.activeAbortController = abortController;
+    this.routineTarget = params.routine ? {} : undefined;
     this.streamGeneration = undefined;
     const { signal } = abortController;
     let preview: {
@@ -1352,6 +1361,11 @@ export class CuaRunner {
         };
       }
       let basisFrame: RecordedFrame = initialFrame;
+      signal.throwIfAborted();
+      const routine = params.routine && new SavedRoutine(params.routine, this.taskStore!, initialFrame);
+      if (routine) {
+        this.routineTarget = { bundleId: routine.bundleId, displayGeneration: initialFrame.displayGeneration };
+      }
       const recordOcclusion = (result: CommandResultEnvelope) => {
         if (result.detail === "target_occluded") {
           this.afterAction = {
@@ -1367,7 +1381,7 @@ export class CuaRunner {
       let consecutiveRefusals = 0;
 
       let initialAxSnapshot: string | undefined;
-      if (this.autoInspectOnStart && !signal.aborted) {
+      if (!routine && this.autoInspectOnStart && !signal.aborted) {
         initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550);
       }
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
@@ -1393,12 +1407,37 @@ export class CuaRunner {
         this.fence.changedSince(before.frameId) ||
         (after.sentAtNtpMs === undefined && hasMeaningfulFrameChange(before.jpegBase64, after.jpegBase64));
 
+      const unchangedRoutineFrame = () => {
+        signal.throwIfAborted();
+        const frame = this.getValidLatestFrame();
+        if (!frame || visualChange(basisFrame, frame)) throw new Error("The routine target changed.");
+        return frame;
+      };
+
       let lastInjectedMemoryGeneration = this.taskStore
         ? this.taskStore.getGeneration()
         : -1;
-      const bootstrapMemory = this.taskStore?.buildBootstrapMemoryContext();
+      const bootstrapMemory = !routine && this.taskStore?.buildBootstrapMemoryContext();
 
       const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
+        if (routine) {
+          signal.throwIfAborted();
+          const turn = await routine.nextTurn(stepsExecuted, request, basisFrame, this.adapter, async () => {
+            const result = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+              basisFrame, action: { kind: "inspect", localOnly: true }, signal,
+            }));
+            // Check the model's original frame before advancing to the inspected frame.
+            const frame = unchangedRoutineFrame();
+            const snapshot = this.ax.current(frame);
+            if (result.status !== "ok" || snapshot?.bundleId !== routine.bundleId) {
+              throw new Error("Cannot verify the routine's app and controls.");
+            }
+            basisFrame = frame;
+            return snapshot.controls;
+          });
+          unchangedRoutineFrame();
+          return turn;
+        }
         const revision = this.fence.getLatestNackRevision();
         const turn = await this.adapter.nextTurn({
           ...request,
@@ -1452,7 +1491,7 @@ export class CuaRunner {
           cursorPosition,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
-          partialTypedText: this.takePartialTypedText(),
+          partialTypedText: routine ? undefined : this.takePartialTypedText(),
           ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
         screenshot: {
@@ -1487,7 +1526,7 @@ export class CuaRunner {
         if (!refused && turn.calls.length === 0) {
           return {
             status: "ok",
-            summary: turn.outputText ?? `Completed desktop automation for: ${params.goal}`,
+            summary: routine?.finish() ?? turn.outputText ?? `Completed desktop automation for: ${params.goal}`,
             stepsExecuted,
             skippedStaleCount,
           };
@@ -1797,6 +1836,10 @@ export class CuaRunner {
 
             // 2. Evaluate per-step intent ONLY (never overall goal) + model safety_decision!
             const risk = isHighRiskIntent(action, mapped.intent);
+            const title = routine?.recordingTitle;
+            if (title && (requiresModelSafetyAck || risk.highRisk) && !isHighRiskIntent(action, title).highRisk) {
+              throw new Error("This confirmation cannot be reproduced from the control's label.");
+            }
             if ((requiresModelSafetyAck && !acknowledgedModelSafety) || risk.highRisk) {
               const confirmId = `cfm_${crypto.randomUUID()}`;
               const confirmPoint = targetPointForConfirm(action);
@@ -1880,6 +1923,7 @@ export class CuaRunner {
             }
 
             // 3. Dispatch validated action to macOS client
+            if (routine) unchangedRoutineFrame();
             if (isMutatingAction(action)) this.ax.invalidate();
             let execResult: CommandResultEnvelope;
             if (preview) {
@@ -1894,6 +1938,7 @@ export class CuaRunner {
                 basisFrame: matched ? resolvedFrame! : basisFrame,
                 action,
                 intent: mapped.intent,
+                requiredBundleId: routine?.bundleId,
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
                 signal,
               });
@@ -1918,6 +1963,8 @@ export class CuaRunner {
               }
               if (execResult.actionCompletedAtNtpMs !== undefined) {
                 this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: execResult.actionCompletedAtNtpMs };
+              } else if (routine) {
+                throw new Error("Missing completion time for the routine click.");
               }
               if (action.kind === "hold") {
                 heldFrame = basisFrame;
@@ -1981,6 +2028,13 @@ export class CuaRunner {
             }
           }
 
+          if (routine) {
+            if (callStatus !== "ok" || callNewDisplayGeneration !== undefined) {
+              throw new Error(callDetail ?? "The routine click could not be completed.");
+            }
+            const stale = await observeAfterAction();
+            if (stale) return stale;
+          }
           if (callStatus === "ok") {
             lastExecutedIntent = mapped.intent ?? lastExecutedIntent;
             terminalDoneRequested =
@@ -2039,9 +2093,9 @@ export class CuaRunner {
         ) {
           return {
             status: "ok",
-            summary: lastExecutedIntent
+            summary: routine?.finish() ?? (lastExecutedIntent
               ? `Completed: ${lastExecutedIntent}`
-              : `Completed desktop automation for: ${params.goal}`,
+              : `Completed desktop automation for: ${params.goal}`),
             stepsExecuted,
             skippedStaleCount,
           };
@@ -2197,7 +2251,7 @@ export class CuaRunner {
             visualChanged,
             feedback,
             sawStaleInterruption: sawStaleThisTurn,
-            partialTypedText: this.takePartialTypedText(),
+            partialTypedText: routine ? undefined : this.takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
               ? { memoryLoopNudge: true }
               : {}),
@@ -2210,6 +2264,7 @@ export class CuaRunner {
         });
       }
 
+      if (routine) throw new Error("Routine stopped before completion.");
       if (
         guiActionsExecuted === 0 &&
         (!turn.outputText || turn.outputText.trim().length === 0)
@@ -2254,6 +2309,7 @@ export class CuaRunner {
       }
       await releaseHeldInputs();
       if (this.activeAbortController === abortController) {
+        this.routineTarget = undefined;
         this.streamGeneration = undefined;
         this.activeAbortController = null;
       }

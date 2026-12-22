@@ -222,7 +222,7 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
         event.flags = []
         event.location = point
         event.setIntegerValueField(.eventSourceUserData, value: userData)
-        eventSink(event)
+        post(event, to: DesktopActionExecutor.requiredTarget?.pid)
     }
 
     public func postKeyEvent(
@@ -1084,6 +1084,8 @@ public final class LiveTypingTarget {
 /// AI cursor overlay without moving the user's parked physical pointer, atomic warp/restore around
 /// synthetic clicks/drags, `0x534B5944` event tagging, and `< 2ms` nonisolated emergency release).
 public actor DesktopActionExecutor {
+    @TaskLocal package static var requiredTarget: (pid: pid_t, windowID: CGWindowID?)?
+
     private struct HeldMouseInput: Sendable, Equatable {
         var button: MouseButton
         var location: CGPoint
@@ -1269,6 +1271,7 @@ public actor DesktopActionExecutor {
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
         if let target {
+            try requireTarget(at: target.point, resolvedPID: target.pid)
             try ensureActive(generation: target.generation)
             if let error = preflightError(for: .type(text: text)) { throw error }
             if point != nil, let position = target.point {
@@ -1297,6 +1300,7 @@ public actor DesktopActionExecutor {
             if sleepBetweenFrames {
                 try await performCancellableWait(milliseconds: 24, generation: executionGeneration)
             }
+            try requireTarget(at: screenTarget)
         }
         try await performTyping(
             text: text, pressEnter: false, clearFirst: false,
@@ -1381,14 +1385,16 @@ public actor DesktopActionExecutor {
 
         case let .hold(point, button, keys):
             let target = CoordinateMapper.toScreenPoint(point, in: display)
-            let (modifiers, primaryKeys) = try resolveHotkeyKeys(keys)
+            let (modifiers, primaryKeys) = try Self.resolveHotkeyKeys(keys)
             let targetPID = try await windowTargetResolver.backgroundPID(target)
+            try requireTarget(at: target, resolvedPID: targetPID)
             try ensureActive(generation: executionGeneration)
             if let targetPID { inputMonitor?.setAIBackgroundTargetPID(targetPID) }
             do {
                 try await animateAICursor(
                     to: target, preset: .balanced, generation: executionGeneration, cursorUpdater: cursorUpdater
                 )
+                try requireTarget(at: target)
                 if let error = preflightError(for: action) { throw error }
                 var flags = syncHeldState.withLock { $0.modifiers }
                 for key in modifiers + primaryKeys {
@@ -1434,6 +1440,8 @@ public actor DesktopActionExecutor {
             if let point {
                 let target = CoordinateMapper.toScreenPoint(point, in: display)
                 targetPID = try await windowTargetResolver.backgroundPID(target)
+                try await requireForeground()
+                try requireTarget(at: target, resolvedPID: targetPID)
                 try ensureActive(generation: executionGeneration)
                 if let targetPID {
                     inputMonitor?.setAIBackgroundTargetPID(targetPID)
@@ -1454,6 +1462,7 @@ public actor DesktopActionExecutor {
                         }
                     }
                     try ensureActive(generation: executionGeneration)
+                    try requireTarget(at: target)
                     try windowTargetResolver.focusForTyping(targetPID, target, clearFirst)
                     if !clearFirst, original == "\n", let field {
                         try ensureActive(generation: executionGeneration)
@@ -1473,6 +1482,7 @@ public actor DesktopActionExecutor {
                         try await performCancellableWait(milliseconds: 24, generation: executionGeneration)
                     }
                 }
+                try requireTarget(at: target)
             }
             try await performTyping(
                 text: text,
@@ -1490,6 +1500,7 @@ public actor DesktopActionExecutor {
                 else { throw DesktopActionExecutorError.cancelledByInterruption }
                 targetPID = app.pid
             }
+            try await requireForeground()
             try performHotkey(keys: keys, generation: executionGeneration, targetPID: targetPID)
 
         case let .wait(milliseconds):
@@ -1505,6 +1516,20 @@ public actor DesktopActionExecutor {
     }
 
     // MARK: - Pointer Execution Helpers
+
+    private func requireTarget(at point: CGPoint?, resolvedPID: pid_t? = nil) throws {
+        guard let target = Self.requiredTarget else { return }
+        if let resolvedPID, resolvedPID != target.pid { throw DesktopActionExecutorError.targetOccluded }
+        if let point, clickStack?(point).matches(pid: target.pid, windowID: target.windowID) != true {
+            throw DesktopActionExecutorError.targetOccluded
+        }
+    }
+
+    private func requireForeground() async throws {
+        if let target = Self.requiredTarget, await windowTargetResolver.foregroundPID() != target.pid {
+            throw DesktopActionExecutorError.targetOccluded
+        }
+    }
 
     private func restoreParkedPhysicalCursor(_ parked: CGPoint) {
         inputMonitor?.expectCursorWarp(to: parked)
@@ -1535,6 +1560,7 @@ public actor DesktopActionExecutor {
             try ensureActive(generation: generation)
             let isFinalPoint = (index == trajectory.count - 1)
             for mouse in held {
+                try requireTarget(at: point, resolvedPID: mouse.targetPID)
                 updateHeldMouseLocation(button: mouse.button, to: point, generation: generation)
                 try ensureActive(generation: generation)
                 backend.postMouseEvent(
@@ -1549,6 +1575,7 @@ public actor DesktopActionExecutor {
                 try await sleepOneFrame(generation: generation)
             }
         }
+        try await requireForeground()
     }
 
     private func performClickSequence(
@@ -1559,20 +1586,27 @@ public actor DesktopActionExecutor {
         generation: UInt64,
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
+        try requireTarget(at: target)
         try clickPreflight(target)
         let initial = clickStack?(target)
+        if let required = Self.requiredTarget, initial?.matches(pid: required.pid, windowID: required.windowID) != true {
+            throw DesktopActionExecutorError.targetOccluded
+        }
         let backgroundPID: pid_t?
         if tryBackgroundAX, button == .left, clickCount == 1, !hasHeldInputs, backgroundAX != nil {
             backgroundPID = try? await windowTargetResolver.backgroundClickPID(target, initial)
         } else {
             backgroundPID = nil
         }
+        try requireTarget(at: target, resolvedPID: backgroundPID)
         // An already resolved background target can be covered even by another normal window.
         var targetPID = initial?.targetPID
         if let initial, let backgroundPID, initial.topPID != backgroundPID { targetPID = backgroundPID }
         if let backgroundAX, let pid = backgroundPID, targetPID == nil || targetPID == pid,
            let control = try backgroundAX.control(pid, target), let action = control.clickAction {
+            try await requireForeground()
             try ensureActive(generation: generation)
+            try requireTarget(at: target, resolvedPID: pid)
             switch control.perform(action) {
             case .success: return
             case .actionUnsupported: break
@@ -1591,10 +1625,11 @@ public actor DesktopActionExecutor {
             cursorUpdater: cursorUpdater
         )
         try ensureActive(generation: generation)
+        try requireTarget(at: target)
 
-        let parkedCursor = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
+        let parkedCursor = preserveUserCursor && Self.requiredTarget == nil ? backend.currentPhysicalCursorLocation() : nil
 
-        if sleepBetweenFrames {
+        if sleepBetweenFrames && Self.requiredTarget == nil {
             if let targetPID {
                 if clickStack?(target).topPID != targetPID {
                     await windowTargetResolver.activateAndRaise(targetPID)
@@ -1616,7 +1651,8 @@ public actor DesktopActionExecutor {
 
         await cursorUpdater(target, currentCursorAngleDegrees, true)
         for clickIndex in 1...max(1, clickCount) {
-            if let targetPID, clickStack?(target).topPID != targetPID {
+            try await requireForeground()
+            if Self.requiredTarget == nil, let targetPID, clickStack?(target).topPID != targetPID {
                 await cursorUpdater(target, currentCursorAngleDegrees, false)
                 try ensureActive(generation: generation)
                 if let parkedCursor { restoreParkedPhysicalCursor(parkedCursor) }
@@ -1667,7 +1703,7 @@ public actor DesktopActionExecutor {
         )
         try ensureActive(generation: generation)
 
-        let parkedCursor = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
+        let parkedCursor = preserveUserCursor && Self.requiredTarget == nil ? backend.currentPhysicalCursorLocation() : nil
 
         try pressMouseButton(.left, at: startPoint, clickState: 1, generation: generation)
         defer {
@@ -1690,6 +1726,7 @@ public actor DesktopActionExecutor {
             try ensureActive(generation: generation)
 
             if index > 0 || dragPoints.count == 1 {
+                try requireTarget(at: point)
                 updateHeldMouseLocation(button: .left, to: point, generation: generation)
                 try ensureActive(generation: generation)
 
@@ -1698,7 +1735,7 @@ public actor DesktopActionExecutor {
                     button: .left,
                     at: point,
                     clickState: 1,
-                    userData: kSkyPilotSyntheticEventTag, targetPID: nil, flags: syncHeldState.withLock { $0.modifiers }
+                    userData: kSkyPilotSyntheticEventTag, targetPID: Self.requiredTarget?.pid, flags: syncHeldState.withLock { $0.modifiers }
                 )
                 try ensureActive(generation: generation)
 
@@ -1737,9 +1774,12 @@ public actor DesktopActionExecutor {
         )
         try ensureActive(generation: generation)
 
-        let parked = preserveUserCursor ? backend.currentPhysicalCursorLocation() : nil
-        inputMonitor?.expectCursorWarp(to: target)
-        backend.warpPhysicalCursor(to: target, reassociate: sleepBetweenFrames || !preserveUserCursor)
+        try requireTarget(at: target)
+        let parked = preserveUserCursor && Self.requiredTarget == nil ? backend.currentPhysicalCursorLocation() : nil
+        if Self.requiredTarget == nil {
+            inputMonitor?.expectCursorWarp(to: target)
+            backend.warpPhysicalCursor(to: target, reassociate: sleepBetweenFrames || !preserveUserCursor)
+        }
 
         if sleepBetweenFrames {
             backend.postMouseEvent(
@@ -1747,7 +1787,7 @@ public actor DesktopActionExecutor {
                 button: .left,
                 at: target,
                 clickState: 1,
-                userData: kSkyPilotSyntheticEventTag, targetPID: nil, flags: syncHeldState.withLock { $0.modifiers }
+                userData: kSkyPilotSyntheticEventTag, targetPID: Self.requiredTarget?.pid, flags: syncHeldState.withLock { $0.modifiers }
             )
             try await performCancellableWait(milliseconds: 14, generation: generation)
 
@@ -1757,7 +1797,9 @@ public actor DesktopActionExecutor {
             var remainingY = deltaY
 
             for stepIdx in 0..<stepCount {
+                try await requireForeground()
                 try ensureActive(generation: generation)
+                try requireTarget(at: target)
                 let stepsLeft = stepCount - stepIdx
                 let chunkX = stepsLeft == 1 ? remainingX : (remainingX / stepsLeft)
                 let chunkY = stepsLeft == 1 ? remainingY : (remainingY / stepsLeft)
@@ -1830,8 +1872,10 @@ public actor DesktopActionExecutor {
         let useValue = (replace || !canInsert) && field.writable(kAXValueAttribute)
         guard useValue || canInsert else { return false }
         try ensureActive(generation: generation)
+        try requireTarget(at: point, resolvedPID: pid)
         if replace && !useValue && field.selection != range && !field.setSelection(range) { return false }
         try ensureActive(generation: generation)
+        try requireTarget(at: point)
         if useValue {
             field.write(kAXValueAttribute, expected)
         } else {
@@ -1857,6 +1901,7 @@ public actor DesktopActionExecutor {
         guard try await windowTargetResolver.backgroundPID(point) == pid, field.isCurrent() else {
             throw DesktopActionExecutorError.targetWindowUnavailable
         }
+        try requireTarget(at: point)
         try ensureActive(generation: generation)
         if useValue {
             _ = field.setSelection(NSRange(location: range.location + text.utf16.count, length: 0))
@@ -1884,6 +1929,7 @@ public actor DesktopActionExecutor {
         didType: (@Sendable (Character) -> Void)? = nil
     ) async throws {
         try ensureActive(generation: generation)
+        try await requireForeground()
         if targetPID == nil { periodSubstitutionGuard.acquire() }
         defer {
             if targetPID == nil { periodSubstitutionGuard.release() }
@@ -1919,6 +1965,7 @@ public actor DesktopActionExecutor {
 
         for character in text {
             try ensureActive(generation: generation)
+            try await requireForeground()
             let key: (keyCode: CGKeyCode, flags: CGEventFlags, unicodeText: String?)
             if character == "\n" || character == "\r" || character == "\r\n" {
                 key = (KeyCodeMapper.returnKeyCode, [], nil)
@@ -1954,6 +2001,7 @@ public actor DesktopActionExecutor {
             if sleepBetweenFrames && !text.isEmpty {
                 try await performCancellableWait(milliseconds: 16, generation: generation)
             }
+            try await requireForeground()
             try tapSingleKey(
                 keyCode: KeyCodeMapper.returnKeyCode,
                 flags: [],
@@ -1963,7 +2011,7 @@ public actor DesktopActionExecutor {
         }
     }
 
-    private func resolveHotkeyKeys(
+    package static func resolveHotkeyKeys(
         _ keys: [String]
     ) throws -> ([KeyCodeMapper.ResolvedKey], [KeyCodeMapper.ResolvedKey]) {
         // Expand symbolic hotkeys (e.g. "Spotlight", "MissionControl") and chord strings ("Cmd+Shift+P").
@@ -2003,7 +2051,7 @@ public actor DesktopActionExecutor {
 
     private func performHotkey(keys: [String], generation: UInt64, targetPID: pid_t? = nil) throws {
         try ensureActive(generation: generation)
-        let (modifiers, primaryKeys) = try resolveHotkeyKeys(keys)
+        let (modifiers, primaryKeys) = try Self.resolveHotkeyKeys(keys)
         var activeFlags: CGEventFlags = []
         defer {
             for modifier in modifiers.reversed() {
@@ -2065,6 +2113,8 @@ public actor DesktopActionExecutor {
         explicit: Bool = false
     ) throws {
         try ensureActive(generation: generation)
+        try requireTarget(at: point, resolvedPID: targetPID)
+        let targetPID = targetPID ?? Self.requiredTarget?.pid
 
         let flags = syncHeldState.withLock { $0.modifiers }
         backend.postMouseEvent(
@@ -2146,6 +2196,8 @@ public actor DesktopActionExecutor {
         onPosted: (() -> Void)? = nil
     ) throws {
         try ensureActive(generation: generation)
+        try requireTarget(at: nil, resolvedPID: targetPID)
+        let targetPID = targetPID ?? Self.requiredTarget?.pid
 
         backend.postKeyEvent(
             keyCode: keyCode,

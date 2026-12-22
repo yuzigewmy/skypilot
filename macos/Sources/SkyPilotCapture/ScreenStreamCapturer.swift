@@ -25,6 +25,7 @@ public struct CapturedScreenFrame: Sendable, Equatable {
     public let isPeekingDisplay: Bool?
     public let changedRect: NormalizedRect?
     public let busyAnimation: Bool?
+    public let captureScope: CaptureScope
 
     public init(
         frameId: Int,
@@ -40,7 +41,8 @@ public struct CapturedScreenFrame: Sendable, Equatable {
         mouseDisplayId: UInt32? = nil,
         isPeekingDisplay: Bool? = nil,
         changedRect: NormalizedRect? = nil,
-        busyAnimation: Bool? = nil
+        busyAnimation: Bool? = nil,
+        captureScope: CaptureScope = .desktop
     ) {
         self.frameId = frameId
         self.captureNtpMs = captureNtpMs
@@ -52,6 +54,7 @@ public struct CapturedScreenFrame: Sendable, Equatable {
         self.multiDisplayLayout = multiDisplayLayout
         self.changedRect = changedRect
         self.busyAnimation = busyAnimation
+        self.captureScope = captureScope
 
         if let multiDisplayLayout, multiDisplayLayout.isMultiDisplay {
             self.displays = displays ?? multiDisplayLayout.displaySummaries
@@ -72,11 +75,12 @@ public struct CapturedScreenFrame: Sendable, Equatable {
 public enum ScreenStreamCaptureError: Error, Sendable, Equatable {
     case screenRecordingPermissionRequired
     case noShareableDisplayAvailable
+    case singleAppUnavailable
 }
 
 // MARK: - Self-Excluding ScreenCaptureKit Streamer
 
-public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
+public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecked Sendable {
     struct FrameOrder<Sample> {
         private var streamInFlight = false
         private var pending: Sample?
@@ -100,8 +104,12 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             latest = instant
         }
 
+        func isFresh(_ instant: ContinuousClock.Instant) -> Bool {
+            latest.map { instant > $0 } ?? true
+        }
+
         mutating func commit(_ instant: ContinuousClock.Instant) -> Bool {
-            if let latest, instant <= latest { return false }
+            guard isFresh(instant) else { return false }
             latest = instant
             return true
         }
@@ -109,6 +117,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     private struct StreamSample {
         let source: CIImage
+        let scope: CaptureScope
+        let crop: SingleAppCrop?
         let displays: [DisplayGeometry]
         let displayID: CGDirectDisplayID
         let fallbackGeometry: DisplayGeometry
@@ -119,6 +129,12 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     }
 
     private struct State {
+        var scope: CaptureScope = .desktop
+        var onInvalidated: (@Sendable () -> Void)?
+        var crop: SingleAppCrop?
+        var scopedFilter: SCContentFilter?
+        var exitSource: DispatchSourceProcess?
+        var stopTask: Task<Void, Never>?
         var frameOrder = FrameOrder<StreamSample>()
         var frameCounter: Int = 0
         var displayGeneration: Int = 0
@@ -240,6 +256,19 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     // MARK: - Stream Lifecycle
 
+    var streamGeneration: UInt64 {
+        stateLock.withLockUnchecked { $0.activeStreamGeneration }
+    }
+
+    public func setCaptureScope(_ scope: CaptureScope, onInvalidated: @escaping @Sendable () -> Void) {
+        stateLock.withLockUnchecked { state in
+            Self.revokeStream(&state)
+            state.scope = scope
+            state.onInvalidated = onInvalidated
+            if scope != .desktop { state.systemAudioEnabled = false }
+        }
+    }
+
     public func start(
         excludedWindowIDs: Set<CGWindowID>,
         maxWidthPx: Int = 1440,
@@ -247,44 +276,30 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         jpegQuality: Double = 0.72,
         onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
     ) async throws {
-        // Cleanly tear down any pre-existing stream before starting a new one.
-        await stop()
-        guard preflightScreenCapture() else { throw ScreenStreamCaptureError.screenRecordingPermissionRequired }
-
         let clampedMaxWidth = max(2, maxWidthPx)
         let clampedFps = max(0.1, min(60.0, fps.isFinite ? fps : 2.0))
         let clampedQuality = max(0.1, min(1.0, jpegQuality.isFinite ? jpegQuality : 0.72))
 
-        let streamGeneration = stateLock.withLockUnchecked { state -> UInt64 in
-            state.activeStreamGeneration &+= 1
+        let (streamGeneration, scope, stopping) = stateLock.withLockUnchecked { state in
+            Self.revokeStream(&state)
             state.excludedWindowIDs = excludedWindowIDs
             state.excludedRevision &+= 1
             state.maxWidthPx = clampedMaxWidth
             state.fps = clampedFps
             state.jpegQuality = clampedQuality
-            return state.activeStreamGeneration
+            return (state.activeStreamGeneration, state.scope, state.stopTask)
         }
+        await stopping?.value
+        guard scope != .awaitingSelection else { throw ScreenStreamCaptureError.singleAppUnavailable }
+        guard preflightScreenCapture() else { throw ScreenStreamCaptureError.screenRecordingPermissionRequired }
 
-        let shareable = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: false
-        )
-        let allInitialGeometries = shareable.displays.map(Self.resolveDisplayGeometry)
-        let initialMouseDisplayID = Self.resolveMouseDisplayID(
-            in: allInitialGeometries,
-            fallbackID: CGMainDisplayID()
-        )
-        stateLock.withLockUnchecked { state in
-            state.allDisplayGeometries = allInitialGeometries
-            state.mouseDisplayID = initialMouseDisplayID
+        let shareable: SCShareableContent
+        do {
+            shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        } catch {
+            if scope != .desktop { throw ScreenStreamCaptureError.singleAppUnavailable }
+            throw error
         }
-        guard let scDisplay = Self.selectTargetDisplay(
-            from: shareable.displays,
-            preferredID: initialMouseDisplayID
-        ) else {
-            throw ScreenStreamCaptureError.noShareableDisplayAvailable
-        }
-
         let postShareableSnapshot = stateLock.withLockUnchecked {
             state -> (Set<CGWindowID>, UInt64, Bool, UInt64)? in
             guard state.activeStreamGeneration == streamGeneration else {
@@ -306,15 +321,29 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
-        let filter = Self.makeSelfExcludingFilter(
-            display: scDisplay,
-            allWindows: shareable.windows,
-            excludedWindowIDs: currentExcluded
-        )
-        let geometry = Self.resolveDisplayGeometry(for: scDisplay)
+        let filter: SCContentFilter
+        let geometry: DisplayGeometry
+        let displays: [DisplayGeometry]
+        let crop = scope.target?.currentCrop()
+        if let target = scope.target {
+            guard let crop else { throw ScreenStreamCaptureError.singleAppUnavailable }
+            geometry = crop.geometry
+            displays = [geometry]
+            filter = try target.filter(in: shareable, displayID: geometry.id)
+        } else {
+            displays = shareable.displays.map(Self.resolveDisplayGeometry)
+            let mouseID = Self.resolveMouseDisplayID(in: displays, fallbackID: CGMainDisplayID())
+            guard let scDisplay = Self.selectTargetDisplay(from: shareable.displays, preferredID: mouseID) else {
+                throw ScreenStreamCaptureError.noShareableDisplayAvailable
+            }
+            geometry = Self.resolveDisplayGeometry(for: scDisplay)
+            filter = Self.makeSelfExcludingFilter(
+                display: scDisplay, allWindows: shareable.windows, excludedWindowIDs: currentExcluded
+            )
+        }
         let handler = StreamOutputHandler(
             capturer: self,
-            displayID: scDisplay.displayID,
+            displayID: geometry.id,
             fallbackGeometry: geometry,
             streamGeneration: streamGeneration
         )
@@ -325,6 +354,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             maxWidthPx: clampedMaxWidth,
             fps: clampedFps,
             requestAudio: currentSystemAudioEnabled,
+            crop: crop,
             handler: handler
         )
         var activeNewStream = built.stream
@@ -334,6 +364,10 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 return (false, nil)
             }
             let displaced = state.stream
+            state.allDisplayGeometries = displays
+            state.mouseDisplayID = geometry.id
+            state.crop = crop
+            state.scopedFilter = crop == nil ? nil : filter
             state.stream = activeNewStream
             state.outputHandler = handler
             state.audioOutputAttached = built.audioAttached
@@ -407,6 +441,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                         state.onFrame = nil
                     }
                 }
+                if scope != .desktop { throw ScreenStreamCaptureError.singleAppUnavailable }
                 throw error
             }
         }
@@ -422,7 +457,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 return (false, nil, nil)
             }
             let excludedSync: (UInt64, Set<CGWindowID>)? =
-                state.excludedRevision != capturedExcludedRevision
+                scope == .desktop && state.excludedRevision != capturedExcludedRevision
                 ? (state.excludedRevision, state.excludedWindowIDs)
                 : nil
             let configTask: Task<Void, Never>? =
@@ -443,7 +478,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 expectedGeneration: streamGeneration,
                 expectedRevision: pendingRevision,
                 windowIDs: pendingExcluded,
-                activeDisplayID: scDisplay.displayID
+                activeDisplayID: geometry.id
             )
         }
 
@@ -451,7 +486,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             await pendingConfigTask.value
         }
 
-        startSecondaryThumbnailRefreshLoop(expectedGeneration: streamGeneration)
+        startRefreshLoop(expectedGeneration: streamGeneration, target: scope.target)
     }
 
     public func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {
@@ -460,7 +495,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             state.excludedWindowIDs = windowIDs
             state.excludedRevision &+= 1
             let displayID = state.outputHandler?.displayID ?? state.currentGeometry?.id
-            return (state.stream, state.activeStreamGeneration, state.excludedRevision, displayID)
+            return (state.scope == .desktop ? state.stream : nil, state.activeStreamGeneration, state.excludedRevision, displayID)
         }
 
         guard let activeStream = snapshot.0 else {
@@ -499,7 +534,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         )
         let update = stateLock.withLockUnchecked { state -> Task<Void, Never>? in
             guard state.activeStreamGeneration == expectedGeneration,
-                  state.stream === expectedStream, !state.isSwitchingDisplay,
+                  state.stream === expectedStream, state.scope == .desktop, !state.isSwitchingDisplay,
                   state.outputHandler?.displayID == scDisplay.displayID,
                   state.excludedRevision == expectedRevision else { return nil }
             let previous = state.configUpdateChainTask
@@ -539,6 +574,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     public func setSystemAudioEnabled(_ enabled: Bool) async {
         let syncTask = stateLock.withLockUnchecked { state -> Task<Void, Never>? in
+            guard state.scope == .desktop else { return nil }
             state.systemAudioEnabled = enabled
             state.systemAudioRevision &+= 1
             guard state.stream != nil, state.outputHandler != nil else {
@@ -561,9 +597,10 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         maxWidthPx: Int,
         fps: Double,
         requestAudio: Bool,
+        crop: SingleAppCrop? = nil,
         handler: StreamOutputHandler
     ) throws -> (stream: SCStream, audioAttached: Bool, capturesAudio: Bool) {
-        if requestAudio {
+        if requestAudio && crop == nil {
             let audioConfig = Self.makeStreamConfiguration(
                 geometry: geometry,
                 maxWidthPx: maxWidthPx,
@@ -589,7 +626,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             }
         }
 
-        let videoOnlyConfig = Self.makeStreamConfiguration(
+        let videoOnlyConfig = crop?.configuration(maxWidthPx: maxWidthPx, fps: fps) ?? Self.makeStreamConfiguration(
             geometry: geometry,
             maxWidthPx: maxWidthPx,
             fps: fps,
@@ -605,6 +642,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             type: .screen,
             sampleHandlerQueue: sampleQueue
         )
+        if crop != nil { return (videoStream, false, false) }
         let attachedAudio = (try? videoStream.addStreamOutput(
             handler,
             type: .audio,
@@ -647,7 +685,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                     requestedAudio: Bool,
                     audioAttached: Bool
                 )? in
-                guard state.activeStreamGeneration == expectedGeneration,
+                guard state.activeStreamGeneration == expectedGeneration, state.scope == .desktop,
                       let activeStream = state.stream,
                       let handler = state.outputHandler,
                       state.appliedConfigRevision < state.configRevision,
@@ -860,11 +898,16 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     private func captureNow(
         periodic: Bool,
+        expectedGeneration: UInt64? = nil,
         switchTarget: (displayID: UInt32, isPeeking: Bool)? = nil,
         reticle: (point: NormalizedPoint, display: DisplayGeometry, generation: Int)? = nil
     ) async -> CaptureResult? {
         guard let snapshot = stateLock.withLockUnchecked({ state -> State? in
             guard !state.isSwitchingDisplay else { return nil }
+            if let expectedGeneration, state.activeStreamGeneration != expectedGeneration { return nil }
+            if state.scope != .desktop {
+                guard state.crop != nil, state.stream != nil, switchTarget == nil else { return nil }
+            }
             if switchTarget != nil {
                 guard state.stream != nil, state.outputHandler != nil else { return nil }
                 state.isSwitchingDisplay = true
@@ -894,8 +937,11 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         }
 
         var cachedFrame: CaptureResult? {
-            guard !periodic, switchTarget == nil, reticle == nil else { return nil }
-            return stateLock.withLockUnchecked { $0.latestFrame.map { CaptureResult(frame: $0) } }
+            guard snapshot.scope == .desktop, !periodic, switchTarget == nil, reticle == nil else { return nil }
+            return stateLock.withLockUnchecked { state in
+                guard state.activeStreamGeneration == snapshot.activeStreamGeneration else { return nil }
+                return state.latestFrame.map { CaptureResult(frame: $0) }
+            }
         }
         if let cachedFrame, let cachedAt = snapshot.frameGate.publishedAt,
            ContinuousClock.now - cachedAt < .milliseconds(40) {
@@ -906,43 +952,58 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             guard snapshot.stream != nil, snapshot.displayGeneration == reticle.generation,
                   snapshot.currentGeometry == reticle.display else { return nil }
         }
-        guard snapshot.stream != nil || preflightScreenCapture() else { return nil }
-        let preferredDisplayID = switchTarget?.displayID ?? snapshot.outputHandler?.displayID ?? snapshot.currentGeometry?.id
-        guard let shareable = try? await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: false
-        ),
-        let scDisplay = Self.selectTargetDisplay(from: shareable.displays, preferredID: preferredDisplayID)
-        else {
-            return cachedFrame
-        }
+        let allGeometries: [DisplayGeometry]
+        let geometry: DisplayGeometry
+        let mouseDisplayID: CGDirectDisplayID
+        let filter: SCContentFilter
+        let configuration: SCStreamConfiguration
+        if snapshot.scope != .desktop {
+            guard let crop = snapshot.crop, let scopedFilter = snapshot.scopedFilter,
+                  validate(snapshot.scope, crop: crop, generation: snapshot.activeStreamGeneration) else { return nil }
+            geometry = crop.geometry
+            allGeometries = [geometry]
+            mouseDisplayID = geometry.id
+            filter = scopedFilter
+            configuration = crop.configuration(maxWidthPx: snapshot.maxWidthPx, fps: snapshot.fps)
+        } else {
+            guard snapshot.stream != nil || preflightScreenCapture() else { return nil }
+            let preferredDisplayID = switchTarget?.displayID ?? snapshot.outputHandler?.displayID ?? snapshot.currentGeometry?.id
+            guard let shareable = try? await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: false
+            ),
+            let scDisplay = Self.selectTargetDisplay(from: shareable.displays, preferredID: preferredDisplayID)
+            else {
+                return cachedFrame
+            }
 
-        let allGeometries = shareable.displays.map(Self.resolveDisplayGeometry)
-        let geometry = Self.resolveDisplayGeometry(for: scDisplay)
-        let mouseDisplayID = Self.resolveMouseDisplayID(in: allGeometries, fallbackID: geometry.id)
+            allGeometries = shareable.displays.map(Self.resolveDisplayGeometry)
+            geometry = Self.resolveDisplayGeometry(for: scDisplay)
+            mouseDisplayID = Self.resolveMouseDisplayID(in: allGeometries, fallbackID: geometry.id)
 
-        if switchTarget != nil {
-            await refreshSecondaryThumbnailsOnce(
-                shareable: shareable,
-                activeDisplayID: geometry.id,
-                excludedWindowIDs: snapshot.excludedWindowIDs,
-                expectedGeneration: snapshot.activeStreamGeneration
+            if switchTarget != nil {
+                await refreshSecondaryThumbnailsOnce(
+                    shareable: shareable,
+                    activeDisplayID: geometry.id,
+                    excludedWindowIDs: snapshot.excludedWindowIDs,
+                    expectedGeneration: snapshot.activeStreamGeneration
+                )
+            }
+
+            filter = Self.makeSelfExcludingFilter(
+                display: scDisplay,
+                allWindows: shareable.windows,
+                excludedWindowIDs: snapshot.excludedWindowIDs
+            )
+            let effectiveCaptureMaxW = allGeometries.count >= 2
+                ? MultiDisplayLayout.defaultMaxLargeDimensionPx
+                : snapshot.maxWidthPx
+            configuration = makeScreenshotConfiguration(
+                geometry: geometry,
+                maxWidthPx: effectiveCaptureMaxW,
+                fps: snapshot.fps
             )
         }
-
-        let filter = Self.makeSelfExcludingFilter(
-            display: scDisplay,
-            allWindows: shareable.windows,
-            excludedWindowIDs: snapshot.excludedWindowIDs
-        )
-        let effectiveCaptureMaxW = allGeometries.count >= 2
-            ? MultiDisplayLayout.defaultMaxLargeDimensionPx
-            : snapshot.maxWidthPx
-        let configuration = makeScreenshotConfiguration(
-            geometry: geometry,
-            maxWidthPx: effectiveCaptureMaxW,
-            fps: snapshot.fps
-        )
 
         if let reticle {
             guard geometry == reticle.display else { return nil }
@@ -950,6 +1011,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             configuration.height = Int((geometry.heightPoints * geometry.scaleFactor).rounded())
         }
 
+        guard streamGeneration == snapshot.activeStreamGeneration else { return nil }
         let capturedInstant = ContinuousClock.now
         let captureNtpMs = Self.currentNtpMilliseconds()
         guard let cgImage = try? await SCScreenshotManager.captureImage(
@@ -959,15 +1021,19 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return cachedFrame
         }
 
-        guard let redactor = await secureFields.snapshot(for: allGeometries),
+        guard streamGeneration == snapshot.activeStreamGeneration,
+              let redactor = await secureFields.snapshot(for: allGeometries, targetPID: snapshot.scope.target?.pid),
               let safeImage = redactor.redact(cgImage, on: geometry, context: ciContext) else { return nil }
         // Crops share the active filter and secure-field mask. Never publish them as full frames.
         if let reticle {
             let crop = Self.reticleCrop(CIImage(cgImage: safeImage), at: reticle.point, in: geometry)
             guard let encoded = MultiDisplayCompositor.encodeJPEGWithinBudget(
                 ciImage: crop, ciContext: ciContext, initialQuality: 0.9, maxBytes: Self.maxRealtimeJPEGBytes
-            ), stateLock.withLockUnchecked({ state in
+            ), validate(snapshot.scope, crop: snapshot.crop, generation: snapshot.activeStreamGeneration),
+            stateLock.withLockUnchecked({ state in
                 state.activeStreamGeneration == snapshot.activeStreamGeneration && state.stream === snapshot.stream
+                    && state.crop == snapshot.crop
+                    && (snapshot.scope == .desktop || state.frameOrder.isFresh(capturedInstant))
                     && state.displayGeneration == snapshot.displayGeneration && !state.isSwitchingDisplay
                     && state.excludedRevision == snapshot.excludedRevision
             }) else { return nil }
@@ -1023,9 +1089,10 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             sampleQueue.sync {}
         }
 
+        guard validate(snapshot.scope, crop: snapshot.crop, generation: snapshot.activeStreamGeneration) else { return nil }
         return stateLock.withLockUnchecked { state in
             guard state.activeStreamGeneration == snapshot.activeStreamGeneration,
-                  state.stream === snapshot.stream,
+                  state.stream === snapshot.stream, state.crop == snapshot.crop,
                   state.displayGeneration == snapshot.displayGeneration,
                   state.isSwitchingDisplay == snapshot.isSwitchingDisplay
             else { return nil }
@@ -1050,7 +1117,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 jpegData: encoded.jpegData,
                 multiDisplayLayout: layout,
                 changedRect: delta.changedRect,
-                busyAnimation: delta.busyAnimation
+                busyAnimation: delta.busyAnimation,
+                captureScope: state.scope
             )
             state.latestFrame = captured
             if switchTarget != nil {
@@ -1060,37 +1128,45 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         }
     }
 
-    public func stop() async {
-        let (streamToStop, chainTask, thumbTask) = stateLock.withLockUnchecked {
-            state -> (SCStream?, Task<Void, Never>?, Task<Void, Never>?) in
-            state.activeStreamGeneration &+= 1
-            let active = state.stream
-            state.frameOrder.invalidate(at: .now)
-            let task = state.configUpdateChainTask
-            let secondaryTask = state.secondaryThumbnailTask
-            state.stream = nil
-            state.outputHandler = nil
-            state.audioOutputAttached = false
-            state.configRevision = 0
-            state.appliedConfigRevision = 0
-            state.configUpdateChainTask = nil
-            state.secondaryThumbnailTask = nil
-            state.secondaryThumbnails.removeAll()
-            state.isSwitchingDisplay = false
-            state.isPeekingDisplay = false
-            state.mouseDisplayIDAtPeekStart = nil
-            state.modelCursorNormalizedPoint = nil
-            state.onFrame = nil
-            state.latestFrame = nil
-            state.frameGate = FrameChangeGate()
-            return (active, task, secondaryTask)
+    private static func revokeStream(_ state: inout State) {
+        state.activeStreamGeneration &+= 1
+        state.frameOrder.invalidate(at: .now)
+        state.configUpdateChainTask?.cancel()
+        state.secondaryThumbnailTask?.cancel()
+        state.exitSource?.cancel()
+        state.exitSource = nil
+        if let stream = state.stream {
+            state.stopTask = Task { try? await stream.stopCapture() }
         }
+        state.stream = nil
+        state.outputHandler = nil
+        state.audioOutputAttached = false
+        state.configRevision = 0
+        state.appliedConfigRevision = 0
+        state.configUpdateChainTask = nil
+        state.secondaryThumbnailTask = nil
+        state.secondaryThumbnails.removeAll()
+        state.isSwitchingDisplay = false
+        state.isPeekingDisplay = false
+        state.mouseDisplayIDAtPeekStart = nil
+        state.modelCursorNormalizedPoint = nil
+        state.onFrame = nil
+        state.latestFrame = nil
+        state.frameGate = FrameChangeGate()
+        state.crop = nil
+        state.scopedFilter = nil
+        state.currentGeometry = nil
+        state.currentOrderedDisplays = nil
+        state.allDisplayGeometries = []
+        state.mouseDisplayID = nil
+    }
 
-        chainTask?.cancel()
-        thumbTask?.cancel()
-        if let streamToStop {
-            try? await streamToStop.stopCapture()
+    public func stop() async {
+        let task = stateLock.withLockUnchecked { state in
+            Self.revokeStream(&state)
+            return state.stopTask
         }
+        await task?.value
     }
 
     // MARK: - Internal Frame Sequence & Sample Buffer Handling
@@ -1124,25 +1200,24 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         return (frameId: state.frameCounter, displayGeneration: state.displayGeneration)
     }
 
-    fileprivate func handleStreamDidStop(streamGeneration: UInt64) {
-        let (chainTask, thumbTask) = stateLock.withLockUnchecked {
-            state -> (Task<Void, Never>?, Task<Void, Never>?) in
-            guard state.activeStreamGeneration == streamGeneration else {
-                return (nil, nil)
-            }
-            let task = state.configUpdateChainTask
-            let secondaryTask = state.secondaryThumbnailTask
-            state.stream = nil
-            state.outputHandler = nil
-            state.audioOutputAttached = false
-            state.configRevision = 0
-            state.appliedConfigRevision = 0
-            state.configUpdateChainTask = nil
-            state.secondaryThumbnailTask = nil
-            return (task, secondaryTask)
+    private func validate(_ scope: CaptureScope, crop: SingleAppCrop?, generation: UInt64) -> Bool {
+        guard let target = scope.target else { return scope == .desktop }
+        guard let current = target.currentCrop() else {
+            handleStreamDidStop(streamGeneration: generation)
+            return false
         }
-        chainTask?.cancel()
-        thumbTask?.cancel()
+        return current == crop
+    }
+
+    func handleStreamDidStop(streamGeneration: UInt64) {
+        let invalidated = stateLock.withLockUnchecked { state -> (@Sendable () -> Void)? in
+            guard state.activeStreamGeneration == streamGeneration else { return nil }
+            Self.revokeStream(&state)
+            guard state.scope.target != nil else { return nil }
+            state.scope = .awaitingSelection
+            return state.onInvalidated
+        }
+        invalidated?()
     }
 
     fileprivate func handleAudioSampleBuffer(
@@ -1155,7 +1230,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         let callback = stateLock.withLockUnchecked { state -> (@Sendable (CMSampleBuffer) -> Void)? in
             guard state.activeStreamGeneration == streamGeneration,
                   state.stream != nil,
-                  state.systemAudioEnabled
+                  state.scope == .desktop, state.systemAudioEnabled
             else {
                 return nil
             }
@@ -1187,16 +1262,20 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         guard stateLock.withLockUnchecked({ state in
             guard state.activeStreamGeneration == streamGeneration, !state.isSwitchingDisplay,
                   state.outputHandler?.displayID == displayID else { return false }
+            if let crop = state.crop {
+                guard crop.geometry == fallbackGeometry, let time = info.displayTime, time > 0 else { return false }
+            }
             return state.frameOrder.offer(StreamSample(
-                source: source, displays: state.allDisplayGeometries, displayID: displayID,
+                source: source, scope: state.scope, crop: state.crop, displays: state.allDisplayGeometries, displayID: displayID,
                 fallbackGeometry: fallbackGeometry, streamGeneration: streamGeneration,
                 generation: state.displayGeneration, capturedInstant: capturedInstant, captureNtpMs: captureNtpMs
             ))
         }) else { return }
         Task {
             while let sample = stateLock.withLockUnchecked({ $0.frameOrder.nextSample() }) {
-                guard let redactor = await secureFields.snapshot(for: sample.displays) else { continue }
-                processScreenImage(sample.source, redactor: redactor, displayID: sample.displayID,
+                guard validate(sample.scope, crop: sample.crop, generation: sample.streamGeneration),
+                      let redactor = await secureFields.snapshot(for: sample.displays, targetPID: sample.scope.target?.pid) else { continue }
+                processScreenImage(sample.source, scope: sample.scope, crop: sample.crop, redactor: redactor, displayID: sample.displayID,
                                    fallbackGeometry: sample.fallbackGeometry, streamGeneration: sample.streamGeneration,
                                    generation: sample.generation, capturedInstant: sample.capturedInstant,
                                    captureNtpMs: sample.captureNtpMs)
@@ -1218,6 +1297,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     private func processScreenImage(
         _ source: CIImage,
+        scope: CaptureScope,
+        crop: SingleAppCrop?,
         redactor: SecureFieldRedactor,
         displayID: CGDirectDisplayID,
         fallbackGeometry: DisplayGeometry,
@@ -1252,7 +1333,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
-        let liveGeometry = Self.resolveLiveDisplayGeometry(
+        let liveGeometry = crop?.geometry ?? Self.resolveLiveDisplayGeometry(
             displayID: displayID,
             fallback: fallbackGeometry
         )
@@ -1262,7 +1343,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         } else if !effectiveDisplays.isEmpty {
             effectiveDisplays.append(liveGeometry)
         }
-        let liveMouseDisplayID = Self.resolveMouseDisplayID(
+        let liveMouseDisplayID = crop?.geometry.id ?? Self.resolveMouseDisplayID(
             in: effectiveDisplays.isEmpty ? [liveGeometry] : effectiveDisplays,
             fallbackID: liveGeometry.id
         )
@@ -1306,13 +1387,14 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
+        guard validate(scope, crop: crop, generation: streamGeneration) else { return }
         let outcome = stateLock.withLockUnchecked {
             state -> (
                 callback: (@Sendable (CapturedScreenFrame) -> Void),
                 frame: CapturedScreenFrame
             )? in
             guard state.activeStreamGeneration == streamGeneration,
-                  state.stream != nil,
+                  state.stream != nil, state.crop == crop,
                   state.displayGeneration == generation,
                   !state.isSwitchingDisplay, state.outputHandler?.displayID == displayID,
                   let callback = state.onFrame, state.frameOrder.commit(capturedInstant)
@@ -1334,11 +1416,12 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 jpegData: encoded.jpegData,
                 multiDisplayLayout: layout,
                 changedRect: delta.changedRect,
-                busyAnimation: delta.busyAnimation
+                busyAnimation: delta.busyAnimation,
+                captureScope: state.scope
             )
             state.latestFrame = frame
 
-            if let previousGeometry,
+            if crop == nil, let previousGeometry,
                (previousGeometry.widthPoints != liveGeometry.widthPoints
                 || previousGeometry.heightPoints != liveGeometry.heightPoints
                 || previousGeometry.scaleFactor != liveGeometry.scaleFactor) {
@@ -1463,10 +1546,15 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         )
     }
 
-    private func startSecondaryThumbnailRefreshLoop(expectedGeneration: UInt64) {
+    private func startRefreshLoop(expectedGeneration: UInt64, target: SingleAppTarget?) {
         let newTask = Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
             while !Task.isCancelled {
+                guard let self else { return }
+                if let target {
+                    await self.refreshSingleApp(target, generation: expectedGeneration)
+                    try? await Task.sleep(for: .milliseconds(200), clock: .continuous)
+                    continue
+                }
                 await self.pollDisplaysAndRefreshSecondaryThumbnails(expectedGeneration: expectedGeneration)
                 let last = self.stateLock.withLockUnchecked { $0.frameGate.publishedAt }
                 let deadline = (last ?? .now) + FrameChangeGate.heartbeat
@@ -1480,11 +1568,69 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 newTask.cancel()
                 return nil
             }
+            if let target {
+                let exit = DispatchSource.makeProcessSource(identifier: target.pid, eventMask: .exit)
+                exit.setEventHandler { [weak self] in
+                    self?.handleStreamDidStop(streamGeneration: expectedGeneration)
+                }
+                state.exitSource = exit
+                exit.activate()
+            }
             let prev = state.secondaryThumbnailTask
             state.secondaryThumbnailTask = newTask
             return prev
         }
         oldTask?.cancel()
+    }
+
+    private func refreshSingleApp(_ target: SingleAppTarget, generation: UInt64) async {
+        guard let crop = target.currentCrop() else {
+            handleStreamDidStop(streamGeneration: generation)
+            return
+        }
+        let snapshot = stateLock.withLockUnchecked { state -> State? in
+            guard state.activeStreamGeneration == generation, state.stream != nil else { return nil }
+            if state.crop != crop {
+                state.isSwitchingDisplay = true
+            } else if !state.frameGate.heartbeatDue(at: .now) {
+                return nil
+            }
+            return state
+        }
+        guard let snapshot, let stream = snapshot.stream, var filter = snapshot.scopedFilter else { return }
+        if snapshot.crop != crop {
+            do {
+                if snapshot.crop?.geometry.id != crop.geometry.id {
+                    let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                    filter = try target.filter(in: shareable, displayID: crop.geometry.id)
+                    try await stream.updateContentFilter(filter)
+                }
+                try await stream.updateConfiguration(crop.configuration(maxWidthPx: snapshot.maxWidthPx, fps: snapshot.fps))
+            } catch {
+                handleStreamDidStop(streamGeneration: generation)
+                return
+            }
+            // Discard samples queued under the old crop before changing coordinate systems.
+            sampleQueue.sync {}
+            stateLock.withLockUnchecked { state in
+                guard state.activeStreamGeneration == generation else { return }
+                state.outputHandler?.updateTargetDisplay(displayID: crop.geometry.id, fallbackGeometry: crop.geometry)
+                state.frameOrder.invalidate(at: .now)
+                state.frameGate = FrameChangeGate()
+                state.latestFrame = nil
+                state.currentGeometry = nil
+                state.modelCursorNormalizedPoint = nil
+                state.allDisplayGeometries = [crop.geometry]
+                state.scopedFilter = filter
+                state.crop = crop
+                state.isSwitchingDisplay = false
+            }
+        }
+        guard let frame = await captureNow(periodic: true, expectedGeneration: generation)?.frame else { return }
+        let callback = stateLock.withLockUnchecked { state in
+            state.activeStreamGeneration == generation && state.latestFrame?.frameId == frame.frameId ? state.onFrame : nil
+        }
+        callback?(frame)
     }
 
     static func followDisplayID(
@@ -1599,7 +1745,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         let displays = shareable.displays.map(Self.resolveDisplayGeometry)
         var freshSnapshots: [UInt32: DisplayThumbnailSnapshot] = [:]
         for scDisplay in shareable.displays where scDisplay.displayID != activeDisplayID {
-            if Task.isCancelled { return }
+            if Task.isCancelled || streamGeneration != expectedGeneration { return }
             let geometry = Self.resolveDisplayGeometry(for: scDisplay)
             let filter = Self.makeSelfExcludingFilter(
                 display: scDisplay,
@@ -1610,7 +1756,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             if let cgImage = try? await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: thumbConfig
-            ), let redactor = await secureFields.snapshot(for: displays),
+            ), streamGeneration == expectedGeneration,
+               let redactor = await secureFields.snapshot(for: displays),
                let safeImage = redactor.redact(cgImage, on: geometry, context: ciContext) {
                 freshSnapshots[scDisplay.displayID] = DisplayThumbnailSnapshot(
                     displayID: scDisplay.displayID,

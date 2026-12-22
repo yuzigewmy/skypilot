@@ -61,11 +61,14 @@ export class SemanticResolver {
     return this.snapshot;
   }
 
-  public static resolve(description: string, controls: AXControl[], role?: string): AXControl | undefined {
+  public static resolve(
+    description: string, controls: AXControl[], role?: string, mode: "description" | "title" = "description",
+  ): AXControl | undefined {
     const label = normalize(description);
-    const order = label.match(ordinal);
+    // Recorded AX titles are literal labels. Never expand a click on 保存 to 保存并发布.
+    const order = mode === "title" ? null : label.match(ordinal);
     const button = /(?:按钮|\bbutton)$/;
-    const query = label.replace(ordinal, "").replace(button, "").trim();
+    const query = mode === "title" ? label : label.replace(ordinal, "").replace(button, "").trim();
     if (!query && !order) return undefined;
     const pair = query.match(/^(.+?)\s*\(([^()]+)\)$/);
     const aliases = synonyms.find(group => group.includes(query) ||
@@ -74,10 +77,10 @@ export class SemanticResolver {
     const matches: AXControl[] = [];
     for (const control of controls) {
       if (role && role !== control.role) continue;
-      if (button.test(label) && !control.role.endsWith("Button")) continue;
+      if (mode === "description" && button.test(label) && !control.role.endsWith("Button")) continue;
       const title = normalize(control.title);
       const score = !query || query === title ? 3 : aliases?.includes(title) ? 2 :
-        !negative.test(query) && !negative.test(title) && matchHan(query, title) ? 1 : 0;
+        mode === "description" && !negative.test(query) && !negative.test(title) && matchHan(query, title) ? 1 : 0;
       if (!score || score < best) continue;
       if (score > best) matches.length = 0;
       best = score;

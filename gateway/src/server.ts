@@ -15,6 +15,7 @@ import {
 } from "./cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { InstantRouter, type InstantAction } from "./instant-router.js";
+import { parseRoutineCommand } from "./saved-routines.js";
 import { supportsAuthorizeOpen } from "./macos-open.js";
 import {
   Gemini4LiveAdapter,
@@ -451,6 +452,7 @@ class GatewaySessionConnection {
             action,
             intent,
             userConfirmed,
+            requiredBundleId,
             signal,
           }) =>
             await this.dispatchActionAndAwaitResult({
@@ -461,6 +463,7 @@ class GatewaySessionConnection {
               action,
               intent,
               userConfirmed,
+              requiredBundleId,
               signal,
             }),
           dispatchConfirmAndAwaitDecision: async ({
@@ -584,6 +587,19 @@ class GatewaySessionConnection {
     const action = this.instantRouter.route(text, frame?.frontmostBundleId);
     if (action?.kind === "authorize_open" && frame && !supportsAuthorizeOpen(frame)) return;
     return action;
+  }
+
+  private beginAutomation(goal: string): () => void {
+    const token = Symbol(goal);
+    this.activeAutomationToken = token;
+    this.activeAutomationGoal = goal;
+    this.sendEnvelope({ type: "session.status", interactionStatus: "IN_PROGRESS", activeTask: goal });
+    return () => {
+      if (this.activeAutomationToken !== token) return;
+      this.activeAutomationToken = null;
+      this.activeAutomationGoal = undefined;
+      this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus });
+    };
   }
 
   private async handleText(text: string): Promise<void> {
@@ -859,6 +875,15 @@ class GatewaySessionConnection {
       }
 
       case "input.text": {
+        const routine = parseRoutineCommand(msg.text);
+        if (routine) {
+          this.liveTurn = undefined;
+          this.supervisor.touchActivity();
+          const finish = this.beginAutomation(routine.goal ? "Save routine" : "Run routine");
+          const outcome = await this.ensureCuaRunner().runner.run({ goal: routine.goal ?? "", routine }).finally(finish);
+          this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
+          break;
+        }
         try {
           await this.handleText(msg.text);
         } catch (error) {
@@ -1193,15 +1218,7 @@ class GatewaySessionConnection {
             ? call.args.maxSteps
             : undefined;
 
-        const runToken = Symbol(goal);
-        this.activeAutomationToken = runToken;
-        this.activeAutomationGoal = goal;
-        this.sendEnvelope({
-          type: "session.status",
-          interactionStatus: "IN_PROGRESS",
-          activeTask: goal,
-        });
-
+        const finish = this.beginAutomation(goal);
         try {
           const { runner } = this.ensureCuaRunner();
           const outcome = await runner.run({
@@ -1220,14 +1237,7 @@ class GatewaySessionConnection {
             ]);
           }
         } finally {
-          if (this.activeAutomationToken === runToken) {
-            this.activeAutomationToken = null;
-            this.activeAutomationGoal = undefined;
-            this.sendEnvelope({
-              type: "session.status",
-              interactionStatus: this.lastLiveStatus,
-            });
-          }
+          finish();
         }
         return;
       }
@@ -1422,6 +1432,7 @@ class GatewaySessionConnection {
     action: DesktopAction;
     intent?: string;
     userConfirmed?: boolean;
+    requiredBundleId?: string;
     signal?: AbortSignal;
   }): Promise<CommandResultEnvelope> {
     const commandId = params.preview?.id ?? `cmd_${crypto.randomUUID()}`;
@@ -1524,6 +1535,7 @@ class GatewaySessionConnection {
         basisCaptureNtpMs: params.basisCaptureNtpMs,
         displayGeneration: params.displayGeneration,
         op: params.preview ? "begin" : "ready",
+        requiredBundleId: params.requiredBundleId,
         ...(params.intent ? { intent: params.intent } : {}),
         ...(params.userConfirmed ? { userConfirmed: true } : {}),
         action: params.action,

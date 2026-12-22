@@ -260,6 +260,8 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
 public final class SessionCoordinator: ObservableObject {
     public static let defaultGatewayURL = URL(string: "ws://127.0.0.1:8787/v1/session")!
     public static let sendSystemAudioDefaultsKey = "skypilot.sendSystemAudio"
+    private static let singleAppDefaultsKey = "skypilot.singleAppMode"
+    private static let reselectMessage = "采集已停止，请右键胶囊重新指定窗口"
     public static let systemAudioVolumeDefaultsKey = "skypilot.systemAudioVolume"
     public static let stripBackgroundGuidanceMessage =
         "Move to a thumbnail and click to peek at that display, or move inside the large view."
@@ -336,6 +338,25 @@ public final class SessionCoordinator: ObservableObject {
     var frontmostBundleId: @MainActor () -> String? = {
         AXWindowInspector.refreshFrontmostAppSnapshotOnMain()?.bundleIdentifier
     }
+    private(set) var captureScope = CaptureScope.desktop
+    private var scopeRevision = 0
+    private var captureRevision = 0
+    private var closingSession: Task<Void, Never>?
+    private var scopeChange: Task<Void, Never>?
+    private var restartAfterScopeChange = false
+    private var targetExitObserver: NSObjectProtocol?
+    private typealias RoutineTarget = (bundle: String, pid: pid_t?)
+    private var activeRoutinePID: pid_t?
+    private let desktopGeometry: DisplayGeometry
+    var currentSingleApp: @MainActor () -> SingleAppTarget? = SingleAppTarget.current
+    var targetGeometry: @MainActor (SingleAppTarget) -> DisplayGeometry? = { $0.currentGeometry() }
+    var foregroundPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var isTopmost: (pid_t, CGPoint, CGWindowID?) -> Bool = WindowTargetResolver.isTopmost
+    var scopedInspector: @Sendable (String?, String?, DisplayGeometry, SingleAppTarget) -> AXWindowInspector.Inspection = {
+        AXWindowInspector.inspectFrontmostApplicationWithBaseline(
+            previousSnapshot: $0, previousLineageID: $1, activeDisplay: $2, target: $3
+        )
+    }
     private var recentApplications: [String] = []
     private var authorizedOpens: [(commandId: String, name: String, deadline: ContinuousClock.Instant)] = []
     var raiseOpenedApplication: @MainActor (String?, String?) -> Bool = WindowTargetResolver.raiseOpenedApplication
@@ -355,7 +376,7 @@ public final class SessionCoordinator: ObservableObject {
     private var microphoneCaptureGeneration: UInt64 = 0
     private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
 
-    private var outboundQueue: [ClientEnvelope] = []
+    private var outboundQueue: [(ClientEnvelope, DisplayGeometry?)] = []
     private var outboundDrainTask: Task<Void, Never>?
 
     private var lastRecordedFrameId: Int = 0
@@ -440,6 +461,7 @@ public final class SessionCoordinator: ObservableObject {
         self.gatewayURL = resolvedURL
         self.isSystemAudioEnabled = initialSystemAudioEnabled
         self.systemAudioVolume = initialSystemAudioVolume
+        self.desktopGeometry = resolvedGeometry
         self.currentDisplayGeometry = resolvedGeometry
         self.launcherPanel = launcherPanel ?? LauncherPanel()
         self.permissionGuide = PermissionGuideController()
@@ -496,26 +518,155 @@ public final class SessionCoordinator: ObservableObject {
         }
 
         wireLauncherCallbacks()
+        if userDefaults.bool(forKey: Self.singleAppDefaultsKey) {
+            changeScope(to: .awaitingSelection)
+        }
+    }
+
+    // MARK: - Single-application privacy
+
+    func setSingleAppMode(_ enabled: Bool) {
+        if !enabled {
+            changeScope(to: .desktop)
+        } else if screenCapturer is any SingleAppCapturing, let target = currentSingleApp(), targetGeometry(target) != nil {
+            changeScope(to: .singleApp(target))
+        } else {
+            changeScope(to: .awaitingSelection)
+        }
+    }
+
+    private func bindCaptureScope() {
+        captureRevision += 1
+        let revision = captureRevision
+        (screenCapturer as? any SingleAppCapturing)?.setCaptureScope(captureScope) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.captureRevision == revision, self.captureScope.target != nil else { return }
+                self.changeScope(to: .awaitingSelection)
+            }
+        }
+    }
+
+    private func changeScope(to scope: CaptureScope) {
+        restartAfterScopeChange = scope != .awaitingSelection && (hasActiveSession || restartAfterScopeChange)
+        scopeRevision += 1
+        let revision = scopeRevision
+        captureScope = scope
+        isSessionActive = false
+        let previous = scopeChange
+        previous?.cancel()
+        pendingGatewaySession?.cancel()
+        eventLoopTask?.cancel()
+        outboundDrainTask?.cancel()
+        outboundQueue.removeAll()
+        cancelAllInFlightCommandTasks()
+        activeStream = nil
+        bindCaptureScope()
+        userDefaults.set(scope != .desktop, forKey: Self.singleAppDefaultsKey)
+        launcherPanel.updateSingleAppMode(scope != .desktop)
+        screenAudioMixer.isEnabled = scope == .desktop && isSystemAudioEnabled
+        currentMultiDisplayLayout = nil
+        currentDisplayGeneration = 0
+        currentDisplayGeometry = desktopGeometry
+        pendingThumbnailPeek = nil
+        lastAXTreeBaseline = nil
+        lastAXLineageID = nil
+        recentApplications.removeAll()
+        latestTranscript = ""
+        lastRecordedFrameId = 0
+        observeTargetExit()
+        if scope == .awaitingSelection { promptForSelection() }
+
+        // Revoke delivery synchronously, then finish tearing down the old socket before opening a new one.
+        scopeChange = Task {
+            await previous?.value
+            guard revision == scopeRevision else { return }
+            await closeSession()
+            await frameFence.reset()
+            guard revision == scopeRevision else { return }
+            if scope == .awaitingSelection {
+                promptForSelection()
+            } else if restartAfterScopeChange {
+                try? await connectSession()
+            } else {
+                lastSessionErrorMessage = nil
+                statusMessage = scope == .desktop ? "Disconnected" : "已限定当前应用"
+                launcherPanel.updateStatusText(statusMessage)
+            }
+            if revision == scopeRevision {
+                restartAfterScopeChange = false
+                scopeChange = nil
+            }
+        }
+    }
+
+    private func observeTargetExit() {
+        let center = NSWorkspace.shared.notificationCenter
+        if let targetExitObserver {
+            center.removeObserver(targetExitObserver)
+            self.targetExitObserver = nil
+        }
+        guard let target = captureScope.target else { return }
+        targetExitObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.processIdentifier == target.pid else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.captureScope.target == target else { return }
+                self.changeScope(to: .awaitingSelection)
+            }
+        }
+    }
+
+    private func promptForSelection() {
+        statusMessage = Self.reselectMessage
+        lastSessionErrorMessage = statusMessage
+        launcherPanel.updateStatusText(statusMessage)
+    }
+
+    private func validScope(for geometry: DisplayGeometry? = nil) -> Bool {
+        guard let target = captureScope.target else { return captureScope == .desktop }
+        guard let crop = targetGeometry(target) else {
+            changeScope(to: .awaitingSelection)
+            return false
+        }
+        return geometry == nil || crop == geometry
     }
 
     // MARK: - Session Lifecycle
 
     public func startSession() async throws {
+        if let scopeChange {
+            let revision = scopeRevision
+            await scopeChange.value
+            guard revision == scopeRevision else { throw CancellationError() }
+            if isSessionActive { return }
+        }
+        try await connectSession()
+    }
+
+    private func connectSession() async throws {
+        guard validScope() else {
+            promptForSelection()
+            throw ScreenStreamCaptureError.singleAppUnavailable
+        }
+        let revision = scopeRevision
         let endpoint = gatewayURL
         guard let localGateway, localGateway.manages(endpoint) else {
-            await stopSession()
-            return try await openSession()
+            await closeSession()
+            return try await openSession(revision: revision)
         }
         // A prompt or microphone request during cold startup joins the same WebSocket session.
         if let pendingGatewaySession, !pendingGatewaySession.isCancelled, !isSessionActive {
             return try await pendingGatewaySession.value
         }
-        await stopSession()
+        await closeSession()
+        guard revision == scopeRevision else { throw CancellationError() }
         statusMessage = "Connecting…"
         launcherPanel.updateStatusText(statusMessage)
         let pending = Task {
             try await localGateway.ensureReady(for: endpoint)
-            try await openSession()
+            try await openSession(revision: revision)
         }
         pendingGatewaySession = pending
         defer { if pendingGatewaySession == pending { pendingGatewaySession = nil } }
@@ -526,7 +677,7 @@ public final class SessionCoordinator: ObservableObject {
                 pending.cancel()
             }
         } catch {
-            if pendingGatewaySession == pending {
+            if pendingGatewaySession == pending, revision == scopeRevision {
                 statusMessage = pending.isCancelled ? "Disconnected" : "Connection failed: \(error.localizedDescription)"
                 launcherPanel.updateStatusText(statusMessage)
             }
@@ -534,9 +685,18 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
-    private func openSession() async throws {
+    private func openSession(revision: Int) async throws {
         await frameFence.reset()
         try Task.checkCancellation()
+        guard revision == scopeRevision else { throw CancellationError() }
+        if let target = captureScope.target {
+            guard let crop = targetGeometry(target) else {
+                changeScope(to: .awaitingSelection)
+                throw ScreenStreamCaptureError.singleAppUnavailable
+            }
+            currentDisplayGeometry = crop
+            bindCaptureScope()
+        }
         currentDisplayGeneration = 0
         currentMultiDisplayLayout = nil
         recentApplications.removeAll()
@@ -562,7 +722,7 @@ public final class SessionCoordinator: ObservableObject {
 
         self.eventLoopTask = Task { @MainActor [weak self] in
             for await event in stream {
-                guard let self, self.isSessionActive else { break }
+                guard let self, self.isSessionActive, self.scopeRevision == revision else { break }
                 await self.processEvent(event)
             }
         }
@@ -615,6 +775,7 @@ public final class SessionCoordinator: ObservableObject {
                 }
             )
 
+            guard revision == scopeRevision, isSessionActive else { throw CancellationError() }
             let sessionId = "sess_\(UUID().uuidString.lowercased())"
             try await transport.send(
                 .sessionStart(
@@ -624,12 +785,13 @@ public final class SessionCoordinator: ObservableObject {
                     voiceName: voiceName
                 )
             )
+            guard revision == scopeRevision else { throw CancellationError() }
             if self.lastSessionErrorMessage == nil && !self.isConnected {
                 self.statusMessage = "Connecting…"
                 self.launcherPanel.updateStatusText("Connecting…")
             }
         } catch {
-            await stopSession()
+            if revision == scopeRevision { await closeSession() }
             throw error
         }
 
@@ -641,7 +803,8 @@ public final class SessionCoordinator: ObservableObject {
         self.lastExcludedSyncState = initialSyncState
 
         do {
-            await screenCapturer.setSystemAudioEnabled(isSystemAudioEnabled)
+            await screenCapturer.setSystemAudioEnabled(captureScope == .desktop && isSystemAudioEnabled)
+            guard revision == scopeRevision, isSessionActive else { throw CancellationError() }
             try await screenCapturer.start(
                 excludedWindowIDs: initialSyncState.windowIDs,
                 maxWidthPx: 1152,
@@ -651,10 +814,16 @@ public final class SessionCoordinator: ObservableObject {
                     continuation.yield(.capturedFrame(frame))
                 }
             )
+            guard revision == scopeRevision else { throw CancellationError() }
             if !isSessionActive || (!isConnected && lastSessionErrorMessage != nil) {
                 await screenCapturer.stop()
             }
         } catch {
+            guard revision == scopeRevision else { throw CancellationError() }
+            if captureScope.target != nil {
+                changeScope(to: .awaitingSelection)
+                throw ScreenStreamCaptureError.singleAppUnavailable
+            }
             // Keep WebSocket session alive (voice & text prompts remain operational even before TCC Screen Recording is granted).
             if isSessionActive && lastSessionErrorMessage == nil {
                 self.statusMessage = "Screen Recording permission required"
@@ -671,7 +840,7 @@ public final class SessionCoordinator: ObservableObject {
         permissionRecoveryTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(1_500), clock: .continuous)
-                guard let self, self.isSessionActive else { return }
+                guard let self, self.isSessionActive, self.captureScope == .desktop, !Task.isCancelled else { return }
 
                 if let retry = self.permissionGuide.onAccessibilityGranted, AXIsProcessTrusted() {
                     retry()
@@ -682,6 +851,7 @@ public final class SessionCoordinator: ObservableObject {
                 self.lastExcludedSyncState = syncState
                 do {
                     await self.screenCapturer.setSystemAudioEnabled(self.isSystemAudioEnabled)
+                    guard !Task.isCancelled, self.captureScope == .desktop else { return }
                     try await self.screenCapturer.start(
                         excludedWindowIDs: syncState.windowIDs,
                         maxWidthPx: 1152,
@@ -704,6 +874,13 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func stopSession() async {
+        restartAfterScopeChange = false
+        pendingGatewaySession?.cancel()
+        await scopeChange?.value
+        await closeSession()
+    }
+
+    private func closeSession() async {
         if let pendingGatewaySession {
             pendingGatewaySession.cancel()
             self.pendingGatewaySession = nil
@@ -713,6 +890,7 @@ public final class SessionCoordinator: ObservableObject {
         let hadActiveResources = isSessionActive || activeTransport != nil || isMicrophoneActive
         isSessionActive = false
         guard hadActiveResources else {
+            await closingSession?.value
             return
         }
 
@@ -764,12 +942,15 @@ public final class SessionCoordinator: ObservableObject {
         outboundQueue.removeAll()
         cancelledByServerCommandIDs.removeAll()
 
-        await screenCapturer.stop()
-
-        if let transport = activeTransport {
-            activeTransport = nil
-            await transport.disconnect()
+        let transport = activeTransport
+        activeTransport = nil
+        let closing = Task {
+            await screenCapturer.stop()
+            await transport?.disconnect()
         }
+        closingSession = closing
+        await closing.value
+        closingSession = nil
 
         isConnected = false
         interactionStatus = .idle
@@ -782,6 +963,10 @@ public final class SessionCoordinator: ObservableObject {
 
     public func shutdown() async {
         await stopSession()
+        if let targetExitObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(targetExitObserver)
+            self.targetExitObserver = nil
+        }
         voiceEngine.shutdown()
         permissionGuide.shutdown()
         composerFlight.finish()
@@ -814,18 +999,21 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
 
+        guard captureScope != .awaitingSelection else { return promptForSelection() }
+        let revision = scopeRevision
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.scopeRevision == revision else { return }
             do {
                 if !self.isSessionActive {
                     try await self.startSession()
                 }
-                guard self.isSessionActive, self.lastSessionErrorMessage == nil else {
+                guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
                     return
                 }
                 self.launcherPanel.updateStatusText("You: \(clamped)")
                 self.sendOutboundAsync(.inputText(text: clamped))
             } catch {
+                guard revision == self.scopeRevision else { return }
                 let errText = self.lastSessionErrorMessage
                     ?? "Connection failed: \(error.localizedDescription)"
                 self.statusMessage = errText
@@ -850,17 +1038,20 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
 
+        guard captureScope != .awaitingSelection else { return promptForSelection() }
+        let revision = scopeRevision
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.scopeRevision == revision else { return }
             do {
                 if !self.isSessionActive {
                     try await self.startSession()
                 }
-                guard self.isSessionActive, self.lastSessionErrorMessage == nil else {
+                guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
                     return
                 }
                 try self.startMicrophoneCapture()
             } catch {
+                guard revision == self.scopeRevision else { return }
                 let errText = self.lastSessionErrorMessage
                     ?? "Connection failed: \(error.localizedDescription)"
                 self.statusMessage = errText
@@ -870,6 +1061,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func startMicrophoneCapture() throws {
+        guard validScope() else { throw ScreenStreamCaptureError.singleAppUnavailable }
         guard !isMicrophoneActive else { return }
         microphoneCaptureGeneration &+= 1
         let expectedGeneration = microphoneCaptureGeneration
@@ -950,8 +1142,8 @@ public final class SessionCoordinator: ObservableObject {
 
     private func handleSystemAudioEnabledChanged() {
         userDefaults.set(isSystemAudioEnabled, forKey: Self.sendSystemAudioDefaultsKey)
-        screenAudioMixer.isEnabled = isSystemAudioEnabled
-        if !isSystemAudioEnabled {
+        screenAudioMixer.isEnabled = isSystemAudioEnabled && captureScope == .desktop
+        if !screenAudioMixer.isEnabled {
             screenAudioMixer.flush()
             systemAudioEnvelopeFFT.reset()
             if !isMicrophoneActive {
@@ -959,8 +1151,10 @@ public final class SessionCoordinator: ObservableObject {
             }
         }
         let capturer = self.screenCapturer
-        let enabled = self.isSystemAudioEnabled
+        let enabled = screenAudioMixer.isEnabled
+        let revision = scopeRevision
         Task {
+            guard revision == scopeRevision else { return }
             await capturer.setSystemAudioEnabled(enabled)
         }
         updateSystemOnlyAudioDrainLoopState()
@@ -981,7 +1175,7 @@ public final class SessionCoordinator: ObservableObject {
         let shouldRunDrainLoop = isSessionActive
             && isConnected
             && !isMicrophoneActive
-            && isSystemAudioEnabled
+            && isSystemAudioEnabled && captureScope == .desktop
 
         if !shouldRunDrainLoop {
             stopSystemOnlyAudioDrainLoop()
@@ -1093,7 +1287,7 @@ public final class SessionCoordinator: ObservableObject {
                 .humanInterruption(.escape, observedAtNtpMs: Self.currentNtpMilliseconds())
             )
         }
-        launcherPanel.updateStatusText("Stopped")
+        launcherPanel.updateStatusText(captureScope == .awaitingSelection ? Self.reselectMessage : "Stopped")
     }
 
     // MARK: - Self-Excluding Window ID Management
@@ -1138,7 +1332,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func recordForeground(_ bundleId: String?) {
-        guard let bundleId, bundleId != Bundle.main.bundleIdentifier, bundleId != recentApplications.first else { return }
+        guard captureScope == .desktop, let bundleId, bundleId != Bundle.main.bundleIdentifier, bundleId != recentApplications.first else { return }
         recentApplications = [bundleId] + recentApplications.prefix(1)
     }
 
@@ -1157,6 +1351,7 @@ public final class SessionCoordinator: ObservableObject {
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 MainActor.assumeIsolated {
                     let snapshot = AXWindowInspector.refreshFrontmostAppSnapshotOnMain(activatedApplication: app)
+                    self?.applicationActivated(pid: snapshot?.pid)
                     self?.recordForeground(snapshot?.bundleIdentifier)
                     self?.refreshFocusRouting(frontmostPID: snapshot?.pid)
                 }
@@ -1164,6 +1359,18 @@ public final class SessionCoordinator: ObservableObject {
             focusObservers.append((workspace, token))
         }
         refreshFocusRouting()
+    }
+
+    func applicationActivated(pid: pid_t?) {
+        guard isSessionActive, let expected = captureScope.target?.pid ?? activeRoutinePID, expected != pid else { return }
+        actionExecutor.emergencyReleaseAllHeldInputs()
+        cancelAllInFlightCommandTasks()
+        cursorPanel.resolveActiveConfirmation(approved: false)
+        let revision = scopeRevision
+        Task { [weak self] in
+            guard let self, self.isSessionActive, self.scopeRevision == revision else { return }
+            await self.refreshAfterWindowChange()
+        }
     }
 
     private func refreshFocusRouting(frontmostPID: pid_t? = nil) {
@@ -1235,7 +1442,11 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func canIngestCapturedFrame(_ frame: CapturedScreenFrame) -> Bool {
-        frame.frameId > max(lastRecordedFrameId, invalidatedFrameId)
+        frame.captureScope == captureScope
+            && (captureScope == .desktop || (frame.multiDisplayLayout == nil && frame.displays == nil
+                && frame.activeDisplayId == nil && frame.isPeekingDisplay == nil && frame.mouseDisplayId == nil
+                && validScope(for: frame.geometry)))
+            && frame.frameId > max(lastRecordedFrameId, invalidatedFrameId)
             && frame.displayGeneration >= max(1, currentDisplayGeneration)
             && frame.widthPx >= 1 && frame.heightPx >= 1
             && !frame.jpegData.isEmpty
@@ -1267,6 +1478,8 @@ public final class SessionCoordinator: ObservableObject {
             displayGeneration: frame.displayGeneration
         )
 
+        guard !Task.isCancelled, frame.captureScope == captureScope else { return }
+
         // Queue both messages together so the new frame cannot invalidate its own command.
         if let peekCommandId {
             sendOutboundAsync(.commandResult(CommandResultPayload(
@@ -1277,8 +1490,9 @@ public final class SessionCoordinator: ObservableObject {
                 newDisplayGeneration: frame.displayGeneration
             )))
         }
-        let foreground = frontmostBundleId()
+        let foreground = captureScope == .desktop ? frontmostBundleId() : captureScope.target?.bundleIdentifier
         recordForeground(foreground)
+        let browsers = captureScope == .desktop ? recentApplications : [foreground].compactMap { $0 }
         sendOutboundAsync(
             ClientEnvelope.mediaFrame(
                 MediaFramePayload(
@@ -1295,10 +1509,10 @@ public final class SessionCoordinator: ObservableObject {
                     changedRect: frame.changedRect,
                     busyAnimation: frame.busyAnimation,
                     frontmostBundleId: foreground,
-                    activeBrowser: recentApplications.first { SafetyGuard.browserBundleIDs.contains($0.lowercased()) },
+                    activeBrowser: browsers.first { SafetyGuard.browserBundleIDs.contains($0.lowercased()) },
                     supportsApplicationOpened: true
                 )
-            )
+            ), geometry: frame.geometry
         )
     }
 
@@ -1326,6 +1540,7 @@ public final class SessionCoordinator: ObservableObject {
         }
 
         let fenceState = await frameFence.recordUserInterruption(scope: scope)
+        guard !Task.isCancelled else { return }
         sendOutboundAsync(
             .inputNack(
                 revision: fenceState.revision,
@@ -1356,6 +1571,7 @@ public final class SessionCoordinator: ObservableObject {
     private func refreshAfterWindowChange() async {
         invalidatedFrameId = screenCapturer.invalidatePendingFrames()
         await frameFence.requireFreshFrame()
+        guard !Task.isCancelled else { return }
         requestFreshFrame()
     }
 
@@ -1402,7 +1618,7 @@ public final class SessionCoordinator: ObservableObject {
             await handleCommandDispatch(payload)
 
         case let .applicationOpened(name, scheme):
-            guard let index = authorizedOpens.firstIndex(where: {
+            guard captureScope == .desktop, let index = authorizedOpens.firstIndex(where: {
                 $0.name == (name ?? "Default Browser") && $0.deadline > .now
             }) else { return }
             let id = authorizedOpens.remove(at: index).commandId
@@ -1434,6 +1650,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func handleCommandDispatch(_ payload: CommandDispatchPayload) async {
+        let revision = scopeRevision
         if completedStreamIDs.contains(payload.commandId),
            payload.op != .cancelled || activeStream?.begin.commandId != payload.commandId { return }
         if let current = activeStream {
@@ -1507,6 +1724,7 @@ public final class SessionCoordinator: ObservableObject {
             dispatch: payload,
             currentDisplayGeneration: currentDisplayGeneration
         )
+        guard !Task.isCancelled else { return }
         if payload.op == .begin && (payload.action.kind == .type || payload.action.kind == .ink) {
             guard fenceDecision == .allow, lastRecordedFrameId > 0, payload.basisFrameId <= lastRecordedFrameId else {
                 rejectStream(payload, .skippedStale, "No current image for preview.")
@@ -1519,6 +1737,7 @@ public final class SessionCoordinator: ObservableObject {
             let stream = ActiveStream(
                 payload, revision: await frameFence.interruptionRevision, layout: currentMultiDisplayLayout
             )
+            guard !Task.isCancelled else { return }
             if payload.action.kind == .ink {
                 applyInkPreview(payload, stream: stream)
             } else {
@@ -1563,6 +1782,10 @@ public final class SessionCoordinator: ObservableObject {
             }
 
             let localPoint = currentMultiDisplayLayout?.projectCompositePointToActiveDisplayLocal(point) ?? point
+            guard permitsInput(payload.action, in: currentDisplayGeometry) else {
+                sendOutboundAsync(.commandResult(commandId: payload.commandId, status: .blockedSafety))
+                return
+            }
             let probeClick = DesktopAction.click(point: localPoint, button: .left, clickCount: 1)
             if case let .block(reason) = safetyEvaluator.evaluate(
                 action: probeClick,
@@ -1616,13 +1839,21 @@ public final class SessionCoordinator: ObservableObject {
             let targetDisplay = self.currentDisplayGeometry
             let multiLayout = self.currentMultiDisplayLayout
             let inspector = self.axInspectorWithBaseline
+            let target = captureScope.target
+            let inspectTarget = scopedInspector
             let frameId = lastRecordedFrameId
             let generation = currentDisplayGeneration
-            let foreground = frontmostBundleId()
+            guard validScope(for: targetDisplay) else {
+                sendOutboundAsync(.commandResult(commandId: commandId, status: .skippedStale))
+                return
+            }
+            let foreground = target == nil ? frontmostBundleId() : target?.bundleIdentifier
 
             let inspectTask = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
                 let result = await Task.detached(priority: .userInitiated) {
-                    inspector(baseline, lineageID, targetDisplay, multiLayout)
+                    if let target { return inspectTarget(baseline, lineageID, targetDisplay, target) }
+                    return inspector(baseline, lineageID, targetDisplay, multiLayout)
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 var reticle: Data?
@@ -1632,6 +1863,11 @@ public final class SessionCoordinator: ObservableObject {
                     guard !Task.isCancelled else { return }
                 }
                 self.inFlightCommandTasks.removeValue(forKey: commandId)
+                if let target, !self.validScope(for: targetDisplay) || self.currentDisplayGeneration != generation
+                    || (result.bundleId != nil && result.bundleId != target.bundleIdentifier) {
+                    self.sendOutboundAsync(.commandResult(commandId: commandId, status: .skippedStale))
+                    return
+                }
                 if !localOnly, result.newTreeBaseline.hasPrefix("TREE:\n") {
                     self.lastAXTreeBaseline = result.newTreeBaseline
                     self.lastAXLineageID = result.lineageID
@@ -1639,7 +1875,7 @@ public final class SessionCoordinator: ObservableObject {
                 var snapshot: AXControlSnapshot?
                 if let controls = result.controls, let lineage = result.lineageID,
                    frameId > self.invalidatedFrameId, frameId == self.lastRecordedFrameId,
-                   foreground == self.frontmostBundleId(),
+                   target != nil || foreground == self.frontmostBundleId(),
                    multiLayout?.isPeekingDisplay == true || foreground == nil || result.bundleId == foreground {
                     snapshot = AXControlSnapshot(
                         frameId: frameId, displayGeneration: generation, activeDisplayId: targetDisplay.id,
@@ -1650,7 +1886,7 @@ public final class SessionCoordinator: ObservableObject {
                     commandId: commandId, status: .ok,
                     axSnapshot: localOnly ? snapshot.map { _ in result.newTreeBaseline } : result.wireOutput,
                     axControls: snapshot, reticleJpegBase64: reticle?.base64EncodedString()
-                )))
+                )), geometry: targetDisplay)
             }
             inFlightCommandTasks[commandId] = inspectTask
 
@@ -1743,6 +1979,11 @@ public final class SessionCoordinator: ObservableObject {
                 resolvedTargetAction = unprojected
             }
 
+            let routine = payload.requiredBundleId.map { (bundle: $0, pid: foregroundPID()) }
+            guard permitsInput(resolvedTargetAction, in: currentDisplayGeometry, routine: routine) else {
+                sendOutboundAsync(.commandResult(commandId: payload.commandId, status: .blockedSafety))
+                return
+            }
             if mutating && installHardwareEventTap && !AXIsProcessTrusted() {
                 sendOutboundAsync(
                     .commandResult(
@@ -1788,13 +2029,14 @@ public final class SessionCoordinator: ObservableObject {
                 let action = resolvedTargetAction
                 let bundleId = typingBundleId(for: action)
                 let confirmTask = Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.scopeRevision == revision else { return }
                     let approved = await self.awaitLocalSafetyConfirmation(
                         commandId: commandId,
                         action: action,
                         reason: reason,
                         in: displaySnapshot
                     )
+                    guard self.scopeRevision == revision else { return }
                     if self.cancelledByServerCommandIDs.remove(commandId) != nil {
                         self.inFlightCommandTasks.removeValue(forKey: commandId)
                         return
@@ -1836,7 +2078,8 @@ public final class SessionCoordinator: ObservableObject {
                     await self.runMutatingControlAction(
                         commandId: commandId,
                         action: action,
-                        in: displaySnapshot
+                        in: displaySnapshot,
+                        routine: routine
                     )
                 }
                 inFlightCommandTasks[commandId] = confirmTask
@@ -1845,11 +2088,12 @@ public final class SessionCoordinator: ObservableObject {
                 let commandId = payload.commandId
                 let action = resolvedTargetAction
                 let execTask = Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.scopeRevision == revision else { return }
                     await self.runMutatingControlAction(
                         commandId: commandId,
                         action: action,
-                        in: displaySnapshot
+                        in: displaySnapshot,
+                        routine: routine
                     )
                 }
                 inFlightCommandTasks[commandId] = execTask
@@ -1928,6 +2172,10 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
         let display = currentDisplayGeometry
+        guard permitsInput(action, in: display) else {
+            rejectStream(begin, .blockedSafety, "Input outside selected application.")
+            return
+        }
         let decision = safetyEvaluator.evaluate(action: action, in: display)
         do {
             let target: LiveTypingTarget?
@@ -1985,6 +2233,10 @@ public final class SessionCoordinator: ObservableObject {
                 literal += text
             }
             let action = DesktopAction.type(text: literal, point: point)
+            guard permitsInput(action, in: display) else {
+                result = (.blockedSafety, "Input outside selected application.")
+                return
+            }
             let current = safetyEvaluator.evaluate(action: action, in: display)
             if case .block = current { gate = current }
             if gate == .allow { gate = current }
@@ -2007,6 +2259,10 @@ public final class SessionCoordinator: ObservableObject {
                     result = (.cancelledByUser, reason)
                     return
                 }
+                guard permitsInput(action, in: display) else {
+                    result = (.blockedSafety, "Input outside selected application.")
+                    return
+                }
                 if let detail = blockReasonAfterConfirmation(
                     action, approvedReason: reason, bundleId: bundleId, in: display
                 ) {
@@ -2019,15 +2275,17 @@ public final class SessionCoordinator: ObservableObject {
             do {
                 if !suffix.isEmpty {
                     if gate != .allow { target?.setBackgroundRouting(true, on: inputMonitor) }
-                    try await actionExecutor.executeLiveTyping(
-                        suffix, point: sentBytes == 0 ? point : nil, target: target, in: display,
-                        didType: { character in sent.withLock { $0.append(character) } }
-                    ) { [weak self] position, angle, pressed in
-                        guard let self else { return }
-                        self.lastModelCursorCGPoint = position
-                        self.ensureCursorPanelVisible()
-                        self.cursorPanel.updateCursor(cgPoint: position, angleDegrees: angle, isPressed: pressed)
-                        self.syncModelCursorForCurrentDisplay(display)
+                    try await DesktopActionExecutor.$requiredTarget.withValue(scopedInputTarget) {
+                        try await actionExecutor.executeLiveTyping(
+                            suffix, point: sentBytes == 0 ? point : nil, target: target, in: display,
+                            didType: { character in sent.withLock { $0.append(character) } }
+                        ) { [weak self] position, angle, pressed in
+                            guard let self else { return }
+                            self.lastModelCursorCGPoint = position
+                            self.ensureCursorPanelVisible()
+                            self.cursorPanel.updateCursor(cgPoint: position, angleDegrees: angle, isPressed: pressed)
+                            self.syncModelCursorForCurrentDisplay(display)
+                        }
                     }
                     actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
                     invalidatedFrameId = screenCapturer.invalidatePendingFrames()
@@ -2135,11 +2393,57 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private var scopedInputTarget: (pid: pid_t, windowID: CGWindowID?)? {
+        captureScope.target.map { ($0.pid, $0.windowID) }
+    }
+
+    private func permitsInput(_ action: DesktopAction, in display: DisplayGeometry, routine: RoutineTarget? = nil) -> Bool {
+        guard captureScope != .desktop || routine != nil else { return true }
+        guard action.kind != .authorizeOpen, validScope(for: display),
+              let pid = foregroundPID(), captureScope == .desktop || captureScope.target?.pid == pid,
+              routine == nil || (routine?.pid == pid && routine?.bundle == frontmostBundleId()) else { return false }
+        switch action {
+        case let .hotkey(keys, _),
+             let .hold(_, _, keys) where !keys.isEmpty:
+            guard !launcherPanel.isKeyWindow, Self.permitsEditingKeys(keys) else { return false }
+        default: break
+        }
+        let points = SafetyGuard.targetScreenPoints(for: action, in: display)
+        return points.allSatisfy { isTopmost(pid, $0, captureScope.target?.windowID) }
+    }
+
+    private static func permitsEditingKeys(_ keys: [String]) -> Bool {
+        guard let (modifiers, primary) = try? DesktopActionExecutor.resolveHotkeyKeys(keys) else { return false }
+        let flags = modifiers.compactMap(\.modifierFlag)
+        let allowed: [String]
+        if flags.contains(.maskCommand) {
+            guard !flags.contains(.maskControl) else { return false }
+            allowed = ["a", "b", "c", "e", "f", "g", "i", "k", "l", "p", "r", "s", "t", "u", "v", "x", "y", "z",
+                       "[", "]", "-", "=", "0", "Left", "Right", "Up", "Down", "Backspace", "Enter"]
+        } else if flags.contains(.maskControl) {
+            allowed = ["a", "b", "c", "d", "e", "f", "h", "k", "n", "p", "u", "v", "w", "x", "y", "z", "Tab"]
+        } else {
+            let functionKeys = (1...12).compactMap { KeyCodeMapper.resolve("F\($0)")?.keyCode }
+            return primary.allSatisfy {
+                !functionKeys.contains($0.keyCode) && !(flags.contains(.maskAlternate) && $0.keyCode == KeyCodeMapper.spaceKeyCode)
+            }
+        }
+        let codes = allowed.compactMap { KeyCodeMapper.resolve($0)?.keyCode }
+        return primary.allSatisfy { $0.unicodeFallback == nil && codes.contains($0.keyCode) }
+    }
+
     private func runMutatingControlAction(
         commandId: String,
         action: DesktopAction,
-        in display: DisplayGeometry
+        in display: DisplayGeometry,
+        routine: RoutineTarget? = nil
     ) async {
+        guard action.kind == .release || permitsInput(action, in: display, routine: routine) else {
+            inFlightCommandTasks.removeValue(forKey: commandId)
+            sendOutboundAsync(.commandResult(commandId: commandId, status: .blockedSafety))
+            return
+        }
+        let revision = scopeRevision
         if case .type(_, nil, _, _) = action, launcherPanel.isKeyWindow {
             inFlightCommandTasks.removeValue(forKey: commandId)
             sendOutboundAsync(.commandResult(
@@ -2148,6 +2452,8 @@ public final class SessionCoordinator: ObservableObject {
             ))
             return
         }
+        if let routine { activeRoutinePID = routine.pid }
+        defer { if routine != nil { activeRoutinePID = nil } }
         var actionCompletedAtNtpMs: Int64?
         let status: CommandResultStatus
         let detail: String?
@@ -2158,16 +2464,19 @@ public final class SessionCoordinator: ObservableObject {
                 if action.kind != .release && action.kind != .wait {
                     ensureCursorPanelVisible()
                 }
-                try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
-                    guard let self else { return }
-                    self.lastModelCursorCGPoint = point
-                    self.cursorPanel.updateCursor(
-                        cgPoint: point,
-                        angleDegrees: angle,
-                        isPressed: isPressed
-                    )
-                    let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
-                    self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
+                let target = scopedInputTarget ?? routine?.pid.map { (pid: $0, windowID: nil) }
+                try await DesktopActionExecutor.$requiredTarget.withValue(target) {
+                    try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
+                        guard let self else { return }
+                        self.lastModelCursorCGPoint = point
+                        self.cursorPanel.updateCursor(
+                            cgPoint: point,
+                            angleDegrees: angle,
+                            isPressed: isPressed
+                        )
+                        let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
+                        self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
+                    }
                 }
                 actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
                 if action.kind != .move && action.kind != .wait {
@@ -2197,6 +2506,7 @@ public final class SessionCoordinator: ObservableObject {
             detail = String(describing: error)
         }
 
+        guard revision == scopeRevision else { return }
         inFlightCommandTasks.removeValue(forKey: commandId)
         if cancelledByServerCommandIDs.remove(commandId) != nil {
             return
@@ -2213,7 +2523,6 @@ public final class SessionCoordinator: ObservableObject {
         )))
 
         if status == .ok && action.kind != .authorizeOpen {
-            let capturer = self.screenCapturer
             let continuation = self.eventContinuation
             let settleMs: Int
             switch action {
@@ -2224,9 +2533,10 @@ public final class SessionCoordinator: ObservableObject {
                 // so the CUA model sees the settled UI state and its newly composited AI cursor.
                 settleMs = 220
             }
-            Task.detached {
+            Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(settleMs), clock: .continuous)
-                if let fresh = await capturer.captureNow() {
+                guard let self, self.isSessionActive, self.scopeRevision == revision else { return }
+                if let fresh = await self.screenCapturer.captureNow() {
                     continuation?.yield(.capturedFrame(fresh))
                 }
             }
@@ -2466,7 +2776,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func performThumbnailPeek(commandId: String, targetDisplayID: UInt32) async {
-        guard pendingThumbnailPeek == nil else {
+        guard captureScope == .desktop, pendingThumbnailPeek == nil else {
             sendOutboundAsync(.commandResult(
                 commandId: commandId, status: .error, detail: "Display switch in progress.", axSnapshot: nil
             ))
@@ -2504,19 +2814,22 @@ public final class SessionCoordinator: ObservableObject {
 
     // MARK: - Outbound FIFO Serialization & Panel Visibility
 
-    private func sendOutboundAsync(_ envelope: ClientEnvelope) {
+    private func sendOutboundAsync(_ envelope: ClientEnvelope, geometry: DisplayGeometry? = nil) {
         guard isSessionActive, activeTransport != nil else { return }
-        outboundQueue.append(envelope)
+        outboundQueue.append((envelope, geometry))
         ensureOutboundDrainRunning()
     }
 
     private func ensureOutboundDrainRunning() {
         guard outboundDrainTask == nil else { return }
+        let revision = scopeRevision
         outboundDrainTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.outboundDrainTask = nil }
-            while !Task.isCancelled, !self.outboundQueue.isEmpty {
-                var next = self.outboundQueue.removeFirst()
+            defer { if revision == self.scopeRevision { self.outboundDrainTask = nil } }
+            while !Task.isCancelled, revision == self.scopeRevision, !self.outboundQueue.isEmpty {
+                let (queued, geometry) = self.outboundQueue.removeFirst()
+                var next = queued
+                if let geometry, !self.validScope(for: geometry) { continue }
                 guard let transport = self.activeTransport else {
                     self.outboundQueue.removeAll()
                     break
@@ -2550,6 +2863,7 @@ public final class SessionCoordinator: ObservableObject {
 
     private func wireLauncherCallbacks() {
         permissionGuide.onWindowsChanged = { [weak self] in self?.refreshExcludedWindowsIfNeeded() }
+        launcherPanel.onSetSingleAppMode = { [weak self] enabled in self?.setSingleAppMode(enabled) }
         launcherPanel.onSubmitPrompt = { [weak self] text in
             self?.submitTextPrompt(text)
         }

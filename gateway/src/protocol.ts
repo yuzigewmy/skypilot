@@ -516,6 +516,7 @@ export const CommandDispatchSchema = z.object({
   op: CommandDispatchOpSchema,
   intent: z.string().optional(),
   userConfirmed: z.boolean().optional(),
+  requiredBundleId: z.string().min(1).optional(),
   action: ActionFields,
 }).superRefine((dispatch, ctx) => validateAction(dispatch.action, ctx, dispatch.op));
 export type CommandDispatch = z.infer<typeof CommandDispatchSchema>;

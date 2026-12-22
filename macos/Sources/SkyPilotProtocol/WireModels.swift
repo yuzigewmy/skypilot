@@ -1495,6 +1495,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
     public let op: DispatchOperation
     public let intent: String?
     public let userConfirmed: Bool?
+    public let requiredBundleId: String?
     public let action: DesktopAction
 
     public init(
@@ -1505,6 +1506,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         op: DispatchOperation,
         intent: String? = nil,
         userConfirmed: Bool? = nil,
+        requiredBundleId: String? = nil,
         action: DesktopAction
     ) {
         self.commandId = commandId
@@ -1514,6 +1516,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.op = op
         self.intent = intent
         self.userConfirmed = userConfirmed
+        self.requiredBundleId = requiredBundleId
         self.action = action
     }
 
@@ -1525,6 +1528,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         case op
         case intent
         case userConfirmed
+        case requiredBundleId
         case action
     }
 
@@ -1554,6 +1558,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.op = try container.decode(DispatchOperation.self, forKey: .op)
         self.intent = try container.decodeIfPresent(String.self, forKey: .intent)
         self.userConfirmed = try container.decodeIfPresent(Bool.self, forKey: .userConfirmed)
+        self.requiredBundleId = try container.decodeIfPresent(String.self, forKey: .requiredBundleId)
         self.action = try DesktopAction(from: container.superDecoder(forKey: .action), dispatch: op)
     }
 
@@ -1566,6 +1571,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         try container.encode(op, forKey: .op)
         try container.encodeIfPresent(intent, forKey: .intent)
         try container.encodeIfPresent(userConfirmed, forKey: .userConfirmed)
+        try container.encodeIfPresent(requiredBundleId, forKey: .requiredBundleId)
         try container.encode(action, forKey: .action)
     }
 }

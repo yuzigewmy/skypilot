@@ -66,6 +66,10 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
     private var lastInteractionStatus: InteractionStatus = .idle
     private var isMultilinePromptMode: Bool = false
 
+    private let singleAppItem = NSMenuItem(title: "限定当前应用", action: #selector(toggleSingleApp), keyEquivalent: "")
+    private let reselectItem = NSMenuItem(title: "重新指定窗口", action: #selector(reselectWindow), keyEquivalent: "")
+    var onSetSingleAppMode: (@MainActor (Bool) -> Void)?
+
     public var onSubmitPrompt: (@MainActor (String) -> Void)?
     public var onToggleMicrophone: (@MainActor () -> Void)?
     public var onEmergencyStop: (@MainActor () -> Void)?
@@ -216,6 +220,16 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
             self?.layoutCapsuleControls(in: containerBounds)
         }
 
+        let menu = NSMenu()
+        for item in [singleAppItem, reselectItem] {
+            item.target = self
+            menu.addItem(item)
+        }
+        reselectItem.isHidden = true
+        layoutContainer.menu = menu
+        orb.menu = menu
+        orb.toolTip = "右键选择「限定当前应用」"
+
         promptField.delegate = self
         micBtn.target = self
         micBtn.action = #selector(handleMicrophoneButtonClicked)
@@ -356,7 +370,7 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
     }
 
     public func updateStatusText(_ text: String) {
-        statusLabel.stringValue = text
+        statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(text)" : text
         refreshStatusIndicatorAppearance()
     }
 
@@ -413,6 +427,19 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
             return true
         }
         return false
+    }
+
+    func updateSingleAppMode(_ enabled: Bool) {
+        singleAppItem.state = enabled ? .on : .off
+        reselectItem.isHidden = !enabled
+    }
+
+    @objc private func toggleSingleApp() {
+        onSetSingleAppMode?(singleAppItem.state == .off)
+    }
+
+    @objc private func reselectWindow() {
+        onSetSingleAppMode?(true)
     }
 
     @objc private func handleMicrophoneButtonClicked() {

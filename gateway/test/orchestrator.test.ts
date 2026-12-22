@@ -4,6 +4,7 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
 import { CausalFrameFence } from "../src/frame-fence.js";
+import { TaskCheckpointStore } from "../src/task-store.js";
 import { IncrementalToolArgStreamer } from "../src/tool-stream-parser.js";
 import * as macOpen from "../src/macos-open.js";
 import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from "../src/openai-cua.js";
@@ -645,6 +646,223 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
     expect(JSON.stringify([cua.requests, live.toolResponses])).not.toContain("local-only-window");
     await client.close();
+  });
+
+  describe("saved routines", () => {
+    const bundleId = "test.editor";
+    const step = (title: string) => ({ bundleId, role: "AXButton", title });
+    const clickTurn = (x: number, done = false) => () => ({
+      interactionId: "model", calls: [{ id: "click", name: "click", args: { x, y: 100, done } }],
+    });
+    let store: TaskCheckpointStore;
+    let client: WsTestClient;
+    let live: MockLiveAdapter;
+    let cua: ScriptedCuaAdapter;
+    let frameId: number;
+    const input = (text: string) => client.send({ type: "input.text", text });
+    const report = () => client.waitFor("voice.transcript", m => m.role === "assistant");
+    const frame = (id: number, captureNtpMs = id * 100) => {
+      frameId = id;
+      client.send({ type: "media.frame", frameId, captureNtpMs, sentAtNtpMs: id * 100 + 50,
+        displayGeneration: 1, activeDisplayId: 1, widthPx: 1440, heightPx: 900,
+        supportsApplicationOpened: true,
+        changedRect: { x1: 80, y1: 80, x2: 160, y2: 120 },
+        jpegBase64: "img" + id, frontmostBundleId: bundleId });
+    };
+    const start = async (...handlers: ConstructorParameters<typeof ScriptedCuaAdapter>[0]) => {
+      store = new TaskCheckpointStore({ dbPath: ":memory:" });
+      live = new MockLiveAdapter();
+      cua = new ScriptedCuaAdapter(handlers);
+      gateway = createGatewayServer({
+        port: 0, host: "127.0.0.1", taskStore: store, liveFactory: () => live, cuaAdapter: cua,
+        cuaPostActionFrameWaitMs: 300,
+      });
+      client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`);
+      client.send({ type: "session.start", sessionId: "routine",
+        display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+      await client.waitFor("session.ready");
+      frame(1);
+    };
+    const inspect = async (title: string, x: number, app = bundleId, role = "AXButton", moved = false) => {
+      const dispatch = await client.waitFor("command.dispatch");
+      expect(dispatch.basisFrameId).toBe(frameId);
+      expect(dispatch.action).toEqual({ kind: "inspect", localOnly: true });
+      if (moved) frame(frameId + 1);
+      client.send({ type: "command.result", commandId: dispatch.commandId, status: "ok",
+        axSnapshot: "private tree", axControls: {
+          frameId, displayGeneration: 1, activeDisplayId: 1, bundleId: app, lineageId: "private window",
+          controls: title ? [{ role, title, enabled: true,
+            bounds: { x1: x - 10, x2: x + 10, y1: 90, y2: 110 } }] : [],
+        } });
+    };
+    const click = async (x: number, status: "ok" | "blocked_safety" = "ok") => {
+      const dispatch = await client.waitFor("command.dispatch");
+      expect(dispatch).toMatchObject({ basisFrameId: frameId, requiredBundleId: bundleId, op: "ready",
+        action: { kind: "click", point: { x, y: 100 }, button: "left" } });
+      client.send({ type: "command.result", commandId: dispatch.commandId, status,
+        actionCompletedAtNtpMs: frameId * 100 + 60 });
+    };
+    afterEach(async () => {
+      await client.close();
+      store.close();
+    });
+
+    it("saves only semantic steps after completion and replays moved controls locally", async () => {
+      await start(clickTurn(100), clickTurn(200, true));
+      input("保存流程 偏好：打开设置并取消 (private goal)");
+      await inspect("Settings", 100);
+      await click(100);
+      frame(2, 155); // Captured before action completion, delivered later.
+      frame(3);
+      await inspect("Cancel", 200);
+      await click(200);
+      expect(store.getRoutine("偏好")).toBeUndefined();
+      frame(4);
+      await report();
+      expect(store.getRoutine("偏好")).toEqual([step("Settings"), step("Cancel")]);
+      expect(store.buildBootstrapMemoryContext()).not.toContain("Settings");
+      input("run routine 偏好");
+      await inspect("设置", 450);
+      await click(450);
+      frame(5);
+      await inspect("Cancel", 630);
+      await click(630);
+      frame(6);
+      await report();
+      expect(live.textInputs).toEqual([]);
+      expect(cua.requests).toHaveLength(2);
+      expect(JSON.stringify(cua.requests)).not.toContain("private tree");
+    });
+
+    it("asks CUA for only the unresolved click and resumes locally after its post-action frame", async () => {
+      await start(clickTurn(240, true));
+      store.saveRoutine("prefs", [step("Settings"), step("Advanced"), step("Cancel")]);
+      input("运行流程 prefs");
+      await inspect("Settings", 150);
+      await click(150);
+      frame(2);
+      await inspect("", 0);
+      await click(240);
+      frame(3);
+      await inspect("Cancel", 330);
+      await click(330);
+      frame(4);
+      await report();
+      expect(cua.requests).toHaveLength(1);
+      expect(cua.requests[0]?.goal).toContain("Advanced");
+      expect(cua.requests[0]?.screenshot?.dataBase64).toBe("img2");
+      expect(JSON.stringify(cua.requests)).not.toMatch(/private tree|Settings|Cancel|prefs/);
+    });
+
+    it("does not save an incomplete run or persist field values, typing or credentials", async () => {
+      await start(clickTurn(100), clickTurn(200), clickTurn(200), () => ({
+        interactionId: "type", calls: [{ id: "type", name: "type", args: { text: "private", done: true } }],
+      }));
+      input("save routine prefs: click settings");
+      await inspect("Settings", 100);
+      await click(100);
+      frame(2);
+      await inspect("Secret", 200, bundleId, "AXTextField");
+      await report();
+      expect(store.getRoutine("prefs")).toBeUndefined();
+      input("save routine prefs: click account");
+      await inspect("private@example.com", 200);
+      await report();
+      input("save routine prefs: type in field");
+      await report();
+      expect(store.getRoutine("prefs")).toBeUndefined();
+      expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
+      expect(cua.requests.every(req => !req.onToolPreview)).toBe(true);
+    });
+
+    it("accepts verified completion, but preserves a previous save on refusal or missing post-action frame", async () => {
+      const reply = (outputText: string) => () => ({ interactionId: "result", calls: [], outputText });
+      await start(clickTurn(100), reply("Done."), clickTurn(100), reply("I cannot do that."), clickTurn(100, true));
+      for (const title of ["Settings", "Export", "Save"]) {
+        input("save routine prefs: change preferences");
+        await inspect(title, 100);
+        await click(100);
+        if (title !== "Save") frame(frameId + 1);
+        await report();
+        expect(store.getRoutine("prefs")).toEqual([step("Settings")]);
+      }
+    });
+
+    it("rejects a changed screen even when the new AX snapshot contains a valid button under the old click", async () => {
+      await start(clickTurn(100, true));
+      input("save routine prefs: click Settings");
+      await inspect("Cancel", 100, bundleId, "AXButton", true);
+      await report();
+      expect(store.getRoutine("prefs")).toBeUndefined();
+      expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
+    });
+
+    it("does not click a similar, disabled, duplicate or overlapped control", async () => {
+      await start();
+      const button = { title: "保存", role: "AXButton", enabled: true, bounds: { x1: 20, x2: 80, y1: 20, y2: 80 } };
+      const literal = { ...button, title: "Save Button" };
+      for (const [title, controls] of [
+        ["保存", [{ ...button, title: "保存并发布" }]], ["保存", [{ ...button, enabled: false }]],
+        ["保存", [button, button]], ["保存", [button, { ...button, title: "Cancel" }]],
+        ["Save Button", [literal, literal]], ["Save Button", [{ ...literal, enabled: false }]],
+        ["第二个选项", [{ ...button, title: "第二个选项", enabled: false }]],
+      ] as [string, typeof button[]][]) {
+        store.saveRoutine("save", [step(title)]);
+        input("run routine save");
+        const { commandId } = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId, status: "ok", axControls: {
+          frameId, displayGeneration: 1, activeDisplayId: 1, bundleId, lineageId: "window", controls,
+        } });
+        await report();
+      }
+      expect(cua.requests).toHaveLength(0);
+      expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
+    });
+
+    it("does not grant approval to a replacement control or allow a fallback to open another app", async () => {
+      await start(() => ({ interactionId: "fallback",
+        calls: [{ id: "open", name: "open_application_or_url", args: { appName: "Other" } }] }));
+      store.saveRoutine("trash", [step("Delete")]);
+      input("run routine trash");
+      await inspect("Delete", 100);
+      const { action } = await client.waitFor("command.dispatch");
+      if (action.kind !== "confirm") throw new Error("Expected confirmation");
+      frame(2);
+      client.send({ type: "confirm.decision", confirmId: action.confirmId, approved: true });
+      await report();
+      input("run routine trash");
+      await inspect("", 0);
+      await report();
+      expect(cua.requests).toHaveLength(1);
+      expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
+    });
+
+    it("stops without fallback on app mismatch, denial, rejected confirmation and physical input", async () => {
+      await start();
+      store.saveRoutine("prefs", [step("Settings"), step("Cancel")]);
+      input("run routine prefs");
+      await inspect("Settings", 90, "another.app");
+      await report();
+      input("run routine prefs");
+      await inspect("Settings", 90);
+      await click(90, "blocked_safety");
+      await report();
+      store.saveRoutine("trash", [step("Delete")]);
+      input("run routine trash");
+      await inspect("Delete", 120);
+      const confirm = await client.waitFor("command.dispatch");
+      if (confirm.action.kind !== "confirm") throw new Error("Expected confirmation");
+      client.send({ type: "confirm.decision", confirmId: confirm.action.confirmId, approved: false });
+      await report();
+      input("run routine prefs");
+      await inspect("Settings", 110);
+      await click(110);
+      client.send({ type: "input.nack", scope: "pointer", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 170 });
+      frame(2);
+      await report();
+      expect(cua.requests).toHaveLength(0);
+      expect(client.drainReceived().some(m => m.type === "command.dispatch" && m.op === "ready")).toBe(false);
+    });
   });
 
   describe("instant input", () => {

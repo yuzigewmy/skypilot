@@ -17,6 +17,21 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ClientEnvelope Wire Tests
 
+    @Test("Routine clicks bind to their app while ordinary clicks omit the bundle")
+    func routineClickWire() throws {
+        for bundle in [nil, "test.editor"] as [String?] {
+            let click = CommandDispatchPayload(
+                commandId: "step", basisFrameId: 2, basisCaptureNtpMs: 10, displayGeneration: 1,
+                op: .ready, requiredBundleId: bundle,
+                action: .click(point: .init(x: 40, y: 60), button: .left, clickCount: 1)
+            )
+            let data = try encoder.encode(ServerEnvelope.commandDispatch(click))
+            let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(json["requiredBundleId"] as? String == bundle)
+            #expect(try decoder.decode(ServerEnvelope.self, from: data) == .commandDispatch(click))
+        }
+    }
+
     @Test("A launch notice identifies one application or a default HTTP(S) handler")
     func applicationOpenedWire() throws {
         let frame = MediaFramePayload(

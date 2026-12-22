@@ -9,6 +9,11 @@ public struct WindowTargetResolver: Sendable {
     public struct ClickStack: Sendable {
         let topPID: pid_t?
         let targetPID: pid_t?
+        var topWindowID: CGWindowID? = nil
+
+        func matches(pid: pid_t, windowID: CGWindowID?) -> Bool {
+            topPID == pid && targetPID == pid && (windowID == nil || topWindowID == windowID)
+        }
     }
 
     let clickStack: (@Sendable (CGPoint) -> ClickStack)?
@@ -51,6 +56,10 @@ public struct WindowTargetResolver: Sendable {
         self.fieldAtPoint = fieldAtPoint
     }
 
+    package static func isTopmost(pid: pid_t, at point: CGPoint, windowID: CGWindowID?) -> Bool {
+        clickStack(at: point).matches(pid: pid, windowID: windowID)
+    }
+
     static func clickStack(at point: CGPoint) -> ClickStack {
         let windows = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
@@ -60,6 +69,7 @@ public struct WindowTargetResolver: Sendable {
 
     static func clickStack(_ windows: [[String: Any]], at point: CGPoint, selfPID: pid_t) -> ClickStack {
         var topPID: pid_t?
+        var topWindowID: CGWindowID?
         for info in windows {
             guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   pid > 0, pid != selfPID, (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
@@ -68,13 +78,14 @@ public struct WindowTargetResolver: Sendable {
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.int32Value ?? 0
             if topPID == nil {
                 topPID = pid
+                topWindowID = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
                 // A menu or Dock click has no application-window target behind it.
                 if [CGWindowLevelKey.dockWindow, .mainMenuWindow, .statusWindow, .popUpMenuWindow]
                     .contains(where: { CGWindowLevelForKey($0) == layer }) { break }
             }
-            if layer == 0 { return ClickStack(topPID: topPID, targetPID: pid) }
+            if layer == 0 { return ClickStack(topPID: topPID, targetPID: pid, topWindowID: topWindowID) }
         }
-        return ClickStack(topPID: topPID, targetPID: nil)
+        return ClickStack(topPID: topPID, targetPID: nil, topWindowID: topWindowID)
     }
 
     @MainActor

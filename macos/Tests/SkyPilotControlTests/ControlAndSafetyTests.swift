@@ -172,14 +172,15 @@ struct ControlAndSafetyTests {
     @MainActor
     func clickStackOrder() throws {
         func info(_ pid: Int, _ layer: Int, x: Int = -100, alpha: Double = 1) -> [String: Any] {
-            [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha,
+            [kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: pid + 100,
+             kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha,
              kCGWindowBounds as String: CGRect(x: x, y: 0, width: 100, height: 100).dictionaryRepresentation]
         }
         let stack = WindowTargetResolver.clickStack(
             [info(42, 99), info(10, 3, x: 0), info(15, 2, alpha: 0), info(18, 3), info(72, 0), info(13, 0)],
             at: CGPoint(x: -20, y: 12), selfPID: 42
         )
-        #expect(stack.topPID == 18 && stack.targetPID == 72)
+        #expect(stack.topPID == 18 && stack.targetPID == 72 && stack.topWindowID == 118)
         let resolver = WindowTargetResolver(foregroundPID: { 17 })
         #expect(try resolver.backgroundClickPID(CGPoint(x: -20, y: 12), stack) == nil)
         for layer in [CGWindowLevelKey.dockWindow, .mainMenuWindow, .statusWindow, .popUpMenuWindow] {
@@ -215,6 +216,100 @@ struct ControlAndSafetyTests {
             #expect(raised.withLock { $0 } == [72])
             #expect(backend.recordedEvents.count == (popupAt == 2 ? 2 : 0))
         }
+    }
+
+    @Test("A scoped AX preflight cannot transfer a click to a replacement PID or another window of the app")
+    func scopedPreflight() async throws {
+        let point = NormalizedPoint(x: 247, y: 826)
+        for (replacement, lockedWindow) in [(13 as pid_t, nil as CGWindowID?), (72, 100)] {
+            let backend = MockEventPostingBackend()
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            let pressed = OSAllocatedUnfairLock(initialState: [pid_t]())
+            let resolver = WindowTargetResolver(
+                backgroundPID: { _ in changed.withLock { $0 } ? replacement : 72 },
+                foregroundPID: { 72 },
+                clickStack: { _ in
+                    let replaced = changed.withLock { $0 }
+                    let pid: pid_t = replaced ? replacement : 72
+                    return .init(topPID: pid, targetPID: pid, topWindowID: replaced ? 101 : 100)
+                },
+                activateAndRaise: { _ in Issue.record("Unexpected activation") }
+            )
+            let ax = BackgroundAX(control: { pid, _ in
+                .init(role: "AXButton", actions: ["AXPress"], buttonAction: nil) { _ in
+                    pressed.withLock { $0.append(pid) }
+                    return .success
+                }
+            })
+            let executor = DesktopActionExecutor(
+                backend: backend, windowTargetResolver: resolver, sleepBetweenFrames: false,
+                clickPreflight: { _ in changed.withLock { $0 = true } }, backgroundAX: ax
+            )
+            await #expect(throws: DesktopActionExecutorError.targetOccluded) {
+                try await DesktopActionExecutor.$requiredTarget.withValue((72, lockedWindow)) {
+                    try await executor.execute(.click(point: point), in: sampleDisplay) { _, _, _ in }
+                }
+            }
+            #expect(backend.recordedEvents.isEmpty)
+            #expect(pressed.withLock { $0.isEmpty })
+            try await executor.execute(.click(point: point), in: sampleDisplay) { _, _, _ in }
+            #expect(pressed.withLock { $0 } == [replacement])
+        }
+    }
+
+    @Test("Scoped pointer delivery stops after a window or focus change during cursor animation")
+    func scopedPointer() async {
+        let point = NormalizedPoint(x: 247, y: 826)
+        for action in [DesktopAction.doubleClick(point: point), .rightClick(point: point), .scroll(point: point, deltaX: 0, deltaY: 30),
+                       .hold(point: point, button: .left, keys: [])] {
+            let backend = MockEventPostingBackend()
+            let window = OSAllocatedUnfairLock(initialState: CGWindowID(100))
+            let foreground = OSAllocatedUnfairLock(initialState: pid_t(72))
+            let resolver = WindowTargetResolver(
+                backgroundPID: { _ in nil }, foregroundPID: { foreground.withLock { $0 } },
+                clickStack: { _ in .init(topPID: 72, targetPID: 72, topWindowID: window.withLock { $0 }) },
+                activateAndRaise: { _ in Issue.record("Unexpected activation") }
+            )
+            let executor = DesktopActionExecutor(backend: backend, windowTargetResolver: resolver, sleepBetweenFrames: false)
+            await #expect(throws: DesktopActionExecutorError.targetOccluded) {
+                try await DesktopActionExecutor.$requiredTarget.withValue((72, 100)) {
+                    try await executor.execute(action, in: sampleDisplay) { _, _, _ in
+                        if action.kind == .rightClick { foreground.withLock { $0 = 13 } }
+                        else { window.withLock { $0 = 101 } }
+                    }
+                }
+            }
+            #expect(backend.recordedEvents.isEmpty)
+        }
+    }
+
+    @Test("Scoped click, scroll and key events stay process-directed and refuse a foreign text field")
+    func scopedDelivery() async throws {
+        let point = NormalizedPoint(x: 247, y: 826)
+        let posted = OSAllocatedUnfairLock(initialState: [pid_t]())
+        let resolver = WindowTargetResolver(
+            backgroundPID: { _ in 13 }, focusForTyping: { _, _, _ in Issue.record("Foreign text field") },
+            foregroundPID: { 72 }, clickStack: { _ in .init(topPID: 72, targetPID: 72, topWindowID: 100) },
+            activateAndRaise: { _ in Issue.record("Unexpected activation") }
+        )
+        let backend = CGEventPostingBackend(
+            cursorLocationProvider: { .zero }, warpHandler: { _, _ in Issue.record("Unexpected warp") },
+            eventSink: { _ in Issue.record("Unexpected global event") },
+            targetedEventSink: { event, pid in
+                #expect(event.getIntegerValueField(.eventSourceUserData) == kSkyPilotSyntheticEventTag)
+                posted.withLock { $0.append(pid) }
+            }
+        )
+        let executor = DesktopActionExecutor(backend: backend, windowTargetResolver: resolver, sleepBetweenFrames: false)
+        try await DesktopActionExecutor.$requiredTarget.withValue((72, 100)) {
+            for action in [DesktopAction.click(point: point), .scroll(point: point, deltaX: 0, deltaY: 20), .hotkey(keys: ["A"])] {
+                try await executor.execute(action, in: sampleDisplay) { _, _, _ in }
+            }
+            await #expect(throws: DesktopActionExecutorError.targetOccluded) {
+                try await executor.execute(.type(text: "unit", point: point), in: sampleDisplay) { _, _, _ in }
+            }
+        }
+        #expect(posted.withLock { $0 } == [72, 72, 72, 72, 72])
     }
 
     @Test("A resolved background target survives a layer-zero cover and only a validated AX press may proceed")

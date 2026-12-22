@@ -102,6 +102,19 @@ On normal startup, SkyPilot requests any missing Accessibility and Screen Record
 | `Esc` (double-press `< 500ms`) | Interrupt active automation / voice and clear all desktop annotations |
 | `Tab` / `Esc` (when `ConfirmPill` visible) | Approve (`Tab`) or Reject (`Esc`) high-risk desktop action |
 
+### Single-app privacy and saved routines
+
+Right-click the launcher orb or capsule background and choose **限定当前应用** to share only the current app's main window. System audio and app or URL launches are disabled in this mode. If the app exits, the window becomes unavailable or SkyPilot restarts, capture stays paused. Bring the desired window forward and choose **重新指定窗口**. Uncheck **限定当前应用** to resume desktop sharing.
+
+To save a routine, bring the app forward and type a command into the launcher. Saving runs the task once with CUA. A successful run replaces any routine with the same name.
+
+| Action | English | 中文 |
+| --- | --- | --- |
+| Save | `save routine prefs: click Settings then Cancel` | `保存流程 偏好：点击设置，然后点击取消` |
+| Replay | `run routine prefs` | `运行流程 偏好` |
+
+Routines support single left clicks on unique, named controls within one app. Typing, ambiguous targets and confirmations that cannot be reconstructed from a label are unsupported. Choose a non-sensitive name. The local SQLite record contains the name and each control's app bundle ID, Accessibility role and title. On replay, SkyPilot locates each control again without a model call. If a control is missing, CUA receives the current frame and that control's role and title for a single click. Safety checks still apply. User interruption, rejection or an app change stops the routine.
+
 ---
 
 ## Running Full Automated Test Suites

@@ -208,6 +208,7 @@ public enum AXWindowInspector {
         previousLineageID: String? = nil,
         activeDisplay: DisplayGeometry?,
         multiDisplayLayout: MultiDisplayLayout? = nil,
+        target: SingleAppTarget? = nil,
         maxDepth: Int = 20,
         maxNodes: Int = 1200
     ) -> Inspection {
@@ -222,12 +223,25 @@ public enum AXWindowInspector {
         let scopedDisplay = activeDisplay ?? multiDisplayLayout?.activeDisplay
         let displayGeometry = scopedDisplay ?? resolveMainDisplayGeometry()
 
-        var resolvedApp = currentFrontmostAppSnapshot()
-        if let scopedDisplay,
-           resolvedApp.map({ isValidTargetProcess(pid: $0.pid) && doesProcessHaveWindowOnDisplay(pid: $0.pid, display: scopedDisplay) }) != true {
-            resolvedApp = resolveTopmostWindowOwnerOnDisplay(scopedDisplay)
-        } else if resolvedApp.map({ isValidTargetProcess(pid: $0.pid) }) != true {
-            resolvedApp = resolveTopmostWindowOwnerOnDisplay(displayGeometry)
+        var resolvedApp: FrontmostAppSnapshot?
+        var lockedCrop: SingleAppCrop?
+        if let target {
+            guard let crop = target.currentCrop(), crop.geometry == activeDisplay, multiDisplayLayout == nil else {
+                return unavailable("[no_window_on_display]")
+            }
+            lockedCrop = crop
+            resolvedApp = FrontmostAppSnapshot(
+                pid: target.pid, launchTime: Double(target.startTime) / 1_000_000,
+                bundleIdentifier: target.bundleIdentifier, bundleURL: nil, localizedName: nil
+            )
+        } else {
+            resolvedApp = currentFrontmostAppSnapshot()
+            if let scopedDisplay,
+               resolvedApp.map({ isValidTargetProcess(pid: $0.pid) && doesProcessHaveWindowOnDisplay(pid: $0.pid, display: scopedDisplay) }) != true {
+                resolvedApp = resolveTopmostWindowOwnerOnDisplay(scopedDisplay)
+            } else if resolvedApp.map({ isValidTargetProcess(pid: $0.pid) }) != true {
+                resolvedApp = resolveTopmostWindowOwnerOnDisplay(displayGeometry)
+            }
         }
 
         guard let frontApp = resolvedApp else {
@@ -257,7 +271,8 @@ public enum AXWindowInspector {
 
         guard let targetRootElement = resolveTargetWindowOrApplicationRoot(
             appElement: appElement,
-            targetDisplay: scopedDisplay
+            targetDisplay: scopedDisplay,
+            lockedWindow: lockedCrop?.window
         ) else {
             return unavailable("[no_window_on_display]")
         }
@@ -285,6 +300,7 @@ public enum AXWindowInspector {
             deadline: deadline,
             displayGeometry: displayGeometry,
             multiDisplayLayout: multiDisplayLayout,
+            targetPID: target?.pid,
             visitedElements: visitedElements,
             visitedNodes: &visitedNodes,
             controls: &controls
@@ -302,7 +318,8 @@ public enum AXWindowInspector {
             appElement: appElement,
             targetWindow: scopedDisplay == nil ? nil : targetRootElement,
             displayGeometry: displayGeometry,
-            multiDisplayLayout: multiDisplayLayout
+            multiDisplayLayout: multiDisplayLayout,
+            targetPID: target?.pid
         )
 
         let pruned = AXTreePruner.pruneAndRenderWithBaseline(
@@ -315,6 +332,7 @@ public enum AXWindowInspector {
         if !focusFooterLines.isEmpty, output != "[unchanged]" {
             output += "\n" + focusFooterLines.joined(separator: "\n")
         }
+        if let target, target.currentCrop() != lockedCrop { return unavailable("[no_window_on_display]") }
         return (output, pruned.newTreeBaseline, lineageID, frontApp.bundleIdentifier, controls)
     }
 
@@ -525,6 +543,17 @@ public enum AXWindowInspector {
         return isSecureTextField(role: role, subrole: subrole)
     }
 
+    static func mainWindowBounds(pid: pid_t) -> CGRect? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        var aborted = false
+        guard let window = copyAXElementAttribute(
+            app, attribute: kAXMainWindowAttribute as CFString, aborted: &aborted
+        ) else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.05)
+        return copyElementBounds(window, aborted: &aborted)
+    }
+
     static func focusedFullScreenBounds() -> CGRect? {
         guard let pid = currentFrontmostAppSnapshot()?.pid, isValidTargetProcess(pid: pid) else { return nil }
         let app = AXUIElementCreateApplication(pid)
@@ -538,13 +567,13 @@ public enum AXWindowInspector {
         return copyElementBounds(window, aborted: &aborted)
     }
 
-    static func focusedSecureFieldRect(pid: pid_t) -> CGRect? {
+    static func focusedSecureFieldRect(pid: pid_t, targetPID: pid_t? = nil) -> CGRect? {
         var aborted = false
         let app = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(app, 0.02)
         guard let field = copyAXElementAttribute(
             app, attribute: kAXFocusedUIElementAttribute as CFString, aborted: &aborted
-        ) else { return nil }
+        ), belongsToTarget(field, pid: targetPID) else { return nil }
         _ = AXUIElementSetMessagingTimeout(field, 0.02)
         let role = copyStringAttribute(field, attribute: kAXRoleAttribute as CFString, aborted: &aborted)
         guard isSecureTextField(field, role: role ?? "", aborted: &aborted) else { return nil }
@@ -576,12 +605,13 @@ public enum AXWindowInspector {
     // Keep unscanned windows behind the foreground content they do not own.
     static func visibleSecureFieldRects(
         windows: [(pid: pid_t, bounds: CGRect, opaque: Bool)],
+        targetPID: pid_t? = nil,
         scan: (pid_t, [CGRect]) -> [CGRect]?
     ) -> [CGRect] {
         var owners: [pid_t] = []
         var visible: [pid_t: [CGRect]] = [:]
         var above: [CGRect] = []
-        for (pid, bounds, opaque) in windows {
+        for (pid, bounds, opaque) in windows where targetPID == nil || targetPID == pid {
             let pieces = uncovered([bounds], by: above)
             if pieces.isEmpty { continue }
             if opaque { above.append(bounds) }
@@ -599,7 +629,7 @@ public enum AXWindowInspector {
     }
 
     // Capture also runs without an inspect command. Read structural attributes only.
-    static func visibleSecureFieldRects() -> [CGRect]? {
+    static func visibleSecureFieldRects(targetPID: pid_t? = nil) -> [CGRect]? {
         guard let info = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return nil }
@@ -617,7 +647,7 @@ public enum AXWindowInspector {
         var remaining = 1200
 
         func collect(_ element: AXUIElement, depth: Int, rects: inout [CGRect]) -> Bool {
-            guard ContinuousClock.now < deadline else { return false }
+            guard ContinuousClock.now < deadline, belongsToTarget(element, pid: targetPID) else { return false }
             _ = AXUIElementSetMessagingTimeout(element, 0.015)
             if remaining > 0, depth < 40, ContinuousClock.now < scanDeadline {
                 remaining -= 1
@@ -625,7 +655,9 @@ public enum AXWindowInspector {
                 guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &result) == .success,
                       let values = result as? [Any] else { return false }
                 if !isSecureTextField(role: values[0] as? String, subrole: values[1] as? String) {
-                    let children = values[2] as? [AXUIElement] ?? values[3] as? [AXUIElement] ?? []
+                    // The app filter can reveal a field covered by a different application.
+                    let all = values[3] as? [AXUIElement], visible = values[2] as? [AXUIElement]
+                    let children = (targetPID == nil ? visible ?? all : all ?? visible) ?? []
                     if children.allSatisfy({ collect($0, depth: depth + 1, rects: &rects) }) { return true }
                 }
             }
@@ -637,7 +669,8 @@ public enum AXWindowInspector {
             return true
         }
 
-        return visibleSecureFieldRects(windows: windows) { pid, regions in
+        if let targetPID, !windows.contains(where: { $0.0 == targetPID }) { return nil }
+        return visibleSecureFieldRects(windows: windows, targetPID: targetPID) { pid, regions in
             guard remaining > 0, ContinuousClock.now < scanDeadline else { return nil }
             let app = AXUIElementCreateApplication(pid)
             _ = AXUIElementSetMessagingTimeout(app, 0.015)
@@ -661,9 +694,19 @@ public enum AXWindowInspector {
 
     static func resolveTargetWindowOrApplicationRoot(
         appElement: AXUIElement,
-        targetDisplay: DisplayGeometry? = nil
+        targetDisplay: DisplayGeometry? = nil,
+        lockedWindow: CGRect? = nil
     ) -> AXUIElement? {
         var aborted = false
+        if let lockedWindow {
+            let matches = copyAXElementArrayAttribute(
+                appElement, attribute: kAXWindowsAttribute as CFString, aborted: &aborted
+            )?.filter { window in
+                AXUIElementSetMessagingTimeout(window, 0.02)
+                return copyElementBounds(window, aborted: &aborted)?.integral == lockedWindow.integral
+            }
+            return matches?.count == 1 ? matches?.first : nil
+        }
         let targetDisplayRect = targetDisplay.map {
             CGRect(x: $0.originX, y: $0.originY, width: $0.widthPoints, height: $0.heightPoints)
         }
@@ -831,6 +874,12 @@ public enum AXWindowInspector {
         )
     }
 
+    private static func belongsToTarget(_ element: AXUIElement, pid: pid_t?) -> Bool {
+        guard let pid else { return true }
+        var owner: pid_t = 0
+        return AXUIElementGetPid(element, &owner) == .success && owner == pid
+    }
+
     private static func extractNode(
         from element: AXUIElement,
         depth: Int,
@@ -839,6 +888,7 @@ public enum AXWindowInspector {
         deadline: ContinuousClock.Instant,
         displayGeometry: DisplayGeometry,
         multiDisplayLayout: MultiDisplayLayout?,
+        targetPID: pid_t?,
         visitedElements: CFMutableSet?,
         visitedNodes: inout Int,
         controls: inout [AXControl]
@@ -846,7 +896,7 @@ public enum AXWindowInspector {
         visitedNodes += 1
         _ = AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
 
-        guard ContinuousClock.now < deadline else {
+        guard ContinuousClock.now < deadline, belongsToTarget(element, pid: targetPID) else {
             return RawAXNode(role: "AXUnknown")
         }
 
@@ -969,6 +1019,7 @@ public enum AXWindowInspector {
                     deadline: deadline,
                     displayGeometry: displayGeometry,
                     multiDisplayLayout: multiDisplayLayout,
+                    targetPID: targetPID,
                     visitedElements: visitedElements,
                     visitedNodes: &visitedNodes,
                     controls: &controls
@@ -1066,14 +1117,15 @@ public enum AXWindowInspector {
         appElement: AXUIElement,
         targetWindow: AXUIElement?,
         displayGeometry: DisplayGeometry,
-        multiDisplayLayout: MultiDisplayLayout?
+        multiDisplayLayout: MultiDisplayLayout?,
+        targetPID: pid_t?
     ) -> [String] {
         var aborted = false
         guard let focusedElem = copyAXElementAttribute(
             appElement,
             attribute: kAXFocusedUIElementAttribute as CFString,
             aborted: &aborted
-        ) else {
+        ), belongsToTarget(focusedElem, pid: targetPID) else {
             return []
         }
         _ = AXUIElementSetMessagingTimeout(focusedElem, messagingTimeoutSeconds)

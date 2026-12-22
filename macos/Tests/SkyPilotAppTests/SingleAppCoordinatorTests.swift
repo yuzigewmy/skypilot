@@ -1,0 +1,321 @@
+import AppKit
+import Foundation
+import Testing
+import os
+@testable import SkyPilotApp
+import SkyPilotCapture
+import SkyPilotControl
+import SkyPilotProtocol
+
+private final class ScopedCapturer: ScreenCapturing, SingleAppCapturing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var scope = CaptureScope.desktop
+    private var invalidated: (@Sendable () -> Void)?
+    private var frames: (@Sendable (CapturedScreenFrame) -> Void)?
+    private var starts: [CaptureScope] = []
+    private var audio = false
+    var failStart = false
+    var emit: (@Sendable (CapturedScreenFrame) -> Void)? { lock.withLock { frames } }
+    var invalidate: (@Sendable () -> Void)? { lock.withLock { invalidated } }
+    var started: [CaptureScope] { lock.withLock { starts } }
+    var capturesAudio: Bool { lock.withLock { audio } }
+
+    func setCaptureScope(_ scope: CaptureScope, onInvalidated: @escaping @Sendable () -> Void) {
+        lock.withLock {
+            self.scope = scope
+            invalidated = onInvalidated
+        }
+    }
+
+    func start(
+        excludedWindowIDs: Set<CGWindowID>, maxWidthPx: Int, fps: Double, jpegQuality: Double,
+        onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
+    ) async throws {
+        if failStart { throw ScreenStreamCaptureError.screenRecordingPermissionRequired }
+        lock.withLock {
+            starts.append(scope)
+            frames = onFrame
+        }
+    }
+
+    func setSystemAudioEnabled(_ enabled: Bool) async { lock.withLock { audio = enabled } }
+    func stop() async { lock.withLock { frames = nil } }
+    func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {}
+    func captureNow() async -> CapturedScreenFrame? { nil }
+}
+
+@MainActor
+@Suite("Single-app session privacy", .serialized)
+struct SingleAppCoordinatorTests {
+    private let target = SingleAppTarget(pid: 4321, startTime: 123, windowID: 87, bundleIdentifier: "test.app")
+    private let crop = DisplayGeometry(id: 1, originX: 45, originY: 90, widthPoints: 500, heightPoints: 300, scaleFactor: 2)
+    private let desktop = DisplayGeometry(id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2)
+    private let screen = ScopedCapturer()
+    private let transport = MockWebSocketTransport()
+    private let executor = MockDesktopActionExecutor()
+    private let defaults = UserDefaults(suiteName: "tests.singleApp.\(UUID())")!
+
+    private func makeCoordinator() -> SessionCoordinator {
+        let coordinator = SessionCoordinator(
+            initialDisplayGeometry: desktop, transportFactory: { [transport] in transport },
+            voiceEngine: MockVoiceAudioController(), actionExecutor: executor, screenCapturer: screen,
+            userDefaults: defaults, safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            axInspector: { _ in Issue.record("Unscoped AX read"); return "unscoped" },
+            installHardwareEventTap: false
+        )
+        coordinator.cursorPanel.alphaValue = 0
+        coordinator.currentSingleApp = { [target] in target }
+        coordinator.targetGeometry = { [crop] _ in crop }
+        coordinator.foregroundPID = { [target] in target.pid }
+        coordinator.frontmostBundleId = { "com.apple.Safari" }
+        coordinator.isTopmost = { _, _, _ in true }
+        coordinator.raiseOpenedApplication = { _, _ in Issue.record("Raised an app while locked"); return false }
+        return coordinator
+    }
+
+    private func frame(_ id: Int, _ scope: CaptureScope, _ geometry: DisplayGeometry) -> CapturedScreenFrame {
+        CapturedScreenFrame(
+            frameId: id, captureNtpMs: 10, displayGeneration: 1, geometry: geometry,
+            widthPx: 500, heightPx: 300, jpegData: Data([1]), captureScope: scope
+        )
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(condition())
+    }
+
+    private func dispatch(_ action: DesktopAction, requiredBundleId: String? = nil) async -> CommandResultStatus? {
+        let count = transport.sentEnvelopes.count
+        transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+            commandId: "action-\(count)", basisFrameId: 1, basisCaptureNtpMs: 10,
+            displayGeneration: 1, op: .ready, userConfirmed: true, requiredBundleId: requiredBundleId, action: action
+        )))
+        return await transport.waitForSentCount(count + 1).last?.commandResultValue?.status
+    }
+
+    @Test("Capsule switches sessions and rejects late desktop frames, wrong crops, browser history and unscoped input")
+    func capsule() async throws {
+        let c = makeCoordinator()
+        c.setSystemAudioEnabled(true)
+        try await c.startSession()
+        let lateDesktopFrame = try #require(screen.emit)
+        lateDesktopFrame(frame(1, .desktop, desktop))
+        #expect(await transport.waitForSentCount(2).last?.mediaFrameValue?.activeBrowser == "com.apple.Safari")
+        let menu = try #require(c.launcherPanel.orbView.menu)
+        let toggle = try #require(menu.item(withTitle: "限定当前应用"))
+        #expect(toggle.state == .off)
+        menu.performActionForItem(at: menu.index(of: toggle))
+        #expect(toggle.state == .on)
+        try await waitUntil { screen.started.count == 2 }
+        #expect(screen.started == [.desktop, .singleApp(target)])
+        #expect(c.launcherPanel.statusLabel.stringValue.hasPrefix("🔒"))
+        #expect(!screen.capturesAudio)
+        #expect(!c.screenAudioMixer.isEnabled)
+        guard case let .sessionStart(_, display, _, _) = transport.sentEnvelopes.last else {
+            Issue.record("Expected a clean session")
+            return
+        }
+        #expect(display == crop)
+        lateDesktopFrame(frame(3, .desktop, desktop))
+        screen.emit?(frame(5, .desktop, desktop))
+        screen.emit?(frame(4, .singleApp(target), desktop))
+        screen.emit?(frame(1, .singleApp(target), crop))
+        let scoped = try #require(await transport.waitForSentCount(4).last?.mediaFrameValue)
+        #expect(scoped.frameId == 1)
+        #expect(scoped.frontmostBundleId == target.bundleIdentifier)
+        #expect(scoped.activeBrowser == nil)
+        #expect(scoped.supportsApplicationOpened == true)
+        #expect(await dispatch(.authorizeOpen(appName: "Safari")) == .blockedSafety)
+        transport.simulateServerEnvelope(.applicationOpened(appName: "Safari", urlScheme: nil))
+        c.foregroundPID = { 900 }
+        #expect(await dispatch(.type(text: "secret")) == .blockedSafety)
+        c.foregroundPID = { [target] in target.pid }
+        c.isTopmost = { _, _, _ in false }
+        #expect(await dispatch(.click(point: .init(x: 500, y: 500))) == .blockedSafety)
+        #expect(executor.executedActions.isEmpty)
+        await c.shutdown()
+    }
+
+    @Test("A dead lock survives stop and launch, requires explicit reselection, and ignores callbacks from older locks")
+    func invalidation() async throws {
+        let c = makeCoordinator()
+        c.setSingleAppMode(true)
+        try await c.startSession()
+        let stale = try #require(screen.invalidate)
+        await c.stopSession()
+        c.targetGeometry = { _ in nil }
+        await #expect(throws: ScreenStreamCaptureError.singleAppUnavailable) { try await c.startSession() }
+        #expect(!c.hasActiveSession)
+        #expect(c.captureScope == .awaitingSelection)
+        #expect(c.launcherPanel.statusLabel.stringValue.contains("重新指定窗口"))
+        await c.shutdown()
+
+        let relaunched = makeCoordinator()
+        #expect(relaunched.captureScope == .awaitingSelection)
+        await #expect(throws: ScreenStreamCaptureError.singleAppUnavailable) { try await relaunched.startSession() }
+        #expect(screen.started == [.singleApp(target)])
+        let menu = try #require(relaunched.launcherPanel.orbView.menu)
+        let reselect = try #require(menu.item(withTitle: "重新指定窗口"))
+        menu.performActionForItem(at: menu.index(of: reselect))
+        try await relaunched.startSession()
+        stale()
+        try await Task.sleep(for: .milliseconds(15))
+        #expect(relaunched.captureScope == .singleApp(target))
+        screen.invalidate?()
+        try await waitUntil { relaunched.captureScope == .awaitingSelection && !transport.isConnected }
+        relaunched.submitTextPrompt("retry")
+        await #expect(throws: ScreenStreamCaptureError.singleAppUnavailable) { try await relaunched.startSession() }
+        #expect(screen.started == [.singleApp(target), .singleApp(target)])
+        relaunched.setSingleAppMode(false)
+        try await relaunched.startSession()
+        #expect(screen.started.last == .desktop)
+        await relaunched.shutdown()
+    }
+
+    @Test("Only current target AX and current crops reach the transport, including queued output")
+    func scopedInspection() async throws {
+        let c = makeCoordinator()
+        c.scopedInspector = { [target, crop] baseline, _, geometry, app in
+            #expect(geometry == crop)
+            #expect(app == target)
+            #expect(baseline == nil)
+            return ("TREE: scoped", "TREE: scoped", "target", app.bundleIdentifier, [])
+        }
+        c.setSingleAppMode(true)
+        try await c.startSession()
+        screen.emit?(frame(1, .singleApp(target), crop))
+        _ = await transport.waitForSentCount(2)
+        #expect(await dispatch(.inspect()) == .ok)
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.axSnapshot == "TREE: scoped")
+        c.scopedInspector = { _, _, _, _ in ("foreign", "", "other", "other.bundle", []) }
+        #expect(await dispatch(.inspect()) == .skippedStale)
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.axSnapshot == nil)
+
+        var reads = 0
+        c.targetGeometry = { [crop, desktop] _ in
+            reads += 1
+            return reads == 1 ? crop : desktop
+        }
+        let before = transport.sentEnvelopes.count
+        screen.emit?(frame(2, .singleApp(target), crop))
+        try await waitUntil { reads >= 2 }
+        #expect(transport.sentEnvelopes.count == before)
+        c.targetGeometry = { _ in nil }
+        screen.emit?(frame(3, .singleApp(target), crop))
+        try await waitUntil { c.captureScope == .awaitingSelection && !transport.isConnected }
+        #expect(transport.sentEnvelopes.count == before)
+        await c.shutdown()
+    }
+
+    @Test("Restart ignores the previous stream's invalidation even with identical PID and window")
+    func restartedStream() async throws {
+        let c = makeCoordinator()
+        c.setSingleAppMode(true)
+        try await c.startSession()
+        let oldCallback = try #require(screen.invalidate)
+        let oldFrame = try #require(screen.emit)
+        await c.stopSession()
+        try await c.startSession()
+        oldCallback()
+        oldFrame(frame(2, .singleApp(target), crop))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(c.captureScope == .singleApp(target))
+        #expect(transport.sentEnvelopes.compactMap(\.mediaFrameValue).isEmpty)
+        await c.shutdown()
+    }
+
+    @Test("Saved routine checks the actual foreground app and point owner even in desktop mode")
+    func routineTarget() async throws {
+        let c = makeCoordinator()
+        try await c.startSession()
+        screen.emit?(frame(1, .desktop, desktop))
+        _ = await transport.waitForSentCount(2)
+        let click = DesktopAction.click(point: .init(x: 500, y: 500))
+        #expect(await dispatch(click, requiredBundleId: "test.app") == .blockedSafety)
+        c.frontmostBundleId = { "test.app" }
+        c.isTopmost = { _, _, _ in false }
+        #expect(await dispatch(click, requiredBundleId: "test.app") == .blockedSafety)
+        #expect(executor.executedActions.isEmpty)
+        await c.shutdown()
+    }
+
+    @Test("Global shortcuts are blocked under a lock while editing shortcuts remain available")
+    func scopedShortcuts() async throws {
+        let c = makeCoordinator()
+        c.setSingleAppMode(true)
+        try await c.startSession()
+        screen.emit?(frame(1, .singleApp(target), crop))
+        _ = await transport.waitForSentCount(2)
+        for keys in [["Cmd+Tab"], ["Spotlight"], ["Control", "ArrowLeft"], ["⌘", "Spacebar"], ["ShowDesktop"]] {
+            #expect(await dispatch(.hotkey(keys: keys)) == .blockedSafety)
+        }
+        #expect(await dispatch(.hold(point: .init(x: 500, y: 500), keys: ["rcmd", "Tab"])) == .blockedSafety)
+        #expect(executor.executedActions.isEmpty)
+        #expect(await dispatch(.hotkey(keys: ["Command", "V"])) == .ok)
+        #expect(await dispatch(.hotkey(keys: ["Shift+ArrowLeft"])) == .ok)
+        await c.shutdown()
+    }
+
+    @Test("Application activation interrupts delayed scoped input and pins the executing target",
+          arguments: ["typing", "stream", "scroll", "routine"])
+    func focusLoss(_ kind: String) async throws {
+        let c = makeCoordinator()
+        let routine = kind == "routine"
+        c.frontmostBundleId = { [target] in target.bundleIdentifier }
+        if !routine { c.setSingleAppMode(true) }
+        try await c.startSession()
+        screen.emit?(frame(1, routine ? .desktop : .singleApp(target), routine ? desktop : crop))
+        _ = await transport.waitForSentCount(2)
+        let entered = OSAllocatedUnfairLock(initialState: false)
+        executor.artificialDelayMs = 500
+        executor.onExecute = { [target] in
+            #expect(DesktopActionExecutor.requiredTarget?.pid == target.pid)
+            #expect(DesktopActionExecutor.requiredTarget?.windowID == (routine ? nil : target.windowID))
+            entered.withLock { $0 = true }
+        }
+        func send(_ op: DispatchOperation, _ action: DesktopAction) {
+            transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "delayed", basisFrameId: 1, basisCaptureNtpMs: 10, displayGeneration: 1,
+                op: op, requiredBundleId: routine ? target.bundleIdentifier : nil, action: action
+            )))
+        }
+        switch kind {
+        case "stream":
+            send(.begin, .type(text: ""))
+            send(.delta, .type(text: "delayed"))
+        case "scroll": send(.ready, .scroll(point: .init(x: 500, y: 500), deltaX: 0, deltaY: -10))
+        case "routine": send(.ready, .click(point: .init(x: 500, y: 500)))
+        default: send(.ready, .type(text: "delayed"))
+        }
+        try await waitUntil { entered.withLock { $0 } }
+        let releases = executor.emergencyReleaseCount
+        c.applicationActivated(pid: target.pid)
+        #expect(executor.emergencyReleaseCount == releases)
+        c.foregroundPID = { 800 }
+        c.applicationActivated(pid: 800)
+        #expect(executor.emergencyReleaseCount > releases)
+        try await waitUntil { transport.sentEnvelopes.contains { $0.commandResultValue?.commandId == "delayed" } }
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.status != .ok)
+        #expect(executor.executedActions.isEmpty)
+        #expect(c.hasActiveSession)
+        await c.shutdown()
+    }
+
+    @Test("A failed selection or scoped start cannot start desktop permission recovery")
+    func failedStart() async throws {
+        let c = makeCoordinator()
+        c.currentSingleApp = { nil }
+        c.setSingleAppMode(true)
+        await #expect(throws: ScreenStreamCaptureError.singleAppUnavailable) { try await c.startSession() }
+        c.currentSingleApp = { [target] in target }
+        screen.failStart = true
+        c.setSingleAppMode(true)
+        await #expect(throws: ScreenStreamCaptureError.singleAppUnavailable) { try await c.startSession() }
+        try await waitUntil { !transport.isConnected }
+        #expect(c.captureScope == .awaitingSelection)
+        #expect(screen.started.isEmpty)
+        await c.shutdown()
+    }
+}
