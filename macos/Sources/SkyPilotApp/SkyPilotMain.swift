@@ -40,7 +40,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         shortcut.start(coordinator: sessionCoordinator, launcherShownOnStartup: showLauncher)
         if showLauncher {
             sessionCoordinator.showLauncher()
-            sessionCoordinator.permissionGuide.observePermissions()
+            sessionCoordinator.permissionGuide.request()
         }
 
         let autoConnect = ProcessInfo.processInfo.environment["SKYPILOT_AUTO_CONNECT"] ?? "1"

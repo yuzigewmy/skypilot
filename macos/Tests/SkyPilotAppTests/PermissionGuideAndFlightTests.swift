@@ -48,6 +48,16 @@ struct PermissionGuideAndFlightTests {
         #expect(PermissionGuideController.layout(settings: left, screens: []) == nil)
     }
 
+    @Test("A dismissed Screen Recording request stays silent until an explicit retry")
+    func screenPermissionRetry() {
+        var state = PermissionGuideState()
+        #expect(state.request(screen: false, accessibility: true) == .guide(.screenRecording))
+        state.dismiss()
+        #expect(state.observe(screen: false, accessibility: true) == nil)
+        #expect(state.pending == nil)
+        #expect(state.request(screen: false, accessibility: true) == .guide(.screenRecording))
+    }
+
     @Test("Passive permission checks never show the guide and restart only once after a missing screen grant")
     func passivePermissions() {
         var state = PermissionGuideState()

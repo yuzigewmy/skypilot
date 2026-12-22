@@ -85,7 +85,7 @@ DEVELOPER_ID_CERT="Developer ID Application: Your Org (TEAMID)" ./scripts/bundle
 
 ### 3. macOS Permissions & Shortcuts
 
-SkyPilot checks permissions silently at launch. Choose **Request macOS Permissions…** from the SkyPilot menu bar icon to open the guide in **System Settings → Privacy & Security**.
+On normal startup, SkyPilot requests any missing Accessibility and Screen Recording permissions, starting with Accessibility. Choose **Request macOS Permissions…** from the SkyPilot menu bar icon to reopen the guide in **System Settings → Privacy & Security**.
 - **Screen & System Audio Recording** (required for `ScreenCaptureKit` screen awareness)
 - **Accessibility** (required for `CGEvent` automation, `CGEventTap` physical interruption detection, and on-demand `AXUIElement` inspection)
 - **Microphone** (prompted automatically when enabling voice mode)
