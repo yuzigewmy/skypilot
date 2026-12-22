@@ -274,11 +274,11 @@ public final class LauncherPanel: NSPanel, NSTextFieldDelegate {
         setFrameOrigin(NSPoint(x: originX, y: max(visible.minY + 8, originY)))
     }
 
-    public func showLauncher(focusPrompt: Bool = true) {
+    public func showLauncher(focusPrompt: Bool = true, reposition: Bool = true) {
         if orbView.isHidden {
             orbView.isHidden = false
         }
-        positionAtTopCenter()
+        if reposition { positionAtTopCenter() }
         orderFrontRegardless()
         if focusPrompt {
             makeKey()

@@ -31,6 +31,14 @@ if [[ -f "${GATEWAY_DIR}/.env" ]]; then
 fi
 
 stop_all() {
+  local target="${APP_BUNDLE}"
+  if [[ -d "/Applications/SkyPilot.app" ]]; then
+    target="/Applications/SkyPilot.app"
+  fi
+  if [[ -f "${target}/Contents/Library/LaunchAgents/SkyPilotHelper.plist" ]]; then
+    "${target}/Contents/MacOS/SkyPilot" --unregister-helper
+  fi
+  launchctl bootout "${GUI_DOMAIN}/dev.skypilot.helper" >/dev/null 2>&1 || true
   launchctl bootout "${GUI_DOMAIN}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
   if [[ -f "${PID_FILE}" ]]; then
     OLD_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"

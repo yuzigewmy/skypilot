@@ -670,8 +670,9 @@ struct BlossomOrbAndLauncherTests {
     }
 
     @Test("GlobalHotKeyMonitor routes Option+Space and Cmd+Shift+. hotkey IDs and unregisters cleanly")
+    @MainActor
     func globalHotKeyMonitorRoutingAndCleanup() {
-        let monitor = GlobalHotKeyMonitor()
+        let monitor = GlobalHotKeyMonitor(register: { _, _ in {} })
         final class CounterBox: @unchecked Sendable {
             private let lock = NSLock()
             var toggles = 0
@@ -956,6 +957,58 @@ struct SessionCoordinatorClosedLoopTests {
         let missing = try await dispatch("missing", local)
         #expect(missing.status == .error && h.coordinator.annotationOverlay.activeAnnotationIDs == ["desktop"])
         #expect(h.executor.executedActions.isEmpty)
+    }
+
+    @Test("An Accessibility grant retries only a missing input tap while screen capture is already active")
+    @MainActor
+    func accessibilityRecovery() async throws {
+        let transport = MockWebSocketTransport()
+        let capturer = MockScreenCapturer()
+        let coordinator = SessionCoordinator(
+            initialDisplayGeometry: Self.sampleDisplay, transportFactory: { transport },
+            voiceEngine: MockVoiceAudioController(), actionExecutor: MockDesktopActionExecutor(),
+            screenCapturer: capturer, installHardwareEventTap: true
+        )
+        var attempts = 0
+        coordinator.startInputTap = { _ in
+            attempts += 1
+            return attempts == 2
+        }
+        try await coordinator.startSession()
+        #expect(capturer.isStarted)
+        #expect(attempts == 1)
+        coordinator.permissionGuide.observePermissions(screen: true, accessibility: false)
+        #expect(attempts == 1)
+        coordinator.permissionGuide.observePermissions(screen: true, accessibility: true)
+        coordinator.permissionGuide.observePermissions(screen: true, accessibility: true)
+        #expect(attempts == 2)
+        await coordinator.stopSession()
+        try await coordinator.startSession()
+        #expect(attempts == 3)
+        await coordinator.shutdown()
+        coordinator.permissionGuide.observePermissions(screen: true, accessibility: true)
+        #expect(attempts == 3)
+    }
+
+    @Test("Clicks through a summoning or reversing launcher interrupt until its flight finishes")
+    @MainActor
+    func clickThroughDuringFlight() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let launcher = h.coordinator.launcherPanel
+        let height = try #require(NSScreen.screens.first?.frame.maxY)
+        launcher.alphaValue = 0
+        launcher.ignoresMouseEvents = true
+        launcher.showLauncher(focusPrompt: false)
+        let inside = CGPoint(x: launcher.frame.midX, y: height - launcher.frame.midY)
+        #expect(h.inputMonitor.recordMouseClickEvent(userData: 0, location: inside))
+        launcher.hideLauncher()
+        launcher.showLauncher(focusPrompt: false)
+        #expect(h.inputMonitor.recordMouseClickEvent(userData: 0, location: inside))
+        h.coordinator.composerFlight.finish()
+        #expect(!h.inputMonitor.recordMouseClickEvent(userData: 0, location: inside))
+        launcher.hideLauncher()
+        await h.coordinator.shutdown()
     }
 
     @Test("Visible launcher and overlay dismiss rects track movement and removal on the main actor")

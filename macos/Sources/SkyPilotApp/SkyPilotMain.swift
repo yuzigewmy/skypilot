@@ -7,6 +7,7 @@ import SkyPilotCapture
 import SkyPilotControl
 import SkyPilotOverlay
 import SkyPilotProtocol
+import SkyPilotShortcut
 
 @MainActor
 final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -14,7 +15,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private var statusItem: NSStatusItem?
     private var coordinator: SessionCoordinator?
-    private let hotKeyMonitor = GlobalHotKeyMonitor()
+    private let shortcut = ShortcutConnection()
 
     private var connectMenuItem: NSMenuItem?
     private var micMenuItem: NSMenuItem?
@@ -25,27 +26,18 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     func applicationDidFinishLaunching(_ notification: Notification) {
         DesktopTextLayout.startObservingOnMain()
         _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
-        Self.requestMissingPermissionsIfNeeded()
 
         let sessionCoordinator = SessionCoordinator()
         self.coordinator = sessionCoordinator
 
         setupStatusBarMenu()
 
-        _ = hotKeyMonitor.start(
-            onToggleLauncher: { [weak sessionCoordinator] in
-                Task { @MainActor in
-                    sessionCoordinator?.toggleLauncher()
-                }
-            },
-            onEmergencyStop: { [weak sessionCoordinator] in
-                Task { @MainActor in
-                    sessionCoordinator?.emergencyStop()
-                }
-            }
-        )
-
-        sessionCoordinator.showLauncher()
+        let showLauncher = Self.showsLauncherOnStartup(arguments: CommandLine.arguments)
+        shortcut.start(coordinator: sessionCoordinator, launcherShownOnStartup: showLauncher)
+        if showLauncher {
+            sessionCoordinator.showLauncher()
+            sessionCoordinator.permissionGuide.request()
+        }
 
         let autoConnect = ProcessInfo.processInfo.environment["SKYPILOT_AUTO_CONNECT"] ?? "1"
         if autoConnect != "0" {
@@ -59,7 +51,8 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         startupConnectTask?.cancel()
         startupConnectTask = nil
-        hotKeyMonitor.stop()
+        shortcut.stop()
+        coordinator?.permissionGuide.shutdown()
         guard let activeCoordinator = coordinator else {
             return .terminateNow
         }
@@ -334,28 +327,11 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func handleRequestPermissions() {
-        Self.requestMissingPermissionsIfNeeded(forceOpenSettingsIfDenied: true)
+        coordinator?.permissionGuide.request()
     }
 
-    static func requestMissingPermissionsIfNeeded(forceOpenSettingsIfDenied: Bool = false) {
-        let screenGranted = CGPreflightScreenCaptureAccess()
-        if !screenGranted {
-            _ = CGRequestScreenCaptureAccess()
-        }
-        let axGranted = AXIsProcessTrusted()
-        if !axGranted {
-            let promptKey = "AXTrustedCheckOptionPrompt" as CFString
-            let options = [promptKey: kCFBooleanTrue!] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-        }
-        if forceOpenSettingsIfDenied && (!screenGranted || !axGranted) {
-            let pane = !screenGranted
-                ? "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-                : "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-            if let url = URL(string: pane) {
-                NSWorkspace.shared.open(url)
-            }
-        }
+    static func showsLauncherOnStartup(arguments: [String]) -> Bool {
+        !arguments.contains("--after-tcc-restart")
     }
 
     @objc private func handleQuit() {
@@ -370,6 +346,15 @@ struct SkyPilotMain {
 
     static func main() {
         let args = CommandLine.arguments
+
+        if args.contains("--unregister-helper") {
+            do {
+                try ShortcutConnection.unregister()
+            } catch {
+                NSLog("SkyPilot could not unregister its helper: \(error)")
+            }
+            return
+        }
 
         if args.contains("--version") {
             let bundleID = Bundle.main.bundleIdentifier ?? expectedBundleID
@@ -406,6 +391,7 @@ struct SkyPilotMain {
         }
     }
 
+    @MainActor
     private static func runSelfCheck() -> Int32 {
         let bundleID = Bundle.main.bundleIdentifier ?? expectedBundleID
         let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
@@ -436,9 +422,19 @@ struct SkyPilotMain {
                     fputs("SkyPilot self-check FAILED: Missing Metal entrypoints in BlossomOrb shader\n", stderr)
                     return 1
                 }
+                _ = try DockFlightRenderer(device: device)
                 shaderSourceKind = compiled.usedBundleResource ? "bundle" : "embedded"
             } catch {
                 fputs("SkyPilot self-check FAILED: Metal shader compilation error: \(error)\n", stderr)
+                return 1
+            }
+        }
+
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            let helper = Bundle.main.bundleURL.appending(path: SkyPilotShortcut.helperPath)
+            guard SkyPilotShortcut.requirement(for: helper, identifier: SkyPilotShortcut.serviceName) != nil,
+                  SkyPilotShortcut.requirement(for: Bundle.main.bundleURL, identifier: expectedBundleID) != nil else {
+                fputs("SkyPilot self-check FAILED: Missing signed launcher or helper\n", stderr)
                 return 1
             }
         }

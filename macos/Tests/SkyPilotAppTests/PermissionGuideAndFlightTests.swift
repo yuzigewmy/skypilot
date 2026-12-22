@@ -1,0 +1,302 @@
+import AppKit
+import Metal
+import QuartzCore
+import Testing
+import SkyPilotShortcut
+@testable import SkyPilotApp
+
+@Suite("Guided permissions, launcher hotkey and Dock flight")
+@MainActor
+struct PermissionGuideAndFlightTests {
+    @Test("Settings detection uses the active process, never the localized window name")
+    func settingsWindow() {
+        let frame = CGRect(x: -1250, y: 110, width: 720, height: 570)
+        let windows: [[String: Any]] = [
+            ["kCGWindowOwnerPID": 33, "kCGWindowLayer": 0, "kCGWindowBounds": CGRect.zero.dictionaryRepresentation],
+            ["kCGWindowOwnerPID": 41, "kCGWindowLayer": 10, "kCGWindowBounds": CGRect.zero.dictionaryRepresentation],
+            ["kCGWindowOwnerPID": 41, "kCGWindowLayer": 0, "kCGWindowBounds": frame.dictionaryRepresentation]
+        ]
+        for id in ["com.apple.systempreferences", "com.apple.systemsettings", "dev.skypilot.mac"] {
+            let result = PermissionGuideController.settingsFrame(
+                windows: windows, frontmostPID: 41, primaryHeight: 900, bundleID: { _ in id }
+            )
+            #expect(result == (id == "dev.skypilot.mac" ? nil : CGRect(x: -1250, y: 220, width: 720, height: 570)))
+        }
+        #expect(PermissionGuideController.settingsFrame(
+            windows: windows, frontmostPID: 99, primaryHeight: 900, bundleID: { _ in "com.apple.systemsettings" }
+        ) == nil)
+    }
+
+    @Test("A moving Settings window switches sides and stays on the intersecting screen")
+    func settingsLayout() throws {
+        let left = CGRect(x: -1440, y: -200, width: 1440, height: 900)
+        let right = CGRect(x: 0, y: 0, width: 1760, height: 900)
+        for screen in [left, right] {
+            for nearRight in [false, true] {
+                let settings = CGRect(
+                    x: nearRight ? screen.maxX - 710 : screen.minX + 10, y: screen.maxY - 300, width: 700, height: 540
+                )
+                let layout = try #require(PermissionGuideController.layout(settings: settings, screens: [left, right]))
+                #expect(screen.contains(layout.card))
+                #expect(screen.contains(layout.arrow))
+                #expect(layout.pointsRight == nearRight)
+                #expect(!layout.card.intersects(settings))
+                #expect(!layout.arrow.intersects(layout.card))
+            }
+        }
+        #expect(PermissionGuideController.layout(settings: left, screens: []) == nil)
+    }
+
+    @Test("Only an observed Screen Recording grant schedules one restart")
+    func permissionTransitions() {
+        var state = PermissionGuideState()
+        #expect(state.request(screen: false, accessibility: false) == .guide(.accessibility))
+        #expect(state.observe(screen: false, accessibility: false) == nil)
+        #expect(state.observe(screen: false, accessibility: true) == .guide(.screenRecording))
+        #expect(state.request(screen: false, accessibility: true) == .guide(.screenRecording))
+        #expect(state.observe(screen: false, accessibility: true) == nil)
+        #expect(state.observe(screen: true, accessibility: true) == .restart)
+        #expect(state.observe(screen: true, accessibility: true) == nil)
+        #expect(state.request(screen: true, accessibility: true) == nil)
+
+        var granted = PermissionGuideState()
+        #expect(granted.request(screen: true, accessibility: true) == nil)
+        #expect(granted.request(screen: true, accessibility: false) == .guide(.accessibility))
+        #expect(granted.observe(screen: true, accessibility: true) == .dismiss)
+        #expect(granted.observe(screen: true, accessibility: true) == nil)
+
+        var dismissed = PermissionGuideState()
+        _ = dismissed.request(screen: false, accessibility: false)
+        dismissed.dismiss()
+        #expect(dismissed.observe(screen: false, accessibility: true) == nil)
+        #expect(dismissed.observe(screen: true, accessibility: true) == .restart)
+    }
+
+    @Test("Silent relaunch waits for the original process and passes the path as an argument")
+    func restart() throws {
+        let script = PermissionGuideController.restartScript
+        let wait = try #require(script.range(of: "kill -0"))
+        let launch = try #require(script.range(of: #"/usr/bin/open -g -a "$APP_BUNDLE" --args --after-tcc-restart"#))
+        #expect(wait.upperBound < launch.lowerBound)
+        #expect(!script.contains(" -n "))
+        #expect(!SkyPilotAppDelegate.showsLauncherOnStartup(arguments: ["--after-tcc-restart"]))
+        #expect(SkyPilotAppDelegate.showsLauncherOnStartup(arguments: []))
+    }
+
+    @Test("The actual guide, drag row and independent Metal surface are capture exclusions")
+    func companionWindows() async throws {
+        let coordinator = SessionCoordinator(voiceEngine: MockVoiceAudioController(), installHardwareEventTap: false)
+        let card = coordinator.permissionGuide.accessory
+        let arrow = coordinator.permissionGuide.arrow
+        let overlay = coordinator.composerFlight.overlay
+        let ids = coordinator.currentExcludedWindowIDs()
+        for panel in [card, arrow, overlay] as [NSPanel] {
+            #expect(panel.styleMask.contains(.nonactivatingPanel))
+            #expect(panel.sharingType == .none)
+            #expect(!panel.canBecomeKey)
+            #expect(ids.contains(CGWindowID(panel.windowNumber)))
+        }
+        #expect(arrow.ignoresMouseEvents && overlay.ignoresMouseEvents)
+        #expect(overlay.contentView?.layer is CAMetalLayer)
+        #expect(card.row.applicationBundleURL == Bundle.main.bundleURL)
+        #expect(card.row.draggingItem.item is NSURL)
+        await coordinator.shutdown()
+    }
+
+    @Test("A critically damped flight reverses in place, without escaping the trajectory panel")
+    func flightGeometry() {
+        let screen = CGRect(x: -1440, y: 200, width: 1440, height: 900)
+        let launcher = CGRect(x: -980, y: 992, width: 556, height: 68)
+        for (left, right, bottom) in [(60.0, 0.0, 0.0), (0.0, 60.0, 0.0), (0.0, 0.0, 60.0), (0.0, 0.0, 0.0)] {
+            let usable = CGRect(x: screen.minX + left, y: screen.minY + bottom,
+                                width: screen.width - left - right, height: screen.height - bottom - 24)
+            let path = FlightPath(launcher: launcher, screen: screen, visible: usable)
+            let dock = path.frame(at: 0)
+            #expect(path.frame(at: 1) == launcher)
+            #expect(path.bounds.height > launcher.height * 2)
+            if left > 0 { #expect(dock.midX < usable.minX) }
+            if right > 0 { #expect(dock.midX > usable.maxX) }
+            if left + right == 0 { #expect(dock.midY <= usable.minY + dock.height / 2) }
+            var motion = FlightSpring(show: true)
+            for frame in 0..<90 {
+                #expect(path.bounds.contains(path.frame(at: motion.progress)))
+                if frame == 6 || frame == 13 {
+                    let position = motion.progress
+                    motion.show.toggle()
+                    #expect(motion.progress == position)
+                }
+                motion.advance(by: 1.0 / 120)
+            }
+            #expect(motion.progress == 1)
+            motion.show = false
+            motion.advance(by: 1)
+            #expect(motion.progress == 0)
+        }
+    }
+
+    @Test("The flight image retains the Metal blossom even when the live launcher is hidden")
+    func capturedBlossom() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try DockFlightRenderer(device: device)
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.hideLauncher()
+        for size in [LauncherPanel.defaultPanelSize, CGSize(width: 820, height: 148)] {
+            panel.setFrame(CGRect(origin: .zero, size: size), display: false)
+            let image = try #require(renderer.snapshot(panel))
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: image.width, height: image.height, mipmapped: false
+            )
+            descriptor.storageMode = .shared
+            descriptor.usage = .renderTarget
+            let output = try #require(device.makeTexture(descriptor: descriptor))
+            let rect = SIMD4<Float>(0, 0, Float(image.width), Float(image.height))
+            let command = try #require(renderer.draw(image: image, into: output, current: rect, previous: rect))
+            command.commit()
+            command.waitUntilCompleted()
+            let orb = panel.orbView.convert(panel.orbView.bounds, to: panel.glassView)
+            let x = Int(orb.midX * CGFloat(image.width) / size.width)
+            let y = Int((size.height - orb.midY) * CGFloat(image.height) / size.height)
+            var pixel: [UInt8] = [0, 0, 0, 0]
+            output.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+            #expect(pixel[0] > 150)
+            #expect(pixel[1] > 80)
+            output.getBytes(&pixel, bytesPerRow: 4, from: MTLRegionMake2D(image.width / 2, 6, 1, 1), mipmapLevel: 0)
+            #expect(pixel[3] > 180)
+            #expect(pixel[2] < 90)
+            #expect(panel.orbView.isDisplayLinkPaused)
+        }
+    }
+
+    @Test("The actual Metal shutter integrates 21 quadratic samples and preserves 12.5% of the center")
+    func dockShutter() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try DockFlightRenderer(device: device)
+        func texture(width: Int) throws -> any MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: width, height: 1, mipmapped: false
+            )
+            descriptor.storageMode = .shared
+            descriptor.usage = [.shaderRead, .renderTarget]
+            return try #require(device.makeTexture(descriptor: descriptor))
+        }
+        let source = try texture(width: 1)
+        var pixel = UInt32.max
+        source.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &pixel, bytesPerRow: 4)
+        let output = try texture(width: 21)
+        let command = try #require(renderer.draw(
+            image: source, into: output, current: [20, 0, 1, 1], previous: [0, 0, 1, 1]
+        ))
+        command.commit()
+        command.waitUntilCompleted()
+        #expect(command.status == .completed)
+        var pixels = [UInt8](repeating: 0, count: 84)
+        output.getBytes(&pixels, bytesPerRow: 84, from: MTLRegionMake2D(0, 0, 21, 1), mipmapLevel: 0)
+        let total = Double((0...20).map { $0 * $0 }.reduce(0, +))
+        for i in 0...20 {
+            let expected = 0.875 * Double(i * i) / total + (i == 20 ? 0.125 : 0)
+            #expect(abs(Double(pixels[4 * i + 3]) / 255 - expected) <= 1.0 / 255)
+        }
+    }
+}
+
+@Suite("SkyPilotHelper packaging")
+struct HelperPackagingTests {
+    @Test("Bound, own-app LaunchAgent, LSUIElement helper and sandbox entitlement")
+    func helperResources() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "Resources")
+        func load(_ filename: String) throws -> [String: Any] {
+            let data = try Data(contentsOf: root.appending(path: filename))
+            return try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        }
+
+        let app = try load("Info.plist")
+        #expect(app["LSMultipleInstancesProhibited"] as? Bool == true)
+        let agent = try load("SkyPilotHelper.plist")
+        #expect(agent["Label"] as? String == "dev.skypilot.helper")
+        #expect(agent["BundleProgram"] as? String == "Contents/SharedSupport/SkyPilotHelper.app/Contents/MacOS/SkyPilotHelper")
+        #expect((agent["MachServices"] as? [String: Bool])?["dev.skypilot.helper"] == true)
+        let info = try load("SkyPilotHelper-Info.plist")
+        #expect(info["CFBundleIdentifier"] as? String == "dev.skypilot.helper")
+        #expect(info["LSUIElement"] as? Bool == true)
+        let entitlements = try load("SkyPilotHelper.entitlements")
+        #expect(entitlements["com.apple.security.app-sandbox"] as? Bool == true)
+    }
+}
+
+@Suite("Hotkey ownership")
+@MainActor
+struct HotKeyOwnershipTests {
+    @Test("Main yields only Option+Space and can take it back after helper loss")
+    func ownership() {
+        var registered = Set<UInt32>()
+        let monitor = GlobalHotKeyMonitor(register: { id, _ in
+            registered.insert(id)
+            return { registered.remove(id) }
+        })
+        var toggles = 0
+        var stops = 0
+        monitor.start(onToggleLauncher: { toggles += 1 }, onEmergencyStop: { stops += 1 }, helperOwnsToggle: true)
+        let signature = GlobalHotKeyMonitor.hotKeySignature
+        #expect(registered == [2])
+        #expect(!monitor.dispatchHotKey(signature: signature, id: 1))
+        #expect(monitor.dispatchHotKey(signature: signature, id: 2))
+        monitor.setHelperOwnsToggle(false)
+        #expect(registered == [1, 2])
+        #expect(monitor.dispatchHotKey(signature: signature, id: 1))
+        monitor.setHelperOwnsToggle(true)
+        #expect(registered == [2])
+        #expect(!monitor.dispatchHotKey(signature: signature, id: 1))
+        #expect(monitor.dispatchHotKey(signature: signature, id: 2))
+        #expect(toggles == 1 && stops == 2)
+        monitor.stop()
+        #expect(registered.isEmpty)
+    }
+
+    @Test("Helper approval and KeepAlive replacement reconnect once in either event order")
+    func helperPIDChanges() {
+        var helper = HelperProcessWatch()
+        #expect(helper.shouldReconnect(activePID: nil, connected: false) == false)
+        #expect(helper.shouldReconnect(activePID: 19, connected: false) == true)
+        #expect(helper.shouldReconnect(activePID: 19, connected: true) == false)
+        #expect(helper.shouldReconnect(activePID: 21, connected: true) == false)
+        #expect(helper.shouldReconnect(activePID: 21, connected: false) == true)
+        #expect(helper.shouldReconnect(activePID: 21, connected: false) == false)
+        #expect(helper.shouldReconnect(activePID: nil, connected: false) == false)
+        #expect(helper.shouldReconnect(activePID: 22, connected: false) == true)
+    }
+
+    @Test("A successfully opened process can exit before attaching without swallowing the next cold press")
+    func retiredLaunch() {
+        var relay = ShortcutRelay()
+        #expect(relay.press(connected: false) == .launch)
+        relay.opened(pid: 43)
+        #expect(relay.press(connected: false, isRunning: { $0 == 43 }) == .wait)
+        #expect(relay.press(connected: false, isRunning: { _ in false }) == .launch)
+        relay.opened(pid: 51)
+        #expect(relay.attach() == 1)
+        #expect(relay.press(connected: false) == .launch)
+        relay.opened(pid: nil)
+        #expect(relay.press(connected: false) == .launch)
+    }
+
+    @Test("Cold launch, repeat while starting and warm press each produce one toggle")
+    func relay() {
+        var relay = ShortcutRelay()
+        #expect(relay.press(connected: false) == .launch)
+        #expect(relay.press(connected: false) == .wait)
+        #expect(relay.attach() == 2)
+        #expect(relay.attach() == 0)
+        #expect(relay.press(connected: true) == .toggle)
+        #expect(relay.press(connected: false) == .launch)
+        #expect(relay.attach() == 1)
+        let coldLaunch = SkyPilotAppDelegate.showsLauncherOnStartup(arguments: [])
+        let silent = SkyPilotAppDelegate.showsLauncherOnStartup(arguments: ["--after-tcc-restart"])
+        #expect(ShortcutConnection.remainingToggles(0, launcherShownOnStartup: coldLaunch) == 0)
+        #expect(ShortcutConnection.remainingToggles(1, launcherShownOnStartup: coldLaunch) == 0)
+        #expect(ShortcutConnection.remainingToggles(2, launcherShownOnStartup: coldLaunch) == 1)
+        #expect(ShortcutConnection.remainingToggles(1, launcherShownOnStartup: silent) == 1)
+        #expect(ShortcutConnection.remainingToggles(2, launcherShownOnStartup: false) == 2)
+    }
+}

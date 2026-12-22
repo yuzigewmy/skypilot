@@ -311,6 +311,8 @@ public final class SessionCoordinator: ObservableObject {
     public var voiceName: String?
 
     public let launcherPanel: LauncherPanel
+    let permissionGuide: PermissionGuideController
+    let composerFlight: ComposerFlightController
     public let cursorPanel: AgentCursorPanel
     public let annotationOverlay: DesktopAnnotationOverlay
     public let canvasWindows: DesktopCanvasWindows
@@ -328,6 +330,7 @@ public final class SessionCoordinator: ObservableObject {
     private let axInspectorWithBaseline:
         @Sendable (String?, String?, DisplayGeometry, MultiDisplayLayout?) -> (wireOutput: String, newTreeBaseline: String, lineageID: String?)
     private let installHardwareEventTap: Bool
+    var startInputTap: (@escaping @Sendable (InterruptionScope) -> Void) -> Bool
     private let localConfirmTimeoutMs: Int
 
     private var activeTransport: (any SessionWebSocketTransport)?
@@ -424,6 +427,8 @@ public final class SessionCoordinator: ObservableObject {
         self.systemAudioVolume = initialSystemAudioVolume
         self.currentDisplayGeometry = resolvedGeometry
         self.launcherPanel = launcherPanel ?? LauncherPanel()
+        self.permissionGuide = PermissionGuideController()
+        self.composerFlight = ComposerFlightController(launcher: self.launcherPanel)
         self.cursorPanel = cursorPanel ?? AgentCursorPanel()
         self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay()
         self.canvasWindows = DesktopCanvasWindows(desktop: self.annotationOverlay)
@@ -433,6 +438,7 @@ public final class SessionCoordinator: ObservableObject {
         self.voiceEngine = voiceEngine
         self.userDefaults = userDefaults
         self.inputMonitor = inputMonitor
+        self.startInputTap = inputMonitor.start(onHumanInterruption:)
         self.actionExecutor = actionExecutor ?? DesktopActionExecutor(
             inputMonitor: inputMonitor,
             speedMultiplier: 2.6
@@ -525,8 +531,16 @@ public final class SessionCoordinator: ObservableObject {
         }
 
         if installHardwareEventTap {
-            if !inputMonitor.start(onHumanInterruption: interruptionCallback) {
+            if !startInputTap(interruptionCallback) {
                 inputMonitor.setInterruptionHandler(interruptionCallback)
+                permissionGuide.onAccessibilityGranted = { [weak self] in
+                    guard let self, self.isSessionActive else { return }
+                    if self.startInputTap(interruptionCallback) {
+                        self.permissionGuide.onAccessibilityGranted = nil
+                    }
+                    // Starting a tap clears its previous focus snapshot and confirmation gate.
+                    self.syncConfirmationGateWithCursorPanel()
+                }
             }
         } else {
             inputMonitor.setInterruptionHandler(interruptionCallback)
@@ -594,28 +608,21 @@ public final class SessionCoordinator: ObservableObject {
                 self.statusMessage = "Screen Recording permission required"
                 self.launcherPanel.updateStatusText(statusMessage)
                 if installHardwareEventTap {
-                    startLivePermissionRecoveryLoop(
-                        continuation: continuation,
-                        interruptionCallback: interruptionCallback
-                    )
+                    startLivePermissionRecoveryLoop(continuation: continuation)
                 }
             }
         }
     }
 
-    private func startLivePermissionRecoveryLoop(
-        continuation: AsyncStream<CoordinatorEvent>.Continuation,
-        interruptionCallback: @escaping @Sendable (InterruptionScope) -> Void
-    ) {
+    private func startLivePermissionRecoveryLoop(continuation: AsyncStream<CoordinatorEvent>.Continuation) {
         permissionRecoveryTask?.cancel()
         permissionRecoveryTask = Task { @MainActor [weak self] in
-            var eventTapInstalled = false
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(1_500), clock: .continuous)
                 guard let self, self.isSessionActive else { return }
 
-                if !eventTapInstalled && AXIsProcessTrusted() {
-                    eventTapInstalled = self.inputMonitor.start(onHumanInterruption: interruptionCallback)
+                if let retry = self.permissionGuide.onAccessibilityGranted, AXIsProcessTrusted() {
+                    retry()
                 }
 
                 guard CGPreflightScreenCaptureAccess() else { continue }
@@ -674,6 +681,7 @@ public final class SessionCoordinator: ObservableObject {
         lastSystemAudioDrainInstant = nil
         screenAudioMixer.flush()
         voiceEngine.flushPlaybackImmediately()
+        permissionGuide.onAccessibilityGranted = nil
         inputMonitor.stop()
         for (center, token) in focusObservers {
             center.removeObserver(token)
@@ -714,6 +722,8 @@ public final class SessionCoordinator: ObservableObject {
     public func shutdown() async {
         await stopSession()
         voiceEngine.shutdown()
+        permissionGuide.shutdown()
+        composerFlight.finish()
         launcherPanel.close()
         cursorPanel.close()
         annotationOverlay.close()
@@ -722,12 +732,12 @@ public final class SessionCoordinator: ObservableObject {
     // MARK: - User Controls (Launcher, Prompt, Microphone, Emergency Stop)
 
     public func toggleLauncher() {
-        launcherPanel.toggleLauncher()
+        composerFlight.toggle()
         refreshExcludedWindowsIfNeeded()
     }
 
     public func showLauncher() {
-        launcherPanel.showLauncher(focusPrompt: true)
+        composerFlight.setVisible(true)
         refreshExcludedWindowsIfNeeded()
     }
 
@@ -1035,7 +1045,8 @@ public final class SessionCoordinator: ObservableObject {
         var ids = Set<CGWindowID>()
         var visibleIDs = Set<CGWindowID>()
 
-        for panel in [launcherPanel, cursorPanel, annotationOverlay] as [NSPanel] {
+        for panel in [launcherPanel, cursorPanel, annotationOverlay, permissionGuide.accessory,
+                      permissionGuide.arrow, composerFlight.overlay] as [NSPanel] {
             if panel.windowNumber > 0 {
                 let wid = CGWindowID(panel.windowNumber)
                 ids.insert(wid)
@@ -1091,7 +1102,7 @@ public final class SessionCoordinator: ObservableObject {
     private func refreshFocusRouting(frontmostPID: pid_t? = nil) {
         guard isSessionActive else { return }
         var rects: [CGRect] = []
-        if launcherPanel.isVisible {
+        if launcherPanel.isVisible && !launcherPanel.ignoresMouseEvents {
             let frame = launcherPanel.frame
             let height = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
             rects.append(CGRect(x: frame.minX, y: height - frame.maxY, width: frame.width, height: frame.height))
@@ -2341,6 +2352,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func wireLauncherCallbacks() {
+        permissionGuide.onWindowsChanged = { [weak self] in self?.refreshExcludedWindowsIfNeeded() }
         launcherPanel.onSubmitPrompt = { [weak self] text in
             self?.submitTextPrompt(text)
         }

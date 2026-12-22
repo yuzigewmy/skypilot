@@ -1,0 +1,116 @@
+import AppKit
+import ServiceManagement
+import SkyPilotShortcut
+
+struct HelperProcessWatch {
+    var pid: pid_t?
+
+    mutating func shouldReconnect(activePID: pid_t?, connected: Bool) -> Bool {
+        guard !connected, activePID != pid else { return false }
+        pid = activePID
+        return pid != nil
+    }
+}
+
+@MainActor
+final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
+    private static let service = SMAppService.agent(plistName: SkyPilotShortcut.plist)
+    private let hotKeys = GlobalHotKeyMonitor()
+    private var connection: NSXPCConnection?
+    private var applications: NSKeyValueObservation?
+    private var helper = HelperProcessWatch()
+    private weak var coordinator: SessionCoordinator?
+
+    static func unregister() throws {
+        if service.status == .enabled { try service.unregister() }
+    }
+
+    func start(coordinator: SessionCoordinator, launcherShownOnStartup: Bool) {
+        self.coordinator = coordinator
+        hotKeys.start(
+            onToggleLauncher: { [weak coordinator] in coordinator?.toggleLauncher() },
+            onEmergencyStop: { [weak coordinator] in coordinator?.emergencyStop() },
+            helperOwnsToggle: true
+        )
+        // LSUIElement launches are only visible in the KVO runningApplications list.
+        applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
+            Task { @MainActor in self?.refreshHelper() }
+        }
+        if Bundle.main.bundleIdentifier == SkyPilotMain.expectedBundleID, Self.service.status == .notRegistered {
+            try? Self.service.register()
+        }
+        connect(launcherShownOnStartup: launcherShownOnStartup)
+    }
+
+    func stop() {
+        applications?.invalidate()
+        applications = nil
+        connection?.invalidate()
+        connection = nil
+        coordinator = nil
+        hotKeys.stop()
+    }
+
+    private var runningHelperPID: pid_t? {
+        NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier == SkyPilotShortcut.serviceName && !$0.isTerminated
+        }?.processIdentifier
+    }
+
+    private func refreshHelper() {
+        if applications != nil && helper.shouldReconnect(activePID: runningHelperPID, connected: connection != nil) {
+            connect()
+        }
+    }
+
+    // Sandboxed launches ignore NSWorkspace arguments. The normal startup show consumes the first press.
+    static func remainingToggles(_ pending: Int, launcherShownOnStartup: Bool) -> Int {
+        launcherShownOnStartup && pending > 0 ? pending - 1 : pending
+    }
+
+    private func connect(launcherShownOnStartup: Bool = false) {
+        let url = Bundle.main.bundleURL.appending(path: SkyPilotShortcut.helperPath)
+        guard Self.service.status == .enabled,
+              let requirement = SkyPilotShortcut.requirement(for: url, identifier: SkyPilotShortcut.serviceName)
+        else {
+            hotKeys.setHelperOwnsToggle(false)
+            return
+        }
+        helper.pid = runningHelperPID
+        hotKeys.setHelperOwnsToggle(true)
+        let peer = NSXPCConnection(machServiceName: SkyPilotShortcut.serviceName)
+        let identity = ObjectIdentifier(peer)
+        connection = peer
+        peer.setCodeSigningRequirement(requirement)
+        peer.exportedObject = self
+        peer.exportedInterface = NSXPCInterface(with: SkyPilotShortcutClient.self)
+        peer.remoteObjectInterface = NSXPCInterface(with: SkyPilotShortcutAgent.self)
+        let lost: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.connection.map(ObjectIdentifier.init) == identity else { return }
+                self.connection?.invalidate()
+                self.connection = nil
+                self.hotKeys.setHelperOwnsToggle(false)
+                // A KeepAlive replacement may already have appeared before the old XPC invalidation.
+                self.refreshHelper()
+            }
+        }
+        peer.interruptionHandler = lost
+        peer.invalidationHandler = lost
+        peer.activate()
+        let agent = peer.remoteObjectProxyWithErrorHandler { _ in lost() } as? SkyPilotShortcutAgent
+        agent?.attach { [weak self] registered, pending in
+            Task { @MainActor in
+                guard let self, self.connection.map(ObjectIdentifier.init) == identity else { return }
+                self.helper.pid = self.connection?.processIdentifier
+                self.hotKeys.setHelperOwnsToggle(registered)
+                let count = Self.remainingToggles(pending, launcherShownOnStartup: launcherShownOnStartup)
+                for _ in 0..<count { self.coordinator?.toggleLauncher() }
+            }
+        }
+    }
+
+    nonisolated func toggleLauncher() {
+        Task { @MainActor in self.coordinator?.toggleLauncher() }
+    }
+}

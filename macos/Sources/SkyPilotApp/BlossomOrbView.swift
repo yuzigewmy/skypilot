@@ -241,7 +241,7 @@ public final class BlossomOrbView: NSView {
     public func renderFrame(at timestamp: CFTimeInterval = CACurrentMediaTime()) {
         updateDrawableSize()
         guard let commandQueue,
-              let pipelineState,
+              pipelineState != nil,
               metalLayer.drawableSize.width >= 1.0,
               metalLayer.drawableSize.height >= 1.0,
               let drawable = metalLayer.nextDrawable(),
@@ -270,25 +270,41 @@ public final class BlossomOrbView: NSView {
         let blend = min(1.0, dt * 6.0)
         smoothedWorkingAmount += (targetWorking - smoothedWorkingAmount) * blend
 
+        encodeOrb(into: drawable.texture, commandBuffer: commandBuffer, time: timestamp - baseTime)
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+
+    func encodeFlightOrb(into image: any MTLTexture, viewport: MTLViewport, commandBuffer: any MTLCommandBuffer) {
+        let now = CACurrentMediaTime()
+        encodeOrb(into: image, commandBuffer: commandBuffer, time: now - (startTimestamp ?? now), viewport: viewport)
+    }
+
+    private func encodeOrb(
+        into image: any MTLTexture, commandBuffer: any MTLCommandBuffer, time: TimeInterval,
+        viewport: MTLViewport? = nil
+    ) {
+        guard let pipelineState else { return }
         var uniforms = BlossomOrbUniforms(
-            time: Float(max(0.0, timestamp - baseTime)),
+            time: Float(max(0.0, time)),
             speechLevel: speechLevel,
             workingAmount: smoothedWorkingAmount,
             resolution: SIMD2<Float>(
-                Float(metalLayer.drawableSize.width),
-                Float(metalLayer.drawableSize.height)
+                Float(viewport?.width ?? Double(image.width)),
+                Float(viewport?.height ?? Double(image.height))
             )
         )
 
         let passDescriptor = MTLRenderPassDescriptor()
-        passDescriptor.colorAttachments[0].texture = drawable.texture
-        passDescriptor.colorAttachments[0].loadAction = .clear
+        passDescriptor.colorAttachments[0].texture = image
+        passDescriptor.colorAttachments[0].loadAction = viewport == nil ? .clear : .load
         passDescriptor.colorAttachments[0].storeAction = .store
         passDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
             return
         }
+        if let viewport { encoder.setViewport(viewport) }
         encoder.setRenderPipelineState(pipelineState)
         encoder.setFragmentBytes(
             &uniforms,
@@ -297,9 +313,6 @@ public final class BlossomOrbView: NSView {
         )
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
-
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
     }
 
     // MARK: - Private Metal & DisplayLink Setup

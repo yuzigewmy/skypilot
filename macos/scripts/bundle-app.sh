@@ -7,7 +7,7 @@ MACOS_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${MACOS_ROOT}"
 
 APP_NAME="SkyPilot"
-BUILD_ROOT="${MACOS_ROOT}/build"
+BUILD_ROOT="${SKYPILOT_STAGING_DIR:-${MACOS_ROOT}/build}"
 APP_BUNDLE="${BUILD_ROOT}/${APP_NAME}.app"
 INSTALLED_APP="/Applications/${APP_NAME}.app"
 BUNDLE_ID="dev.skypilot.mac"
@@ -17,10 +17,14 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 INFO_PLIST="${MACOS_ROOT}/Resources/Info.plist"
 ENTITLEMENTS="${MACOS_ROOT}/Resources/SkyPilot.entitlements"
-METAL_SHADER="${MACOS_ROOT}/Resources/BlossomOrb.metal"
+HELPER_APP="${CONTENTS_DIR}/SharedSupport/SkyPilotHelper.app"
+HELPER_BIN="${HELPER_APP}/Contents/MacOS/SkyPilotHelper"
+AGENTS_DIR="${CONTENTS_DIR}/Library/LaunchAgents"
+SIGN_IDENTITY="${SKYPILOT_CODESIGN_IDENTITY:-${DEVELOPER_ID_CERT:--}}"
 
 echo "==> Building ${APP_NAME} release executable via SwiftPM..."
 swift build -c release --product SkyPilotApp
+swift build -c release --product SkyPilotHelper
 BIN_DIR="$(swift build -c release --show-bin-path)"
 BUILT_BINARY="${BIN_DIR}/SkyPilotApp"
 
@@ -36,25 +40,43 @@ extract_cdhash() {
     fi
 }
 
-PREV_CDHASH="$(extract_cdhash "${INSTALLED_APP}")"
-if [[ -z "${PREV_CDHASH}" ]]; then
-    PREV_CDHASH="$(extract_cdhash "${APP_BUNDLE}")"
+if [[ -z "${SKYPILOT_STAGING_DIR:-}" ]]; then
+    PREVIOUS_APP="${INSTALLED_APP}"
+    if [[ ! -d "${PREVIOUS_APP}" ]]; then
+        PREVIOUS_APP="${APP_BUNDLE}"
+    fi
+    PREV_CDHASH="$(extract_cdhash "${PREVIOUS_APP}")"
+    # A rebuilt ad-hoc app and agent have new designated requirements.
+    if [[ -f "${PREVIOUS_APP}/Contents/Library/LaunchAgents/SkyPilotHelper.plist" ]]; then
+        "${PREVIOUS_APP}/Contents/MacOS/SkyPilot" --unregister-helper
+    fi
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${HELPER_APP}/Contents/MacOS" "${AGENTS_DIR}"
 
 cp "${INFO_PLIST}" "${CONTENTS_DIR}/Info.plist"
 printf "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 cp "${BUILT_BINARY}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
-cp "${METAL_SHADER}" "${RESOURCES_DIR}/BlossomOrb.metal"
+cp Resources/BlossomOrb.metal Resources/DockMotionBlur.metal "${RESOURCES_DIR}/"
+cp Resources/SkyPilotHelper.plist "${AGENTS_DIR}/"
+cp Resources/SkyPilotHelper-Info.plist "${HELPER_APP}/Contents/Info.plist"
+cp "${BIN_DIR}/SkyPilotHelper" "${HELPER_BIN}"
+strip -x "${HELPER_BIN}"
 
 # Strip any Finder/extended attributes before codesigning so strict verification succeeds cleanly.
 xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
 
-SIGN_IDENTITY="${DEVELOPER_ID_CERT:--}"
+echo "==> Signing ${HELPER_APP}..."
+helper_sign=(--force --options runtime --sign "${SIGN_IDENTITY}")
+if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+    helper_sign+=(--entitlements Resources/SkyPilotHelper.entitlements)
+fi
+codesign "${helper_sign[@]}" "${HELPER_APP}"
+codesign --verify --strict "${HELPER_APP}"
+
 echo "==> Signing ${APP_BUNDLE} (identity: ${SIGN_IDENTITY}, Hardened Runtime enabled)..."
 codesign \
     --force \
@@ -65,6 +87,11 @@ codesign \
 
 echo "==> Verifying code signature..."
 codesign --verify --deep --strict "${APP_BUNDLE}"
+
+if [[ -n "${SKYPILOT_STAGING_DIR:-}" ]]; then
+    echo "==> Staged and verified: ${APP_BUNDLE}"
+    exit 0
+fi
 
 NEW_CDHASH="$(extract_cdhash "${APP_BUNDLE}")"
 

@@ -54,6 +54,7 @@ let package = Package(
         .library(name: "SkyPilotCapture", targets: ["SkyPilotCapture"]),
         .library(name: "SkyPilotControl", targets: ["SkyPilotControl"]),
         .library(name: "SkyPilotOverlay", targets: ["SkyPilotOverlay"]),
+        .executable(name: "SkyPilotHelper", targets: ["SkyPilotHelper"]),
         .executable(name: "SkyPilotApp", targets: ["SkyPilotApp"])
     ],
     targets: [
@@ -72,9 +73,15 @@ let package = Package(
             name: "SkyPilotOverlay",
             dependencies: ["SkyPilotProtocol"]
         ),
+        .target(name: "SkyPilotShortcut"),
+        .executableTarget(
+            name: "SkyPilotHelper",
+            dependencies: ["SkyPilotShortcut"]
+        ),
         .executableTarget(
             name: "SkyPilotApp",
             dependencies: [
+                "SkyPilotShortcut",
                 "SkyPilotProtocol",
                 "SkyPilotCapture",
                 "SkyPilotControl",
@@ -109,6 +116,7 @@ let package = Package(
             name: "SkyPilotAppTests",
             dependencies: [
                 "SkyPilotApp",
+                "SkyPilotShortcut",
                 "SkyPilotProtocol",
                 "SkyPilotCapture",
                 "SkyPilotControl",
