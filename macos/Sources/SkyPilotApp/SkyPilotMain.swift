@@ -22,6 +22,8 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DesktopTextLayout.startObservingOnMain()
+        _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
         Self.requestMissingPermissionsIfNeeded()
 
         let sessionCoordinator = SessionCoordinator()
@@ -301,7 +303,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         Self.requestMissingPermissionsIfNeeded(forceOpenSettingsIfDenied: true)
     }
 
-    nonisolated static func requestMissingPermissionsIfNeeded(forceOpenSettingsIfDenied: Bool = false) {
+    static func requestMissingPermissionsIfNeeded(forceOpenSettingsIfDenied: Bool = false) {
         let screenGranted = CGPreflightScreenCaptureAccess()
         if !screenGranted {
             _ = CGRequestScreenCaptureAccess()

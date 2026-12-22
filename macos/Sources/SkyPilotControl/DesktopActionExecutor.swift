@@ -549,13 +549,62 @@ public enum KeyCodeMapper {
 /// `DesktopControl/DesktopText.swift` (`TISCopyCurrentKeyboardInputSource`,
 /// `TISCopyCurrentKeyboardLayoutInputSource`, and `UCKeyTranslate`).
 ///
-/// When a CJK or composing Input Method (such as Simplified Pinyin `com.apple.inputmethod.SCIM.ITABC`)
-/// is active, sending physical letter key codes (`0...46`) causes `IMKServer` to hijack ASCII/URL text
-/// into an uncommitted Pinyin candidate popup. Using `unmappedUnicodeKeyCode` (`0xFF`) with
-/// `.maskNonCoalesced` + `CGEventKeyboardSetUnicodeString` delivers literal characters directly
-/// through `NSTextInputClient.insertText` without triggering IME composition.
+/// Thread-safety & crash-prevention invariant:
+/// Apple's `HIToolbox/TextInputSources.h` mandates that UI applications (`-[NSApplication run]`)
+/// MUST invoke all `TIS*` APIs exclusively on the main queue (`islGetInputSourceListWithAdditions`
+/// enforces `dispatch_assert_queue(_dispatch_main_q)` via `SIGTRAP`). Every `TIS*` / `LMGetKbdType`
+/// query below is therefore compile-time isolated to `@MainActor`, pre-translated into an immutable
+/// `Sendable` `InputSourceSnapshot`, and mirrored into an `OSAllocatedUnfairLock` cache kept fresh
+/// by `DistributedNotificationCenter` input-source change notifications so background actors never
+/// touch `TIS*` off the main thread and never block on `DispatchQueue.main.sync`.
 public enum DesktopTextLayout {
     public static let unmappedUnicodeKeyCode: CGKeyCode = 0xFF
+
+    public struct TranslatedKey: Sendable, Equatable {
+        public let keyCode: CGKeyCode
+        public let flagsRawValue: UInt64
+
+        public var flags: CGEventFlags {
+            CGEventFlags(rawValue: flagsRawValue)
+        }
+
+        public init(keyCode: CGKeyCode, flags: CGEventFlags) {
+            self.keyCode = keyCode
+            self.flagsRawValue = flags.rawValue
+        }
+    }
+
+    public struct InputSourceSnapshot: Sendable, Equatable {
+        public let inputSourceID: String
+        public let layoutSourceID: String
+        public let imeActive: Bool
+        internal let characterMap: [Character: TranslatedKey]
+
+        public static let unicodeFallback = InputSourceSnapshot(
+            inputSourceID: "fallback.unicode",
+            layoutSourceID: "fallback.unicode",
+            imeActive: true,
+            characterMap: [:]
+        )
+
+        public func withIMEActiveOverride(_ overrideValue: Bool) -> InputSourceSnapshot {
+            guard imeActive != overrideValue else { return self }
+            return InputSourceSnapshot(
+                inputSourceID: inputSourceID,
+                layoutSourceID: layoutSourceID,
+                imeActive: overrideValue,
+                characterMap: characterMap
+            )
+        }
+    }
+
+    private struct CacheState: Sendable {
+        var latestSnapshot: InputSourceSnapshot?
+        var cachedLayoutCacheKey: String?
+        var cachedCharacterMap: [Character: TranslatedKey] = [:]
+        var mainThreadRefreshCount: Int = 0
+        var offMainThreadTISGuardTriggers: Int = 0
+    }
 
     private static let nonCharacterKeyCodes: Set<UInt16> = [
         36, 48, 51, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
@@ -563,92 +612,234 @@ public enum DesktopTextLayout {
         113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126
     ]
 
+    private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    @MainActor private static var didInstallNotifications = false
+    @MainActor private static var notificationTokens: [NSObjectProtocol] = []
+
+    /// Starts main-queue `DistributedNotificationCenter` observers for macOS keyboard input-source
+    /// changes and immediately primes the lock-protected `InputSourceSnapshot` cache.
+    @MainActor
+    public static func startObservingOnMain() {
+        installNotificationsIfNeededOnMain()
+        _ = captureSnapshotOnMain()
+    }
+
+    /// Queries Carbon `TIS*` strictly on `@MainActor`, updates the thread-safe snapshot cache,
+    /// and returns an immutable `InputSourceSnapshot` safe for background actor consumption.
+    @MainActor
+    public static func captureSnapshotOnMain() -> InputSourceSnapshot {
+        installNotificationsIfNeededOnMain()
+        guard Thread.isMainThread else {
+            cacheLock.withLock { $0.offMainThreadTISGuardTriggers += 1 }
+            return cacheLock.withLock { $0.latestSnapshot } ?? .unicodeFallback
+        }
+
+        let snapshot = readLiveSnapshotOnMain()
+        cacheLock.withLock { state in
+            state.latestSnapshot = snapshot
+            state.mainThreadRefreshCount += 1
+        }
+        return snapshot
+    }
+
+    /// Returns the latest `InputSourceSnapshot` from any thread without ever calling `TIS*` off
+    /// the main queue and without risking `DispatchQueue.main.sync` deadlocks.
+    public static func currentSnapshot() -> InputSourceSnapshot {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                captureSnapshotOnMain()
+            }
+        }
+        if let cached = cacheLock.withLock({ $0.latestSnapshot }) {
+            return cached
+        }
+        Task { @MainActor in
+            _ = DesktopTextLayout.captureSnapshotOnMain()
+        }
+        return .unicodeFallback
+    }
+
+    public static func mainThreadRefreshCountForTesting() -> Int {
+        cacheLock.withLock { $0.mainThreadRefreshCount }
+    }
+
+    public static func offMainThreadTISGuardTriggersForTesting() -> Int {
+        cacheLock.withLock { $0.offMainThreadTISGuardTriggers }
+    }
+
     public static func isNonKeyboardLayoutInputMethodActive() -> Bool {
-        guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
-            return false
-        }
-        if let rawTypePtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceType) {
-            let sourceType = Unmanaged<CFString>.fromOpaque(rawTypePtr).takeUnretainedValue() as String
-            if sourceType != (kTISTypeKeyboardLayout as String) {
-                return true
-            }
-        }
-        if let rawIDPtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) {
-            let sourceID = (Unmanaged<CFString>.fromOpaque(rawIDPtr).takeUnretainedValue() as String)
-                .lowercased()
-            if sourceID.contains("inputmethod") || sourceID.contains("scim") || sourceID.contains("tcim") {
-                return true
-            }
-        }
-        return false
+        currentSnapshot().imeActive
     }
 
     public static func translateCharacterInCurrentLayout(
         _ character: Character
     ) -> (keyCode: CGKeyCode, flags: CGEventFlags)? {
-        let utf16Units = Array(String(character).utf16)
-        guard utf16Units.count == 1, let targetUnit = utf16Units.first else {
+        guard let translated = currentSnapshot().characterMap[character] else {
             return nil
         }
+        return (translated.keyCode, translated.flags)
+    }
 
-        guard let layoutSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let rawLayoutDataPtr = TISGetInputSourceProperty(
-                  layoutSource,
-                  kTISPropertyUnicodeKeyLayoutData
-              )
-        else {
-            return nil
+    public static func resolveTypingEvent(
+        for character: Character,
+        snapshot: InputSourceSnapshot
+    ) -> (keyCode: CGKeyCode, flags: CGEventFlags, unicodeText: String) {
+        let literal = String(character)
+        if snapshot.imeActive {
+            return (unmappedUnicodeKeyCode, .maskNonCoalesced, literal)
         }
-
-        let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutDataPtr).takeUnretainedValue()
-        guard let bytePtr = CFDataGetBytePtr(layoutData) else {
-            return nil
+        if let translated = snapshot.characterMap[character] {
+            return (translated.keyCode, translated.flags, literal)
         }
-        let keyboardLayout = UnsafeRawPointer(bytePtr).assumingMemoryBound(to: UCKeyboardLayout.self)
-        let kbdType = UInt32(LMGetKbdType())
-        let shiftModifierState = UInt32(shiftKey >> 8) & 0xFF
-        let candidateModifiers: [(state: UInt32, flags: CGEventFlags)] = [
-            (0, []),
-            (shiftModifierState, .maskShift)
-        ]
-
-        for candidate in candidateModifiers {
-            for rawCode in UInt16(0)..<UInt16(127) where !nonCharacterKeyCodes.contains(rawCode) {
-                var deadKeyState: UInt32 = 0
-                var actualLength: Int = 0
-                var chars = [UniChar](repeating: 0, count: 4)
-                let status = UCKeyTranslate(
-                    keyboardLayout,
-                    rawCode,
-                    UInt16(kUCKeyActionDown),
-                    candidate.state,
-                    kbdType,
-                    UInt32(kUCKeyTranslateNoDeadKeysBit),
-                    &deadKeyState,
-                    chars.count,
-                    &actualLength,
-                    &chars
-                )
-                if status == noErr, deadKeyState == 0, actualLength == 1, chars[0] == targetUnit {
-                    return (CGKeyCode(rawCode), candidate.flags)
-                }
-            }
-        }
-        return nil
+        return (unmappedUnicodeKeyCode, .maskNonCoalesced, literal)
     }
 
     public static func resolveTypingEvent(
         for character: Character,
         imeActive: Bool
     ) -> (keyCode: CGKeyCode, flags: CGEventFlags, unicodeText: String) {
-        let literal = String(character)
-        if imeActive {
-            return (unmappedUnicodeKeyCode, .maskNonCoalesced, literal)
+        let snapshot = currentSnapshot().withIMEActiveOverride(imeActive)
+        return resolveTypingEvent(for: character, snapshot: snapshot)
+    }
+
+    @MainActor
+    private static func installNotificationsIfNeededOnMain() {
+        guard !didInstallNotifications else { return }
+        didInstallNotifications = true
+
+        let center = DistributedNotificationCenter.default()
+        let notificationNames: [Notification.Name] = [
+            Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String)
+        ]
+        for name in notificationNames {
+            let token = center.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    _ = DesktopTextLayout.captureSnapshotOnMain()
+                }
+            }
+            notificationTokens.append(token)
         }
-        if let translated = translateCharacterInCurrentLayout(character) {
-            return (translated.keyCode, translated.flags, literal)
+    }
+
+    @MainActor
+    private static func readLiveSnapshotOnMain() -> InputSourceSnapshot {
+        dispatchPrecondition(condition: .onQueue(.main))
+
+        var inputSourceID = "unknown"
+        var imeActive = false
+
+        if let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() {
+            withExtendedLifetime(current) {
+                if let rawIDPtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) {
+                    inputSourceID = Unmanaged<CFString>.fromOpaque(rawIDPtr).takeUnretainedValue() as String
+                    let lowered = inputSourceID.lowercased()
+                    if lowered.contains("inputmethod") || lowered.contains("scim") || lowered.contains("tcim") {
+                        imeActive = true
+                    }
+                }
+                if let rawTypePtr = TISGetInputSourceProperty(current, kTISPropertyInputSourceType) {
+                    let sourceType = Unmanaged<CFString>.fromOpaque(rawTypePtr).takeUnretainedValue() as String
+                    if sourceType != (kTISTypeKeyboardLayout as String) {
+                        imeActive = true
+                    }
+                }
+            }
         }
-        return (unmappedUnicodeKeyCode, .maskNonCoalesced, literal)
+
+        var layoutSourceID = "unknown.layout"
+        var characterMap: [Character: TranslatedKey] = [:]
+
+        if let layoutSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() {
+            withExtendedLifetime(layoutSource) {
+                if let rawLayoutIDPtr = TISGetInputSourceProperty(layoutSource, kTISPropertyInputSourceID) {
+                    layoutSourceID = Unmanaged<CFString>.fromOpaque(rawLayoutIDPtr).takeUnretainedValue() as String
+                }
+
+                let kbdType = UInt32(LMGetKbdType())
+                let layoutCacheKey = "\(layoutSourceID)#\(kbdType)"
+
+                if let existingMap = cacheLock.withLock({ state -> [Character: TranslatedKey]? in
+                    state.cachedLayoutCacheKey == layoutCacheKey ? state.cachedCharacterMap : nil
+                }) {
+                    characterMap = existingMap
+                    return
+                }
+
+                guard let rawLayoutDataPtr = TISGetInputSourceProperty(
+                    layoutSource,
+                    kTISPropertyUnicodeKeyLayoutData
+                ) else {
+                    return
+                }
+
+                let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutDataPtr).takeUnretainedValue()
+                guard let bytePtr = CFDataGetBytePtr(layoutData), CFDataGetLength(layoutData) > 0 else {
+                    return
+                }
+
+                let keyboardLayout = UnsafeRawPointer(bytePtr).assumingMemoryBound(to: UCKeyboardLayout.self)
+                let shiftModifierState = UInt32(shiftKey >> 8) & 0xFF
+                let candidateModifiers: [(state: UInt32, flags: CGEventFlags)] = [
+                    (0, []),
+                    (shiftModifierState, .maskShift)
+                ]
+
+                var builtMap: [Character: TranslatedKey] = [:]
+                builtMap.reserveCapacity(128)
+
+                for candidate in candidateModifiers {
+                    for rawCode in UInt16(0)..<UInt16(127) where !nonCharacterKeyCodes.contains(rawCode) {
+                        var deadKeyState: UInt32 = 0
+                        var actualLength: Int = 0
+                        var chars = [UniChar](repeating: 0, count: 4)
+                        let status = UCKeyTranslate(
+                            keyboardLayout,
+                            rawCode,
+                            UInt16(kUCKeyActionDown),
+                            candidate.state,
+                            kbdType,
+                            UInt32(kUCKeyTranslateNoDeadKeysBit),
+                            &deadKeyState,
+                            chars.count,
+                            &actualLength,
+                            &chars
+                        )
+                        if status == noErr,
+                           deadKeyState == 0,
+                           actualLength == 1,
+                           let scalar = UnicodeScalar(chars[0])
+                        {
+                            let ch = Character(scalar)
+                            if builtMap[ch] == nil {
+                                builtMap[ch] = TranslatedKey(
+                                    keyCode: CGKeyCode(rawCode),
+                                    flags: candidate.flags
+                                )
+                            }
+                        }
+                    }
+                }
+
+                let finalMap = builtMap
+                characterMap = finalMap
+                cacheLock.withLock { state in
+                    state.cachedLayoutCacheKey = layoutCacheKey
+                    state.cachedCharacterMap = finalMap
+                }
+            }
+        }
+
+        return InputSourceSnapshot(
+            inputSourceID: inputSourceID,
+            layoutSourceID: layoutSourceID,
+            imeActive: imeActive,
+            characterMap: characterMap
+        )
     }
 }
 
@@ -674,7 +865,7 @@ public actor DesktopActionExecutor {
     nonisolated private let animationFPS: Double
     nonisolated private let speedMultiplier: Double
     nonisolated private let sleepBetweenFrames: Bool
-    nonisolated private let isInputMethodActiveProvider: @Sendable () -> Bool
+    nonisolated private let isInputMethodActiveProvider: (@Sendable () -> Bool)?
     nonisolated private let syncHeldState = OSAllocatedUnfairLock(initialState: SyncHeldState())
 
     private var currentAICursorPosition: CGPoint?
@@ -687,9 +878,7 @@ public actor DesktopActionExecutor {
         animationFPS: Double = 120.0,
         speedMultiplier: Double = 1.0,
         sleepBetweenFrames: Bool = true,
-        isInputMethodActiveProvider: @escaping @Sendable () -> Bool = {
-            DesktopTextLayout.isNonKeyboardLayoutInputMethodActive()
-        }
+        isInputMethodActiveProvider: (@Sendable () -> Bool)? = nil
     ) {
         self.backend = backend
         self.periodSubstitutionGuard = periodSubstitutionGuard
@@ -1209,7 +1398,17 @@ public actor DesktopActionExecutor {
             }
         }
 
-        let imeActive = isInputMethodActiveProvider()
+        // Snapshot Carbon TIS input source & layout table strictly on `@MainActor` once per typing burst
+        // so `HIToolbox` (`islGetInputSourceListWithAdditions`) never traps on the actor's background thread.
+        let baseSnapshot = await MainActor.run {
+            DesktopTextLayout.captureSnapshotOnMain()
+        }
+        let typingSnapshot: DesktopTextLayout.InputSourceSnapshot
+        if let customProvider = isInputMethodActiveProvider {
+            typingSnapshot = baseSnapshot.withIMEActiveOverride(customProvider())
+        } else {
+            typingSnapshot = baseSnapshot
+        }
 
         for character in text {
             try ensureActive(generation: generation)
@@ -1230,7 +1429,7 @@ public actor DesktopActionExecutor {
             } else {
                 let resolved = DesktopTextLayout.resolveTypingEvent(
                     for: character,
-                    imeActive: imeActive
+                    snapshot: typingSnapshot
                 )
                 try tapSingleKey(
                     keyCode: resolved.keyCode,

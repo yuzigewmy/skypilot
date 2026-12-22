@@ -1437,4 +1437,96 @@ struct ControlAndSafetyTests {
         }
         #expect(hkCodes == [55, 49])
     }
+
+    @Test("Regression: DesktopTextLayout and DesktopActionExecutor isolate Carbon TIS queries strictly to MainActor under concurrent background typing")
+    func desktopTextMainActorIsolationUnderConcurrentBackgroundTyping() async throws {
+        let initialRefreshes = DesktopTextLayout.mainThreadRefreshCountForTesting()
+
+        let snapshot = await MainActor.run {
+            DesktopTextLayout.startObservingOnMain()
+            return DesktopTextLayout.captureSnapshotOnMain()
+        }
+        #expect(DesktopTextLayout.mainThreadRefreshCountForTesting() > initialRefreshes)
+        #expect(!snapshot.inputSourceID.isEmpty)
+        #expect(!snapshot.layoutSourceID.isEmpty)
+
+        // Verify pure value-snapshot character resolution works for both IME=false (layout key codes)
+        // and IME=true (0xFF .maskNonCoalesced passthrough) without touching TIS off-main-thread.
+        let latinSnapshot = snapshot.withIMEActiveOverride(false)
+        let imeSnapshot = snapshot.withIMEActiveOverride(true)
+
+        let resolvedIme = DesktopTextLayout.resolveTypingEvent(for: "a", snapshot: imeSnapshot)
+        #expect(resolvedIme.keyCode == DesktopTextLayout.unmappedUnicodeKeyCode)
+        #expect(resolvedIme.flags.contains(.maskNonCoalesced))
+        #expect(resolvedIme.unicodeText == "a")
+
+        if !latinSnapshot.characterMap.isEmpty {
+            let resolvedLower = DesktopTextLayout.resolveTypingEvent(for: "a", snapshot: latinSnapshot)
+            #expect(resolvedLower.keyCode != DesktopTextLayout.unmappedUnicodeKeyCode)
+            let resolvedUpper = DesktopTextLayout.resolveTypingEvent(for: "A", snapshot: latinSnapshot)
+            #expect(resolvedUpper.flags.contains(.maskShift))
+        }
+
+        // Hammer DesktopActionExecutor (.type) and DesktopTextLayout from 16 detached background tasks
+        // concurrently (covering both live default TIS provider and IME=false layout translation path).
+        let targetText = "https://www.baidu.com/s?wd=SkyPilot"
+        try await withThrowingTaskGroup(of: String.self) { group in
+            for idx in 0..<16 {
+                group.addTask {
+                    try await Task.detached(priority: .userInitiated) {
+                        _ = DesktopTextLayout.isNonKeyboardLayoutInputMethodActive()
+                        _ = DesktopTextLayout.translateCharacterInCurrentLayout("a")
+                        _ = DesktopTextLayout.resolveTypingEvent(for: "Z", imeActive: false)
+
+                        let store = InMemoryDefaultsStore()
+                        let backend = MockEventPostingBackend(defaultsStore: store)
+                        let executor: DesktopActionExecutor
+                        if idx.isMultiple(of: 2) {
+                            // Live default provider (exact production path that previously trapped in HIToolbox)
+                            executor = DesktopActionExecutor(
+                                backend: backend,
+                                periodSubstitutionGuard: PeriodSubstitutionGuard(store: store),
+                                preserveUserCursor: false,
+                                sleepBetweenFrames: false
+                            )
+                        } else {
+                            // Explicit non-IME keyboard layout translation path
+                            executor = DesktopActionExecutor(
+                                backend: backend,
+                                periodSubstitutionGuard: PeriodSubstitutionGuard(store: store),
+                                preserveUserCursor: false,
+                                sleepBetweenFrames: false,
+                                isInputMethodActiveProvider: { false }
+                            )
+                        }
+
+                        try await executor.execute(
+                            .type(text: targetText, point: nil, pressEnter: true, clearFirst: false),
+                            in: sampleDisplay
+                        ) { _, _, _ in }
+
+                        let typedChars = backend.recordedEvents.compactMap { event -> String? in
+                            if case let .key(code, isDown, _, unicode) = event.payload,
+                               isDown,
+                               code != KeyCodeMapper.returnKeyCode
+                            {
+                                return unicode
+                            }
+                            return nil
+                        }.joined()
+                        return typedChars
+                    }.value
+                }
+            }
+
+            var completedCount = 0
+            for try await typed in group {
+                #expect(typed == targetText)
+                completedCount += 1
+            }
+            #expect(completedCount == 16)
+        }
+
+        #expect(DesktopTextLayout.offMainThreadTISGuardTriggersForTesting() == 0)
+    }
 }

@@ -996,6 +996,7 @@ public final class SessionCoordinator: ObservableObject {
             let commandId = payload.commandId
             let baseline = self.lastAXTreeBaseline
             let inspector = self.axInspectorWithBaseline
+            _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
 
             let inspectTask = Task { @MainActor [weak self] in
                 let result = await Task.detached(priority: .userInitiated) {

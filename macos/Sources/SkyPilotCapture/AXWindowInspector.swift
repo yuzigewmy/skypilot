@@ -42,6 +42,80 @@ public enum AXWindowInspector {
 
     private static let activatedManualAXCache = OSAllocatedUnfairLock<Set<ManualAXCacheKey>>(initialState: [])
 
+    public struct FrontmostAppSnapshot: Sendable, Equatable {
+        public let pid: pid_t
+        public let launchTime: TimeInterval?
+        public let bundleIdentifier: String?
+        public let bundleURL: URL?
+        public let localizedName: String?
+    }
+
+    private enum FrontmostCacheState: Sendable {
+        case unprimed
+        case primed(FrontmostAppSnapshot?)
+    }
+
+    private static let frontmostAppCache = OSAllocatedUnfairLock<FrontmostCacheState>(initialState: .unprimed)
+    @MainActor private static var didObserveWorkspace = false
+    @MainActor private static var workspaceObserverToken: NSObjectProtocol?
+
+    @MainActor
+    @discardableResult
+    public static func refreshFrontmostAppSnapshotOnMain() -> FrontmostAppSnapshot? {
+        if !didObserveWorkspace {
+            didObserveWorkspace = true
+            workspaceObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
+                }
+            }
+        }
+        let snapshot: FrontmostAppSnapshot?
+        if let app = NSWorkspace.shared.frontmostApplication {
+            snapshot = FrontmostAppSnapshot(
+                pid: app.processIdentifier,
+                launchTime: app.launchDate?.timeIntervalSinceReferenceDate,
+                bundleIdentifier: app.bundleIdentifier,
+                bundleURL: app.bundleURL,
+                localizedName: app.localizedName
+            )
+        } else {
+            snapshot = nil
+        }
+        frontmostAppCache.withLock { $0 = .primed(snapshot) }
+        return snapshot
+    }
+
+    private static func currentFrontmostAppSnapshot() -> FrontmostAppSnapshot? {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                refreshFrontmostAppSnapshotOnMain()
+            }
+        }
+        switch frontmostAppCache.withLock({ $0 }) {
+        case let .primed(snapshot):
+            return snapshot
+        case .unprimed:
+            Task { @MainActor in
+                _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
+            }
+            guard let app = NSWorkspace.shared.frontmostApplication else {
+                return nil
+            }
+            return FrontmostAppSnapshot(
+                pid: app.processIdentifier,
+                launchTime: app.launchDate?.timeIntervalSinceReferenceDate,
+                bundleIdentifier: app.bundleIdentifier,
+                bundleURL: app.bundleURL,
+                localizedName: app.localizedName
+            )
+        }
+    }
+
     // MARK: - Public API
 
     public static func inspectFrontmostApplication(
@@ -67,11 +141,11 @@ public enum AXWindowInspector {
             return (wireOutput: "[accessibility_permission_required]", newTreeBaseline: preservedBaseline)
         }
 
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+        guard let frontApp = currentFrontmostAppSnapshot() else {
             return (wireOutput: "[no_frontmost_application]", newTreeBaseline: preservedBaseline)
         }
 
-        let pid = frontApp.processIdentifier
+        let pid = frontApp.pid
         guard isValidTargetProcess(pid: pid) else {
             return (wireOutput: "[frontmost_is_skypilot]", newTreeBaseline: preservedBaseline)
         }
@@ -87,7 +161,7 @@ public enum AXWindowInspector {
         lazilyActivateManualAccessibilityIfNeeded(
             appElement: appElement,
             pid: pid,
-            launchTime: frontApp.launchDate?.timeIntervalSinceReferenceDate,
+            launchTime: frontApp.launchTime,
             bundleIdentifier: frontApp.bundleIdentifier,
             bundleURL: frontApp.bundleURL
         )
