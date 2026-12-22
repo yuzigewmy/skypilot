@@ -70,11 +70,13 @@ public protocol ScreenCapturing: AnyObject, Sendable {
     func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?)
     func setSystemAudioEnabled(_ enabled: Bool) async
     func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame?
+    func invalidatePendingFrames() -> Int
     func captureNow() async -> CapturedScreenFrame?
     func stop() async
 }
 
 public extension ScreenCapturing {
+    func invalidatePendingFrames() -> Int { 0 }
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?) {}
     func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?) {}
     func setSystemAudioEnabled(_ enabled: Bool) async {}
@@ -349,6 +351,9 @@ public final class SessionCoordinator: ObservableObject {
     private var outboundDrainTask: Task<Void, Never>?
 
     private var lastRecordedFrameId: Int = 0
+    private var invalidatedFrameId: Int = 0
+    private var freshFrameRequested = false
+    private var freshFrameTask: Task<Void, Never>?
     private var lastExcludedSyncState = ExcludedWindowSyncState()
     private var lastAXTreeBaseline: String?
     private var lastAXLineageID: String?
@@ -531,6 +536,7 @@ public final class SessionCoordinator: ObservableObject {
         annotationOverlay.clearAllAnnotationsAcrossDisplays()
         annotationOverlay.attachToDisplay(currentDisplayGeometry)
         lastRecordedFrameId = 0
+        invalidatedFrameId = 0
         completedStreamIDs.removeAll()
         lastAXTreeBaseline = nil
         lastAXLineageID = nil
@@ -734,6 +740,9 @@ public final class SessionCoordinator: ObservableObject {
 
         eventContinuation?.finish()
         eventContinuation = nil
+        freshFrameTask?.cancel()
+        freshFrameTask = nil
+        freshFrameRequested = false
         if cancelEventLoop {
             eventLoopTask?.cancel()
             eventLoopTask = nil
@@ -1209,7 +1218,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func canIngestCapturedFrame(_ frame: CapturedScreenFrame) -> Bool {
-        frame.frameId > lastRecordedFrameId
+        frame.frameId > max(lastRecordedFrameId, invalidatedFrameId)
             && frame.displayGeneration >= max(1, currentDisplayGeneration)
             && frame.widthPx >= 1 && frame.heightPx >= 1
             && !frame.jpegData.isEmpty
@@ -1274,6 +1283,7 @@ public final class SessionCoordinator: ObservableObject {
         observedAtNtpMs: Int64
     ) async {
         lastInterruptionScopeLock.withLock { $0 = scope }
+        invalidatedFrameId = screenCapturer.invalidatePendingFrames()
         let (status, detail) = resolveInterruptionCommandStatus()
         interruptStream(status, detail)
         cancelAllInFlightCommandTasks()
@@ -1301,13 +1311,21 @@ public final class SessionCoordinator: ObservableObject {
             )
         )
 
-        // Opportunistically capture a fresh post-interruption frame if available.
-        let capturer = self.screenCapturer
-        let continuation = self.eventContinuation
-        Task.detached {
-            if let fresh = await capturer.captureNow() {
-                continuation?.yield(.capturedFrame(fresh))
+        requestFreshFrame()
+    }
+
+    // Keep at most one screenshot running and one follow-up during continuous input.
+    private func requestFreshFrame() {
+        freshFrameRequested = true
+        guard freshFrameTask == nil else { return }
+        freshFrameTask = Task {
+            while freshFrameRequested {
+                freshFrameRequested = false
+                let fresh = await screenCapturer.captureNow()
+                guard !Task.isCancelled else { return }
+                if let fresh { eventContinuation?.yield(.capturedFrame(fresh)) }
             }
+            freshFrameTask = nil
         }
     }
 
@@ -1934,9 +1952,11 @@ public final class SessionCoordinator: ObservableObject {
                         self.cursorPanel.updateCursor(cgPoint: position, angleDegrees: angle, isPressed: pressed)
                         self.syncModelCursorForCurrentDisplay(display)
                     }
+                    invalidatedFrameId = screenCapturer.invalidatePendingFrames()
                 }
                 if ready {
                     result = (.ok, nil)
+                    requestFreshFrame()
                     return
                 }
             } catch is CancellationError {
@@ -2033,6 +2053,9 @@ public final class SessionCoordinator: ObservableObject {
                 )
                 let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
                 self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
+            }
+            if action.kind != .move && action.kind != .wait {
+                invalidatedFrameId = screenCapturer.invalidatePendingFrames()
             }
             if Task.isCancelled {
                 (status, detail) = resolveInterruptionCommandStatus()

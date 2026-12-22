@@ -71,7 +71,49 @@ public enum ScreenStreamCaptureError: Error, Sendable, Equatable {
 // MARK: - Self-Excluding ScreenCaptureKit Streamer
 
 public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
+    struct FrameOrder<Sample> {
+        private var streamInFlight = false
+        private var pending: Sample?
+        private var latest: ContinuousClock.Instant?
+
+        mutating func offer(_ sample: Sample) -> Bool {
+            pending = sample
+            guard !streamInFlight else { return false }
+            streamInFlight = true
+            return true
+        }
+
+        mutating func nextSample() -> Sample? {
+            if pending == nil { streamInFlight = false }
+            defer { pending = nil }
+            return pending
+        }
+
+        mutating func invalidate(at instant: ContinuousClock.Instant) {
+            pending = nil
+            latest = instant
+        }
+
+        mutating func commit(_ instant: ContinuousClock.Instant) -> Bool {
+            if let latest, instant <= latest { return false }
+            latest = instant
+            return true
+        }
+    }
+
+    private struct StreamSample {
+        let source: CIImage
+        let displays: [DisplayGeometry]
+        let displayID: CGDirectDisplayID
+        let fallbackGeometry: DisplayGeometry
+        let streamGeneration: UInt64
+        let generation: Int
+        let capturedInstant: ContinuousClock.Instant
+        let captureNtpMs: Int64
+    }
+
     private struct State {
+        var frameOrder = FrameOrder<StreamSample>()
         var frameCounter: Int = 0
         var displayGeneration: Int = 0
         var currentGeometry: DisplayGeometry?
@@ -110,6 +152,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     }
 
     private let stateLock = OSAllocatedUnfairLock(uncheckedState: State())
+    private let secureFields = SecureFieldMonitor()
     private let sampleQueue = DispatchQueue(
         label: "dev.skypilot.mac.capture.sample-queue",
         qos: .userInitiated
@@ -776,6 +819,15 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         await captureNow(bypassCache: false)
     }
 
+    public func invalidatePendingFrames() -> Int {
+        stateLock.withLockUnchecked { state in
+            state.frameOrder.invalidate(at: .now)
+            state.latestFrame = nil
+            state.latestFrameCapturedAt = nil
+            return state.frameCounter
+        }
+    }
+
     private func captureNow(
         bypassCache: Bool,
         switchTarget: (displayID: UInt32, isPeeking: Bool)? = nil
@@ -810,7 +862,9 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             }
         }
 
-        let cachedFrame = bypassCache ? nil : snapshot.latestFrame
+        var cachedFrame: CapturedScreenFrame? {
+            bypassCache ? nil : stateLock.withLockUnchecked { $0.latestFrame }
+        }
         if let cachedFrame, let cachedAt = snapshot.latestFrameCapturedAt,
            ContinuousClock.now - cachedAt < .milliseconds(40) {
             return cachedFrame
@@ -854,6 +908,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             fps: snapshot.fps
         )
 
+        let capturedInstant = ContinuousClock.now
+        let captureNtpMs = Self.currentNtpMilliseconds()
         guard let cgImage = try? await SCScreenshotManager.captureImage(
             contentFilter: filter,
             configuration: configuration
@@ -861,6 +917,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return cachedFrame
         }
 
+        guard let redactor = await secureFields.snapshot(for: allGeometries),
+              let safeImage = redactor.redact(cgImage, on: geometry, context: ciContext) else { return nil }
         let thumbnailsSnapshot = stateLock.withLockUnchecked { $0.secondaryThumbnails }
 
         let layout: MultiDisplayLayout?
@@ -874,15 +932,15 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             )
             layout = mdLayout
             guard let compositeCG = MultiDisplayCompositor.renderCompositeImage(
-                activeImage: cgImage,
+                activeImage: safeImage,
                 layout: mdLayout,
-                thumbnails: thumbnailsSnapshot,
+                thumbnails: redactor.redact(thumbnailsSnapshot, in: mdLayout, context: ciContext),
                 nowUptime: ProcessInfo.processInfo.systemUptime
             ) else { return cachedFrame }
             baseCIImage = CIImage(cgImage: compositeCG)
         } else {
             layout = nil
-            baseCIImage = CIImage(cgImage: cgImage)
+            baseCIImage = CIImage(cgImage: safeImage)
         }
 
         let cursorToComposite = snapshot.compositeModelCursor && switchTarget?.isPeeking != false
@@ -897,8 +955,6 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return cachedFrame
         }
 
-        let captureNtpMs = Self.currentNtpMilliseconds()
-        let capturedInstant = ContinuousClock.now
         if switchTarget != nil {
             await snapshot.configUpdateChainTask?.value
             guard let stream = snapshot.stream, !Task.isCancelled else { return nil }
@@ -925,6 +981,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 state.mouseDisplayIDAtPeekStart = switchTarget.isPeeking ? mouseDisplayID : nil
                 state.modelCursorNormalizedPoint = cursorToComposite
             }
+            guard state.frameOrder.commit(capturedInstant) else { return nil }
             let meta = Self.advanceSequenceLocked(&state, geometry: geometry, layout: layout)
             let captured = CapturedScreenFrame(
                 frameId: meta.frameId,
@@ -950,6 +1007,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             state -> (SCStream?, Task<Void, Never>?, Task<Void, Never>?) in
             state.activeStreamGeneration &+= 1
             let active = state.stream
+            state.frameOrder.invalidate(at: .now)
             let task = state.configUpdateChainTask
             let secondaryTask = state.secondaryThumbnailTask
             state.stream = nil
@@ -1060,17 +1118,50 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
+        let capturedInstant = ContinuousClock.now
+        let captureNtpMs = Self.currentNtpMilliseconds()
+        let source = CIImage(cvPixelBuffer: imageBuffer)
+        guard stateLock.withLockUnchecked({ state in
+            guard state.activeStreamGeneration == streamGeneration, !state.isSwitchingDisplay,
+                  state.outputHandler?.displayID == displayID else { return false }
+            return state.frameOrder.offer(StreamSample(
+                source: source, displays: state.allDisplayGeometries, displayID: displayID,
+                fallbackGeometry: fallbackGeometry, streamGeneration: streamGeneration,
+                generation: state.displayGeneration, capturedInstant: capturedInstant, captureNtpMs: captureNtpMs
+            ))
+        }) else { return }
+        Task {
+            while let sample = stateLock.withLockUnchecked({ $0.frameOrder.nextSample() }) {
+                guard let redactor = await secureFields.snapshot(for: sample.displays) else { continue }
+                processScreenImage(sample.source, redactor: redactor, displayID: sample.displayID,
+                                   fallbackGeometry: sample.fallbackGeometry, streamGeneration: sample.streamGeneration,
+                                   generation: sample.generation, capturedInstant: sample.capturedInstant,
+                                   captureNtpMs: sample.captureNtpMs)
+            }
+        }
+    }
+
+    private func processScreenImage(
+        _ source: CIImage,
+        redactor: SecureFieldRedactor,
+        displayID: CGDirectDisplayID,
+        fallbackGeometry: DisplayGeometry,
+        streamGeneration: UInt64,
+        generation: Int,
+        capturedInstant: ContinuousClock.Instant,
+        captureNtpMs: Int64
+    ) {
         let snapshot = stateLock.withLockUnchecked {
             state -> (
                 Double,
                 NormalizedPoint?,
                 [DisplayGeometry],
                 Bool,
-                Int,
                 [UInt32: DisplayThumbnailSnapshot]
             )? in
             guard state.activeStreamGeneration == streamGeneration,
-                  !state.isSwitchingDisplay, state.stream != nil else {
+                  state.displayGeneration == generation,
+                  !state.isSwitchingDisplay, state.stream != nil, state.outputHandler?.displayID == displayID else {
                 return nil
             }
             let cursorPt = state.compositeModelCursor ? state.modelCursorNormalizedPoint : nil
@@ -1079,17 +1170,10 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 cursorPt,
                 state.allDisplayGeometries,
                 state.isPeekingDisplay,
-                state.displayGeneration,
                 state.secondaryThumbnails
             )
         }
-        guard let (jpegQuality, cursorToComposite, cachedDisplays, isPeeking, generation, thumbnails) = snapshot else {
-            return
-        }
-
-        let widthPx = CVPixelBufferGetWidth(imageBuffer)
-        let heightPx = CVPixelBufferGetHeight(imageBuffer)
-        guard widthPx > 0, heightPx > 0 else {
+        guard let (jpegQuality, cursorToComposite, cachedDisplays, isPeeking, thumbnails) = snapshot else {
             return
         }
 
@@ -1108,13 +1192,13 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             fallbackID: liveGeometry.id
         )
 
-        let rawCIImage = CIImage(cvPixelBuffer: imageBuffer)
+        guard let rawCIImage = redactor.redact(source, on: liveGeometry) else { return }
         let layout: MultiDisplayLayout?
         let baseCIImage: CIImage
         if effectiveDisplays.count >= 2 {
             guard let activeCG = ciContext.createCGImage(
                 rawCIImage,
-                from: CGRect(x: 0, y: 0, width: widthPx, height: heightPx)
+                from: rawCIImage.extent
             ) else { return }
             let mdLayout = MultiDisplayLayout(
                 displays: effectiveDisplays,
@@ -1126,7 +1210,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             guard let compositeCG = MultiDisplayCompositor.renderCompositeImage(
                 activeImage: activeCG,
                 layout: mdLayout,
-                thumbnails: thumbnails,
+                thumbnails: redactor.redact(thumbnails, in: mdLayout, context: ciContext),
                 nowUptime: ProcessInfo.processInfo.systemUptime
             ) else { return }
             baseCIImage = CIImage(cgImage: compositeCG)
@@ -1145,9 +1229,6 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return
         }
 
-        let captureNtpMs = Self.currentNtpMilliseconds()
-        let capturedInstant = ContinuousClock.now
-
         let outcome = stateLock.withLockUnchecked {
             state -> (
                 callback: (@Sendable (CapturedScreenFrame) -> Void),
@@ -1157,7 +1238,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                   state.stream != nil,
                   state.displayGeneration == generation,
                   !state.isSwitchingDisplay, state.outputHandler?.displayID == displayID,
-                  let callback = state.onFrame
+                  let callback = state.onFrame, state.frameOrder.commit(capturedInstant)
             else {
                 return nil
             }
@@ -1424,6 +1505,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     ) async {
         guard shareable.displays.count >= 2 else { return }
 
+        let displays = shareable.displays.map(Self.resolveDisplayGeometry)
         var freshSnapshots: [UInt32: DisplayThumbnailSnapshot] = [:]
         for scDisplay in shareable.displays where scDisplay.displayID != activeDisplayID {
             if Task.isCancelled { return }
@@ -1437,10 +1519,11 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             if let cgImage = try? await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: thumbConfig
-            ) {
+            ), let redactor = await secureFields.snapshot(for: displays),
+               let safeImage = redactor.redact(cgImage, on: geometry, context: ciContext) {
                 freshSnapshots[scDisplay.displayID] = DisplayThumbnailSnapshot(
                     displayID: scDisplay.displayID,
-                    image: cgImage,
+                    image: safeImage,
                     capturedAtUptime: ProcessInfo.processInfo.systemUptime
                 )
             }

@@ -425,6 +425,136 @@ public enum AXWindowInspector {
 
     // MARK: - Window & Element Extraction
 
+    static func isSecureTextField(role: String?, subrole: String?) -> Bool {
+        role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole
+    }
+
+    private static func isSecureTextField(_ element: AXUIElement, role: String, aborted: inout Bool) -> Bool {
+        let subrole = copyStringAttribute(element, attribute: kAXSubroleAttribute as CFString, aborted: &aborted)
+        return isSecureTextField(role: role, subrole: subrole)
+    }
+
+    static func focusedSecureFieldRect(pid: pid_t) -> CGRect? {
+        var aborted = false
+        let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(app, 0.02)
+        guard let field = copyAXElementAttribute(
+            app, attribute: kAXFocusedUIElementAttribute as CFString, aborted: &aborted
+        ) else { return nil }
+        _ = AXUIElementSetMessagingTimeout(field, 0.02)
+        let role = copyStringAttribute(field, attribute: kAXRoleAttribute as CFString, aborted: &aborted)
+        guard isSecureTextField(field, role: role ?? "", aborted: &aborted) else { return nil }
+        return copyElementBounds(field, aborted: &aborted)
+    }
+
+    static func isVisibleApplicationWindow(_ item: [String: Any]) -> Bool {
+        guard let layer = (item[kCGWindowLayer as String] as? NSNumber)?.int32Value else { return false }
+        return layer >= 0 && layer < CGWindowLevelForKey(.mainMenuWindow) && layer != CGWindowLevelForKey(.dockWindow)
+            && ((item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0
+            && (item[kCGWindowIsOnscreen as String] as? Bool) != false
+    }
+
+    static func uncovered(_ regions: [CGRect], by coverage: [CGRect]) -> [CGRect] {
+        coverage.reduce(regions) { pieces, other in
+            pieces.flatMap { rect -> [CGRect] in
+                let cut = rect.intersection(other)
+                if cut.isEmpty { return [rect] }
+                return [
+                    CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: cut.minY - rect.minY),
+                    CGRect(x: rect.minX, y: cut.maxY, width: rect.width, height: rect.maxY - cut.maxY),
+                    CGRect(x: rect.minX, y: cut.minY, width: cut.minX - rect.minX, height: cut.height),
+                    CGRect(x: cut.maxX, y: cut.minY, width: rect.maxX - cut.maxX, height: cut.height)
+                ].filter { !$0.isEmpty }
+            }
+        }
+    }
+
+    // Keep unscanned windows behind the foreground content they do not own.
+    static func visibleSecureFieldRects(
+        windows: [(pid: pid_t, bounds: CGRect, opaque: Bool)],
+        scan: (pid_t, [CGRect]) -> [CGRect]?
+    ) -> [CGRect] {
+        var owners: [pid_t] = []
+        var visible: [pid_t: [CGRect]] = [:]
+        var above: [CGRect] = []
+        for (pid, bounds, opaque) in windows {
+            let pieces = uncovered([bounds], by: above)
+            if pieces.isEmpty { continue }
+            if opaque { above.append(bounds) }
+            if visible[pid] == nil { owners.append(pid) }
+            visible[pid, default: []] += pieces
+        }
+
+        return owners.flatMap { pid -> [CGRect] in
+            let regions = visible[pid] ?? []
+            guard let fields = scan(pid, regions) else { return regions }
+            return fields.flatMap { field in
+                regions.map { $0.intersection(field) }.filter { !$0.isEmpty }
+            }
+        }
+    }
+
+    // Capture also runs without an inspect command. Read structural attributes only.
+    static func visibleSecureFieldRects() -> [CGRect]? {
+        guard let info = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return nil }
+        let windows = info.compactMap { item -> (pid_t, CGRect, Bool)? in
+            guard let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  isValidTargetProcess(pid: pid), isVisibleApplicationWindow(item),
+                  let raw = item[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: raw), !bounds.isEmpty else { return nil }
+            let opaque = (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue == 1
+            return (pid, bounds, opaque)
+        }
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute] as CFArray
+        let deadline = ContinuousClock.now + .milliseconds(150)
+        let scanDeadline = deadline - .milliseconds(30)
+        var remaining = 1200
+
+        func collect(_ element: AXUIElement, depth: Int, rects: inout [CGRect]) -> Bool {
+            guard ContinuousClock.now < deadline else { return false }
+            _ = AXUIElementSetMessagingTimeout(element, 0.015)
+            if remaining > 0, depth < 40, ContinuousClock.now < scanDeadline {
+                remaining -= 1
+                var result: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &result) == .success,
+                      let values = result as? [Any] else { return false }
+                if !isSecureTextField(role: values[0] as? String, subrole: values[1] as? String) {
+                    let children = values[2] as? [AXUIElement] ?? values[3] as? [AXUIElement] ?? []
+                    if children.allSatisfy({ collect($0, depth: depth + 1, rects: &rects) }) { return true }
+                }
+            }
+            // Reserve time to mask unvisited branches individually before falling back to their parent.
+            var aborted = false
+            guard ContinuousClock.now < deadline,
+                  let frame = copyElementBounds(element, aborted: &aborted) else { return false }
+            rects.append(frame)
+            return true
+        }
+
+        return visibleSecureFieldRects(windows: windows) { pid, regions in
+            guard remaining > 0, ContinuousClock.now < scanDeadline else { return nil }
+            let app = AXUIElementCreateApplication(pid)
+            _ = AXUIElementSetMessagingTimeout(app, 0.015)
+            var aborted = false
+            guard let roots = copyAXElementArrayAttribute(
+                app, attribute: kAXWindowsAttribute as CFString, aborted: &aborted
+            ) else { return nil }
+            var rects: [CGRect] = []
+            var covered: [CGRect] = []
+            for root in roots {
+                if ContinuousClock.now >= scanDeadline { break }
+                _ = AXUIElementSetMessagingTimeout(root, 0.015)
+                var rootAborted = false
+                guard let frame = copyElementBounds(root, aborted: &rootAborted),
+                      regions.contains(where: { $0.intersects(frame) }) else { continue }
+                if collect(root, depth: 0, rects: &rects) { covered.append(frame) }
+            }
+            return rects + uncovered(regions, by: covered)
+        }
+    }
+
     static func resolveTargetWindowOrApplicationRoot(
         appElement: AXUIElement,
         targetDisplay: DisplayGeometry? = nil
@@ -626,6 +756,13 @@ public enum AXWindowInspector {
             return RawAXNode(role: role)
         }
 
+        if isSecureTextField(element, role: role, aborted: &aborted) {
+            let center = copyNormalizedElementCenter(
+                element, in: displayGeometry, multiDisplayLayout: multiDisplayLayout, aborted: &aborted
+            )
+            return RawAXNode(role: kAXSecureTextFieldSubrole, normalizedCenter: center)
+        }
+
         let explicitTitle = copyStringAttribute(
             element,
             attribute: kAXTitleAttribute as CFString,
@@ -773,6 +910,16 @@ public enum AXWindowInspector {
         multiDisplayLayout: MultiDisplayLayout?,
         aborted: inout Bool
     ) -> NormalizedPoint? {
+        guard let frame = copyElementBounds(element, aborted: &aborted) else { return nil }
+        return projectElementBoundsToNormalizedCenter(
+            origin: frame.origin,
+            size: frame.size,
+            targetDisplay: display,
+            multiDisplayLayout: multiDisplayLayout
+        )
+    }
+
+    private static func copyElementBounds(_ element: AXUIElement, aborted: inout Bool) -> CGRect? {
         guard !aborted,
               let rawPos = copyRawAttribute(
                   element,
@@ -795,17 +942,14 @@ public enum AXWindowInspector {
         var origin = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(posVal, .cgPoint, &origin),
-              AXValueGetValue(sizeVal, .cgSize, &size)
+              AXValueGetValue(sizeVal, .cgSize, &size),
+              origin.x.isFinite, origin.y.isFinite, size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0
         else {
             return nil
         }
 
-        return projectElementBoundsToNormalizedCenter(
-            origin: origin,
-            size: size,
-            targetDisplay: display,
-            multiDisplayLayout: multiDisplayLayout
-        )
+        return CGRect(origin: origin, size: size)
     }
 
     /// Formats Skydive `ComputerUseCore.AccessibilityTreePresentation` footer lines:
@@ -848,6 +992,7 @@ public enum AXWindowInspector {
             attribute: kAXRoleAttribute as CFString,
             aborted: &aborted
         ) ?? "AXElement"
+        if isSecureTextField(focusedElem, role: role, aborted: &aborted) { return [] }
         let title = copyStringAttribute(
             focusedElem,
             attribute: kAXTitleAttribute as CFString,
