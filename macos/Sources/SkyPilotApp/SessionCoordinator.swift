@@ -1623,9 +1623,6 @@ public final class SessionCoordinator: ObservableObject {
             }
 
             if mutating && installHardwareEventTap && !AXIsProcessTrusted() {
-                let promptKey = "AXTrustedCheckOptionPrompt" as CFString
-                let options = [promptKey: kCFBooleanTrue!] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(options)
                 sendOutboundAsync(
                     .commandResult(
                         commandId: payload.commandId,

@@ -575,6 +575,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
         stopLocked()
 
+        guard CGPreflightListenEventAccess() else { return false }
         let context = TapCallbackContext(monitor: self)
         let retainedContext = Unmanaged.passRetained(context)
         let rawUserInfo = retainedContext.toOpaque()

@@ -64,6 +64,7 @@ public struct CapturedScreenFrame: Sendable, Equatable {
 // MARK: - Capture Errors
 
 public enum ScreenStreamCaptureError: Error, Sendable, Equatable {
+    case screenRecordingPermissionRequired
     case noShareableDisplayAvailable
 }
 
@@ -137,7 +138,14 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         requested && audioOutputAttached
     }
 
-    public override init() {
+    private let preflightScreenCapture: @Sendable () -> Bool
+
+    public override convenience init() {
+        self.init(preflightScreenCapture: { CGPreflightScreenCaptureAccess() })
+    }
+
+    init(preflightScreenCapture: @escaping @Sendable () -> Bool) {
+        self.preflightScreenCapture = preflightScreenCapture
         super.init()
     }
 
@@ -192,6 +200,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     ) async throws {
         // Cleanly tear down any pre-existing stream before starting a new one.
         await stop()
+        guard preflightScreenCapture() else { throw ScreenStreamCaptureError.screenRecordingPermissionRequired }
 
         let clampedMaxWidth = max(2, maxWidthPx)
         let clampedFps = max(0.1, min(60.0, fps.isFinite ? fps : 2.0))
@@ -807,6 +816,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return cachedFrame
         }
 
+        guard snapshot.stream != nil || preflightScreenCapture() else { return nil }
         let preferredDisplayID = switchTarget?.displayID ?? snapshot.outputHandler?.displayID ?? snapshot.currentGeometry?.id
         guard let shareable = try? await SCShareableContent.excludingDesktopWindows(
             false,

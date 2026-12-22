@@ -27,6 +27,7 @@ struct PermissionGuideState {
     }
 
     mutating func observe(screen: Bool, accessibility: Bool) -> Action? {
+        if !screen && !restarting { awaitsScreenGrant = true }
         if awaitsScreenGrant && screen {
             awaitsScreenGrant = false
             restarting = true
@@ -69,15 +70,24 @@ final class PermissionGuideController {
     }
 
     func request() {
-        observePermissions(screen: CGPreflightScreenCaptureAccess(), accessibility: AXIsProcessTrusted(), requested: true)
+        observePermissions(requested: true)
     }
 
-    func observePermissions(screen: Bool, accessibility: Bool, requested: Bool = false) {
+    func observePermissions(
+        screen: Bool = CGPreflightScreenCaptureAccess(), accessibility: Bool = AXIsProcessTrusted(), requested: Bool = false
+    ) {
         if accessibility { onAccessibilityGranted?() }
         let action = requested
             ? state.request(screen: screen, accessibility: accessibility)
             : state.observe(screen: screen, accessibility: accessibility)
         apply(action)
+        if action == nil && state.pending == nil {
+            if screen && accessibility {
+                timer?.invalidate()
+            } else if timer?.isValid != true {
+                observe(every: 1)
+            }
+        }
     }
 
     private func apply(_ action: PermissionGuideState.Action?) {
@@ -97,7 +107,7 @@ final class PermissionGuideController {
             observe(every: 0.10)
         case .dismiss:
             hideWindows()
-            if state.awaitsScreenGrant {
+            if state.awaitsScreenGrant || onAccessibilityGranted != nil {
                 observe(every: 1)
             } else {
                 timer?.invalidate()
@@ -133,7 +143,7 @@ final class PermissionGuideController {
         let now = ProcessInfo.processInfo.systemUptime
         if now >= nextCheck {
             nextCheck = now + 0.5
-            observePermissions(screen: CGPreflightScreenCaptureAccess(), accessibility: AXIsProcessTrusted())
+            observePermissions()
         }
         guard state.pending != nil else { return }
         let screens = NSScreen.screens

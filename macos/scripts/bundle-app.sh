@@ -10,7 +10,6 @@ APP_NAME="SkyPilot"
 BUILD_ROOT="${SKYPILOT_STAGING_DIR:-${MACOS_ROOT}/build}"
 APP_BUNDLE="${BUILD_ROOT}/${APP_NAME}.app"
 INSTALLED_APP="/Applications/${APP_NAME}.app"
-BUNDLE_ID="dev.skypilot.mac"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
@@ -33,19 +32,11 @@ if [[ ! -x "${BUILT_BINARY}" ]]; then
     exit 1
 fi
 
-extract_cdhash() {
-    local target_app="$1"
-    if [[ -d "${target_app}" ]]; then
-        codesign -dvvv "${target_app}" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}' || true
-    fi
-}
-
 if [[ -z "${SKYPILOT_STAGING_DIR:-}" ]]; then
     PREVIOUS_APP="${INSTALLED_APP}"
     if [[ ! -d "${PREVIOUS_APP}" ]]; then
         PREVIOUS_APP="${APP_BUNDLE}"
     fi
-    PREV_CDHASH="$(extract_cdhash "${PREVIOUS_APP}")"
     # A rebuilt ad-hoc app and agent have new designated requirements.
     if [[ -f "${PREVIOUS_APP}/Contents/Library/LaunchAgents/SkyPilotHelper.plist" ]]; then
         "${PREVIOUS_APP}/Contents/MacOS/SkyPilot" --unregister-helper
@@ -93,21 +84,10 @@ if [[ -n "${SKYPILOT_STAGING_DIR:-}" ]]; then
     exit 0
 fi
 
-NEW_CDHASH="$(extract_cdhash "${APP_BUNDLE}")"
-
 if [[ -w "/Applications" ]]; then
     echo "==> Installing ${INSTALLED_APP}..."
     rm -rf "${INSTALLED_APP}"
     cp -R "${APP_BUNDLE}" "${INSTALLED_APP}"
-fi
-
-# When using ad-hoc signing (-), macOS TCC pins permissions to the exact binary CDHash.
-# Toggling an old switch in System Settings will NOT update a stale CDHash in TCC.db,
-# so reset stale TCC records whenever the ad-hoc CDHash changes to allow a clean prompt.
-if [[ "${SIGN_IDENTITY}" == "-" && -n "${PREV_CDHASH}" && "${PREV_CDHASH}" != "${NEW_CDHASH}" ]]; then
-    echo "==> Ad-hoc CDHash changed (${PREV_CDHASH} -> ${NEW_CDHASH}); resetting stale TCC entries for ${BUNDLE_ID}..."
-    tccutil reset ScreenCapture "${BUNDLE_ID}" >/dev/null 2>&1 || true
-    tccutil reset Accessibility "${BUNDLE_ID}" >/dev/null 2>&1 || true
 fi
 
 echo "==> Packaged and verified: ${APP_BUNDLE}"

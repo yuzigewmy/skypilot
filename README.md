@@ -78,7 +78,7 @@ DEVELOPER_ID_CERT="Developer ID Application: Your Org (TEAMID)" ./scripts/bundle
 
 ### 3. macOS Permissions & Shortcuts
 
-On first launch, grant **`SkyPilot`** (`dev.skypilot.mac`) access in **System Settings → Privacy & Security**:
+SkyPilot checks permissions silently at launch. Choose **Request macOS Permissions…** from the SkyPilot menu bar icon to open the guide in **System Settings → Privacy & Security**.
 - **Screen & System Audio Recording** (required for `ScreenCaptureKit` screen awareness)
 - **Accessibility** (required for `CGEvent` automation, `CGEventTap` physical interruption detection, and on-demand `AXUIElement` inspection)
 - **Microphone** (prompted automatically when enabling voice mode)

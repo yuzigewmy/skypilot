@@ -48,6 +48,20 @@ struct PermissionGuideAndFlightTests {
         #expect(PermissionGuideController.layout(settings: left, screens: []) == nil)
     }
 
+    @Test("Passive permission checks never show the guide and restart only once after a missing screen grant")
+    func passivePermissions() {
+        var state = PermissionGuideState()
+        #expect(state.observe(screen: false, accessibility: false) == nil)
+        #expect(state.observe(screen: false, accessibility: true) == nil)
+        #expect(state.pending == nil)
+        #expect(state.observe(screen: true, accessibility: true) == .restart)
+        #expect(state.observe(screen: true, accessibility: true) == nil)
+
+        var granted = PermissionGuideState()
+        #expect(granted.observe(screen: true, accessibility: false) == nil)
+        #expect(granted.observe(screen: true, accessibility: true) == nil)
+    }
+
     @Test("Only an observed Screen Recording grant schedules one restart")
     func permissionTransitions() {
         var state = PermissionGuideState()

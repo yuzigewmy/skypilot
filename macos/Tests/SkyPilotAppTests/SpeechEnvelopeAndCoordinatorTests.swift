@@ -6,7 +6,7 @@ import Foundation
 import Metal
 import Testing
 @testable import SkyPilotApp
-import SkyPilotCapture
+@testable import SkyPilotCapture
 import SkyPilotControl
 import SkyPilotOverlay
 import SkyPilotProtocol
@@ -966,6 +966,27 @@ struct SessionCoordinatorClosedLoopTests {
         let missing = try await dispatch("missing", local)
         #expect(missing.status == .error && h.coordinator.annotationOverlay.activeAnnotationIDs == ["desktop"])
         #expect(h.executor.executedActions.isEmpty)
+    }
+
+    @Test("Missing screen access keeps text connected across retries and skips one-off screenshots")
+    @MainActor
+    func missingScreenAccess() async throws {
+        let transport = MockWebSocketTransport()
+        let capturer = ScreenStreamCapturer(preflightScreenCapture: { false })
+        let coordinator = SessionCoordinator(
+            initialDisplayGeometry: Self.sampleDisplay, transportFactory: { transport },
+            voiceEngine: MockVoiceAudioController(), actionExecutor: MockDesktopActionExecutor(),
+            screenCapturer: capturer, installHardwareEventTap: false
+        )
+        for attempt in 1...2 {
+            try await coordinator.startSession()
+            #expect(coordinator.statusMessage == "Screen Recording permission required")
+            #expect(await capturer.captureNow() == nil)
+            coordinator.submitTextPrompt("Hello")
+            let sent = await transport.waitForSentCount(attempt * 2)
+            #expect(sent.last == .inputText(text: "Hello"))
+        }
+        await coordinator.shutdown()
     }
 
     @Test("An Accessibility grant retries only a missing input tap while screen capture is already active")
