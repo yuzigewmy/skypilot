@@ -86,6 +86,7 @@ SkyPilot checks permissions silently at launch. Choose **Request macOS Permissio
 | Shortcut | Action |
 | :--- | :--- |
 | `Option + Space` | Toggle floating Glass Launcher capsule |
+| `Cmd + Q` | Quit SkyPilot when it’s the active app. You can also right-click its Dock icon and choose **Quit**. |
 | `Cmd + Shift + .` | Emergency Stop (releases held inputs, halts automation, flushes voice, clears annotations) |
 | `Esc` (double-press `< 500ms`) | Interrupt active automation / voice and clear all desktop annotations |
 | `Tab` / `Esc` (when `ConfirmPill` visible) | Approve (`Tab`) or Reject (`Esc`) high-risk desktop action |

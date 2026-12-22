@@ -82,6 +82,14 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         return .terminateLater
     }
 
+    func buildMainMenu() -> NSMenu {
+        let menu = NSMenu()
+        let appMenu = NSMenu(title: "SkyPilot")
+        appMenu.addItem(withTitle: "Quit SkyPilot", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "SkyPilot", action: nil, keyEquivalent: "").submenu = appMenu
+        return menu
+    }
+
     // MARK: - Menu Bar Status Item
 
     private func setupStatusBarMenu() {
@@ -384,7 +392,8 @@ struct SkyPilotMain {
             let app = NSApplication.shared
             let delegate = SkyPilotAppDelegate()
             app.delegate = delegate
-            app.setActivationPolicy(.accessory)
+            app.setActivationPolicy(.regular)
+            app.mainMenu = delegate.buildMainMenu()
             withExtendedLifetime(delegate) {
                 app.run()
             }

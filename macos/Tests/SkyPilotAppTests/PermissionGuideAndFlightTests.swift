@@ -98,6 +98,15 @@ struct PermissionGuideAndFlightTests {
         #expect(SkyPilotAppDelegate.showsLauncherOnStartup(arguments: []))
     }
 
+    @Test("The application menu offers Command-Q to quit SkyPilot")
+    func mainMenuQuit() throws {
+        let menu = SkyPilotAppDelegate().buildMainMenu()
+        let quit = try #require(menu.items.first?.submenu?.item(withTitle: "Quit SkyPilot"))
+        #expect(quit.action == #selector(NSApplication.terminate(_:)))
+        #expect(quit.keyEquivalent == "q")
+        #expect(quit.keyEquivalentModifierMask == .command)
+    }
+
     @Test("The actual guide, drag row and independent Metal surface are capture exclusions")
     func companionWindows() async throws {
         let coordinator = SessionCoordinator(voiceEngine: MockVoiceAudioController(), installHardwareEventTap: false)
@@ -228,6 +237,9 @@ struct HelperPackagingTests {
 
         let app = try load("Info.plist")
         #expect(app["LSMultipleInstancesProhibited"] as? Bool == true)
+        #expect(app["LSUIElement"] as? Bool != true)
+        let icon = try #require(app["CFBundleIconFile"] as? String)
+        #expect(NSImage(contentsOf: root.appending(path: icon))?.isValid == true)
         let agent = try load("SkyPilotHelper.plist")
         #expect(agent["Label"] as? String == "dev.skypilot.helper")
         #expect(agent["BundleProgram"] as? String == "Contents/SharedSupport/SkyPilotHelper.app/Contents/MacOS/SkyPilotHelper")
