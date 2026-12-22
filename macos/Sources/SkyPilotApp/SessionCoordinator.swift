@@ -454,7 +454,8 @@ public final class SessionCoordinator: ObservableObject {
         self.actionExecutor = actionExecutor ?? DesktopActionExecutor(
             inputMonitor: inputMonitor,
             speedMultiplier: 2.6,
-            clickPreflight: AXWindowInspector.preflightClick
+            clickPreflight: AXWindowInspector.preflightClick,
+            backgroundAX: .system
         )
         self.screenCapturer = screenCapturer
         self.safetyEvaluator = safetyEvaluator

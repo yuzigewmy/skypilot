@@ -902,6 +902,117 @@ public enum DesktopTextLayout {
     }
 }
 
+/// Point-bound controls and fields stay local to the executor, including across AX readback.
+public struct BackgroundAX: Sendable {
+    struct Control {
+        let role: String
+        let actions: [String]
+        let buttonAction: String?
+        let perform: (String) -> AXError
+
+        var clickAction: String? {
+            guard [kAXButtonRole, kAXMenuItemRole, kAXCheckBoxRole, kAXRadioButtonRole].contains(role) else { return nil }
+            if actions.contains(kAXPressAction) { return kAXPressAction }
+            guard role == kAXButtonRole, let buttonAction, actions.contains(buttonAction) else { return nil }
+            return buttonAction
+        }
+    }
+
+    struct Field {
+        let read: () -> String?
+        let selection: NSRange?
+        let writable: (String) -> Bool
+        let write: (String, String) -> Void
+        let setSelection: (NSRange) -> Bool
+        let isCurrent: () -> Bool
+        let confirm: (() -> AXError)?
+    }
+
+    var control: @Sendable (pid_t, CGPoint) throws -> Control? = { _, _ in nil }
+    var field: @Sendable (pid_t, CGPoint) throws -> Field? = { _, _ in nil }
+
+    private static func actions(_ element: AXUIElement) -> [String] {
+        var names: CFArray?
+        AXUIElementCopyActionNames(element, &names)
+        return names as? [String] ?? []
+    }
+
+    private static func validate(_ element: AXUIElement, pid: pid_t) throws {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else {
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+        AXUIElementSetMessagingTimeout(element, 0.2)
+        var enabled: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled)
+        if (enabled as? Bool) == false { throw DesktopActionExecutorError.targetWindowUnavailable }
+    }
+
+    package static let system = BackgroundAX(control: { pid, point in
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
+              let hit else { return nil }
+        try validate(hit, pid: pid)
+        let role = SafetyGuard.copyAXStringAttribute(kAXRoleAttribute as CFString, from: hit)
+        let element: AXUIElement
+        if role == kAXStaticTextRole, let parent = SafetyGuard.copyAXElementAttribute(kAXParentAttribute as CFString, from: hit) {
+            try validate(parent, pid: pid)
+            element = parent
+        } else {
+            element = hit
+        }
+        guard let role = SafetyGuard.copyAXStringAttribute(kAXRoleAttribute as CFString, from: element) else { return nil }
+        let names = actions(element)
+        var buttonAction: String?
+        if role == kAXButtonRole, !names.contains(kAXPressAction),
+           let window = SafetyGuard.copyAXElementAttribute(kAXWindowAttribute as CFString, from: element) {
+            if let cancel = SafetyGuard.copyAXElementAttribute(kAXCancelButtonAttribute as CFString, from: window),
+               CFEqual(element, cancel) {
+                buttonAction = kAXCancelAction
+            } else if let submit = SafetyGuard.copyAXElementAttribute(kAXDefaultButtonAttribute as CFString, from: window),
+                      CFEqual(element, submit) {
+                buttonAction = kAXConfirmAction
+            }
+        }
+        return Control(role: role, actions: names, buttonAction: buttonAction) {
+            AXUIElementPerformAction(element, $0 as CFString)
+        }
+    }, field: { pid, point in
+        guard let element = WindowTargetResolver.editableField(pid: pid, point: point) else { return nil }
+        try validate(element, pid: pid)
+        let rangeAttribute = kAXSelectedTextRangeAttribute as CFString
+        var selected: CFTypeRef?
+        var range = CFRange()
+        var selection: NSRange?
+        if AXUIElementCopyAttributeValue(element, rangeAttribute, &selected) == .success, let selected,
+           CFGetTypeID(selected) == AXValueGetTypeID(),
+           AXValueGetValue(unsafeDowncast(selected, to: AXValue.self), .cfRange, &range) {
+            selection = NSRange(location: range.location, length: range.length)
+        }
+        return Field(read: {
+            var value: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value)
+            return value as? String
+        }, selection: selection, writable: { attribute in
+            var writable = DarwinBoolean(false)
+            return AXUIElementIsAttributeSettable(element, attribute as CFString, &writable) == .success && writable.boolValue
+        }, write: { attribute, value in
+            AXUIElementSetAttributeValue(element, attribute as CFString, value as CFString)
+        }, setSelection: { selection in
+            var range = CFRange(location: selection.location, length: selection.length)
+            guard let value = AXValueCreate(.cfRange, &range) else { return false }
+            return AXUIElementSetAttributeValue(element, rangeAttribute, value) == .success
+        }, isCurrent: {
+            guard let current = WindowTargetResolver.editableField(pid: pid, point: point) else { return false }
+            return CFEqual(current, element)
+        }, confirm: actions(element).contains(kAXConfirmAction) ? {
+            AXUIElementPerformAction(element, kAXConfirmAction as CFString)
+        } : nil)
+    })
+}
+
 /// The same PID and focused control must own every burst, including the final suffix.
 @MainActor
 public final class LiveTypingTarget {
@@ -1005,6 +1116,7 @@ public actor DesktopActionExecutor {
     nonisolated private let inputMonitor: PhysicalInputMonitor?
     nonisolated private let windowTargetResolver: WindowTargetResolver
     private let clickPreflight: @Sendable (CGPoint) throws -> Void
+    private let backgroundAX: BackgroundAX?
     nonisolated private let preserveUserCursor: Bool
     nonisolated private let animationFPS: Double
     nonisolated private let speedMultiplier: Double
@@ -1025,13 +1137,15 @@ public actor DesktopActionExecutor {
         speedMultiplier: Double = 1.0,
         sleepBetweenFrames: Bool = true,
         isInputMethodActiveProvider: (@Sendable () -> Bool)? = nil,
-        clickPreflight: @escaping @Sendable (CGPoint) throws -> Void = { _ in }
+        clickPreflight: @escaping @Sendable (CGPoint) throws -> Void = { _ in },
+        backgroundAX: BackgroundAX? = nil
     ) {
         self.backend = backend
         self.periodSubstitutionGuard = periodSubstitutionGuard
         self.inputMonitor = inputMonitor
         self.windowTargetResolver = windowTargetResolver
         self.clickPreflight = clickPreflight
+        self.backgroundAX = backgroundAX
         self.preserveUserCursor = preserveUserCursor
         self.animationFPS = (animationFPS.isFinite && animationFPS > 0.0) ? animationFPS : 120.0
         self.speedMultiplier = (speedMultiplier.isFinite && speedMultiplier > 0.0) ? speedMultiplier : 1.0
@@ -1212,6 +1326,7 @@ public actor DesktopActionExecutor {
                 at: target,
                 button: button,
                 clickCount: resolvedCount,
+                tryBackgroundAX: true,
                 generation: executionGeneration,
                 cursorUpdater: cursorUpdater
             )
@@ -1318,10 +1433,30 @@ public actor DesktopActionExecutor {
                 try ensureActive(generation: executionGeneration)
                 if let targetPID {
                     inputMonitor?.setAIBackgroundTargetPID(targetPID)
+                    let field = try backgroundAX?.field(targetPID, target)
+                    let original = field?.read()
+                    if let field, let original, !text.isEmpty || clearFirst,
+                       try await typeWithAX(text, clearFirst: clearFirst, pressEnter: pressEnter,
+                                            field: field, original: original, pid: targetPID,
+                                            at: target, generation: executionGeneration) {
+                        return
+                    }
                     currentAICursorPosition = target
                     await cursorUpdater(target, currentCursorAngleDegrees, false)
+                    if let field {
+                        guard try await windowTargetResolver.backgroundPID(target) == targetPID,
+                              field.isCurrent(), field.read() == original else {
+                            throw DesktopActionExecutorError.targetWindowUnavailable
+                        }
+                    }
                     try ensureActive(generation: executionGeneration)
                     try windowTargetResolver.focusForTyping(targetPID, target, clearFirst)
+                    if !clearFirst, original == "\n", let field {
+                        try ensureActive(generation: executionGeneration)
+                        guard field.setSelection(NSRange(location: 0, length: 1)) else {
+                            throw DesktopActionExecutorError.backgroundClearUnavailable
+                        }
+                    }
                 } else {
                     try await performClickSequence(
                         at: target,
@@ -1416,10 +1551,21 @@ public actor DesktopActionExecutor {
         at target: CGPoint,
         button: MouseButton,
         clickCount: Int,
+        tryBackgroundAX: Bool = false,
         generation: UInt64,
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
         try clickPreflight(target)
+        if tryBackgroundAX, button == .left, clickCount == 1, !hasHeldInputs, let backgroundAX,
+           let pid = try? await windowTargetResolver.backgroundPID(target),
+           let control = try backgroundAX.control(pid, target), let action = control.clickAction {
+            try ensureActive(generation: generation)
+            switch control.perform(action) {
+            case .success: return
+            case .actionUnsupported: break
+            default: throw DesktopActionExecutorError.targetWindowUnavailable
+            }
+        }
         try await animateAICursor(
             to: target,
             preset: .balanced,
@@ -1679,6 +1825,65 @@ public actor DesktopActionExecutor {
     }
 
     // MARK: - Keyboard Execution Helpers
+
+    private func typeWithAX(
+        _ text: String, clearFirst: Bool, pressEnter: Bool, field: BackgroundAX.Field,
+        original: String, pid: pid_t, at point: CGPoint, generation: UInt64
+    ) async throws -> Bool {
+        let replace = clearFirst || original == "\n"
+        // Replacing a hidden, identical selection would look like a failed write and replay the text.
+        if !replace, field.selection == nil, original.contains(text) { return false }
+        let range = replace ? NSRange(location: 0, length: original.utf16.count)
+                            : field.selection ?? NSRange(location: original.utf16.count, length: 0)
+        guard let selection = Range(range, in: original) else { return false }
+        let expected = original.replacingCharacters(in: selection, with: text)
+        let canInsert = field.writable(kAXSelectedTextAttribute)
+        let useValue = (replace || !canInsert) && field.writable(kAXValueAttribute)
+        guard useValue || canInsert else { return false }
+        try ensureActive(generation: generation)
+        if replace && !useValue && field.selection != range && !field.setSelection(range) { return false }
+        try ensureActive(generation: generation)
+        if useValue {
+            field.write(kAXValueAttribute, expected)
+        } else {
+            field.write(kAXSelectedTextAttribute, text)
+        }
+
+        // An AX write can reach a controlled field before its AXValue snapshot is refreshed.
+        // Even a timed-out setter can have taken effect. Never type over an unknown outcome.
+        let start = ContinuousClock.now
+        var unchanged = true
+        var observed: String?
+        for tick in 1...8 {
+            try await Task.sleep(until: start + .milliseconds(25 * tick), clock: .continuous)
+            try ensureActive(generation: generation)
+            observed = field.read()
+            if observed == expected { break }
+            if observed != original { unchanged = false }
+        }
+        guard observed == expected else {
+            if unchanged { return false }
+            throw DesktopActionExecutorError.backgroundFocusUnavailable
+        }
+        guard try await windowTargetResolver.backgroundPID(point) == pid, field.isCurrent() else {
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+        try ensureActive(generation: generation)
+        if useValue {
+            _ = field.setSelection(NSRange(location: range.location + text.utf16.count, length: 0))
+        }
+        if pressEnter {
+            try ensureActive(generation: generation)
+            if let confirm = field.confirm {
+                guard confirm() == .success else { throw DesktopActionExecutorError.backgroundFocusUnavailable }
+            } else {
+                try windowTargetResolver.focusForTyping(pid, point, false)
+                try tapSingleKey(keyCode: KeyCodeMapper.returnKeyCode, flags: [], unicodeText: nil,
+                                 generation: generation, targetPID: pid)
+            }
+        }
+        return true
+    }
 
     private func performTyping(
         text: String,

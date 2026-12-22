@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import os
@@ -94,7 +95,9 @@ struct HoldReleaseAndBackgroundFocusTests {
             monitor: PhysicalInputMonitor? = nil,
             pid: pid_t? = 72,
             frontmostBundleID: String? = nil,
-            focus: @escaping @Sendable (pid_t, CGPoint, Bool) throws -> Void = { _, _, _ in }
+            ax: BackgroundAX? = nil,
+            focus: @escaping @Sendable (pid_t, CGPoint, Bool) throws -> Void = { _, _, _ in },
+            preflight: @escaping @Sendable (CGPoint) throws -> Void = { _ in }
         ) -> DesktopActionExecutor {
             DesktopActionExecutor(
                 backend: CGEventPostingBackend(
@@ -117,8 +120,201 @@ struct HoldReleaseAndBackgroundFocusTests {
                 ),
                 preserveUserCursor: false,
                 sleepBetweenFrames: false,
-                isInputMethodActiveProvider: { true }
+                isInputMethodActiveProvider: { true },
+                clickPreflight: preflight, backgroundAX: ax
             )
+        }
+    }
+
+    @Test("Only a preflighted background single click performs the matching AX control action")
+    func nativeControls() async throws {
+        let recorder = Recorder()
+        let performed = OSAllocatedUnfairLock(initialState: [String]())
+        func ax(_ role: String, _ actions: [String], _ button: String? = nil) -> BackgroundAX {
+            BackgroundAX(control: { pid, position in
+                #expect(pid == 72 && position == CGPoint(x: 510, y: 320))
+                return .init(role: role, actions: actions, buttonAction: button) { action in
+                    performed.withLock { $0.append(action) }
+                    return .success
+                }
+            })
+        }
+        let press = ax(kAXButtonRole, [kAXPressAction, kAXCancelAction])
+        let click = DesktopAction.click(point: point)
+        let rejected = recorder.executor(ax: press, preflight: { _ in throw DesktopActionExecutorError.targetWindowUnavailable })
+        await #expect(throws: DesktopActionExecutorError.targetWindowUnavailable) {
+            try await rejected.execute(click, in: display) { _, _, _ in Issue.record("Cursor moved") }
+        }
+        for control in [press, ax(kAXMenuItemRole, [kAXPressAction]),
+                        ax(kAXButtonRole, [kAXConfirmAction], kAXConfirmAction),
+                        ax(kAXButtonRole, [kAXCancelAction], kAXCancelAction)] {
+            try await recorder.executor(ax: control).execute(click, in: display) { _, _, _ in Issue.record("Cursor moved") }
+        }
+        #expect(recorder.deliveries.isEmpty)
+        try await recorder.executor(pid: nil, ax: press).execute(click, in: display) { _, _, _ in }
+        try await recorder.executor(ax: press).execute(.doubleClick(point: point), in: display) { _, _, _ in }
+        try await recorder.executor(ax: press).execute(.rightClick(point: point), in: display) { _, _, _ in }
+        for role in [kAXTextFieldRole, kAXWindowRole, kAXButtonRole] {
+            let target = ax(role, [kAXConfirmAction, kAXCancelAction])
+            try await recorder.executor(ax: target).execute(click, in: display) { _, _, _ in }
+        }
+        #expect(recorder.deliveries.count == 14)
+        #expect(performed.withLock { $0 } == [kAXPressAction, kAXPressAction, kAXConfirmAction, kAXCancelAction])
+    }
+
+    private final class Field: Sendable {
+        let writes = OSAllocatedUnfairLock(initialState: [String]())
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let current = OSAllocatedUnfairLock(initialState: true)
+
+        func ax(
+            _ values: [String?], selection: NSRange? = nil,
+            writable: [String] = [kAXSelectedTextAttribute, kAXValueAttribute],
+            canConfirm: Bool = false
+        ) -> BackgroundAX {
+            BackgroundAX(field: { [reads, writes, current] pid, position in
+                #expect(pid == 72 && position == CGPoint(x: 510, y: 320))
+                return .init(read: {
+                    reads.withLock { count in
+                        defer { count += 1 }
+                        return values[min(count, values.count - 1)]
+                    }
+                }, selection: selection, writable: { writable.contains($0) }, write: { attr, text in
+                    writes.withLock { $0.append("\(attr)=\(text)") }
+                }, setSelection: { range in
+                    writes.withLock { $0.append("range=\(range.location),\(range.length)") }
+                    return true
+                }, isCurrent: { current.withLock { $0 } }, confirm: canConfirm ? {
+                    writes.withLock { $0.append(kAXConfirmAction) }
+                    return .success
+                } : nil)
+            })
+        }
+    }
+
+    @Test("A delayed AX insertion never replays keys and confirms only when explicitly requested")
+    func nativeDelayedTyping() async throws {
+        for submit in [false, true] {
+            let recorder = Recorder()
+            let field = Field()
+            let ax = field.ax(["a🚀b", "a🚀b", nil, "a中b"], selection: NSRange(location: 1, length: 2), canConfirm: true)
+            let executor = recorder.executor(ax: ax) { _, _, _ in Issue.record("Unexpected fallback") }
+            try await executor.execute(.type(text: "中", point: point, pressEnter: submit), in: display) {
+                _, _, _ in Issue.record("Cursor moved")
+            }
+            #expect(field.reads.withLock { $0 } == 4)
+            #expect(field.writes.withLock { $0 } == ["AXSelectedText=中"] + (submit ? [kAXConfirmAction] : []))
+            #expect(recorder.deliveries.isEmpty)
+        }
+    }
+
+    @Test("AXValue replaces the newline sentinel, clears atomically, and preserves UTF-16 selections")
+    func nativeValueTyping() async throws {
+        for (old, clear, range, result, caret) in [
+            ("\n", false, nil, "测🚀", 3), ("\n\n", false, nil, "\n\n测🚀", 5),
+            ("replace测🚀", true, nil, "测🚀", 3),
+            ("🐱a尾", false, NSRange(location: 2, length: 1), "🐱测🚀尾", 5)
+        ] {
+            let recorder = Recorder()
+            let field = Field()
+            let writable = old == "\n" || clear ? [kAXSelectedTextAttribute, kAXValueAttribute] : [kAXValueAttribute]
+            let ax = field.ax([old, result], selection: range, writable: writable)
+            try await recorder.executor(ax: ax).execute(.type(text: "测🚀", point: point, clearFirst: clear), in: display) { _, _, _ in }
+            #expect(field.writes.withLock { $0 } == ["AXValue=\(result)", "range=\(caret),0"])
+            #expect(recorder.deliveries.isEmpty)
+        }
+    }
+
+    @Test("An identical hidden selection uses the target keyboard once without first attempting an AX write")
+    func nativeTypingHiddenSelection() async throws {
+        for attribute in [kAXSelectedTextAttribute, kAXValueAttribute] {
+            let recorder = Recorder()
+            let field = Field()
+            let executor = recorder.executor(ax: field.ax(["前中后"], writable: [attribute]))
+            try await executor.execute(.type(text: "中", point: point), in: display) { _, _, _ in }
+            #expect(field.writes.withLock { $0.isEmpty })
+            #expect(recorder.deliveries.map(\.code) == [255, 255])
+            #expect(recorder.deliveries.map(\.pid) == [72, 72])
+        }
+    }
+
+    @Test("Only a confirmed unchanged AXValue after 200ms permits one PID-only keyboard fallback")
+    func nativeTypingTimeout() async throws {
+        let recorder = Recorder()
+        let field = Field()
+        let executor = recorder.executor(ax: field.ax([""])) { pid, _, _ in
+            #expect(pid == 72 && field.reads.withLock { $0 } >= 9)
+        }
+        let start = ContinuousClock.now
+        try await executor.execute(.type(text: "中", point: point, pressEnter: true), in: display) { _, _, _ in }
+        #expect(start.duration(to: .now) >= .milliseconds(200))
+        #expect(field.writes.withLock { $0 } == ["AXSelectedText=中"])
+        #expect(recorder.deliveries.map(\.code) == [255, 255, 36, 36])
+        #expect(recorder.deliveries.allSatisfy { $0.pid == 72 })
+    }
+
+    @Test("A partial update must converge before Return and must never trigger a keyboard replay")
+    func nativeTypingPartialUpdate() async throws {
+        for final in ["ab", "a", ""] {
+            let recorder = Recorder()
+            let field = Field()
+            let executor = recorder.executor(ax: field.ax(["", "a", final]))
+            let action = DesktopAction.type(text: "ab", point: point, pressEnter: true)
+            if final == "ab" {
+                try await executor.execute(action, in: display) { _, _, _ in }
+                #expect(field.reads.withLock { $0 } == 3)
+                #expect(recorder.deliveries.map(\.code) == [36, 36])
+                #expect(recorder.deliveries.allSatisfy { $0.pid == 72 })
+            } else {
+                await #expect(throws: DesktopActionExecutorError.self) {
+                    try await executor.execute(action, in: display) { _, _, _ in }
+                }
+                #expect(recorder.deliveries.isEmpty)
+            }
+            #expect(field.writes.withLock { $0 } == ["AXSelectedText=ab"])
+        }
+    }
+
+    @Test("A timed-out sentinel is selected before PID typing, and a changed target cancels before focus")
+    func nativeTypingFallbackTarget() async throws {
+        for stale in [false, true] {
+            let recorder = Recorder()
+            let field = Field()
+            let executor = recorder.executor(ax: field.ax(["\n"])) { _, _, clear in
+                #expect(!clear && !stale)
+            }
+            let action = DesktopAction.type(text: "a", point: point)
+            if stale {
+                await #expect(throws: DesktopActionExecutorError.targetWindowUnavailable) {
+                    try await executor.execute(action, in: display) { _, _, _ in field.current.withLock { $0 = false } }
+                }
+                #expect(recorder.deliveries.isEmpty)
+                #expect(field.writes.withLock { $0 } == ["AXValue=a"])
+            } else {
+                try await executor.execute(action, in: display) { _, _, _ in }
+                #expect(field.writes.withLock { $0 } == ["AXValue=a", "range=0,1"])
+                #expect(recorder.deliveries.map(\.pid) == [72, 72])
+            }
+        }
+    }
+
+    @Test("An unreadable or stale field and emergency interruption never replay or submit text")
+    func nativeTypingAborted() async throws {
+        for mode in ["missing", "stale", "interrupted"] {
+            let recorder = Recorder()
+            let field = Field()
+            let ax = field.ax(["", mode == "missing" ? nil : ""], canConfirm: true)
+            let executor = recorder.executor(ax: ax)
+            let task = Task {
+                try await executor.execute(.type(text: "a", point: point, pressEnter: true), in: display) { _, _, _ in }
+            }
+            let deadline = ContinuousClock.now + .seconds(1)
+            while field.writes.withLock({ $0.isEmpty }) && ContinuousClock.now < deadline { await Task.yield() }
+            if mode == "stale" { field.current.withLock { $0 = false } }
+            if mode == "interrupted" { executor.emergencyReleaseAllHeldInputs() }
+            await #expect(throws: DesktopActionExecutorError.self) { try await task.value }
+            #expect(field.writes.withLock { $0 } == ["AXSelectedText=a"])
+            #expect(recorder.deliveries.isEmpty)
         }
     }
 
