@@ -276,7 +276,7 @@ public enum AnnotationShapeKind: String, Codable, Sendable, Equatable, Hashable 
     case polyline
 }
 
-// MARK: - DesktopAction (16 Discriminated Kinds)
+// MARK: - DesktopAction (19 Discriminated Kinds)
 
 public enum DesktopActionKind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case move
@@ -287,6 +287,9 @@ public enum DesktopActionKind: String, Codable, Sendable, Equatable, Hashable, C
     case scroll
     case type
     case hotkey
+    case hold
+    case release
+    case angle
     case wait
     case inspect
     case confirm
@@ -315,6 +318,9 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         clearFirst: Bool = false
     )
     case hotkey(keys: [String])
+    case hold(point: NormalizedPoint, button: MouseButton? = nil, keys: [String] = [])
+    case release
+    case angle(degrees: Double)
     case wait(milliseconds: Int)
     case inspect
     case confirm(
@@ -367,6 +373,9 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case .scroll: return .scroll
         case .type: return .type
         case .hotkey: return .hotkey
+        case .hold: return .hold
+        case .release: return .release
+        case .angle: return .angle
         case .wait: return .wait
         case .inspect: return .inspect
         case .confirm: return .confirm
@@ -393,6 +402,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case pressEnter
         case clearFirst
         case keys
+        case degrees
         case milliseconds
         case confirmId
         case title
@@ -475,6 +485,29 @@ public enum DesktopAction: Codable, Sendable, Equatable {
                 )
             }
             self = .hotkey(keys: keys)
+
+        case .hold:
+            let point = try container.decode(NormalizedPoint.self, forKey: .point)
+            let button = try container.decodeIfPresent(MouseButton.self, forKey: .button)
+            let keys = try container.decodeIfPresent([String].self, forKey: .keys) ?? []
+            guard (button != nil || !keys.isEmpty), !keys.contains("") else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .keys, in: container, debugDescription: "hold requires a button or keys"
+                )
+            }
+            self = .hold(point: point, button: button, keys: keys)
+
+        case .release:
+            self = .release
+
+        case .angle:
+            let degrees = try container.decode(Double.self, forKey: .degrees)
+            guard (-360...360).contains(degrees) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .degrees, in: container, debugDescription: "angle must be in -360...360"
+                )
+            }
+            self = .angle(degrees: degrees)
 
         case .wait:
             let milliseconds = try container.decode(Int.self, forKey: .milliseconds)
@@ -678,6 +711,19 @@ public enum DesktopAction: Codable, Sendable, Equatable {
 
         case let .hotkey(keys):
             try container.encode(keys, forKey: .keys)
+
+        case let .hold(point, button, keys):
+            try container.encode(point, forKey: .point)
+            try container.encodeIfPresent(button, forKey: .button)
+            if !keys.isEmpty {
+                try container.encode(keys, forKey: .keys)
+            }
+
+        case .release:
+            break
+
+        case let .angle(degrees):
+            try container.encode(degrees, forKey: .degrees)
 
         case let .wait(milliseconds):
             try container.encode(milliseconds, forKey: .milliseconds)

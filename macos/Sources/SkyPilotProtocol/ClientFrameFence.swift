@@ -5,6 +5,23 @@ public enum FenceDecision: String, Codable, Sendable, Equatable, Hashable {
     case rejectStale
 }
 
+public enum ActionFenceCategory: Sendable {
+    case exempt, annotation, mutating
+}
+
+public extension DesktopAction {
+    var fenceCategory: ActionFenceCategory {
+        switch self {
+        case .clearAnnotations, .inspect, .wait, .release:
+            return .exempt
+        case .ink, .shape, .platter, .label, .angle:
+            return .annotation
+        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold, .confirm:
+            return .mutating
+        }
+    }
+}
+
 public actor ClientFrameFence {
     public private(set) var latestCapturedFrameId: Int = 0
     public private(set) var currentDisplayGeneration: Int = 0
@@ -57,42 +74,17 @@ public actor ClientFrameFence {
         dispatch: CommandDispatchPayload,
         currentDisplayGeneration: Int
     ) -> FenceDecision {
-        switch dispatch.action {
-        case .clearAnnotations, .inspect:
-            return .allow
-
-        case .ink, .shape, .platter, .label:
-            guard self.currentDisplayGeneration > 0,
-                  currentDisplayGeneration > 0,
-                  dispatch.displayGeneration == currentDisplayGeneration,
-                  dispatch.displayGeneration == self.currentDisplayGeneration,
-                  dispatch.basisFrameId >= self.currentGenerationMinFrameId,
-                  dispatch.basisFrameId >= lastEscapeMinimumFrameId
-            else {
-                return .rejectStale
-            }
-            return .allow
-
-        case .move,
-             .click,
-             .doubleClick,
-             .rightClick,
-             .drag,
-             .scroll,
-             .type,
-             .hotkey,
-             .wait,
-             .confirm:
-            guard self.currentDisplayGeneration > 0,
-                  currentDisplayGeneration > 0,
-                  dispatch.displayGeneration == currentDisplayGeneration,
-                  dispatch.displayGeneration == self.currentDisplayGeneration,
-                  dispatch.basisFrameId >= self.currentGenerationMinFrameId,
-                  dispatch.basisFrameId >= minimumValidFrameId
-            else {
-                return .rejectStale
-            }
-            return .allow
+        let category = dispatch.action.fenceCategory
+        if category == .exempt { return .allow }
+        let minimum = category == .annotation ? lastEscapeMinimumFrameId : minimumValidFrameId
+        guard self.currentDisplayGeneration > 0,
+              dispatch.displayGeneration == currentDisplayGeneration,
+              dispatch.displayGeneration == self.currentDisplayGeneration,
+              dispatch.basisFrameId >= self.currentGenerationMinFrameId,
+              dispatch.basisFrameId >= minimum
+        else {
+            return .rejectStale
         }
+        return .allow
     }
 }

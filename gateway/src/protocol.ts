@@ -128,9 +128,36 @@ export const TypeActionSchema = z.object({
   clearFirst: z.boolean().optional(),
 });
 
+// Keep in step with KeyCodeMapper.expandSymbolicHotKeyName on macOS.
+const SYMBOLIC_HOTKEY_NAMES = new Set([
+  "spotlight", "spotlightwindow", "finderspotlight", "missioncontrol", "applicationwindows",
+  "appexpose", "showdesktop", "focusmenubar", "focusdock", "focusnextwindow", "nextwindow",
+  "spaceleft", "spaceright", "switchapp", "nextapp", "characterviewer", "emoji", "lookupword",
+]);
+
+export function isSymbolicHotkey(key: string): boolean {
+  return SYMBOLIC_HOTKEY_NAMES.has(key.toLowerCase().replace(/[\s_-]/g, ""));
+}
+
 export const HotkeyActionSchema = z.object({
   kind: z.literal("hotkey"),
   keys: z.array(z.string()).min(1),
+});
+
+export const HoldActionSchema = z.object({
+  kind: z.literal("hold"),
+  point: NormalizedPointSchema,
+  button: MouseButtonSchema.optional(),
+  keys: z.array(z.string().min(1)).optional(),
+});
+
+export const ReleaseActionSchema = z.object({
+  kind: z.literal("release"),
+});
+
+export const AngleActionSchema = z.object({
+  kind: z.literal("angle"),
+  degrees: z.number().finite().min(-360).max(360),
 });
 
 export const WaitActionSchema = z.object({
@@ -205,6 +232,9 @@ export const DesktopActionSchema = z
     ScrollActionSchema,
     TypeActionSchema,
     HotkeyActionSchema,
+    HoldActionSchema,
+    ReleaseActionSchema,
+    AngleActionSchema,
     WaitActionSchema,
     InspectActionSchema,
     ConfirmActionSchema,
@@ -215,6 +245,13 @@ export const DesktopActionSchema = z
     ClearAnnotationsActionSchema,
   ])
   .superRefine((action, ctx) => {
+    if ((action.kind === "hold" || (action.kind === "hotkey" && action.keys.length > 1)) &&
+        action.keys?.some(isSymbolicHotkey)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Use a symbolic hotkey on its own" });
+    }
+    if (action.kind === "hold" && !action.button && !action.keys?.length) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "hold requires a button or keys" });
+    }
     if (action.kind !== "shape") {
       return;
     }
@@ -387,11 +424,14 @@ export function getActionFenceCategory(action: DesktopAction): ActionFenceCatego
   switch (action.kind) {
     case "clear_annotations":
     case "inspect":
+    case "wait":
+    case "release":
       return "exempt";
     case "ink":
     case "shape":
     case "platter":
     case "label":
+    case "angle":
       return "annotation";
     case "move":
     case "click":
@@ -401,7 +441,7 @@ export function getActionFenceCategory(action: DesktopAction): ActionFenceCatego
     case "scroll":
     case "type":
     case "hotkey":
-    case "wait":
+    case "hold":
     case "confirm":
       return "mutating";
     default: {

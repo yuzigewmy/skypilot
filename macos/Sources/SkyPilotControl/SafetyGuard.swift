@@ -11,19 +11,25 @@ public struct WindowContextSnapshot: Sendable, Equatable {
     public let secureInputActive: Bool
     public let targetPointBundleID: String?
     public let targetPointWindowTitle: String?
+    public let frontmostPID: pid_t?
+    public let targetPointPID: pid_t?
 
     public init(
         bundleID: String?,
         windowTitle: String?,
         secureInputActive: Bool,
         targetPointBundleID: String? = nil,
-        targetPointWindowTitle: String? = nil
+        targetPointWindowTitle: String? = nil,
+        frontmostPID: pid_t? = nil,
+        targetPointPID: pid_t? = nil
     ) {
         self.bundleID = bundleID
         self.windowTitle = windowTitle
         self.secureInputActive = secureInputActive
         self.targetPointBundleID = targetPointBundleID
         self.targetPointWindowTitle = targetPointWindowTitle
+        self.frontmostPID = frontmostPID
+        self.targetPointPID = targetPointPID
     }
 }
 
@@ -96,6 +102,7 @@ public enum SafetyGuard {
         switch action {
         case let .move(point, _),
              let .click(point, _, _),
+             let .hold(point, _, _),
              let .doubleClick(point),
              let .rightClick(point),
              let .scroll(point, _, _),
@@ -120,17 +127,19 @@ public enum SafetyGuard {
             points.append(CoordinateMapper.toScreenPoint(to, in: display))
             return points
 
-        case .hotkey, .wait, .inspect, .ink, .shape, .platter, .label, .clearAnnotations:
+        case .hotkey, .release, .angle, .wait, .inspect, .ink, .shape, .platter, .label, .clearAnnotations:
             return []
         }
     }
 
     /// Evaluates `action` across both the frontmost context (`nil`) and every screen point in
     /// `targetScreenPoints(for:in:)`, prioritizing `.block` over `.requireConfirm` over `.allow`.
+    @MainActor
     public static func evaluateLive(
         action: DesktopAction,
         in display: DisplayGeometry,
-        contextProvider: (CGPoint?) -> WindowContextSnapshot = SafetyGuard.captureLiveContext
+        contextProvider: @MainActor (CGPoint?) -> WindowContextSnapshot = SafetyGuard.captureLiveContext,
+        secureFieldAtPoint: (pid_t, CGPoint) -> Bool = WindowTargetResolver.isSecureField
     ) -> SafetyDecision {
         var pendingConfirm: SafetyDecision?
 
@@ -145,7 +154,11 @@ public enum SafetyGuard {
         }
 
         for point in targetScreenPoints(for: action, in: display) {
-            let pointDecision = evaluate(action: action, context: contextProvider(point))
+            let context = contextProvider(point)
+            if case .hold = action, let pid = context.targetPointPID, secureFieldAtPoint(pid, point) {
+                return .block(reason: "Secure text field at target point")
+            }
+            let pointDecision = evaluate(action: action, context: context)
             switch pointDecision {
             case .block:
                 return pointDecision
@@ -164,6 +177,7 @@ public enum SafetyGuard {
     /// Captures live security state from `Carbon.IsSecureEventInputEnabled()`, the frontmost app,
     /// and (when `targetPoint` is supplied) the topmost visible non-SkyPilot window containing
     /// `targetPoint` so clicking an unfocused background 1Password or Incognito window is caught.
+    @MainActor
     public static func captureLiveContext(targetPoint: CGPoint? = nil) -> WindowContextSnapshot {
         let secureActive = IsSecureEventInputEnabled()
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -238,9 +252,9 @@ public enum SafetyGuard {
 
         var targetBundleID: String?
         var targetWindowTitle: String?
+        var hitPID: pid_t?
 
         if let targetPoint, targetPoint.x.isFinite, targetPoint.y.isFinite {
-            var hitPID: pid_t?
             var fallbackNonLayer0TargetTitle: String?
 
             for info in windowList {
@@ -316,7 +330,9 @@ public enum SafetyGuard {
             windowTitle: frontWindowTitle,
             secureInputActive: secureInputActive,
             targetPointBundleID: targetBundleID,
-            targetPointWindowTitle: targetWindowTitle
+            targetPointWindowTitle: targetWindowTitle,
+            frontmostPID: frontPID,
+            targetPointPID: hitPID
         )
     }
 
@@ -327,16 +343,16 @@ public enum SafetyGuard {
     ) -> SafetyDecision {
         // Passive visual co-pilot / inspection / synchronization actions remain allowed.
         switch action {
-        case .clearAnnotations, .inspect, .ink, .shape, .platter, .label, .wait, .confirm:
+        case .clearAnnotations, .inspect, .ink, .shape, .platter, .label, .angle, .release, .wait, .confirm:
             return .allow
-        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey:
+        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold:
             break
         }
 
         // 1. macOS Secure Event Input blocks synthetic keyboard injection.
         if context.secureInputActive {
             switch action {
-            case .type, .hotkey:
+            case .type, .hotkey, .hold:
                 return .block(reason: "macOS Secure Input is active")
             default:
                 break
@@ -359,10 +375,16 @@ public enum SafetyGuard {
         }
 
         // 5. Destructive global hotkeys (Cmd+Q, Cmd+Backspace/Delete) require confirmation.
-        if case let .hotkey(keys) = action,
-           let destructiveReason = classifyDestructiveHotkey(keys)
-        {
-            return .requireConfirm(reason: destructiveReason)
+        if KeyCodeMapper.hasInvalidSymbolicHotkey(action) {
+            return .block(reason: DesktopActionExecutorError.invalidSymbolicHotkey.description)
+        }
+        switch action {
+        case let .hotkey(keys), let .hold(_, _, keys):
+            if let destructiveReason = classifyDestructiveHotkey(keys) {
+                return .requireConfirm(reason: destructiveReason)
+            }
+        default:
+            break
         }
 
         return .allow
@@ -421,7 +443,7 @@ public enum SafetyGuard {
             // Check unicodeScalars so CRLF ("\r\n", a single Swift Character cluster) is caught!
             return text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
 
-        case let .hotkey(keys):
+        case let .hotkey(keys), let .hold(_, _, keys):
             let tokens = normalizeHotkeyTokens(keys)
             return tokens.contains { token in
                 token == "return" || token == "enter" || token == "kp_enter" || token == "numpadenter"
@@ -435,7 +457,7 @@ public enum SafetyGuard {
     private static func classifyDestructiveHotkey(_ keys: [String]) -> String? {
         let tokens = normalizeHotkeyTokens(keys)
         let commandAliases: Set<String> = [
-            "cmd", "command", "meta", "super", "⌘", "leftmeta", "rightmeta", "lcmd", "rcmd"
+            "cmd", "command", "meta", "super", "⌘", "leftmeta", "rightmeta", "leftcommand", "rightcommand", "lcmd", "rcmd"
         ]
         let hasCommand = tokens.contains { commandAliases.contains($0) }
         guard hasCommand else {
@@ -564,7 +586,7 @@ public enum SafetyGuard {
         return copyAXTitle(from: windowElement)
     }
 
-    private static func copyAXElementAttribute(
+    static func copyAXElementAttribute(
         _ attribute: CFString,
         from element: AXUIElement
     ) -> AXUIElement? {
@@ -581,7 +603,7 @@ public enum SafetyGuard {
         return axElem
     }
 
-    private static func copyAXStringAttribute(
+    static func copyAXStringAttribute(
         _ attribute: CFString,
         from element: AXUIElement
     ) -> String? {

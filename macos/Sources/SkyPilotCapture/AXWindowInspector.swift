@@ -61,7 +61,9 @@ public enum AXWindowInspector {
 
     @MainActor
     @discardableResult
-    public static func refreshFrontmostAppSnapshotOnMain() -> FrontmostAppSnapshot? {
+    public static func refreshFrontmostAppSnapshotOnMain(
+        activatedApplication: NSRunningApplication? = nil
+    ) -> FrontmostAppSnapshot? {
         if !didObserveWorkspace {
             didObserveWorkspace = true
             workspaceObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
@@ -75,7 +77,7 @@ public enum AXWindowInspector {
             }
         }
         let snapshot: FrontmostAppSnapshot?
-        if let app = NSWorkspace.shared.frontmostApplication {
+        if let app = activatedApplication ?? NSWorkspace.shared.frontmostApplication {
             snapshot = FrontmostAppSnapshot(
                 pid: app.processIdentifier,
                 launchTime: app.launchDate?.timeIntervalSinceReferenceDate,

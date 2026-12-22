@@ -8,6 +8,35 @@ import SkyPilotProtocol
 public enum DesktopActionExecutorError: Error, Sendable, Equatable {
     case cancelledByInterruption
     case unsupportedKey(String)
+    case invalidAngle
+    case releaseRequired(DesktopActionKind)
+    case mouseButtonAlreadyHeld
+    case symbolicHotkeyWhileHeld
+    case invalidSymbolicHotkey
+    case targetWindowUnavailable
+    case backgroundFocusUnavailable
+    case backgroundClearUnavailable
+}
+
+extension DesktopActionExecutorError: CustomStringConvertible {
+    public var description: String {
+        switch self {
+        case .cancelledByInterruption: return "Interrupted by user input"
+        case let .unsupportedKey(name): return "Unsupported key: \(name)"
+        case .invalidAngle: return "Mouse angle must be between -360 and 360 degrees."
+        case .releaseRequired(.confirm): return "Use release before confirm."
+        case .releaseRequired(.type): return "Use release before text when any keys or modifiers are held."
+        case let .releaseRequired(kind):
+            return "Use release before \(kind.rawValue) when any keys or modifiers are held."
+        case .mouseButtonAlreadyHeld: return "Mouse button is already held."
+        case .invalidSymbolicHotkey: return "Use a symbolic hotkey on its own."
+        case .symbolicHotkeyWhileHeld:
+            return "Use release before a symbolic hotkey when keys or mouse buttons are held."
+        case .targetWindowUnavailable: return "No target window at this point."
+        case .backgroundFocusUnavailable: return "Cannot focus an editable background field at this point."
+        case .backgroundClearUnavailable: return "Cannot clear the background field through Accessibility."
+        }
+    }
 }
 
 public enum SyntheticMouseEventKind: String, Sendable, Equatable {
@@ -47,7 +76,9 @@ public protocol EventPostingBackend: Sendable {
         button: MouseButton,
         at point: CGPoint,
         clickState: Int64,
-        userData: Int64
+        userData: Int64,
+        targetPID: pid_t?,
+        flags: CGEventFlags
     )
     func postScrollEvent(
         at point: CGPoint,
@@ -60,7 +91,8 @@ public protocol EventPostingBackend: Sendable {
         isDown: Bool,
         flags: CGEventFlags,
         unicodeText: String?,
-        userData: Int64
+        userData: Int64,
+        targetPID: pid_t?
     )
 }
 
@@ -82,6 +114,7 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
     private let cursorLocationProvider: @Sendable () -> CGPoint?
     private let warpHandler: @Sendable (CGPoint, Bool) -> Void
     private let eventSink: @Sendable (CGEvent) -> Void
+    private let targetedEventSink: @Sendable (CGEvent, pid_t) -> Void
 
     public init(
         cursorLocationProvider: @escaping @Sendable () -> CGPoint? = {
@@ -95,11 +128,23 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
         },
         eventSink: @escaping @Sendable (CGEvent) -> Void = { event in
             event.post(tap: .cghidEventTap)
+        },
+        targetedEventSink: @escaping @Sendable (CGEvent, pid_t) -> Void = { event, pid in
+            event.postToPid(pid)
         }
     ) {
         self.cursorLocationProvider = cursorLocationProvider
         self.warpHandler = warpHandler
         self.eventSink = eventSink
+        self.targetedEventSink = targetedEventSink
+    }
+
+    private func post(_ event: CGEvent, to targetPID: pid_t?) {
+        if let targetPID {
+            targetedEventSink(event, targetPID)
+        } else {
+            eventSink(event)
+        }
     }
 
     public static func partitionUTF16Chunks(
@@ -123,7 +168,9 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
         button: MouseButton,
         at point: CGPoint,
         clickState: Int64,
-        userData: Int64
+        userData: Int64,
+        targetPID: pid_t? = nil,
+        flags: CGEventFlags = []
     ) {
         guard point.x.isFinite, point.y.isFinite else { return }
         let (eventType, cgButton) = Self.resolveMouseEventTypeAndButton(kind: kind, button: button)
@@ -140,13 +187,13 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
             return
         }
 
-        event.flags = []
+        event.flags = flags
         event.setIntegerValueField(.eventSourceUserData, value: userData)
         event.setIntegerValueField(.mouseEventClickState, value: max(1, clickState))
         if button == .middle {
             event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
         }
-        eventSink(event)
+        post(event, to: targetPID)
     }
 
     public func postScrollEvent(
@@ -181,7 +228,8 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
         isDown: Bool,
         flags: CGEventFlags,
         unicodeText: String?,
-        userData: Int64
+        userData: Int64,
+        targetPID: pid_t? = nil
     ) {
         if isDown, let unicodeText, !unicodeText.isEmpty {
             let chunks = KeyCodeMapper.partitionUTF16Chunks(
@@ -195,14 +243,14 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
                         isDown: true,
                         flags: flags,
                         utf16Units: chunk,
-                        userData: userData
+                        userData: userData, targetPID: targetPID
                     )
                     emitSingleKeyCGEvent(
                         keyCode: keyCode,
                         isDown: false,
                         flags: flags,
                         utf16Units: nil,
-                        userData: userData
+                        userData: userData, targetPID: targetPID
                     )
                 }
                 return
@@ -212,7 +260,7 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
                     isDown: true,
                     flags: flags,
                     utf16Units: onlyChunk,
-                    userData: userData
+                    userData: userData, targetPID: targetPID
                 )
                 return
             }
@@ -230,7 +278,7 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
             isDown: isDown,
             flags: flags,
             utf16Units: utf16Units,
-            userData: userData
+            userData: userData, targetPID: targetPID
         )
     }
 
@@ -239,7 +287,8 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
         isDown: Bool,
         flags: CGEventFlags,
         utf16Units: [UniChar]?,
-        userData: Int64
+        userData: Int64,
+        targetPID: pid_t?
     ) {
         let event: CGEvent? = sourceLock.withLockUnchecked { state in
             CGEvent(
@@ -257,7 +306,7 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
             event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
         }
         event.setIntegerValueField(.eventSourceUserData, value: userData)
-        eventSink(event)
+        post(event, to: targetPID)
     }
 
     private static func resolveMouseEventTypeAndButton(
@@ -529,6 +578,16 @@ public enum KeyCodeMapper {
             return ["Control", "Command", "d"]
         default:
             return nil
+        }
+    }
+
+    static func hasInvalidSymbolicHotkey(_ action: DesktopAction) -> Bool {
+        switch action {
+        case let .hold(_, _, keys),
+             let .hotkey(keys) where keys.count != 1:
+            return keys.contains { expandSymbolicHotKeyName($0) != nil }
+        default:
+            return false
         }
     }
 
@@ -850,17 +909,36 @@ public actor DesktopActionExecutor {
     private struct HeldMouseInput: Sendable, Equatable {
         var button: MouseButton
         var location: CGPoint
+        let targetPID: pid_t?
+        let flags: CGEventFlags
+        let explicit: Bool
+    }
+
+    private struct HeldKey: Sendable {
+        let keyCode: CGKeyCode
+        let targetPID: pid_t?
+        let explicit: Bool
+        let modifier: CGEventFlags
     }
 
     private struct SyncHeldState: Sendable {
         var interruptionGeneration: UInt64 = 0
         var heldMouseInputs: [HeldMouseInput] = []
-        var heldKeyCodes: [CGKeyCode] = []
+        var heldKeys: [HeldKey] = []
+
+        var modifiers: CGEventFlags {
+            heldKeys.reduce(into: CGEventFlags()) { $0.formUnion($1.modifier) }
+        }
+
+        var backgroundPID: pid_t? {
+            heldKeys.first(where: \.explicit)?.targetPID ?? heldMouseInputs.first(where: \.explicit)?.targetPID
+        }
     }
 
     nonisolated private let backend: any EventPostingBackend
     nonisolated private let periodSubstitutionGuard: PeriodSubstitutionGuard
     nonisolated private let inputMonitor: PhysicalInputMonitor?
+    nonisolated private let windowTargetResolver: WindowTargetResolver
     nonisolated private let preserveUserCursor: Bool
     nonisolated private let animationFPS: Double
     nonisolated private let speedMultiplier: Double
@@ -869,11 +947,13 @@ public actor DesktopActionExecutor {
     nonisolated private let syncHeldState = OSAllocatedUnfairLock(initialState: SyncHeldState())
 
     private var currentAICursorPosition: CGPoint?
+    public private(set) var currentCursorAngleDegrees: Double = 0.0
 
     public init(
         backend: any EventPostingBackend = CGEventPostingBackend(),
         periodSubstitutionGuard: PeriodSubstitutionGuard = PeriodSubstitutionGuard(),
         inputMonitor: PhysicalInputMonitor? = nil,
+        windowTargetResolver: WindowTargetResolver = WindowTargetResolver(),
         preserveUserCursor: Bool = true,
         animationFPS: Double = 120.0,
         speedMultiplier: Double = 1.0,
@@ -883,6 +963,7 @@ public actor DesktopActionExecutor {
         self.backend = backend
         self.periodSubstitutionGuard = periodSubstitutionGuard
         self.inputMonitor = inputMonitor
+        self.windowTargetResolver = windowTargetResolver
         self.preserveUserCursor = preserveUserCursor
         self.animationFPS = (animationFPS.isFinite && animationFPS > 0.0) ? animationFPS : 120.0
         self.speedMultiplier = (speedMultiplier.isFinite && speedMultiplier > 0.0) ? speedMultiplier : 1.0
@@ -890,36 +971,78 @@ public actor DesktopActionExecutor {
         self.isInputMethodActiveProvider = isInputMethodActiveProvider
     }
 
+    nonisolated public var hasHeldMouseButtons: Bool {
+        syncHeldState.withLock { $0.heldMouseInputs.contains(where: \.explicit) }
+    }
+
+    nonisolated public var hasHeldInputs: Bool {
+        syncHeldState.withLock { $0.heldKeys.contains(where: \.explicit) || $0.heldMouseInputs.contains(where: \.explicit) }
+    }
+
+    nonisolated public func preflightError(for action: DesktopAction) -> DesktopActionExecutorError? {
+        if KeyCodeMapper.hasInvalidSymbolicHotkey(action) { return .invalidSymbolicHotkey }
+        let (hasKeys, buttons) = syncHeldState.withLock { state in
+            (state.heldKeys.contains(where: \.explicit), state.heldMouseInputs.filter(\.explicit).map(\.button))
+        }
+        switch action {
+        case let .hold(_, button, keys):
+            if let button, buttons.contains(button) { return .mouseButtonAlreadyHeld }
+            if hasKeys && !keys.isEmpty { return .releaseRequired(.hold) }
+        case let .click(_, button, _):
+            if buttons.contains(button) { return .mouseButtonAlreadyHeld }
+        case .doubleClick, .drag:
+            if buttons.contains(.left) { return .mouseButtonAlreadyHeld }
+        case .rightClick:
+            if buttons.contains(.right) { return .mouseButtonAlreadyHeld }
+        case .confirm:
+            if hasKeys || !buttons.isEmpty { return .releaseRequired(.confirm) }
+        case .type:
+            if hasKeys { return .releaseRequired(.type) }
+        case let .hotkey(keys):
+            if (hasKeys || !buttons.isEmpty), keys.contains(where: { KeyCodeMapper.expandSymbolicHotKeyName($0) != nil }) {
+                return .symbolicHotkeyWhileHeld
+            }
+            if hasKeys { return .releaseRequired(.hotkey) }
+        default:
+            break
+        }
+        return nil
+    }
+
     /// Synchronously cancels any in-flight trajectory/typing burst and posts matching mouse-up /
     /// key-up events (`0x534B5944`-tagged) in `< 2ms` without waiting on actor scheduling.
     nonisolated public func emergencyReleaseAllHeldInputs() {
         let (miceToRelease, keysToRelease) = syncHeldState.withLock {
-            state -> ([HeldMouseInput], [CGKeyCode]) in
+            state -> ([HeldMouseInput], [HeldKey]) in
             state.interruptionGeneration &+= 1
             let mice = state.heldMouseInputs
             state.heldMouseInputs.removeAll()
-            let keys = Array(state.heldKeyCodes.reversed())
-            state.heldKeyCodes.removeAll()
+            let keys = Array(state.heldKeys.reversed())
+            state.heldKeys.removeAll()
             return (mice, keys)
         }
 
+        inputMonitor?.setAIBackgroundTargetPID(nil)
         for mouse in miceToRelease {
             backend.postMouseEvent(
                 kind: .up,
                 button: mouse.button,
                 at: mouse.location,
                 clickState: 1,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag,
+                targetPID: mouse.targetPID,
+                flags: mouse.flags
             )
         }
 
-        for keyCode in keysToRelease {
+        for key in keysToRelease {
             backend.postKeyEvent(
-                keyCode: keyCode,
+                keyCode: key.keyCode,
                 isDown: false,
                 flags: [],
                 unicodeText: nil,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag,
+                targetPID: key.targetPID
             )
         }
     }
@@ -930,6 +1053,7 @@ public actor DesktopActionExecutor {
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
         let executionGeneration = syncHeldState.withLock { $0.interruptionGeneration }
+        if let error = preflightError(for: action) { throw error }
 
         switch action {
         case let .move(point, preset):
@@ -937,6 +1061,7 @@ public actor DesktopActionExecutor {
             try await animateAICursor(
                 to: target,
                 preset: preset ?? .balanced,
+                dragHeldButtons: true,
                 generation: executionGeneration,
                 cursorUpdater: cursorUpdater
             )
@@ -996,28 +1121,86 @@ public actor DesktopActionExecutor {
                 cursorUpdater: cursorUpdater
             )
 
+        case let .hold(point, button, keys):
+            let target = CoordinateMapper.toScreenPoint(point, in: display)
+            let (modifiers, primaryKeys) = try resolveHotkeyKeys(keys)
+            let targetPID = try await windowTargetResolver.backgroundPID(target)
+            try ensureActive(generation: executionGeneration)
+            if let targetPID { inputMonitor?.setAIBackgroundTargetPID(targetPID) }
+            do {
+                try await animateAICursor(
+                    to: target, preset: .balanced, generation: executionGeneration, cursorUpdater: cursorUpdater
+                )
+                if let error = preflightError(for: action) { throw error }
+                var flags = syncHeldState.withLock { $0.modifiers }
+                for key in modifiers + primaryKeys {
+                    flags.formUnion(key.modifierFlag ?? [])
+                    try pressKey(
+                        keyCode: key.keyCode, flags: flags.union(key.implicitFlags), unicodeText: key.unicodeFallback,
+                        generation: executionGeneration, targetPID: targetPID, explicit: true, modifier: key.modifierFlag ?? []
+                    )
+                }
+                if let button {
+                    try pressMouseButton(
+                        button, at: target, clickState: 1, generation: executionGeneration,
+                        targetPID: targetPID, explicit: true
+                    )
+                    await cursorUpdater(target, currentCursorAngleDegrees, true)
+                }
+                try ensureActive(generation: executionGeneration)
+            } catch {
+                emergencyReleaseAllHeldInputs()
+                throw error
+            }
+
+        case .release:
+            emergencyReleaseAllHeldInputs()
+            if let point = currentAICursorPosition {
+                await cursorUpdater(point, currentCursorAngleDegrees, false)
+            }
+
+        case let .angle(degrees):
+            guard (-360...360).contains(degrees) else { throw DesktopActionExecutorError.invalidAngle }
+            currentCursorAngleDegrees = degrees
+            if let point = currentAICursorPosition ?? backend.currentPhysicalCursorLocation() {
+                await cursorUpdater(point, degrees, hasHeldMouseButtons)
+            }
+
         case let .type(text, point, pressEnter, clearFirst):
+            var targetPID: pid_t?
+            defer {
+                if targetPID != nil {
+                    inputMonitor?.setAIBackgroundTargetPID(syncHeldState.withLock { $0.backgroundPID })
+                }
+            }
             if let point {
                 let target = CoordinateMapper.toScreenPoint(point, in: display)
-                try await performClickSequence(
-                    at: target,
-                    button: .left,
-                    clickCount: 1,
-                    generation: executionGeneration,
-                    cursorUpdater: cursorUpdater
-                )
-                if sleepBetweenFrames {
-                    // Allow newly clicked AppKit/WebKit/Blink text field to become first responder.
-                    try await performCancellableWait(
-                        milliseconds: 24,
-                        generation: executionGeneration
+                targetPID = try await windowTargetResolver.backgroundPID(target)
+                try ensureActive(generation: executionGeneration)
+                if let targetPID {
+                    inputMonitor?.setAIBackgroundTargetPID(targetPID)
+                    currentAICursorPosition = target
+                    await cursorUpdater(target, currentCursorAngleDegrees, false)
+                    try ensureActive(generation: executionGeneration)
+                    try windowTargetResolver.focusForTyping(targetPID, target, clearFirst)
+                } else {
+                    try await performClickSequence(
+                        at: target,
+                        button: .left,
+                        clickCount: 1,
+                        generation: executionGeneration,
+                        cursorUpdater: cursorUpdater
                     )
+                    if sleepBetweenFrames {
+                        try await performCancellableWait(milliseconds: 24, generation: executionGeneration)
+                    }
                 }
             }
             try await performTyping(
                 text: text,
                 pressEnter: pressEnter,
                 clearFirst: clearFirst,
+                targetPID: targetPID,
                 generation: executionGeneration
             )
 
@@ -1047,6 +1230,7 @@ public actor DesktopActionExecutor {
         to target: CGPoint,
         waypoints: [CGPoint] = [],
         preset: MovementPreset,
+        dragHeldButtons: Bool = false,
         generation: UInt64,
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
@@ -1061,16 +1245,20 @@ public actor DesktopActionExecutor {
             fps: samplingFPS
         )
 
-        var previous = start
+        let held = dragHeldButtons ? syncHeldState.withLock { $0.heldMouseInputs.filter(\.explicit) } : []
         for (index, point) in trajectory.enumerated() {
             try ensureActive(generation: generation)
             let isFinalPoint = (index == trajectory.count - 1)
-            let angle = isFinalPoint
-                ? 0.0
-                : PointerKinematics.cursorAngleDegrees(from: previous, to: point)
+            for mouse in held {
+                updateHeldMouseLocation(button: mouse.button, to: point, generation: generation)
+                try ensureActive(generation: generation)
+                backend.postMouseEvent(
+                    kind: .drag, button: mouse.button, at: point, clickState: 1,
+                    userData: kSkyPilotSyntheticEventTag, targetPID: mouse.targetPID, flags: mouse.flags
+                )
+            }
             currentAICursorPosition = point
-            await cursorUpdater(point, angle, false)
-            previous = point
+            await cursorUpdater(point, currentCursorAngleDegrees, !held.isEmpty)
 
             if !isFinalPoint && sleepBetweenFrames {
                 try await sleepOneFrame(generation: generation)
@@ -1107,12 +1295,12 @@ public actor DesktopActionExecutor {
                 button: button,
                 at: target,
                 clickState: 1,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag, targetPID: nil, flags: syncHeldState.withLock { $0.modifiers }
             )
             try await performCancellableWait(milliseconds: 14, generation: generation)
         }
 
-        await cursorUpdater(target, 0.0, true)
+        await cursorUpdater(target, currentCursorAngleDegrees, true)
         for clickIndex in 1...max(1, clickCount) {
             try pressMouseButton(
                 button,
@@ -1132,7 +1320,7 @@ public actor DesktopActionExecutor {
                 try await performCancellableWait(milliseconds: 24, generation: generation)
             }
         }
-        await cursorUpdater(target, 0.0, false)
+        await cursorUpdater(target, currentCursorAngleDegrees, false)
 
         if sleepBetweenFrames {
             try? await performCancellableWait(milliseconds: 22, generation: generation)
@@ -1166,7 +1354,7 @@ public actor DesktopActionExecutor {
             releaseMouseButton(.left, at: currentAICursorPosition ?? endPoint, clickState: 1)
         }
 
-        await cursorUpdater(startPoint, 0.0, true)
+        await cursorUpdater(startPoint, currentCursorAngleDegrees, true)
 
         let samplingFPS = max(24.0, animationFPS / speedMultiplier)
         let dragPoints = PointerKinematics.interpolateTrajectory(
@@ -1177,7 +1365,6 @@ public actor DesktopActionExecutor {
             fps: samplingFPS
         )
 
-        var previous = startPoint
         for (index, point) in dragPoints.enumerated() {
             try ensureActive(generation: generation)
 
@@ -1190,17 +1377,13 @@ public actor DesktopActionExecutor {
                     button: .left,
                     at: point,
                     clickState: 1,
-                    userData: kSkyPilotSyntheticEventTag
+                    userData: kSkyPilotSyntheticEventTag, targetPID: nil, flags: syncHeldState.withLock { $0.modifiers }
                 )
                 try ensureActive(generation: generation)
 
                 let isLast = (index == dragPoints.count - 1)
-                let angle = isLast
-                    ? 0.0
-                    : PointerKinematics.cursorAngleDegrees(from: previous, to: point)
                 currentAICursorPosition = point
-                await cursorUpdater(point, angle, true)
-                previous = point
+                await cursorUpdater(point, currentCursorAngleDegrees, true)
 
                 if !isLast && sleepBetweenFrames {
                     try await sleepOneFrame(generation: generation)
@@ -1211,7 +1394,7 @@ public actor DesktopActionExecutor {
         try ensureActive(generation: generation)
         releaseMouseButton(.left, at: endPoint, clickState: 1)
         currentAICursorPosition = endPoint
-        await cursorUpdater(endPoint, 0.0, false)
+        await cursorUpdater(endPoint, currentCursorAngleDegrees, false)
 
         if preserveUserCursor, let parkedCursor, isStillActive(generation: generation) {
             restoreParkedPhysicalCursor(parkedCursor)
@@ -1243,7 +1426,7 @@ public actor DesktopActionExecutor {
                 button: .left,
                 at: target,
                 clickState: 1,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag, targetPID: nil, flags: syncHeldState.withLock { $0.modifiers }
             )
             try await performCancellableWait(milliseconds: 14, generation: generation)
 
@@ -1350,39 +1533,20 @@ public actor DesktopActionExecutor {
 
     // MARK: - Keyboard Execution Helpers
 
-    private func releaseResidualHeldKeysBeforeTyping() {
-        let residualKeys = syncHeldState.withLock { state -> [CGKeyCode] in
-            guard !state.heldKeyCodes.isEmpty else { return [] }
-            let keys = Array(state.heldKeyCodes.reversed())
-            state.heldKeyCodes.removeAll()
-            return keys
-        }
-        for keyCode in residualKeys {
-            backend.postKeyEvent(
-                keyCode: keyCode,
-                isDown: false,
-                flags: [],
-                unicodeText: nil,
-                userData: kSkyPilotSyntheticEventTag
-            )
-        }
-    }
-
     private func performTyping(
         text: String,
         pressEnter: Bool,
         clearFirst: Bool,
+        targetPID: pid_t?,
         generation: UInt64
     ) async throws {
         try ensureActive(generation: generation)
-        releaseResidualHeldKeysBeforeTyping()
-
-        periodSubstitutionGuard.acquire()
+        if targetPID == nil { periodSubstitutionGuard.acquire() }
         defer {
-            periodSubstitutionGuard.release()
+            if targetPID == nil { periodSubstitutionGuard.release() }
         }
 
-        if clearFirst {
+        if clearFirst && targetPID == nil {
             try performHotkey(keys: ["Command", "a"], generation: generation)
             if sleepBetweenFrames {
                 try await performCancellableWait(milliseconds: 12, generation: generation)
@@ -1417,14 +1581,14 @@ public actor DesktopActionExecutor {
                     keyCode: KeyCodeMapper.returnKeyCode,
                     flags: [],
                     unicodeText: nil,
-                    generation: generation
+                    generation: generation, targetPID: targetPID
                 )
             } else if character == "\t" {
                 try tapSingleKey(
                     keyCode: KeyCodeMapper.tabKeyCode,
                     flags: [],
                     unicodeText: nil,
-                    generation: generation
+                    generation: generation, targetPID: targetPID
                 )
             } else {
                 let resolved = DesktopTextLayout.resolveTypingEvent(
@@ -1435,7 +1599,7 @@ public actor DesktopActionExecutor {
                     keyCode: resolved.keyCode,
                     flags: resolved.flags,
                     unicodeText: resolved.unicodeText,
-                    generation: generation
+                    generation: generation, targetPID: targetPID
                 )
             }
 
@@ -1454,14 +1618,14 @@ public actor DesktopActionExecutor {
                 keyCode: KeyCodeMapper.returnKeyCode,
                 flags: [],
                 unicodeText: nil,
-                generation: generation
+                generation: generation, targetPID: targetPID
             )
         }
     }
 
-    private func performHotkey(keys: [String], generation: UInt64) throws {
-        try ensureActive(generation: generation)
-
+    private func resolveHotkeyKeys(
+        _ keys: [String]
+    ) throws -> ([KeyCodeMapper.ResolvedKey], [KeyCodeMapper.ResolvedKey]) {
         // Expand symbolic hotkeys (e.g. "Spotlight", "MissionControl") and chord strings ("Cmd+Shift+P").
         var expandedNames: [String] = []
         for raw in keys {
@@ -1494,6 +1658,12 @@ public actor DesktopActionExecutor {
             }
         }
 
+        return (modifiers, primaryKeys)
+    }
+
+    private func performHotkey(keys: [String], generation: UInt64) throws {
+        try ensureActive(generation: generation)
+        let (modifiers, primaryKeys) = try resolveHotkeyKeys(keys)
         var activeFlags: CGEventFlags = []
         defer {
             for modifier in modifiers.reversed() {
@@ -1531,13 +1701,15 @@ public actor DesktopActionExecutor {
         keyCode: CGKeyCode,
         flags: CGEventFlags,
         unicodeText: String?,
-        generation: UInt64
+        generation: UInt64,
+        targetPID: pid_t? = nil
     ) throws {
         try pressKey(
             keyCode: keyCode,
             flags: flags,
             unicodeText: unicodeText,
-            generation: generation
+            generation: generation,
+            targetPID: targetPID
         )
         releaseKey(keyCode: keyCode, flags: flags, unicodeText: nil)
     }
@@ -1548,27 +1720,28 @@ public actor DesktopActionExecutor {
         _ button: MouseButton,
         at point: CGPoint,
         clickState: Int64,
-        generation: UInt64
+        generation: UInt64,
+        targetPID: pid_t? = nil,
+        explicit: Bool = false
     ) throws {
         try ensureActive(generation: generation)
 
+        let flags = syncHeldState.withLock { $0.modifiers }
         backend.postMouseEvent(
             kind: .down,
             button: button,
             at: point,
             clickState: clickState,
-            userData: kSkyPilotSyntheticEventTag
+            userData: kSkyPilotSyntheticEventTag, targetPID: targetPID, flags: flags
         )
 
         let needsImmediateCompensatingRelease = syncHeldState.withLock { state -> Bool in
             guard state.interruptionGeneration == generation && !Task.isCancelled else {
                 return true
             }
-            if let existingIndex = state.heldMouseInputs.firstIndex(where: { $0.button == button }) {
-                state.heldMouseInputs[existingIndex].location = point
-            } else {
-                state.heldMouseInputs.append(HeldMouseInput(button: button, location: point))
-            }
+            state.heldMouseInputs.append(HeldMouseInput(
+                button: button, location: point, targetPID: targetPID, flags: flags, explicit: explicit
+            ))
             return false
         }
 
@@ -1578,7 +1751,7 @@ public actor DesktopActionExecutor {
                 button: button,
                 at: point,
                 clickState: clickState,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag, targetPID: targetPID, flags: flags
             )
             throw DesktopActionExecutorError.cancelledByInterruption
         }
@@ -1602,21 +1775,22 @@ public actor DesktopActionExecutor {
         at point: CGPoint,
         clickState: Int64
     ) {
-        let wasStillHeld = syncHeldState.withLock { state -> Bool in
-            if let idx = state.heldMouseInputs.firstIndex(where: { $0.button == button }) {
-                state.heldMouseInputs.remove(at: idx)
-                return true
+        let held = syncHeldState.withLock { state -> HeldMouseInput? in
+            guard let idx = state.heldMouseInputs.firstIndex(where: { $0.button == button && !$0.explicit }) else {
+                return nil
             }
-            return false
+            return state.heldMouseInputs.remove(at: idx)
         }
 
-        if wasStillHeld {
+        if let held {
             backend.postMouseEvent(
                 kind: .up,
                 button: button,
                 at: point,
                 clickState: clickState,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag,
+                targetPID: held.targetPID,
+                flags: held.flags
             )
         }
     }
@@ -1625,7 +1799,10 @@ public actor DesktopActionExecutor {
         keyCode: CGKeyCode,
         flags: CGEventFlags,
         unicodeText: String?,
-        generation: UInt64
+        generation: UInt64,
+        targetPID: pid_t? = nil,
+        explicit: Bool = false,
+        modifier: CGEventFlags = []
     ) throws {
         try ensureActive(generation: generation)
 
@@ -1634,14 +1811,16 @@ public actor DesktopActionExecutor {
             isDown: true,
             flags: flags,
             unicodeText: unicodeText,
-            userData: kSkyPilotSyntheticEventTag
+            userData: kSkyPilotSyntheticEventTag, targetPID: targetPID
         )
 
         let needsImmediateCompensatingRelease = syncHeldState.withLock { state -> Bool in
             guard state.interruptionGeneration == generation && !Task.isCancelled else {
                 return true
             }
-            state.heldKeyCodes.append(keyCode)
+            state.heldKeys.append(HeldKey(
+                keyCode: keyCode, targetPID: targetPID, explicit: explicit, modifier: modifier
+            ))
             return false
         }
 
@@ -1651,7 +1830,7 @@ public actor DesktopActionExecutor {
                 isDown: false,
                 flags: [],
                 unicodeText: nil,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag, targetPID: targetPID
             )
             throw DesktopActionExecutorError.cancelledByInterruption
         }
@@ -1662,21 +1841,21 @@ public actor DesktopActionExecutor {
         flags: CGEventFlags,
         unicodeText: String? = nil
     ) {
-        let wasStillHeld = syncHeldState.withLock { state -> Bool in
-            if let idx = state.heldKeyCodes.lastIndex(of: keyCode) {
-                state.heldKeyCodes.remove(at: idx)
-                return true
+        let held = syncHeldState.withLock { state -> HeldKey? in
+            guard let idx = state.heldKeys.lastIndex(where: { $0.keyCode == keyCode && !$0.explicit }) else {
+                return nil
             }
-            return false
+            return state.heldKeys.remove(at: idx)
         }
 
-        if wasStillHeld {
+        if let held {
             backend.postKeyEvent(
                 keyCode: keyCode,
                 isDown: false,
                 flags: flags,
                 unicodeText: unicodeText,
-                userData: kSkyPilotSyntheticEventTag
+                userData: kSkyPilotSyntheticEventTag,
+                targetPID: held.targetPID
             )
         }
     }

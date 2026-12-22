@@ -189,10 +189,10 @@ struct ProtocolAndFenceTests {
         }
     }
 
-    // MARK: - DesktopAction (All 16 Kinds) Wire & Validation Tests
+    // MARK: - DesktopAction (All 19 Kinds) Wire & Validation Tests
 
-    @Test("DesktopAction round-trips all 16 kinds with exact gateway schema parity and decode validation")
-    func desktopActionRoundTripsAllSixteenKindsAndExactCamelCaseKeys() throws {
+    @Test("DesktopAction round-trips all 19 kinds with exact gateway schema parity and decode validation")
+    func desktopActionRoundTripsAllNineteenKindsAndExactCamelCaseKeys() throws {
         let p1 = NormalizedPoint(x: 120, y: 340)
         let p2 = NormalizedPoint(x: 680, y: 720)
         let p3 = NormalizedPoint(x: 400, y: 500)
@@ -239,6 +239,13 @@ struct ProtocolAndFenceTests {
                 "hotkey",
                 ["kind", "keys"]
             ),
+            (
+                .hold(point: p1, button: .right, keys: ["Shift"]),
+                "hold",
+                ["kind", "point", "button", "keys"]
+            ),
+            (.release, "release", ["kind"]),
+            (.angle(degrees: -123.5), "angle", ["kind", "degrees"]),
             (
                 .wait(milliseconds: 350),
                 "wait",
@@ -314,7 +321,7 @@ struct ProtocolAndFenceTests {
             )
         ]
 
-        #expect(cases.count == 16)
+        #expect(cases.count == 19)
 
         for (action, expectedKind, expectedKeys) in cases {
             let data = try encoder.encode(action)
@@ -391,6 +398,10 @@ struct ProtocolAndFenceTests {
         let invalidActionPayloads = [
             #"{"kind":"teleport"}"#,
             #"{"kind":"hotkey","keys":[]}"#,
+            #"{"kind":"hold","keys":["Shift"]}"#,
+            #"{"kind":"hold","point":{"x":1,"y":1}}"#,
+            #"{"kind":"angle","degrees":-361}"#,
+            #"{"kind":"angle","degrees":360.1}"#,
             #"{"kind":"ink","tool":"pen","points":[]}"#,
             #"{"kind":"ink","tool":"pen","points":[{"x":1,"y":2}],"lineWidth":0}"#,
             #"{"kind":"ink","tool":"pen","points":[{"x":1,"y":2}],"lineWidth":-3}"#,
@@ -696,7 +707,8 @@ struct ProtocolAndFenceTests {
             .scroll(point: p, deltaX: 0, deltaY: -120),
             .type(text: "abc", point: nil, pressEnter: false, clearFirst: false),
             .hotkey(keys: ["cmd", "c"]),
-            .wait(milliseconds: 100),
+            .hold(point: p, button: .left),
+
             .confirm(confirmId: "c1", point: p, title: "Confirm?", timeoutMs: 5000)
         ]
 
@@ -709,6 +721,7 @@ struct ProtocolAndFenceTests {
         }
 
         let visualActions: [DesktopAction] = [
+            .angle(degrees: 360),
             .ink(id: "i1", tool: .pen, points: [p], colorHex: nil, lineWidth: nil),
             .shape(id: "s1", shape: .circle, rect: r, points: nil, colorHex: nil, fillHex: nil, lineWidth: nil),
             .platter(id: "p1", rect: r, title: "Tip", body: "Look here", tintHex: nil, cornerRadius: nil),
@@ -801,7 +814,7 @@ struct ProtocolAndFenceTests {
         #expect(await fence.currentGenerationMinFrameId == 22)
         #expect(await fence.latestCapturedFrameId == 22)
 
-        for exemptAction in [DesktopAction.clearAnnotations(targetId: nil), DesktopAction.inspect] {
+        for exemptAction in [DesktopAction.clearAnnotations(targetId: nil), .inspect, .release, .wait(milliseconds: 100)] {
             let decision = await fence.evaluate(
                 dispatch: makeDispatch(frameId: 0, displayGen: 1, action: exemptAction),
                 currentDisplayGeneration: 99

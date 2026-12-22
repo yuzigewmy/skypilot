@@ -5,6 +5,7 @@ import {
   type Schema,
 } from "@google/genai";
 import {
+  DesktopActionSchema,
   ShapeKindSchema,
   type DesktopAction,
   type NormalizedPoint,
@@ -295,6 +296,37 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
       required: ["action"],
     },
   },
+  {
+    name: "hold",
+    behavior: Behavior.NON_BLOCKING,
+    description: "Hold a mouse button and/or keys at the target until release. Release before typing or shortcuts.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        point: NORMALIZED_POINT_SCHEMA,
+        button: { type: Type.STRING, enum: ["left", "right", "middle"] },
+        keys: { type: Type.ARRAY, items: { type: Type.STRING } },
+        intent: { type: Type.STRING },
+      },
+      required: ["point", "intent"],
+    },
+  },
+  {
+    name: "release",
+    behavior: Behavior.NON_BLOCKING,
+    description: "Release all held mouse buttons and keys.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "angle",
+    behavior: Behavior.NON_BLOCKING,
+    description: "Set the AI cursor rotation in degrees (-360 through 360) until changed.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: { degrees: { type: Type.NUMBER, minimum: -360, maximum: 360 } },
+      required: ["degrees"],
+    },
+  },
 ];
 
 export function clampNormalizedCoord(value: unknown, fallback = 500): number {
@@ -398,6 +430,13 @@ export function mapLiveToolCallToDesktopActions(
   args: Record<string, unknown>,
 ): DesktopAction[] {
   switch (name) {
+    case "hold":
+    case "angle":
+    case "release": {
+      const parsed = DesktopActionSchema.safeParse({ ...args, kind: name });
+      return parsed.success ? [parsed.data] : [];
+    }
+
     case "draw_screen_annotation": {
       const rawKind = typeof args.kind === "string" ? args.kind.trim() : "circle";
       const id = optionalNonEmptyString(args.id);

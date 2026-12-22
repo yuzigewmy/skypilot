@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import {
   CuaRunner,
   Gemini4HydrogenCuaAdapter,
+  isHighRiskIntent,
   type ConfirmDecisionOutcome,
   type CuaAbortReason,
   type CuaModelAdapter,
@@ -939,13 +940,19 @@ class GatewaySessionConnection {
             });
           },
           onToolCall: (calls) => {
+            let input: Promise<void> | undefined;
             for (const call of calls) {
               const entry: ActiveToolCallEntry = {
                 controller: new AbortController(),
                 cancelledByServer: false,
               };
               this.activeToolCalls.set(call.id, entry);
-              void this.handleLiveToolCall(call, entry);
+              if (call.name === "hold" || call.name === "release") {
+                const run = () => this.handleLiveToolCall(call, entry);
+                input = input ? input.then(run) : run();
+              } else {
+                void this.handleLiveToolCall(call, entry);
+              }
             }
           },
           onToolCallCancellation: (ids) => {
@@ -1199,11 +1206,36 @@ class GatewaySessionConnection {
           break;
         }
 
+        let userConfirmed = false;
+        if (action.kind === "hold" && frame) {
+          const risk = isHighRiskIntent(action, typeof call.args.intent === "string" ? call.args.intent : undefined);
+          if (risk.highRisk) {
+            const decision = await this.dispatchConfirmAndAwaitDecision({
+              basisFrame: frame,
+              confirmId: "cfm_" + crypto.randomUUID(),
+              point: action.point,
+              title: risk.summary,
+              timeoutMs: this.confirmTimeoutMs ?? 10000,
+              signal: toolEntry.controller.signal,
+            });
+            if (decision !== "approved") {
+              finalStatus = decision === "blocked_safety" || decision === "skipped_stale"
+                ? decision : "cancelled_by_user";
+              break;
+            }
+            if (!this.fence.validateDispatch(basisFrameId, displayGeneration, action).allowed) {
+              finalStatus = "skipped_stale";
+              break;
+            }
+            userConfirmed = true;
+          }
+        }
         const res = await this.dispatchActionAndAwaitResult({
           basisFrameId,
           basisCaptureNtpMs,
           displayGeneration,
           action,
+          userConfirmed,
           signal: toolEntry.controller.signal,
         });
         finalStatus = res.status;

@@ -29,6 +29,15 @@ public protocol DesktopActionExecuting: AnyObject, Sendable {
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws
     func emergencyReleaseAllHeldInputs()
+    func preflightError(for action: DesktopAction) -> DesktopActionExecutorError?
+    var hasHeldMouseButtons: Bool { get }
+    var hasHeldInputs: Bool { get }
+}
+
+public extension DesktopActionExecuting {
+    func preflightError(for action: DesktopAction) -> DesktopActionExecutorError? { nil }
+    var hasHeldMouseButtons: Bool { false }
+    var hasHeldInputs: Bool { hasHeldMouseButtons }
 }
 
 extension DesktopActionExecutor: DesktopActionExecuting {}
@@ -62,12 +71,13 @@ public extension ScreenCapturing {
 extension ScreenStreamCapturer: ScreenCapturing {}
 
 public protocol SafetyEvaluating: Sendable {
-    func evaluate(action: DesktopAction, in display: DisplayGeometry) -> SafetyDecision
+    @MainActor func evaluate(action: DesktopAction, in display: DisplayGeometry) -> SafetyDecision
 }
 
 public struct LiveSafetyEvaluator: SafetyEvaluating {
     public init() {}
 
+    @MainActor
     public func evaluate(action: DesktopAction, in display: DisplayGeometry) -> SafetyDecision {
         SafetyGuard.evaluateLive(action: action, in: display)
     }
@@ -297,6 +307,7 @@ public final class SessionCoordinator: ObservableObject {
     private let screenCapturer: any ScreenCapturing
     private let userDefaults: UserDefaults
     private let inputMonitor: PhysicalInputMonitor
+    private var focusObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private let safetyEvaluator: any SafetyEvaluating
     private let axInspectorWithBaseline:
         @Sendable (String?, DisplayGeometry, MultiDisplayLayout?) -> (wireOutput: String, newTreeBaseline: String)
@@ -480,6 +491,7 @@ public final class SessionCoordinator: ObservableObject {
             inputMonitor.setInterruptionHandler(interruptionCallback)
         }
 
+        observeFocusRouting()
         let transport = transportFactory()
         self.activeTransport = transport
         self.statusMessage = "Connecting…"
@@ -621,6 +633,10 @@ public final class SessionCoordinator: ObservableObject {
         screenAudioMixer.flush()
         voiceEngine.flushPlaybackImmediately()
         inputMonitor.stop()
+        for (center, token) in focusObservers {
+            center.removeObserver(token)
+        }
+        focusObservers.removeAll()
 
         permissionRecoveryTask?.cancel()
         permissionRecoveryTask = nil
@@ -1004,7 +1020,54 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func observeFocusRouting() {
+        let center = NotificationCenter.default
+        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
+                     NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            let token = center.addObserver(forName: name, object: launcherPanel, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshFocusRouting() }
+            }
+            focusObservers.append((center, token))
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            let token = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                MainActor.assumeIsolated {
+                    let snapshot = AXWindowInspector.refreshFrontmostAppSnapshotOnMain(activatedApplication: app)
+                    self?.refreshFocusRouting(frontmostPID: snapshot?.pid)
+                }
+            }
+            focusObservers.append((workspace, token))
+        }
+        refreshFocusRouting()
+    }
+
+    private func refreshFocusRouting(frontmostPID: pid_t? = nil) {
+        guard isSessionActive else { return }
+        var rects: [CGRect] = []
+        if launcherPanel.isVisible {
+            let frame = launcherPanel.frame
+            let height = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
+            rects.append(CGRect(x: frame.minX, y: height - frame.maxY, width: frame.width, height: frame.height))
+        }
+        if let pill = cursorPanel.activeConfirmPillScreenFrame {
+            rects.append(pill)
+        }
+        if annotationOverlay.isVisible {
+            rects += annotationOverlay.dismissHitRectsInOverlay.map {
+                $0.offsetBy(dx: currentDisplayGeometry.originX, dy: currentDisplayGeometry.originY)
+            }
+        }
+        inputMonitor.updateFocusRoutingSnapshot(FocusRoutingSnapshot(
+            launcherIsKey: launcherPanel.isVisible && launcherPanel.isKeyWindow,
+            frontmostPID: frontmostPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            exemptClickScreenRects: rects
+        ))
+    }
+
     private func syncConfirmationGateWithCursorPanel() {
+        refreshFocusRouting()
         if cursorPanel.activeConfirmationID != nil,
            let pillFrame = cursorPanel.activeConfirmPillScreenFrame {
             inputMonitor.setConfirmationGate(isActive: true, pillScreenFrame: pillFrame)
@@ -1061,6 +1124,10 @@ public final class SessionCoordinator: ObservableObject {
             annotationOverlay.attachToDisplay(frame.geometry)
         }
         if currentDisplayGeneration != frame.displayGeneration {
+            if currentDisplayGeneration > 0 {
+                actionExecutor.emergencyReleaseAllHeldInputs()
+                cancelAllInFlightCommandTasks(except: peekCommandId)
+            }
             lastAXTreeBaseline = nil
         }
         currentDisplayGeneration = frame.displayGeneration
@@ -1181,6 +1248,8 @@ public final class SessionCoordinator: ObservableObject {
             await handleCommandDispatch(payload)
 
         case let .sessionError(code, message):
+            actionExecutor.emergencyReleaseAllHeldInputs()
+            cancelAllInFlightCommandTasks()
             let formatted = "Error [\(code)]: \(message)"
             lastSessionErrorMessage = formatted
             statusMessage = formatted
@@ -1206,6 +1275,9 @@ public final class SessionCoordinator: ObservableObject {
                 fallbackCommandID: payload.commandId
             ) {
                 annotationOverlay.dismissAnnotation(id: targetAnnotationID)
+            }
+            if case .hold = payload.action, inFlightCommandTasks[payload.commandId] == nil {
+                actionExecutor.emergencyReleaseAllHeldInputs()
             }
             if let runningTask = inFlightCommandTasks.removeValue(forKey: payload.commandId) {
                 cancelledByServerCommandIDs.insert(payload.commandId)
@@ -1234,6 +1306,13 @@ public final class SessionCoordinator: ObservableObject {
                     axSnapshot: nil
                 )
             )
+            return
+        }
+
+        if let error = actionExecutor.preflightError(for: payload.action) {
+            sendOutboundAsync(.commandResult(
+                commandId: payload.commandId, status: .error, detail: error.description, axSnapshot: nil
+            ))
             return
         }
 
@@ -1351,10 +1430,17 @@ public final class SessionCoordinator: ObservableObject {
                 )
             }
 
-        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .wait:
+        case .release:
+            guard payload.op == .ready else { return }
+            await runMutatingControlAction(
+                commandId: payload.commandId, action: payload.action, in: currentDisplayGeometry
+            )
+
+        case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .hold, .angle, .wait:
             guard payload.op == .ready else { return }
 
-            if inputMonitor.isInQuietPeriod() {
+            let mutating = payload.action.fenceCategory == .mutating
+            if mutating && inputMonitor.isInQuietPeriod() {
                 sendOutboundAsync(
                     .commandResult(
                         commandId: payload.commandId,
@@ -1371,6 +1457,14 @@ public final class SessionCoordinator: ObservableObject {
                 payload.action,
                 layout: currentMultiDisplayLayout
             ) {
+            case .thumbnailPreparation:
+                let dragging = actionExecutor.hasHeldMouseButtons
+                sendOutboundAsync(.commandResult(
+                    commandId: payload.commandId, status: dragging ? .error : .ok,
+                    detail: dragging ? Self.stripBackgroundGuidanceMessage : nil, axSnapshot: nil
+                ))
+                return
+
             case let .thumbnailPeek(targetDisplayID):
                 let commandId = payload.commandId
                 let peekTask = Task { @MainActor [weak self] in
@@ -1399,7 +1493,7 @@ public final class SessionCoordinator: ObservableObject {
                 resolvedTargetAction = unprojected
             }
 
-            if installHardwareEventTap && !AXIsProcessTrusted() {
+            if mutating && installHardwareEventTap && !AXIsProcessTrusted() {
                 let promptKey = "AXTrustedCheckOptionPrompt" as CFString
                 let options = [promptKey: kCFBooleanTrue!] as CFDictionary
                 _ = AXIsProcessTrustedWithOptions(options)
@@ -1436,6 +1530,13 @@ public final class SessionCoordinator: ObservableObject {
                 )
 
             case let .requireConfirm(reason):
+                if actionExecutor.hasHeldInputs {
+                    sendOutboundAsync(.commandResult(
+                        commandId: payload.commandId, status: .error,
+                        detail: DesktopActionExecutorError.releaseRequired(.confirm).description, axSnapshot: nil
+                    ))
+                    return
+                }
                 let commandId = payload.commandId
                 let action = resolvedTargetAction
                 let confirmTask = Task { @MainActor [weak self] in
@@ -1554,10 +1655,17 @@ public final class SessionCoordinator: ObservableObject {
         action: DesktopAction,
         in display: DisplayGeometry
     ) async {
-        if launcherPanel.isKeyWindow {
-            launcherPanel.makeFirstResponder(nil)
+        if case .type(_, nil, _, _) = action, launcherPanel.isKeyWindow {
+            inFlightCommandTasks.removeValue(forKey: commandId)
+            sendOutboundAsync(.commandResult(
+                commandId: commandId, status: .error,
+                detail: "Specify the target field while the launcher has focus.", axSnapshot: nil
+            ))
+            return
         }
-        ensureCursorPanelVisible()
+        if action.kind != .release && action.kind != .wait {
+            ensureCursorPanelVisible()
+        }
 
         let status: CommandResultStatus
         let detail: String?
@@ -1585,6 +1693,7 @@ public final class SessionCoordinator: ObservableObject {
         } catch is CancellationError {
             (status, detail) = resolveInterruptionCommandStatus()
         } catch {
+            actionExecutor.emergencyReleaseAllHeldInputs()
             status = .error
             detail = String(describing: error)
         }
@@ -1624,10 +1733,9 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
-    private func cancelAllInFlightCommandTasks() {
-        let tasks = inFlightCommandTasks
-        inFlightCommandTasks.removeAll()
-        for (commandId, task) in tasks {
+    private func cancelAllInFlightCommandTasks(except preservedID: String? = nil) {
+        for (commandId, task) in inFlightCommandTasks where commandId != preservedID {
+            inFlightCommandTasks.removeValue(forKey: commandId)
             task.cancel()
             cursorPanel.resolveConfirmation(
                 confirmId: "local_\(commandId)",
@@ -1642,6 +1750,7 @@ public final class SessionCoordinator: ObservableObject {
     private enum MultiDisplayActionResolution {
         case executeOnActiveDisplay(DesktopAction)
         case thumbnailPeek(displayID: UInt32)
+        case thumbnailPreparation
         case stripBackgroundRejected
     }
 
@@ -1691,7 +1800,9 @@ public final class SessionCoordinator: ObservableObject {
             switch layout.classifyNormalizedPoint(point) {
             case let .largeView(localNormalized):
                 return .executeOnActiveDisplay(.move(point: localNormalized, preset: preset))
-            case .thumbnail, .stripBackground:
+            case .thumbnail:
+                return .thumbnailPreparation
+            case .stripBackground:
                 return .stripBackgroundRejected
             }
 
@@ -1720,6 +1831,12 @@ public final class SessionCoordinator: ObservableObject {
                 .drag(from: localFrom, to: localTo, waypoints: localWaypoints)
             )
 
+        case let .hold(point, button, keys):
+            guard case let .largeView(localPoint) = layout.classifyNormalizedPoint(point) else {
+                return .stripBackgroundRejected
+            }
+            return .executeOnActiveDisplay(.hold(point: localPoint, button: button, keys: keys))
+
         case let .type(text, point, pressEnter, clearFirst):
             guard let point else {
                 return .executeOnActiveDisplay(action)
@@ -1738,7 +1855,7 @@ public final class SessionCoordinator: ObservableObject {
                 return .stripBackgroundRejected
             }
 
-        case .hotkey, .wait, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations:
+        case .hotkey, .release, .angle, .wait, .inspect, .confirm, .ink, .shape, .platter, .label, .clearAnnotations:
             return .executeOnActiveDisplay(action)
         }
     }
@@ -1940,6 +2057,10 @@ public final class SessionCoordinator: ObservableObject {
         }
         launcherPanel.onWindowVisibilityChanged = { [weak self] in
             self?.refreshExcludedWindowsIfNeeded()
+            self?.refreshFocusRouting()
+        }
+        annotationOverlay.onDismissHitRectsChanged = { [weak self] in
+            self?.refreshFocusRouting()
         }
     }
 

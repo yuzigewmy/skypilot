@@ -897,6 +897,34 @@ struct SessionCoordinatorClosedLoopTests {
         )
     }
 
+    @Test("Visible launcher and overlay dismiss rects track movement and removal on the main actor")
+    @MainActor
+    func launcherAndDismissHitTesting() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        let launcher = h.coordinator.launcherPanel
+        launcher.showLauncher(focusPrompt: false)
+        let height = try #require(NSScreen.screens.first?.frame.maxY)
+        let inside = CGPoint(x: launcher.frame.midX, y: height - launcher.frame.midY)
+        #expect(!h.inputMonitor.recordMouseClickEvent(userData: 0, location: inside))
+        launcher.setFrameOrigin(CGPoint(x: launcher.frame.minX, y: launcher.frame.minY - 140))
+        let moved = CGPoint(x: launcher.frame.midX, y: height - launcher.frame.midY)
+        #expect(!h.inputMonitor.recordMouseClickEvent(userData: 0, location: moved))
+        launcher.hideLauncher()
+
+        let overlay = h.coordinator.annotationOverlay
+        overlay.orderFrontRegardless()
+        overlay.apply(.label(id: "tip", point: NormalizedPoint(x: 300, y: 300), text: "Hi"), in: Self.sampleDisplay)
+        let dismiss = try #require(overlay.dismissHitRectsInOverlay.first)
+        let center = CGPoint(x: dismiss.midX, y: dismiss.midY)
+        #expect(!h.inputMonitor.recordMouseClickEvent(userData: 0, location: center))
+        #expect(!h.inputMonitor.isInQuietPeriod())
+        overlay.dismissAnnotation(id: "tip")
+        #expect(h.inputMonitor.recordMouseClickEvent(userData: 0, location: center))
+        #expect(h.inputMonitor.recordMouseClickEvent(userData: 0, location: moved))
+    }
+
     @Test("Human interruption synchronously releases held inputs, sends input.nack, and rejects pre-interruption click as skipped_stale")
     @MainActor
     func humanInterruptionAndStaleCommandRejection() async throws {
@@ -1778,7 +1806,9 @@ struct SessionCoordinatorClosedLoopTests {
                 button: MouseButton,
                 at point: CGPoint,
                 clickState: Int64,
-                userData: Int64
+                userData: Int64,
+                targetPID: pid_t?,
+                flags: CGEventFlags
             ) {
                 lock.withLock {
                     cursor = point
@@ -1799,7 +1829,8 @@ struct SessionCoordinatorClosedLoopTests {
                 isDown: Bool,
                 flags: CGEventFlags,
                 unicodeText: String?,
-                userData: Int64
+                userData: Int64,
+                targetPID: pid_t?
             ) {}
         }
 

@@ -59,7 +59,48 @@ export interface OpenAiToolDefinition {
   };
 }
 
+export const CUA_INPUT_TOOLS: OpenAiToolDefinition["function"][] = [
+  {
+    name: "hold",
+    description: "Hold a button and/or keys at normalized (x, y). Call release before typing, shortcuts or finishing.",
+    parameters: {
+      type: "object",
+      properties: {
+        x: { type: "integer" },
+        y: { type: "integer" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        keys: { type: "array", items: { type: "string" } },
+        intent: { type: "string" },
+        safety_decision: SAFETY_DECISION_SCHEMA,
+      },
+      required: ["x", "y", "intent"],
+    },
+  },
+  {
+    name: "release",
+    description: "Release all held mouse buttons and keys.",
+    parameters: {
+      type: "object",
+      properties: { intent: { type: "string" }, done: DONE_FLAG_SCHEMA },
+    },
+  },
+  {
+    name: "angle",
+    description: "Set the AI cursor rotation in degrees (-360 through 360) until changed.",
+    parameters: {
+      type: "object",
+      properties: {
+        degrees: { type: "number", minimum: -360, maximum: 360 },
+        intent: { type: "string" },
+        done: DONE_FLAG_SCHEMA,
+      },
+      required: ["degrees"],
+    },
+  },
+];
+
 export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
+  ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, function: tool })),
   {
     type: "function",
     function: {
@@ -219,7 +260,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
     function: {
       name: "type",
       description:
-        "Type text, optionally clicking at normalized 0..1000 coordinates {x, y} first, clearing existing text, and/or pressing Return.",
+        "Type text. Supply normalized 0..1000 coordinates {x, y} for the editable field to type into a background app without activating it.",
       parameters: {
         type: "object",
         properties: {
@@ -234,7 +275,7 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
           text: { type: "string", description: "UTF-8 text to enter." },
           clear_before_typing: {
             type: "boolean",
-            description: "Select-all and delete existing field content first.",
+            description: "Clear the target field first. Background fields must support Accessibility clearing.",
           },
           press_enter: {
             type: "boolean",

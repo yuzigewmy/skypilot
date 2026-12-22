@@ -42,6 +42,23 @@ public struct QuietPeriodConfiguration: Sendable, Equatable {
     }
 }
 
+public struct FocusRoutingSnapshot: Sendable, Equatable {
+    public let launcherIsKey: Bool
+    public let frontmostPID: pid_t?
+    public let exemptClickScreenRects: [CGRect]
+    public fileprivate(set) var aiBackgroundTargetPID: pid_t?
+
+    public init(launcherIsKey: Bool, frontmostPID: pid_t?, exemptClickScreenRects: [CGRect] = []) {
+        self.launcherIsKey = launcherIsKey
+        self.frontmostPID = frontmostPID
+        self.exemptClickScreenRects = exemptClickScreenRects
+    }
+
+    fileprivate var exemptsKeyboard: Bool {
+        launcherIsKey || (aiBackgroundTargetPID != nil && frontmostPID != aiBackgroundTargetPID)
+    }
+}
+
 private final class TapCallbackContext: @unchecked Sendable {
     weak var monitor: PhysicalInputMonitor?
     var tapPort: CFMachPort?
@@ -235,6 +252,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         var onHumanInterruption: (@Sendable (InterruptionScope) -> Void)?
         var expectedWarps: [ExpectedCursorWarp] = []
         var confirmationGate = ConfirmationGate()
+        var focus = FocusRoutingSnapshot(launcherIsKey: false, frontmostPID: nil)
         var nextSessionID: UInt64 = 0
         var session = TapSessionHandle()
     }
@@ -267,6 +285,25 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     public func setInterruptionHandler(_ handler: (@Sendable (InterruptionScope) -> Void)?) {
         state.withLock { $0.onHumanInterruption = handler }
+    }
+
+    @MainActor
+    public func updateFocusRoutingSnapshot(_ snapshot: FocusRoutingSnapshot) {
+        let activatedTarget = state.withLock { state in
+            let previous = state.focus
+            state.focus = snapshot
+            state.focus.aiBackgroundTargetPID = previous.aiBackgroundTargetPID
+            return previous.aiBackgroundTargetPID != nil
+                && previous.aiBackgroundTargetPID == snapshot.frontmostPID
+                && (previous.frontmostPID != snapshot.frontmostPID || (previous.launcherIsKey && !snapshot.launcherIsKey))
+        }
+        if activatedTarget {
+            notifyInterruption(.keyboard, now: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    func setAIBackgroundTargetPID(_ pid: pid_t?) {
+        state.withLock { $0.focus.aiBackgroundTargetPID = pid }
     }
 
     /// Configures the active `ConfirmPill` interaction gate so unmodified `Tab`, pointer movement
@@ -392,6 +429,14 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             }
         }
 
+        if scope == .keyboard, state.withLock({ $0.focus.exemptsKeyboard }) {
+            return false
+        }
+        notifyInterruption(scope, now: now)
+        return true
+    }
+
+    private func notifyInterruption(_ scope: InterruptionScope, now: TimeInterval) {
         let safeNow = now.isFinite ? now : ProcessInfo.processInfo.systemUptime
         let duration = configuration.quietDuration(for: scope)
 
@@ -402,7 +447,6 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         }
 
         callback?(scope)
-        return true
     }
 
     @discardableResult
@@ -420,6 +464,9 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             return false
         }
 
+        if state.withLock({ $0.focus.exemptClickScreenRects.contains { $0.contains(location) } }) {
+            return false
+        }
         if button == .left, location.x.isFinite, location.y.isFinite {
             let insideActiveConfirmPill = state.withLock { state -> Bool in
                 guard state.confirmationGate.isActive,
@@ -675,6 +722,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     private func stopLocked() {
         let oldSession = state.withLock { state -> TapSessionHandle in
             state.confirmationGate = ConfirmationGate()
+            state.focus = FocusRoutingSnapshot(launcherIsKey: false, frontmostPID: nil)
             var current = state.session
             current.isStopped = true
             state.session = TapSessionHandle(

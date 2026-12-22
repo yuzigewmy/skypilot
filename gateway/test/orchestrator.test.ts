@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
+import { CausalFrameFence } from "../src/frame-fence.js";
+import { OPENAI_CUA_TOOLS } from "../src/openai-cua.js";
 import { Behavior } from "@google/genai";
 import {
   LIVE_COPILOT_TOOLS,
@@ -9,6 +11,7 @@ import {
   mapLiveToolCallToDesktopActions,
 } from "../src/tools.js";
 import {
+  CuaRunner,
   Gemini4HydrogenCuaAdapter,
   formatSkydivePromptMetadata,
   isHighRiskIntent,
@@ -234,6 +237,9 @@ describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
       "run_desktop_automation",
       "vfs_memory",
       "manage_task",
+      "hold",
+      "release",
+      "angle",
     ]);
 
     for (const declaration of LIVE_COPILOT_TOOLS) {
@@ -311,6 +317,33 @@ describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
     expect(mapLiveToolCallToDesktopActions("inspect_active_window", {})).toEqual([
       { kind: "inspect" },
     ]);
+  });
+
+  it("routes hold, release and angle through both live and CUA tools with hold safety checks", () => {
+    const point = { x: 810, y: 300 };
+    const hold = { kind: "hold", point, button: "middle", keys: ["cmd+q"] };
+    const tools = OPENAI_CUA_TOOLS.map((tool) => tool.function.name);
+    expect(tools).toEqual(expect.arrayContaining(["hold", "release", "angle"]));
+    for (const { kind, ...args } of [hold, { kind: "release" }, { kind: "angle", degrees: -72.5 }]) {
+      expect(mapLiveToolCallToDesktopActions(kind, args)).toEqual([{ kind, ...args }]);
+      expect(mapCuaCallToDesktopActions(kind, args).actions).toEqual([{ kind, ...args }]);
+    }
+    expect(mapCuaCallToDesktopActions("hold", { ...point, button: "middle", keys: ["cmd+q"] }).actions)
+      .toEqual([hold]);
+    expect(mapCuaCallToDesktopActions("hold", { keys: ["q"] }).unsupportedReason).toBeTruthy();
+    expect(mapLiveToolCallToDesktopActions("hold", { point, keys: ["Spotlight"] })).toEqual([]);
+    expect(mapCuaCallToDesktopActions("hold", { ...point, keys: ["Spotlight", "q"] }).actions).toEqual([]);
+    expect(mapCuaCallToDesktopActions("hotkey", { keys: ["Spotlight", "q"] }).actions).toEqual([]);
+    expect(mapCuaCallToDesktopActions("hotkey", { keys: ["Spotlight"] }).actions).toEqual([
+      { kind: "hotkey", keys: ["Spotlight"] },
+    ]);
+    expect(mapLiveToolCallToDesktopActions("angle", { degrees: 361 })).toEqual([]);
+    expect(mapCuaCallToDesktopActions("angle", { degrees: -361 }).unsupportedReason).toBeTruthy();
+    for (const keys of [["cmd+q"], ["RightCommand", "Delete"], ["⌘", "⌫"]]) {
+      expect(isHighRiskIntent({ kind: "hold", point, keys }).highRisk).toBe(true);
+    }
+    expect(isHighRiskIntent({ kind: "hold", point, button: "left" }, "Delete item").highRisk).toBe(true);
+    expect(isHighRiskIntent({ kind: "hold", point, keys: ["Shift"] }).highRisk).toBe(false);
   });
 
   it("maps built-in computer_use calls and classifies high-risk destructive/external intents", () => {
@@ -721,6 +754,135 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     await client.close();
   });
 
+  it.each(["stale", "peek", "stale-no-release"])("cleans up holds before the next turn after %s", async (mode) => {
+    const fence = new CausalFrameFence();
+    const frame = {
+      frameId: 1, displayGeneration: 1, captureNtpMs: 1000,
+      widthPx: 1000, heightPx: 900, jpegBase64: "FIRST",
+    };
+    fence.recordFrame(frame);
+    const calls = [
+      { id: "h", name: "hold", args: { x: 200, y: 100, keys: ["Shift"] } },
+      { id: "m", name: mode === "peek" ? "click" : "move", args: { x: 300, y: 900 } },
+      { id: "skip", name: "click", args: { x: 100, y: 100 } },
+      ...(mode === "stale-no-release" ? [] : [{ id: "up", name: "release", args: {} }]),
+    ];
+    const posted: string[] = [];
+    const adapter = new ScriptedCuaAdapter([
+      () => ({ interactionId: "first", calls }),
+      () => {
+        posted.push("nextTurn");
+        return { interactionId: "second", calls: [], outputText: "Done" };
+      },
+    ]);
+    const runner = new CuaRunner({
+      adapter, fence,
+      callbacks: {
+        dispatchAndAwaitResult: async ({ action }) => {
+          posted.push(action.kind);
+          const ok = { type: "command.result" as const, commandId: action.kind, status: "ok" as const };
+          if (action.kind === "click") {
+            fence.recordFrame({ ...frame, frameId: 2, displayGeneration: 2 });
+            return { ...ok, newDisplayGeneration: 2 };
+          }
+          if (action.kind === "move") {
+            fence.recordNack({ revision: 1, scope: "pointer", latestValidFrameId: 2 });
+            fence.recordFrame({ ...frame, frameId: 2 });
+            return { ...ok, status: "skipped_stale" };
+          }
+          return ok;
+        },
+        dispatchConfirmAndAwaitDecision: async () => "approved",
+      },
+    });
+    await runner.run({ goal: "Move" });
+    expect(posted).toEqual(["hold", mode === "peek" ? "click" : "move", "release", "nextTurn"]);
+    const results = adapter.requests[1]?.functionResults;
+    expect(results?.find((result) => result.callId === "skip")?.result.status).toBe("skipped_stale");
+    if (mode !== "stale-no-release") {
+      expect(results?.find((result) => result.callId === "up")?.result.status).toBe("ok");
+    }
+    expect(adapter.requests[1]?.promptMetadata).toContain("Held modifiers: none");
+  });
+
+  it("confirms dangerous holds on both paths, cleans up CUA failure and accepts live release after NACK", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    const point = { x: 230, y: 330 };
+    const cuaAdapter = new ScriptedCuaAdapter([
+      () => ({
+        interactionId: "hold-turn",
+        calls: [{ id: "h", name: "hold", args: { ...point, keys: ["Cmd+q"], intent: "Close" } }],
+      }),
+      (req) => {
+        expect(req.promptMetadata).toContain("Held modifiers: Cmd");
+        throw new Error("Lost model stream");
+      },
+    ]);
+    gateway = createGatewayServer({
+      port: 0, liveFactory: () => liveAdapter, cuaAdapter, cuaPostActionFrameWaitMs: 20,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+    const client = await WsTestClient.connect("ws://127.0.0.1:" + port + "/v1/session");
+    client.send({
+      type: "session.start", sessionId: "sess_hold",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+    client.send({
+      type: "media.frame", frameId: 1, captureNtpMs: 1000, displayGeneration: 1,
+      widthPx: 1440, heightPx: 900, jpegBase64: "HOLD_FRAME",
+    });
+    await waitForCondition(() => liveAdapter.videoFrames.length === 1);
+    for (const call of [
+      { id: "live", name: "hold", args: { point, keys: ["Cmd+q"], intent: "Close" } },
+      { id: "cua", name: "run_desktop_automation", args: { goal: "Close" } },
+    ]) {
+      liveAdapter.callbacks?.onToolCall?.([call]);
+      const confirm = await client.waitFor("command.dispatch");
+      if (confirm.action.kind !== "confirm") throw new Error("Missing hold confirmation");
+      expect(confirm.action.point).toEqual(point);
+      client.send({ type: "confirm.decision", confirmId: confirm.action.confirmId, approved: call.id === "cua" });
+      if (call.id === "live") {
+        await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+        expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({ status: "cancelled_by_user" });
+      }
+    }
+    const hold = await client.waitFor("command.dispatch");
+    expect(hold.action).toEqual({ kind: "hold", point, keys: ["Cmd+q"] });
+    expect(hold.userConfirmed).toBe(true);
+    client.send({ type: "command.result", commandId: hold.commandId, status: "ok" });
+    const cleanup = await client.waitFor("command.dispatch");
+    expect(cleanup.action.kind).toBe("release");
+    client.send({ type: "command.result", commandId: cleanup.commandId, status: "ok" });
+    await waitForCondition(() => liveAdapter.toolResponses.length === 2);
+    expect(liveAdapter.toolResponses[1]?.[0]?.response).toMatchObject({ status: "error", summary: "Lost model stream" });
+    liveAdapter.callbacks?.onToolCall?.([
+      { id: "ordered-hold", name: "hold", args: { point, keys: ["Cmd+q"], intent: "Close" } },
+      { id: "ordered-release", name: "release", args: {} },
+      { id: "parallel-inspect", name: "inspect_active_window", args: {} },
+    ]);
+    const approval = await client.waitFor("command.dispatch", (m) => m.action.kind === "confirm");
+    if (approval.action.kind !== "confirm") throw new Error("Missing batch confirmation");
+    const inspect = await client.waitFor("command.dispatch");
+    expect(inspect.action.kind).toBe("inspect");
+    client.send({ type: "command.result", commandId: inspect.commandId, status: "ok" });
+    client.send({ type: "confirm.decision", confirmId: approval.action.confirmId, approved: true });
+    for (const kind of ["hold", "release"]) {
+      const ordered = await client.waitFor("command.dispatch");
+      expect(ordered.action.kind).toBe(kind);
+      client.send({ type: "command.result", commandId: ordered.commandId, status: "ok" });
+    }
+    client.send({
+      type: "input.nack", scope: "escape", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 1200,
+    });
+    liveAdapter.callbacks?.onToolCall?.([{ id: "release", name: "release", args: {} }]);
+    const release = await client.waitFor("command.dispatch");
+    expect(release.action.kind).toBe("release");
+    client.send({ type: "command.result", commandId: release.commandId, status: "ok" });
+    await client.close();
+  });
+
   it("gates high-risk CUA intent behind confirm command.dispatch, rejecting on approved: false and executing only on approved: true", async () => {
     const liveAdapter = new MockLiveAdapter();
     const cuaAdapter = new ScriptedCuaAdapter([
@@ -1093,6 +1255,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           type: "function",
           name: "manage_task",
         },
+        { type: "function", name: "hold" },
+        { type: "function", name: "release" },
+        { type: "function", name: "angle" },
       ],
     });
   });
@@ -1465,6 +1630,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           type: "function",
           name: "manage_task",
         },
+        { type: "function", name: "hold" },
+        { type: "function", name: "release" },
+        { type: "function", name: "angle" },
       ],
     });
 
@@ -2161,6 +2329,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(req.promptMetadata).toContain("The large view follows the mouse by default.");
         expect(req.promptMetadata).toContain("The red thumbnail outline marks the mouse's display");
         expect(req.promptMetadata).toContain("Click a thumbnail to peek");
+        expect(req.promptMetadata).toContain("stale or gray");
+        expect(req.promptMetadata).toContain("Wait for a fresh");
+        expect(req.promptMetadata).toContain("Drawings persist per display");
         expect(req.promptMetadata).toContain("display #1");
         expect(req.promptMetadata).toContain("1440x900");
         expect(req.promptMetadata).toContain("display #2");
@@ -2183,6 +2354,11 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           interactionId: "ix_m2_2",
           calls: [
             {
+              id: "prepare_peek",
+              name: "move",
+              args: { x: 640, y: 940, intent: "Prepare thumbnail click" },
+            },
+            {
               id: "call_peek_d2",
               name: "click",
               args: { x: 640, y: 940, intent: "Click Display 2 thumbnail to peek" },
@@ -2195,7 +2371,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(req.promptMetadata).toContain("AI cursor position: (310, 360)");
         expect(req.promptMetadata).not.toContain("AI cursor position: (640, 940)");
         expect(req.promptMetadata).toContain("peeking");
-        expect(req.functionResults?.[0]?.screenshot?.dataBase64).toBe("DISPLAY_2_PEEK_FRAME");
+        expect(req.functionResults?.at(-1)?.screenshot?.dataBase64).toBe("DISPLAY_2_PEEK_FRAME");
         return {
           interactionId: "ix_m2_3",
           calls: [
@@ -2304,6 +2480,8 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     // Step 2: click on Display 2 thumbnail (640, 940) -> client returns newDisplayGeneration: 2 FIRST,
     // then sends Display 2's fresh media.frame 40ms later (> cuaPostActionFrameWaitMs = 10ms)
+    const prepare = await client.waitFor("command.dispatch", (m) => m.action.kind === "move");
+    client.send({ type: "command.result", commandId: prepare.commandId, status: "ok" });
     const peekDispatch = await client.waitFor(
       "command.dispatch",
       (m) => m.action.kind === "click" && m.op === "ready",
@@ -2348,7 +2526,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     await waitForCondition(() => liveAdapter.toolResponses.length === 1);
     expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
       status: "ok",
-      stepsExecuted: 3,
+      stepsExecuted: 4,
       skippedStaleCount: 0,
     });
 

@@ -3,6 +3,7 @@ import { GoogleGenAI, type Interactions } from "@google/genai";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
+  isSymbolicHotkey,
   type CommandResultEnvelope,
   type DesktopAction,
   type InputNackEnvelope,
@@ -13,7 +14,8 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { clampNormalizedCoord, clampNormalizedPoint } from "./tools.js";
+import { CUA_INPUT_TOOLS } from "./openai-cua.js";
+import { clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export interface CuaFunctionCall {
   id: string;
@@ -176,6 +178,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
               ),
             },
             ...GEMINI_CUA_MEMORY_TOOLS,
+            ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, ...tool })),
           ],
         },
         reqOptions,
@@ -202,6 +205,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
                 ),
               },
               ...GEMINI_CUA_MEMORY_TOOLS,
+              ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, ...tool })),
             ],
           },
           reqOptions,
@@ -310,6 +314,7 @@ const DESTRUCTIVE_ACTION_KINDS = new Set<DesktopAction["kind"]>([
   "drag",
   "type",
   "hotkey",
+  "hold",
 ]);
 
 const HARMLESS_SEARCH_SUBMIT_PATTERN =
@@ -329,28 +334,25 @@ export function isHighRiskIntent(
     "run search",
   );
 
-  if (action.kind === "hotkey") {
-    const lowerKeys = action.keys.map((k) => k.trim().toLowerCase());
-    const hasCmd =
-      lowerKeys.includes("command") ||
-      lowerKeys.includes("cmd") ||
-      lowerKeys.includes("meta") ||
-      lowerKeys.includes("super");
+  if (action.kind === "hotkey" || action.kind === "hold") {
+    const keys = action.keys ?? [];
+    const lowerKeys = keys.flatMap((k) => k.split("+").map((part) => part.trim().toLowerCase()));
+    const hasCmd = lowerKeys.some((key) =>
+      ["command", "cmd", "meta", "super", "⌘", "leftmeta", "rightmeta", "leftcommand", "rightcommand", "lcmd", "rcmd"].includes(key),
+    );
     if (hasCmd && lowerKeys.includes("q")) {
       return {
         highRisk: true,
-        summary: normalizedIntent || `Quit application (${action.keys.join("+")})`,
+        summary: normalizedIntent || `Quit application (${keys.join("+")})`,
       };
     }
     if (
       hasCmd &&
-      (lowerKeys.includes("delete") ||
-        lowerKeys.includes("backspace") ||
-        lowerKeys.includes("forwarddelete"))
+      lowerKeys.some((key) => ["delete", "backspace", "forwarddelete", "del", "⌫", "⌦"].includes(key))
     ) {
       return {
         highRisk: true,
-        summary: normalizedIntent || `Delete/Trash item (${action.keys.join("+")})`,
+        summary: normalizedIntent || `Delete/Trash item (${keys.join("+")})`,
       };
     }
   }
@@ -656,6 +658,19 @@ function mapCuaCallToDesktopActionsInner(
       };
     }
 
+    case "hold":
+    case "release":
+    case "angle": {
+      const point = args.point ?? { x: args.x, y: args.y };
+      const actions = mapLiveToolCallToDesktopActions(name, { ...args, point });
+      return {
+        actions,
+        intent,
+        safetyDecision,
+        ...(actions.length === 0 ? { unsupportedReason: "Invalid " + name + " arguments" } : {}),
+      };
+    }
+
     case "hotkey":
     case "key_combination": {
       let keys: string[] = [];
@@ -676,6 +691,9 @@ function mapCuaCallToDesktopActionsInner(
           safetyDecision,
           unsupportedReason: "hotkey called with empty keys",
         };
+      }
+      if (keys.length > 1 && keys.some(isSymbolicHotkey)) {
+        return { actions: [], intent, safetyDecision, unsupportedReason: "Use a symbolic hotkey on its own" };
       }
       return {
         actions: [{ kind: "hotkey", keys }],
@@ -778,6 +796,7 @@ function targetPointForConfirm(action: DesktopAction): NormalizedPoint {
     case "double_click":
     case "right_click":
     case "move":
+    case "hold":
     case "scroll":
     case "label":
     case "confirm":
@@ -794,12 +813,20 @@ function targetPointForConfirm(action: DesktopAction): NormalizedPoint {
 function cursorAfterDesktopAction(
   action: DesktopAction,
   previous: NormalizedPoint | null,
+  frame: RecordedFrame,
 ): NormalizedPoint | null {
+  if (action.kind === "move" && frame.displays?.some(({ thumbnailRect: rect }) =>
+    rect && action.point.x >= rect.x1 && action.point.x <= rect.x2 &&
+    action.point.y >= rect.y1 && action.point.y <= rect.y2
+  )) {
+    return previous;
+  }
   switch (action.kind) {
     case "click":
     case "double_click":
     case "right_click":
     case "move":
+    case "hold":
     case "scroll":
       return action.point;
     case "drag":
@@ -895,6 +922,7 @@ export function hasMeaningfulFrameChange(
 export function formatSkydivePromptMetadata(params: {
   frame: RecordedFrame;
   cursorPosition: NormalizedPoint | null;
+  heldModifiers?: string[];
   recentCommands: string[];
   visualChanged?: boolean;
   sawStaleInterruption?: boolean;
@@ -910,12 +938,15 @@ export function formatSkydivePromptMetadata(params: {
       : "AI cursor position: not yet positioned on screen",
   ];
 
+  lines.push("Held modifiers: " + (params.heldModifiers?.join("+") || "none"));
+
   if (params.frame.displays && params.frame.displays.length >= 2) {
     const activeId = params.frame.activeDisplayId;
     const mouseId = params.frame.mouseDisplayId;
     const peekingNote = params.frame.isPeekingDisplay ? " (peeking)" : "";
     lines.push(
       "Multi-display layout: The frame shows the active display in the top large view and all connected displays as proportional thumbnails in the bottom strip. The large view follows the mouse by default. The red thumbnail outline marks the mouse's display, and the cyan thumbnail outline marks the active large view display. Click a thumbnail to peek at that display without moving the mouse.",
+      "Thumbnails may be stale or gray. A move into a thumbnail only prepares the click. Wait for a fresh frame after peeking, then move inside the large view to work. Drawings persist per display.",
     );
     if (activeId !== undefined || mouseId !== undefined) {
       const stateParts: string[] = [];
@@ -1103,6 +1134,20 @@ export class CuaRunner {
     const maxSteps = Math.max(1, Math.min(50, Math.round(params.maxSteps ?? 12)));
     let stepsExecuted = 0;
     let skippedStaleCount = 0;
+    let heldFrame: RecordedFrame | undefined;
+    let heldModifiers: string[] = [];
+    const releaseHeldInputs = async (): Promise<void> => {
+      if (!heldFrame) return;
+      const result = await this.callbacks.dispatchAndAwaitResult({
+        basisFrame: heldFrame,
+        action: { kind: "release" },
+        signal: new AbortController().signal,
+      });
+      if (result.status === "ok") {
+        heldFrame = undefined;
+        heldModifiers = [];
+      }
+    };
 
     try {
       const initialFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
@@ -1190,6 +1235,21 @@ export class CuaRunner {
               stepsExecuted,
               skippedStaleCount,
             };
+          }
+
+          if ((sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) && call.name !== "release") {
+            if (sawStaleThisTurn) skippedStaleCount += 1;
+            functionResults.push({
+              callId: call.id,
+              name: call.name,
+              result: {
+                status: "skipped_stale",
+                detail: sawStaleThisTurn
+                  ? "Skipped because basis frame became stale."
+                  : "Display switched via thumbnail peek; inspect the fresh peeked frame before acting.",
+              },
+            });
+            continue;
           }
 
           if (call.name === "vfs_memory" || call.name === "manage_task") {
@@ -1475,6 +1535,16 @@ export class CuaRunner {
             callDetail = execResult.detail;
 
             if (execResult.status === "ok") {
+              if (action.kind === "hold") {
+                heldFrame = basisFrame;
+                heldModifiers.push(...(action.keys ?? []).flatMap((key) => key.split("+"))
+                  .map((key) => key.trim())
+                  .filter((key) => /^(?:(?:left|right)?(?:meta|command|shift|control|option|alt)|[lr]?(?:cmd|shift)|super|ctrl|opt|[⌘⇧⌃⌥])$/i.test(key)));
+              }
+              if (action.kind === "release") {
+                heldFrame = undefined;
+                heldModifiers = [];
+              }
               stepsExecuted += 1;
               guiActionsExecuted += 1;
               if (
@@ -1493,8 +1563,8 @@ export class CuaRunner {
                 );
                 break;
               } else {
-                cursorPosition = cursorAfterDesktopAction(action, cursorPosition);
-                if (action.kind !== "move" && action.kind !== "wait") {
+                cursorPosition = cursorAfterDesktopAction(action, cursorPosition, basisFrame);
+                if (action.kind !== "move" && action.kind !== "wait" && action.kind !== "angle" && action.kind !== "release") {
                   performedMutatingGuiAction = true;
                 }
                 recentConfirmedCommands.push(
@@ -1550,41 +1620,10 @@ export class CuaRunner {
                 : {}),
             },
           });
+        }
 
-          if (callNewDisplayGeneration !== undefined) {
-            const remainingIdx = turn.calls.indexOf(call) + 1;
-            for (let j = remainingIdx; j < turn.calls.length; j += 1) {
-              const deferredCall = turn.calls[j]!;
-              functionResults.push({
-                callId: deferredCall.id,
-                name: deferredCall.name,
-                result: {
-                  status: "skipped_stale",
-                  detail:
-                    "Display switched via thumbnail peek; inspect the fresh peeked frame before acting.",
-                },
-              });
-            }
-            break;
-          }
-
-          if (sawStaleThisTurn) {
-            // Fill any remaining parallel calls from this stale turn as skipped_stale without executing them!
-            const remainingIdx = turn.calls.indexOf(call) + 1;
-            for (let j = remainingIdx; j < turn.calls.length; j += 1) {
-              const skippedCall = turn.calls[j]!;
-              skippedStaleCount += 1;
-              functionResults.push({
-                callId: skippedCall.id,
-                name: skippedCall.name,
-                result: {
-                  status: "skipped_stale",
-                  detail: "Skipped because basis frame became stale.",
-                },
-              });
-            }
-            break;
-          }
+        if (sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) {
+          await releaseHeldInputs();
         }
 
         if (onlyMemoryCallsThisTurn) {
@@ -1605,6 +1644,7 @@ export class CuaRunner {
         // Fast-path exit when the model flagged a single/final step `done: true` and all actions succeeded!
         if (
           !sawStaleThisTurn &&
+          requiredNextDisplayGeneration === undefined &&
           guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
@@ -1753,11 +1793,15 @@ export class CuaRunner {
           }
         }
 
+        if (heldFrame && heldFrame.displayGeneration !== basisFrame.displayGeneration) {
+          await releaseHeldInputs();
+        }
         turn = await this.adapter.nextTurn({
           previousInteractionId: turn.interactionId,
           promptMetadata: formatSkydivePromptMetadata({
             frame: basisFrame,
             cursorPosition,
+            heldModifiers,
             recentCommands: recentConfirmedCommands,
             visualChanged,
             sawStaleInterruption: sawStaleThisTurn,
@@ -1810,6 +1854,7 @@ export class CuaRunner {
       };
     } finally {
       params.signal?.removeEventListener("abort", onExternalAbort);
+      await releaseHeldInputs();
       if (this.activeAbortController === abortController) {
         this.activeAbortController = null;
       }

@@ -87,7 +87,30 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
     ).toBe(false);
   });
 
-  it("validates all 16 DesktopActionSchema variants and classifies isMutatingAction accurately", () => {
+  it("requires a hold target and an input, bounds angle, and exempts release/wait even after Escape", () => {
+    const point = { x: 100, y: 300 };
+    for (const invalid of [
+      { kind: "hold", keys: ["Shift"] },
+      { kind: "hold", point, keys: [] },
+      { kind: "hold", point, button: "invalid" },
+      { kind: "angle", degrees: -361 },
+      { kind: "angle", degrees: 360.1 },
+    ]) expect(DesktopActionSchema.safeParse(invalid).success).toBe(false);
+    const fence = new CausalFrameFence();
+    fence.recordFrame({
+      frameId: 5, captureNtpMs: 10, displayGeneration: 2,
+      widthPx: 1440, heightPx: 900, jpegBase64: "frame",
+    });
+    fence.recordNack({ revision: 1, scope: "click", latestValidFrameId: 6 });
+    expect(fence.validateDispatch(5, 2, { kind: "hold", point, button: "right" }).allowed).toBe(false);
+    expect(fence.validateDispatch(5, 2, { kind: "angle", degrees: -360 }).allowed).toBe(true);
+    fence.recordNack({ revision: 2, scope: "escape", latestValidFrameId: 6 });
+    expect(fence.validateDispatch(5, 2, { kind: "angle", degrees: 360 }).allowed).toBe(false);
+    expect(fence.validateDispatch(0, 1, { kind: "release" }).allowed).toBe(true);
+    expect(fence.validateDispatch(0, 1, { kind: "wait", milliseconds: 10 }).allowed).toBe(true);
+  });
+
+  it("validates all 19 DesktopActionSchema variants and classifies isMutatingAction accurately", () => {
     const validActions: Array<{ action: DesktopAction; mutating: boolean }> = [
       { action: { kind: "move", point: { x: 100, y: 200 }, preset: "balanced" }, mutating: true },
       {
@@ -117,7 +140,10 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
         mutating: true,
       },
       { action: { kind: "hotkey", keys: ["cmd", "shift", "p"] }, mutating: true },
-      { action: { kind: "wait", milliseconds: 250 }, mutating: true },
+      { action: { kind: "hold", point: { x: 400, y: 90 }, keys: ["Command"] }, mutating: true },
+      { action: { kind: "release" }, mutating: false },
+      { action: { kind: "angle", degrees: -123.5 }, mutating: false },
+      { action: { kind: "wait", milliseconds: 250 }, mutating: false },
       {
         action: {
           kind: "confirm",
@@ -182,7 +208,7 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
       { action: { kind: "clear_annotations", targetId: "ink_1" }, mutating: false },
     ];
 
-    expect(validActions).toHaveLength(16);
+    expect(validActions).toHaveLength(19);
     for (const { action, mutating } of validActions) {
       const parsed = DesktopActionSchema.safeParse(action);
       expect(parsed.success, `expected ${action.kind} to parse`).toBe(true);

@@ -76,7 +76,9 @@ private final class MockEventPostingBackend: EventPostingBackend, Sendable {
         button: MouseButton,
         at point: CGPoint,
         clickState: Int64,
-        userData: Int64
+        userData: Int64,
+        targetPID: pid_t?,
+        flags: CGEventFlags
     ) {
         let dragCallback = state.withLock { state -> (@Sendable (CGPoint) -> Void)? in
             state.physicalCursor = point
@@ -112,7 +114,8 @@ private final class MockEventPostingBackend: EventPostingBackend, Sendable {
         isDown: Bool,
         flags: CGEventFlags,
         unicodeText: String?,
-        userData: Int64
+        userData: Int64,
+        targetPID: pid_t?
     ) {
         let currentPeriodPref = defaultsStore?.bool(
             forKey: PeriodSubstitutionGuard.periodSubstitutionKey
@@ -844,6 +847,7 @@ struct ControlAndSafetyTests {
     }
 
     @Test("DesktopActionExecutor covers doubleClick, rightClick, scroll, clearFirst, hotkey chords, mid-hotkey emergency release, and post-interruption recovery")
+    @MainActor
     func executorAdditionalActionsAndModifierRelease() async throws {
         let defaultsStore = InMemoryDefaultsStore()
         let periodGuard = PeriodSubstitutionGuard(store: defaultsStore)
@@ -995,6 +999,7 @@ struct ControlAndSafetyTests {
             backend: backend,
             periodSubstitutionGuard: periodGuard,
             inputMonitor: e2eMonitor,
+            windowTargetResolver: WindowTargetResolver(backgroundPID: { _ in nil }),
             preserveUserCursor: true,
             animationFPS: 120.0,
             sleepBetweenFrames: false
@@ -1178,6 +1183,7 @@ struct ControlAndSafetyTests {
     }
 
     @Test("Regression #3: SafetyGuard targetScreenPoints, evaluateLive on drag.to / type.point, and layer-0 vs untitled overlay resolution")
+    @MainActor
     func safetyGuardMultiPointEvaluateLiveAndWindowLayerResolution() {
         // 1. targetScreenPoints covers .drag (from + waypoints + to) and .type(point:)
         let dragAction = DesktopAction.drag(

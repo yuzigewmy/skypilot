@@ -40,6 +40,8 @@ public final class DesktopAnnotationOverlay: NSPanel {
         canvasView.orderedIDs
     }
 
+    public var onDismissHitRectsChanged: (@MainActor () -> Void)?
+
     /// Overlay-local (flipped top-left) hit rectangles of currently visible dismiss controls.
     public var dismissHitRectsInOverlay: [CGRect] {
         canvasView.dismissHitRectsInCanvas()
@@ -262,6 +264,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     // MARK: - Mouse Hover Monitors (Click-Through Outside Dismiss Pills)
 
     private func syncMouseHoverMonitors() {
+        onDismissHitRectsChanged?()
         if activeAnnotationCount == 0 {
             removeMouseHoverMonitors()
             if !ignoresMouseEvents {

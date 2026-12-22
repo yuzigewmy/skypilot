@@ -229,6 +229,112 @@ struct ThumbnailPeekCoordinatorTests {
         }
     }
 
+    @Test("Hold uses the large view, rejects strip targets and releases through interruption and generation changes")
+    @MainActor
+    func holdRoutingAndCleanup() async throws {
+        let monitor = PhysicalInputMonitor()
+        let transport = MockWebSocketTransport()
+        let capturer = MultiDisplaySpyScreenCapturer()
+        let posted = OSAllocatedUnfairLock(initialState: [CGEventType]())
+        let appPID = getpid()
+        let executor = DesktopActionExecutor(
+            backend: CGEventPostingBackend(
+                cursorLocationProvider: { nil },
+                warpHandler: { _, _ in Issue.record("Unexpected warp") },
+                eventSink: { _ in Issue.record("Unexpected HID event") },
+                targetedEventSink: { event, pid in
+                    #expect(pid == appPID)
+                    let type = event.type
+                    posted.withLock { $0.append(type) }
+                }
+            ),
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            inputMonitor: monitor,
+            windowTargetResolver: WindowTargetResolver(backgroundPID: { _ in appPID }),
+            sleepBetweenFrames: false
+        )
+        let coordinator = SessionCoordinator(
+            initialDisplayGeometry: Self.display1, transportFactory: { transport },
+            voiceEngine: MockVoiceAudioController(), actionExecutor: executor, screenCapturer: capturer,
+            inputMonitor: monitor, safetyEvaluator: ClosureSafetyEvaluator { action, _ in
+                if case let .hold(point, _, keys) = action {
+                    #expect(point == NormalizedPoint(x: 500, y: 500))
+                    if keys == ["Return"] { return .requireConfirm(reason: "Terminal") }
+                }
+                return .allow
+            }, installHardwareEventTap: false
+        )
+        try await coordinator.startSession()
+        defer { Task { @MainActor in await coordinator.shutdown() } }
+        let layout = MultiDisplayLayout(displays: [Self.display1, Self.display2], activeDisplayID: 1)
+        let center = layout.activeDisplayCGPointToCompositeNormalized(CGPoint(x: 720, y: 450))
+        func emitFrame(_ generation: Int) {
+            capturer.emitFrame(CapturedScreenFrame(
+                frameId: generation, captureNtpMs: 10, displayGeneration: generation, geometry: Self.display1,
+                widthPx: layout.compositeWidthPx, heightPx: layout.compositeHeightPx,
+                jpegData: Data([0xFF]), multiDisplayLayout: layout
+            ))
+        }
+        func dispatch(_ id: String, _ action: DesktopAction, generation: Int = 1) async throws -> CommandResultPayload {
+            let count = transport.sentEnvelopes.count
+            transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: id, basisFrameId: generation, basisCaptureNtpMs: 10, displayGeneration: generation,
+                op: .ready, action: action
+            )))
+            let sent = await transport.waitForSentCount(count + 1)
+            return try #require(sent.compactMap(\.commandResultValue).first { $0.commandId == id })
+        }
+
+        emitFrame(1)
+        _ = await transport.waitForSentCount(2)
+        let strip = try #require(layout.thumbnails.last?.normalizedCenter)
+        #expect(try await dispatch("strip", .hold(point: strip, button: .left)).status == .error)
+        #expect(posted.withLock { $0.isEmpty })
+        let hold = DesktopAction.hold(point: center, keys: ["a"])
+        #expect(try await dispatch("h1", hold).status == .ok)
+        let confirm = try await dispatch("confirm", .confirm(confirmId: "c", point: center, title: "?", timeoutMs: 500))
+        #expect(confirm.detail == "Use release before confirm.")
+        #expect(coordinator.cursorPanel.activeConfirmationID == nil)
+        _ = try await dispatch("r1", .release)
+        #expect(try await dispatch("h2", hold).status == .ok)
+        emitFrame(2)
+        _ = await transport.waitForSentCount(8)
+        #expect(posted.withLock { $0 } == [.keyDown, .keyUp, .keyDown, .keyUp])
+        #expect(try await dispatch("mouse", .hold(point: center, button: .left), generation: 2).status == .ok)
+        #expect(try await dispatch("held-strip", .move(point: strip), generation: 2).status == .error)
+        let local = try await dispatch("terminal", .hold(point: center, keys: ["Return"]), generation: 2)
+        #expect(local.detail == "Use release before confirm.")
+        #expect(coordinator.cursorPanel.activeConfirmationID == nil)
+        _ = try await dispatch("mouse-up", .release, generation: 2)
+        #expect(posted.withLock { Array($0.suffix(2)) } == [.leftMouseDown, .leftMouseUp])
+        #expect(try await dispatch("h3", hold, generation: 2).status == .ok)
+        monitor.updateFocusRoutingSnapshot(.init(launcherIsKey: false, frontmostPID: nil))
+        #expect(!monitor.recordKeyDownEvent(userData: 0, keyCode: 0))
+        NSWorkspace.shared.notificationCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification, object: nil,
+            userInfo: [NSWorkspace.applicationUserInfoKey: NSRunningApplication.current]
+        )
+        #expect(posted.withLock { $0.last } == .keyUp)
+        let afterActivation = await transport.waitForSentCount(14)
+        #expect(afterActivation.contains {
+            if case .inputNack(_, .keyboard, _, _) = $0 { return true }
+            return false
+        })
+        #expect(try await dispatch("stale-release", .release).status == .ok)
+        #expect(try await dispatch("stale-wait", .wait(milliseconds: 0)).status == .ok)
+        try await executor.execute(hold, in: Self.display1) { _, _, _ in }
+        #expect(monitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode))
+        #expect(posted.withLock { $0.last } == .keyUp)
+        _ = await transport.waitForSentCount(17)
+        try await executor.execute(hold, in: Self.display1) { _, _, _ in }
+        transport.simulateUnexpectedDisconnect()
+        for _ in 0..<100 where coordinator.hasActiveSession {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!coordinator.hasActiveSession)
+        #expect(posted.withLock { $0.last } == .keyUp)
+    }
+
     @Test("Drawings persist per display across DesktopAnnotationOverlay snapshotsByDisplayID switches")
     @MainActor
     func drawingsPersistPerDisplayAcrossPeekSwitches() {
@@ -439,6 +545,16 @@ struct ThumbnailPeekCoordinatorTests {
         let tile2Center = layoutGen1.thumbnails[1].normalizedCenter
         #expect(layoutGen1.classifyNormalizedPoint(tile2Center) == .thumbnail(displayID: 2, index: 1))
 
+        let beforePreparation = transport.sentEnvelopes.count
+        transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+            commandId: "prepare", basisFrameId: 1, basisCaptureNtpMs: 1_700_000_001_000,
+            displayGeneration: 1, op: .ready, action: .move(point: tile2Center)
+        )))
+        let prepared = await transport.waitForSentCount(beforePreparation + 1)
+        #expect(prepared.last?.commandResultValue?.status == .ok)
+        #expect(executor.executions.count == executionsBeforeStripBg)
+        #expect(capturer.switchCalls.isEmpty)
+        #expect(capturer.cursorUpdates.last == .some(projectedCenterD1))
         let countBeforePeek = transport.sentEnvelopes.count
         transport.simulateServerEnvelope(
             .commandDispatch(
