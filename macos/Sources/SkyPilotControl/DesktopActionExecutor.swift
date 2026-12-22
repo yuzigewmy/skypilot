@@ -926,6 +926,10 @@ public final class LiveTypingTarget {
         self.field = original
     }
 
+    package func setBackgroundRouting(_ active: Bool, on monitor: PhysicalInputMonitor) {
+        if background { monitor.setAIBackgroundTargetPID(active ? pid : nil) }
+    }
+
     func validateField(_ resolver: WindowTargetResolver) throws {
         if !background && resolver.foregroundPID() != pid {
             throw DesktopActionExecutorError.targetWindowUnavailable
@@ -1111,10 +1115,6 @@ public actor DesktopActionExecutor {
         guard let target else { throw DesktopActionExecutorError.targetWindowUnavailable }
         try ensureActive(generation: target.generation)
         if let error = preflightError(for: .type(text: text)) { throw error }
-        if target.background { inputMonitor?.setAIBackgroundTargetPID(target.pid) }
-        defer {
-            if target.background { inputMonitor?.setAIBackgroundTargetPID(syncHeldState.withLock { $0.backgroundPID }) }
-        }
         if point != nil, let position = target.point {
             currentAICursorPosition = position
             await cursorUpdater(position, currentCursorAngleDegrees, false)

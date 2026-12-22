@@ -350,6 +350,85 @@ struct LiveTypingAndInkPreviewTests {
         #expect(results.last?.status == (background ? .ok : .error))
     }
 
+    enum BackgroundEnd: CaseIterable {
+        case ready, activated, cancelled, error, teardown, escape, pointer, waiting, deferred, lateConfirmation
+    }
+
+    @Test("Background keyboard routing spans live typing gaps and ends with the stream",
+          arguments: BackgroundEnd.allCases)
+    func backgroundRouting(_ end: BackgroundEnd) async throws {
+        let posted = OSAllocatedUnfairLock(initialState: 0)
+        let backend = CGEventPostingBackend(
+            cursorLocationProvider: { nil }, warpHandler: { _, _ in Issue.record("Unexpected warp") },
+            eventSink: { _ in Issue.record("Unexpected global event") },
+            targetedEventSink: { event, pid in
+                #expect(pid == 42)
+                if event.type == .keyUp { posted.withLock { $0 += 1 } }
+            }
+        )
+        let realExecutor = DesktopActionExecutor(
+            backend: backend, periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            inputMonitor: monitor, windowTargetResolver: WindowTargetResolver(
+                backgroundPID: { _ in 42 }, focusForTyping: { _, _, _ in }, foregroundPID: { 30 },
+                focusedField: { AXUIElementCreateApplication($0) },
+                fieldAtPoint: { pid, _ in AXUIElementCreateApplication(pid) }
+            ), sleepBetweenFrames: false
+        )
+        let decision: SafetyDecision = end == .deferred ? .requireConfirm(reason: "Review") : .allow
+        let coordinator = try await start(decision, backend: realExecutor)
+        defer { Task { await coordinator.shutdown() } }
+        let point = NormalizedPoint(x: 100, y: 200)
+        let unrelated = FocusRoutingSnapshot(launcherIsKey: false, frontmostPID: 30)
+        monitor.updateFocusRoutingSnapshot(unrelated)
+        frame()
+        send(.begin, .type(text: "", point: point))
+        if end == .deferred || end == .waiting {
+            frame(2)
+            try await waitFor { socket.sentEnvelopes.contains { $0.mediaFrameValue?.frameId == 2 } }
+            #expect(monitor.recordKeyDownEvent(userData: 0, keyCode: 0) == (end == .deferred))
+            return
+        }
+        send(.delta, .type(text: "a", point: point))
+        try await waitFor { posted.withLock { $0 == 1 } }
+        // The executor is idle between SSE bursts, with no more keys pending.
+        _ = await realExecutor.currentCursorAngleDegrees
+        monitor.updateFocusRoutingSnapshot(unrelated)
+        switch end {
+        case .ready:
+            #expect(!monitor.recordKeyDownEvent(userData: 0, keyCode: 0))
+            send(.ready, .type(text: "ab", point: point))
+        case .activated:
+            monitor.updateFocusRoutingSnapshot(.init(launcherIsKey: false, frontmostPID: 42))
+        case .cancelled: send(.cancelled, .type(text: "", point: point))
+        case .error: send(.delta, .type(text: "\n", point: point))
+        case .teardown: await coordinator.stopSession()
+        case .escape: #expect(monitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode))
+        case .pointer: #expect(monitor.recordPointerMoveEvent(userData: 0, location: .zero, deltaPoints: 100))
+        case .lateConfirmation:
+            send(.ready, .type(text: "a\n", point: point))
+            try await waitFor { coordinator.cursorPanel.activeConfirmationID != nil }
+            #expect(monitor.recordKeyDownEvent(userData: 0, keyCode: 0))
+        case .waiting, .deferred: return
+        }
+        if end != .teardown {
+            try await waitFor { !results.isEmpty }
+            if end == .ready { #expect(results.first?.status == .ok) }
+            if end == .activated {
+                #expect(results.first?.status == .skippedStale)
+                #expect(results.first?.partialTypedText == "a")
+                try await waitFor {
+                    socket.sentEnvelopes.contains {
+                        if case .inputNack(_, .keyboard, _, _) = $0 { return true }
+                        return false
+                    }
+                }
+            }
+        }
+        #expect(posted.withLock { $0 } == (end == .ready ? 2 : 1))
+        monitor.updateFocusRoutingSnapshot(unrelated)
+        #expect(monitor.recordKeyDownEvent(userData: 0, keyCode: 0))
+    }
+
     @Test("Secure AX hit at an unfocused point blocks typing before activation")
     func secureField() {
         let decision = SafetyGuard.evaluateLive(

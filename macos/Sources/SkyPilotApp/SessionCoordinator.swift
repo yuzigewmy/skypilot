@@ -1805,6 +1805,7 @@ public final class SessionCoordinator: ObservableObject {
             let target: LiveTypingTarget?
             if case .block = decision { target = nil }
             else { target = try actionExecutor.prepareLiveTyping(at: point, in: display) }
+            if decision == .allow { target?.setBackgroundRouting(true, on: inputMonitor) }
             activeStream = stream
             stream.task = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1827,6 +1828,7 @@ public final class SessionCoordinator: ObservableObject {
         let sent = stream.sent
         defer {
             if activeStream === stream {
+                target?.setBackgroundRouting(false, on: inputMonitor)
                 activeStream = nil
                 completedStreamIDs.insert(id)
                 if let interruption = stream.interruption { result = interruption }
@@ -1856,13 +1858,16 @@ public final class SessionCoordinator: ObservableObject {
             let current = safetyEvaluator.evaluate(action: action, in: display)
             if case .block = current { gate = current }
             if gate == .allow { gate = current }
-            if !ready && gate != .allow { continue }
+            if ready && gate == .allow && text.unicodeScalars.contains(where: { $0.value < 32 }) {
+                gate = .requireConfirm(reason: "Type text with control characters")
+            }
+            if gate != .allow {
+                target?.setBackgroundRouting(false, on: inputMonitor)
+                if !ready { continue }
+            }
             if case let .block(reason) = gate {
                 result = (.blockedSafety, reason)
                 return
-            }
-            if ready && gate == .allow && text.unicodeScalars.contains(where: { $0.value < 32 }) {
-                gate = .requireConfirm(reason: "Type text with control characters")
             }
             if case let .requireConfirm(reason) = gate, update.userConfirmed != true {
                 guard await awaitLocalSafetyConfirmation(
@@ -1880,6 +1885,7 @@ public final class SessionCoordinator: ObservableObject {
             let suffix = String(decoding: literal.utf8.dropFirst(sentBytes), as: UTF8.self)
             do {
                 if !suffix.isEmpty {
+                    if gate != .allow { target?.setBackgroundRouting(true, on: inputMonitor) }
                     try await actionExecutor.executeLiveTyping(
                         suffix, point: sentBytes == 0 ? point : nil, target: target, in: display,
                         didType: { character in sent.withLock { $0.append(character) } }
