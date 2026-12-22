@@ -89,7 +89,9 @@ fi
 if [[ -w "/Applications" ]]; then
     echo "==> Installing ${INSTALLED_APP}..."
     rm -rf "${INSTALLED_APP}"
-    cp -R "${APP_BUNDLE}" "${INSTALLED_APP}"
+    mv "${APP_BUNDLE}" "${INSTALLED_APP}"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "${APP_BUNDLE}" >/dev/null 2>&1 || true
+    echo "==> Packaged and verified: ${INSTALLED_APP}"
+else
+    echo "==> Packaged and verified: ${APP_BUNDLE}"
 fi
-
-echo "==> Packaged and verified: ${APP_BUNDLE}"

@@ -37,7 +37,7 @@ if [[ "${1:-}" == "--gateway-only" ]]; then
   exec "${MACOS_DIR}/scripts/build-gateway.sh" --gateway-only
 fi
 
-if [[ ! -x "${APP_BUNDLE}/Contents/MacOS/SkyPilot" || "${1:-}" == "--rebuild" ]]; then
+if [[ ( ! -x "/Applications/SkyPilot.app/Contents/MacOS/SkyPilot" && ! -x "${APP_BUNDLE}/Contents/MacOS/SkyPilot" ) || "${1:-}" == "--rebuild" ]]; then
   "${MACOS_DIR}/scripts/bundle-app.sh"
 else
   "${MACOS_DIR}/scripts/build-gateway.sh"
