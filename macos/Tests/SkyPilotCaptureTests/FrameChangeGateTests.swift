@@ -101,27 +101,48 @@ struct FrameChangeGateTests {
         }
     }
 
-    @Test("Switching between the stream and a screenshot of the same pattern is not a visual change")
-    func samePixels() throws {
+    @Test("Stream and one-shot captures sample the same pixels with and without a secure overlay",
+          arguments: [(1440, 900), (1024, 768), (1536, 960), (512, 320)])
+    func samePixels(_ size: (Int, Int)) throws {
+        let (width, height) = size
         var buffer: CVPixelBuffer?
-        let status = CVPixelBufferCreate(nil, 1440, 900, kCVPixelFormatType_32BGRA, nil, &buffer)
+        let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
         try #require(status == kCVReturnSuccess)
         let pixels = try #require(buffer)
         CVPixelBufferLockBaseAddress(pixels, [])
         let bytes = try #require(CVPixelBufferGetBaseAddress(pixels))
         let stride = CVPixelBufferGetBytesPerRow(pixels)
-        for row in 0..<900 {
-            memset(bytes + stride * row, row.isMultiple(of: 3) ? 255 : 0, stride)
+        for row in 0..<height {
+            let line = (bytes + stride * row).assumingMemoryBound(to: UInt32.self)
+            for x in 0..<width {
+                line[x] = (x + row).isMultiple(of: 3) ? 0xffffffff : 0xff000000
+            }
         }
         CVPixelBufferUnlockBaseAddress(pixels, [])
-        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let context = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
         let image = CIImage(cvPixelBuffer: pixels)
         let cg = try #require(context.createCGImage(image, from: image.extent))
         let stream = FrameChangeGate.luma(of: image, context: context)
         let screenshot = FrameChangeGate.luma(of: CIImage(cgImage: cg), context: context)
         var gate = FrameChangeGate()
         _ = gate.publish(try required(gate.evaluate(stream, at: start)))
-        #expect(gate.evaluate(screenshot, at: start + .milliseconds(100)) == nil)
+        #expect(gate.evaluate(screenshot, at: start + .milliseconds(100))?.blocks == nil)
+        // A one-pixel mask outside the sampled columns exercises the lazy Core Image path.
+        let edge = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 1, width: 1, height: 1))
+        let composite = FrameChangeGate.luma(of: edge.composited(over: image), context: context)
+        #expect(gate.evaluate(composite, at: start + .milliseconds(150))?.blocks == nil)
+
+        let display = DisplayGeometry(id: 1, originX: 0, originY: 0, widthPoints: Double(width),
+                                      heightPoints: Double(height), scaleFactor: 1)
+        let field = CGRect(x: 44, y: 64, width: 152, height: 32)
+        let redactor = try #require(SecureFieldRedactor(rects: [field], focusedRect: field,
+                                                       secureInput: true, displays: [display]))
+        let masked = try #require(redactor.redact(image, on: display))
+        let still = try #require(redactor.redact(cg, on: display, context: context))
+        let live = FrameChangeGate.luma(of: masked, context: context)
+        let refresh = FrameChangeGate.luma(of: CIImage(cgImage: still), context: context)
+        _ = gate.publish(try required(gate.evaluate(live, at: start + .milliseconds(200))))
+        #expect(gate.evaluate(refresh, at: start + .milliseconds(300))?.blocks == nil)
     }
 
     @Test("Core Image composites and native BGRA samples both use top-left coordinates")

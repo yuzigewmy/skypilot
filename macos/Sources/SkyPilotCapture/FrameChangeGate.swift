@@ -91,6 +91,10 @@ struct FrameChangeGate {
 
         // Use the same point samples for snapshots, multi-display images and privacy masks.
         let bounds = CGRect(x: 0, y: 0, width: 256, height: 160)
+        // At exact pixel boundaries sample right/down like integer BGRA indexing. The
+        // bias is smaller than the nearest non-tie (1/512 of a source pixel).
+        let transform = CGAffineTransform(scaleX: 256 / image.extent.width, y: 160 / image.extent.height)
+            .translatedBy(x: -1.0 / 1024, y: 1.0 / 1024)
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
         var bytes = [UInt8](repeating: 0, count: 256 * 160 * 4)
         return bytes.withUnsafeMutableBytes { pixels in
@@ -99,11 +103,9 @@ struct FrameChangeGate {
                                    bitsPerComponent: 8, bytesPerRow: 256 * 4, space: colorSpace,
                                    bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
                 ctx.interpolationQuality = .none
-                ctx.draw(cg, in: bounds)
+                ctx.draw(cg, in: image.extent.applying(transform))
             } else {
-                let scaled = image.samplingNearest().transformed(by: CGAffineTransform(
-                    scaleX: 256 / image.extent.width, y: 160 / image.extent.height
-                ), highQualityDownsample: false)
+                let scaled = image.samplingNearest().transformed(by: transform, highQualityDownsample: false)
                 context.render(scaled, toBitmap: pixels.baseAddress!, rowBytes: 256 * 4,
                                bounds: bounds, format: .BGRA8, colorSpace: colorSpace)
             }
