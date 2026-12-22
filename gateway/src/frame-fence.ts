@@ -9,6 +9,7 @@ import {
 export interface RecordedFrame {
   frameId: number;
   captureNtpMs: number;
+  sentAtNtpMs?: number;
   displayGeneration: number;
   jpegBase64: string;
   widthPx: number;
@@ -40,6 +41,7 @@ export class CausalFrameFence {
   private minimumValidFrameId = 1;
   private lastEscapeMinimumFrameId = 0;
   private latestNackRevision = 0;
+  private lastChangedFrameId = 0;
 
   public recordFrame(meta: RecordedFrame): void {
     if (
@@ -73,6 +75,7 @@ export class CausalFrameFence {
       this.minimumValidFrameId = Math.max(this.minimumValidFrameId, meta.frameId);
     }
 
+    if (meta.changedRect) this.lastChangedFrameId = meta.frameId;
     this.currentFrame = { ...meta };
   }
 
@@ -136,8 +139,20 @@ export class CausalFrameFence {
     return { allowed: true };
   }
 
-  public latestFrame(): RecordedFrame | null {
-    return this.currentFrame ? { ...this.currentFrame } : null;
+  public latestFrame(after?: { frameId: number; completedAtNtpMs: number }): RecordedFrame | null {
+    const frame = this.currentFrame;
+    if (!frame) return null;
+    if (after) {
+      // Both timestamps come from the client. Transport can deliver an old capture after completion.
+      const sent = frame.sentAtNtpMs ?? frame.captureNtpMs;
+      const captureLag = Math.max(0, sent - frame.captureNtpMs);
+      if (frame.frameId <= after.frameId || sent - after.completedAtNtpMs <= captureLag) return null;
+    }
+    return { ...frame };
+  }
+
+  public changedSince(frameId: number): boolean {
+    return this.lastChangedFrameId > frameId;
   }
 
   public getMinimumValidFrameId(): number {

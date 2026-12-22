@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { CuaRunner } from "../src/cua-runner.js";
+import { CausalFrameFence } from "../src/frame-fence.js";
 import { SemanticResolver } from "../src/ax-resolver.js";
 import { CommandResultEnvelopeSchema } from "../src/protocol.js";
 
@@ -74,9 +76,11 @@ describe("SemanticResolver", () => {
   it("replaces DIFF and unchanged baselines without resurrecting a late, failed or absent snapshot", async () => {
     const ax = new SemanticResolver();
     const result = { type: "command.result", commandId: "inspect", status: "ok", axControls: snapshot } as const;
-    const late = ax.inspect(Promise.resolve(result));
+    let finish!: (value: typeof result) => void;
+    const late = ax.inspect(new Promise(resolve => { finish = resolve; }));
     const fresh = { ...snapshot, lineageId: "window2", controls: [button("Cancel")] };
     await ax.inspect(Promise.resolve({ ...result, axSnapshot: "DIFF:\n...", axControls: fresh }));
+    finish(result);
     await late;
     expect(ax.current(snapshot)).toEqual(fresh);
     await ax.inspect(Promise.resolve({ ...result, axSnapshot: "[unchanged]", axControls: { ...fresh, controls: [] } }));
@@ -86,5 +90,33 @@ describe("SemanticResolver", () => {
     await ax.inspect(Promise.resolve(result));
     await ax.inspect(Promise.resolve({ ...result, axControls: undefined }));
     expect(ax.current(snapshot)).toBeUndefined();
+  });
+
+  it.each([42, 43])("refreshes CUA bounds after an action and stamps the resolved frame %i", async frameId => {
+    const fence = new CausalFrameFence();
+    const frame = { frameId: 42, displayGeneration: 3, captureNtpMs: 1000, widthPx: 900, heightPx: 600, jpegBase64: "red" };
+    fence.recordFrame(frame);
+    const dispatched: string[] = [];
+    const runner = new CuaRunner({
+      fence, autoInspectOnStart: true,
+      adapter: { modelName: "mock", nextTurn: async () => {
+        fence.recordFrame({ ...frame, frameId });
+        return { interactionId: "a", calls: [
+          { id: "click", name: "click", args: { x: 56, y: 83 } },
+          { id: "mark", name: "draw_screen_annotation", args: { kind: "box", targetDescription: "保存", done: true } },
+        ] };
+      } },
+      callbacks: {
+        dispatchAndAwaitResult: async ({ action, basisFrame }) => {
+          dispatched.push(action.kind + "@" + basisFrame.frameId);
+          const result = { type: "command.result", status: "ok", commandId: "cmd" } as const;
+          return action.kind === "inspect"
+            ? { ...result, axControls: { ...snapshot, frameId: basisFrame.frameId } } : result;
+        },
+        dispatchConfirmAndAwaitDecision: async () => "rejected",
+      },
+    });
+    await runner.run({ goal: "mark Save", maxSteps: 1 });
+    expect(dispatched).toEqual(["inspect@42", "click@42", "inspect@" + frameId, "shape@" + frameId]);
   });
 });

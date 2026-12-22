@@ -439,7 +439,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
     case release
     case angle(degrees: Double)
     case wait(milliseconds: Int)
-    case inspect(localOnly: Bool)
+    case inspect(localOnly: Bool = false, point: NormalizedPoint? = nil)
     case confirm(
         confirmId: String,
         point: NormalizedPoint,
@@ -694,7 +694,10 @@ public enum DesktopAction: Codable, Sendable, Equatable {
             self = .wait(milliseconds: milliseconds)
 
         case .inspect:
-            self = .inspect(localOnly: try container.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false)
+            self = .inspect(
+                localOnly: try container.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false,
+                point: try container.decodeIfPresent(NormalizedPoint.self, forKey: .point)
+            )
 
         case .confirm:
             let confirmId = try container.decode(String.self, forKey: .confirmId)
@@ -862,8 +865,9 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case let .wait(milliseconds):
             try container.encode(milliseconds, forKey: .milliseconds)
 
-        case let .inspect(localOnly):
+        case let .inspect(localOnly, point):
             if localOnly { try container.encode(true, forKey: .localOnly) }
+            try container.encodeIfPresent(point, forKey: .point)
 
         case let .confirm(confirmId, point, title, timeoutMs):
             try container.encode(confirmId, forKey: .confirmId)
@@ -928,6 +932,7 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
     public let changedRect: NormalizedRect?
     public let busyAnimation: Bool?
     public let frontmostBundleId: String?
+    public package(set) var sentAtNtpMs: Int64?
 
     public init(
         frameId: Int,
@@ -942,7 +947,8 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         isPeekingDisplay: Bool? = nil,
         changedRect: NormalizedRect? = nil,
         busyAnimation: Bool? = nil,
-        frontmostBundleId: String? = nil
+        frontmostBundleId: String? = nil,
+        sentAtNtpMs: Int64? = nil
     ) {
         self.frameId = frameId
         self.captureNtpMs = captureNtpMs
@@ -957,6 +963,7 @@ public struct MediaFramePayload: Codable, Sendable, Equatable {
         self.changedRect = changedRect
         self.busyAnimation = busyAnimation
         self.frontmostBundleId = frontmostBundleId
+        self.sentAtNtpMs = sentAtNtpMs
     }
 
     public var hasMultiDisplayMetadata: Bool {
@@ -1007,6 +1014,8 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
     public let axControls: AXControlSnapshot?
     public let newDisplayGeneration: Int?
     public let partialTypedText: String?
+    public let actionCompletedAtNtpMs: Int64?
+    public let reticleJpegBase64: String?
 
     public init(
         commandId: String,
@@ -1015,7 +1024,9 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
         axSnapshot: String? = nil,
         axControls: AXControlSnapshot? = nil,
         newDisplayGeneration: Int? = nil,
-        partialTypedText: String? = nil
+        partialTypedText: String? = nil,
+        actionCompletedAtNtpMs: Int64? = nil,
+        reticleJpegBase64: String? = nil
     ) {
         self.commandId = commandId
         self.status = status
@@ -1024,6 +1035,8 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
         self.axControls = axControls
         self.newDisplayGeneration = newDisplayGeneration
         self.partialTypedText = partialTypedText
+        self.actionCompletedAtNtpMs = actionCompletedAtNtpMs
+        self.reticleJpegBase64 = reticleJpegBase64
     }
 }
 
@@ -1062,7 +1075,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     case confirmDecision(confirmId: String, approved: Bool)
 
     public static func mediaFrame(_ payload: MediaFramePayload) -> ClientEnvelope {
-        if payload.hasMultiDisplayMetadata || payload.changedRect != nil || payload.busyAnimation != nil || payload.frontmostBundleId != nil {
+        if payload.hasMultiDisplayMetadata || payload.changedRect != nil || payload.busyAnimation != nil
+            || payload.frontmostBundleId != nil || payload.sentAtNtpMs != nil {
             return .mediaFramePayload(payload)
         }
         return .mediaFrame(
@@ -1076,7 +1090,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     }
 
     public static func commandResult(_ payload: CommandResultPayload) -> ClientEnvelope {
-        if payload.newDisplayGeneration != nil || payload.partialTypedText != nil || payload.axControls != nil {
+        if payload.newDisplayGeneration != nil || payload.partialTypedText != nil || payload.axControls != nil
+            || payload.actionCompletedAtNtpMs != nil || payload.reticleJpegBase64 != nil {
             return .commandResultPayload(payload)
         }
         return .commandResult(
@@ -1177,6 +1192,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case changedRect
         case busyAnimation
         case frontmostBundleId
+        case sentAtNtpMs
         case text
         case revision
         case scope
@@ -1189,6 +1205,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case axControls
         case newDisplayGeneration
         case partialTypedText
+        case actionCompletedAtNtpMs
+        case reticleJpegBase64
         case confirmId
         case approved
     }
@@ -1289,7 +1307,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     isPeekingDisplay: isPeekingDisplay,
                     changedRect: changedRect,
                     busyAnimation: busyAnimation,
-                    frontmostBundleId: try container.decodeIfPresent(String.self, forKey: .frontmostBundleId)
+                    frontmostBundleId: try container.decodeIfPresent(String.self, forKey: .frontmostBundleId),
+                    sentAtNtpMs: try container.decodeIfPresent(Int64.self, forKey: .sentAtNtpMs)
                 )
             )
 
@@ -1348,7 +1367,9 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     axSnapshot: try container.decodeIfPresent(String.self, forKey: .axSnapshot),
                     axControls: try container.decodeIfPresent(AXControlSnapshot.self, forKey: .axControls),
                     newDisplayGeneration: newDisplayGeneration,
-                    partialTypedText: try container.decodeIfPresent(String.self, forKey: .partialTypedText)
+                    partialTypedText: try container.decodeIfPresent(String.self, forKey: .partialTypedText),
+                    actionCompletedAtNtpMs: try container.decodeIfPresent(Int64.self, forKey: .actionCompletedAtNtpMs),
+                    reticleJpegBase64: try container.decodeIfPresent(String.self, forKey: .reticleJpegBase64)
                 )
             )
 
@@ -1411,6 +1432,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.changedRect, forKey: .changedRect)
             try container.encodeIfPresent(payload.busyAnimation, forKey: .busyAnimation)
             try container.encodeIfPresent(payload.frontmostBundleId, forKey: .frontmostBundleId)
+            try container.encodeIfPresent(payload.sentAtNtpMs, forKey: .sentAtNtpMs)
 
         case let .inputText(text):
             try container.encode(MessageType.inputText, forKey: .type)
@@ -1439,6 +1461,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.axControls, forKey: .axControls)
             try container.encodeIfPresent(payload.newDisplayGeneration, forKey: .newDisplayGeneration)
             try container.encodeIfPresent(payload.partialTypedText, forKey: .partialTypedText)
+            try container.encodeIfPresent(payload.actionCompletedAtNtpMs, forKey: .actionCompletedAtNtpMs)
+            try container.encodeIfPresent(payload.reticleJpegBase64, forKey: .reticleJpegBase64)
 
         case let .confirmDecision(confirmId, approved):
             try container.encode(MessageType.confirmDecision, forKey: .type)

@@ -233,6 +233,11 @@ final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
     private var _excludedHistory: [Set<CGWindowID>] = []
     private var frameHandler: (@Sendable (CapturedScreenFrame) -> Void)?
     var stubbedCaptureNowFrame: CapturedScreenFrame?
+    var reticle: (@Sendable (NormalizedPoint, DisplayGeometry, Int) -> Data?)?
+
+    func captureReticle(at point: NormalizedPoint, in display: DisplayGeometry, generation: Int) async -> Data? {
+        reticle?(point, display, generation)
+    }
 
     var isStarted: Bool {
         lock.lock()
@@ -839,14 +844,17 @@ struct SessionCoordinatorClosedLoopTests {
 
         let afterFrame = await h.transport.waitForSentCount(2)
         #expect(afterFrame.count >= 2)
+        let sentAt = try #require(afterFrame[1].mediaFrameValue?.sentAtNtpMs)
+        #expect(sentAt >= frame1.captureNtpMs)
         #expect(
-            afterFrame[1] == .mediaFrame(
+            afterFrame[1].mediaFrameValue == MediaFramePayload(
                 frameId: 1,
                 captureNtpMs: 1_700_000_000_100,
                 displayGeneration: 1,
                 widthPx: 1440,
                 heightPx: 900,
-                jpegBase64: jpegBytes.base64EncodedString()
+                jpegBase64: jpegBytes.base64EncodedString(),
+                sentAtNtpMs: sentAt
             )
         )
 
@@ -1195,11 +1203,8 @@ struct SessionCoordinatorClosedLoopTests {
 
         let afterFresh = await h.transport.waitForSentCount(6)
         #expect(h.executor.executedActions == [.click(point: NormalizedPoint(x: 500, y: 500), button: .left)])
-        #expect(
-            afterFresh.contains(
-                .commandResult(commandId: "cmd_fresh_click", status: .ok, detail: nil, axSnapshot: nil)
-            )
-        )
+        let result = try #require(afterFresh.compactMap(\.commandResultValue).first { $0.commandId == "cmd_fresh_click" })
+        #expect(result.status == .ok && result.detail == nil && result.axSnapshot == nil && result.actionCompletedAtNtpMs != nil)
     }
 
     @Test("Confirm dispatch presents pill, emits confirm.decision on approval/Escape, and dismisses silently on op: .cancelled")
@@ -1309,6 +1314,49 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(hasEscapeNack)
     }
 
+    @Test("Click errors and inspect reticles are projected against the active large view")
+    @MainActor
+    func clickPreflightAndReticle() async throws {
+        let h = makeHarness()
+        let second = DisplayGeometry(id: 2, originX: -1001, originY: 0, widthPoints: 1001, heightPoints: 1001, scaleFactor: 1)
+        let layout = MultiDisplayLayout(displays: [Self.sampleDisplay, second], activeDisplayID: 2, isPeekingDisplay: true)
+        let center = CGPoint(x: -501, y: 500)
+        let point = layout.activeDisplayCGPointToCompositeNormalized(center)
+        h.capturer.reticle = { local, display, generation in
+            #expect(layout.classifyNormalizedPoint(point) == .largeView(localNormalized: local))
+            #expect(display == second && generation == 3)
+            return Data([1, 2, 3])
+        }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 10, captureNtpMs: 1, displayGeneration: 3, geometry: second,
+            widthPx: 1000, heightPx: 1132, jpegData: Data([1]), multiDisplayLayout: layout
+        ))
+        _ = await h.transport.waitForSentCount(2)
+        func run(_ action: DesktopAction) async throws -> CommandResultPayload {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "preflight-\(count)", basisFrameId: 10, basisCaptureNtpMs: 1, displayGeneration: 3,
+                op: .ready, action: action
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            return try #require(sent.last?.commandResultValue)
+        }
+        h.executor.nextError = AXWindowInspector.ClickIssue.disabled
+        let disabled = try await run(.click(point: point))
+        #expect(disabled.status == .error && disabled.detail == "target_disabled")
+        h.executor.nextError = AXWindowInspector.ClickIssue.nearby(center)
+        let suggestion = try await run(.click(point: point))
+        #expect(suggestion.status == .error && suggestion.detail == "target_nearby \(point.x) \(point.y)")
+        #expect(h.executor.executedActions.isEmpty)
+        let crop = try await run(.inspect(point: point))
+        #expect(crop.status == .ok && crop.reticleJpegBase64 == "AQID" && crop.axSnapshot != nil)
+        let tile = try await run(.inspect(point: layout.thumbnails[0].normalizedCenter))
+        #expect(tile.reticleJpegBase64 == nil)
+        #expect(try await run(.inspect).reticleJpegBase64 == nil)
+    }
+
     @Test("Every inspect carries a fresh local AX control list independent of the incremental text")
     @MainActor
     func inspectAXControlsWire() async throws {
@@ -1353,8 +1401,11 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(try JSONDecoder().decode(DesktopAction.self, from: JSONEncoder().encode(local)) == local)
         let automatic = try await inspect(local)
         let first = try await inspect()
-        #expect(automatic.axSnapshot == nil && automatic.axControls == first.axControls)
+        #expect(automatic.axSnapshot == first.axSnapshot && automatic.axControls == first.axControls)
         let diff = try await inspect()
+        let latest = try await inspect(local)
+        #expect(latest.axSnapshot?.hasPrefix("TREE:\n") == true)
+        #expect(latest.axSnapshot?.contains("Save 9") == false)
         let unchanged = try await inspect()
         #expect(first.axSnapshot?.hasPrefix("TREE:\n") == true)
         #expect(diff.axSnapshot?.hasPrefix("DIFF:\n") == true)
@@ -1674,11 +1725,8 @@ struct SessionCoordinatorClosedLoopTests {
 
         let afterLocalApprove = await h.transport.waitForSentCount(7)
         #expect(h.executor.executedActions == [.hotkey(keys: ["Command", "Q"])])
-        #expect(
-            afterLocalApprove.contains(
-                .commandResult(commandId: "cmd_hotkey_approve", status: .ok, detail: nil, axSnapshot: nil)
-            )
-        )
+        let result = try #require(afterLocalApprove.compactMap(\.commandResultValue).first { $0.commandId == "cmd_hotkey_approve" })
+        #expect(result.status == .ok && result.detail == nil && result.axSnapshot == nil && result.actionCompletedAtNtpMs != nil)
 
         // Excluded window IDs include any visible SkyPilot panel window numbers.
         let expectedExcluded = h.coordinator.currentExcludedWindowIDs()
@@ -1777,11 +1825,8 @@ struct SessionCoordinatorClosedLoopTests {
         }
         #expect(!anyNacks)
         #expect(h.executor.executedActions == [.hotkey(keys: ["Command", "Q"])])
-        #expect(
-            sentAfterApprove.contains(
-                .commandResult(commandId: "cmd_confirm_gate", status: .ok, detail: nil, axSnapshot: nil)
-            )
-        )
+        let result = try #require(sentAfterApprove.compactMap(\.commandResultValue).first { $0.commandId == "cmd_confirm_gate" })
+        #expect(result.status == .ok && result.detail == nil && result.axSnapshot == nil && result.actionCompletedAtNtpMs != nil)
 
         // 4. Verify negative gate boundaries directly: while gate is active, modified Cmd+Tab,
         //    clicks outside pillScreenFrame (+4pt), and Esc MUST still fire human interruption!
@@ -1992,11 +2037,8 @@ struct SessionCoordinatorClosedLoopTests {
             )
         )
         let afterReconnectClick = await h.transport.waitForSentCount(countBeforeFrame1 + 2)
-        #expect(
-            afterReconnectClick.contains(
-                .commandResult(commandId: "cmd_reconnected_click", status: .ok, detail: nil, axSnapshot: nil)
-            )
-        )
+        let result = try #require(afterReconnectClick.compactMap(\.commandResultValue).first { $0.commandId == "cmd_reconnected_click" })
+        #expect(result.status == .ok && result.detail == nil && result.axSnapshot == nil && result.actionCompletedAtNtpMs != nil)
     }
 
     @Test("Cross-subsystem alignment: clickCount 1..3, userConfirmed no-double-pill, server confirm timeout/block/quiet-period/micro-drag, MISSING_API_KEY persistence, empty transcript guard, streaming annotation fallback ID + cancel, scroll warp, and UTF-16 clamping")
@@ -2281,11 +2323,8 @@ struct SessionCoordinatorClosedLoopTests {
         let afterPreconfirmed = await h.transport.waitForSentCount(4)
         #expect(h.coordinator.cursorPanel.activeConfirmationID == nil)
         #expect(h.executor.executedActions == [.hotkey(keys: ["Command", "Q"])])
-        #expect(
-            afterPreconfirmed.contains(
-                .commandResult(commandId: "cmd_preconfirmed_hotkey", status: .ok, detail: nil, axSnapshot: nil)
-            )
-        )
+        let result = try #require(afterPreconfirmed.compactMap(\.commandResultValue).first { $0.commandId == "cmd_preconfirmed_hotkey" })
+        #expect(result.status == .ok && result.detail == nil && result.axSnapshot == nil && result.actionCompletedAtNtpMs != nil)
 
         // Item 3C & 3B: present server .confirm, verify micro-drag inside pill (+8pt) is suppressed,
         // and verify local fallback timeout does NOT send confirm.decision(approved: false)!

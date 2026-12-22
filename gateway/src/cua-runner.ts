@@ -4,6 +4,7 @@ import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { SemanticResolver } from "./ax-resolver.js";
+import { browserForBundleId } from "./instant-router.js";
 import { launchMacApplication, launchMacUrl } from "./macos-open.js";
 import {
   isSymbolicHotkey,
@@ -40,6 +41,7 @@ export interface CuaFunctionResult {
   name: string;
   result: Record<string, unknown>;
   screenshot?: CuaScreenshot;
+  reticle?: { caption: string; dataBase64: string };
   isError?: boolean;
 }
 
@@ -279,6 +281,12 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
             data: fr.screenshot.dataBase64,
             mime_type: fr.screenshot.mimeType,
           });
+        }
+        if (fr.reticle) {
+          subcontent.push(
+            { type: "text", text: fr.reticle.caption },
+            { type: "image", data: fr.reticle.dataBase64, mime_type: "image/jpeg" },
+          );
         }
         return {
           type: "function_result",
@@ -838,7 +846,10 @@ function mapCuaCallToDesktopActionsInner(
     case "inspect_active_window":
     case "inspect":
       return {
-        actions: [{ kind: "inspect" }],
+        actions: [{
+          kind: "inspect",
+          ...(args.point || (args.x !== undefined && args.y !== undefined) ? { point: pointFromArgs() } : {}),
+        }],
         intent,
         safetyDecision,
         isTerminalDone: false,
@@ -983,6 +994,35 @@ export function hasMeaningfulFrameChange(
   return false;
 }
 
+function nearby(a: NormalizedPoint, b: NormalizedPoint, frame: RecordedFrame): boolean {
+  return Math.hypot((a.x - b.x) * frame.widthPx / 1000, (a.y - b.y) * frame.heightPx / 1000) <= 24;
+}
+
+function isBrowser(frame: RecordedFrame, tree?: string): boolean {
+  return Boolean(browserForBundleId(frame.frontmostBundleId)) ||
+    /^TREE:\nAX(?:Window|Application) "(?:Safari|Google Chrome|Firefox|Microsoft Edge|Brave Browser|Arc)\b/i.test(tree ?? "");
+}
+
+function browserChanges(before: string, after: string, point?: NormalizedPoint): string[] {
+  const hints: string[] = [];
+  const address = (tree: string) => tree.match(/^\s*AX(?:TextField|ComboBox|SearchField)\b[^\n]*(?:address|location|smart search|search or enter|地址|网址|智能搜索|url)[^\n]*value="([^"]+)"/im)?.[1];
+  const oldURL = address(before), newURL = address(after);
+  if (oldURL && newURL) {
+    hints.push(oldURL === newURL ? "AX address bar URL unchanged." : "AX address bar URL changed.");
+  }
+  if (point) {
+    const playback = (tree: string) => {
+      const buttons = [...tree.matchAll(/^\s*AXButton "(Play|Pause|播放|暂停)(?: [^"]*)?"(.*)$/gim)];
+      const button = buttons.find(b => b[2]?.includes(`@(${point.x},${point.y})`)) ??
+        (buttons.length === 1 ? buttons[0] : undefined);
+      return button && (/^(?:play|播放)$/i.test(button[1]!) ? "Play" : "Pause");
+    };
+    const from = playback(before), to = playback(after);
+    if (from && to && from !== to) hints.push(`AX playback button changed from ${from} to ${to}.`);
+  }
+  return hints;
+}
+
 export function formatSkydivePromptMetadata(params: {
   frame: RecordedFrame;
   cursorPosition: NormalizedPoint | null;
@@ -992,6 +1032,7 @@ export function formatSkydivePromptMetadata(params: {
   sawStaleInterruption?: boolean;
   memoryLoopNudge?: boolean;
   initialAxSnapshot?: string;
+  feedback?: string[];
   partialTypedText?: string;
   memoryContext?: string;
 }): string {
@@ -1004,6 +1045,10 @@ export function formatSkydivePromptMetadata(params: {
   ];
 
   lines.push("Held modifiers: " + (params.heldModifiers?.join("+") || "none"));
+  if (isBrowser(params.frame, params.initialAxSnapshot)) {
+    lines.push("In a multi-tab browser, use ⌘W to close one page. ⌘Q quits the entire browser.");
+  }
+  if (params.feedback) lines.push(...params.feedback);
 
   if (params.frame.changedRect) {
     const { x1, y1, x2, y2 } = params.frame.changedRect;
@@ -1150,6 +1195,7 @@ export class CuaRunner {
   private readonly autoInspectOnStart: boolean;
 
   private activeAbortController: AbortController | null = null;
+  private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
   private partialTypedText?: string;
   private previewReceipt?: Promise<void>;
@@ -1290,6 +1336,28 @@ export class CuaRunner {
       if (this.autoInspectOnStart && !signal.aborted) {
         initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550);
       }
+      const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
+      let axTree: string | undefined;
+      let observedAX = false;
+      const observeAX = (text?: string) => {
+        if (!text) return;
+        observedAX = true;
+        if (text === "[unchanged]") return;
+        // The client's canonical baseline excludes focus and selection footers.
+        const tree = text.split(/\n(?:The focused UI element is |Selected text: )/, 1)[0];
+        if (text.startsWith("DIFF:") || (axTree && tree !== axTree)) clicks.length = 0;
+        axTree = text.startsWith("TREE:") ? tree : undefined;
+      };
+      observeAX(initialAxSnapshot);
+      if (!axTree && isBrowser(basisFrame, initialAxSnapshot) && initialAxSnapshot &&
+          (initialAxSnapshot === "[unchanged]" || initialAxSnapshot.startsWith("DIFF:"))) {
+        observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true));
+        signal.throwIfAborted();
+      }
+      const visualChange = (before: RecordedFrame, after: RecordedFrame) =>
+        before.displayGeneration !== after.displayGeneration || before.frontmostBundleId !== after.frontmostBundleId ||
+        this.fence.changedSince(before.frameId) ||
+        (after.sentAtNtpMs === undefined && hasMeaningfulFrameChange(before.jpegBase64, after.jpegBase64));
 
       let lastInjectedMemoryGeneration = this.taskStore
         ? this.taskStore.getGeneration()
@@ -1391,11 +1459,25 @@ export class CuaRunner {
         }
 
         const functionResults: CuaFunctionResult[] = [];
+        const turnBasis = basisFrame;
         let sawStaleThisTurn = false;
         let requiredNextDisplayGeneration: number | undefined;
         let allCallsSucceeded = true;
         let terminalDoneRequested = false;
         let performedMutatingGuiAction = false;
+        let needsNewFrame = false;
+        const observeAfterAction = async () => {
+          const fresh = await this.waitForValidFrame(this.postActionFrameWaitMs, signal);
+          signal.throwIfAborted();
+          if (!fresh) {
+            return { status: "skipped_stale", summary: "No frame captured after the action.", stepsExecuted, skippedStaleCount } as const;
+          }
+          basisFrame = fresh;
+          needsNewFrame = false;
+        };
+        const feedback: string[] = [];
+        let checkBrowser = false;
+        let browserClick: NormalizedPoint | undefined;
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
         let lastExecutedIntent: string | undefined;
 
@@ -1492,10 +1574,18 @@ export class CuaRunner {
               } else {
                 throw new Error("Provide appName and/or url.");
               }
+              // The local launcher shares the Mac's wall clock but has no command.result.
+              if (basisFrame.sentAtNtpMs !== undefined) {
+                this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: Date.now() };
+              }
               await new Promise((r) => setTimeout(r, 450));
               stepsExecuted += 1;
               guiActionsExecuted += 1;
               performedMutatingGuiAction = true;
+              needsNewFrame = true;
+              clicks.length = 0;
+              checkBrowser = url.length > 0;
+              observedAX = false;
               lastExecutedIntent = intent ?? lastExecutedIntent;
               terminalDoneRequested = call.args.done === true;
               recentConfirmedCommands.push(
@@ -1523,9 +1613,17 @@ export class CuaRunner {
           }
 
           const target = annotationTargetDescription(call.name, call.args);
+          if (needsNewFrame && this.afterAction && (target || call.name === "take_screenshot" ||
+              call.name === "inspect" || call.name === "inspect_active_window")) {
+            const stale = await observeAfterAction();
+            if (stale) return stale;
+          }
+          const bounds = target ? await this.annotationBounds(target, signal) : undefined;
+          const resolvedFrame = bounds ? this.getValidLatestFrame() : null;
+          const matched = resolvedFrame && this.ax.current(resolvedFrame);
           const mapped = mapCuaCallToDesktopActions(call.name, call.args, {
             maxWaitMs: this.maxWaitMs,
-            axBounds: target ? await this.annotationBounds(target, signal) : undefined,
+            axBounds: matched ? bounds : undefined,
           });
 
           if (
@@ -1593,6 +1691,7 @@ export class CuaRunner {
           let callStatus: CommandResultEnvelope["status"] = "ok";
           let callDetail: string | undefined;
           let callAxSnapshot: string | undefined;
+          let reticle: CuaFunctionResult["reticle"];
           let callNewDisplayGeneration: number | undefined;
 
           for (const action of mapped.actions) {
@@ -1607,16 +1706,46 @@ export class CuaRunner {
               callDetail = inspectResult.detail;
               callAxSnapshot = inspectResult.axSnapshot;
               if (inspectResult.status === "ok") {
+                observeAX(callAxSnapshot);
+                if (action.point && inspectResult.reticleJpegBase64) {
+                  reticle = {
+                    caption: `320×240 native crop. The magenta crosshair marks @(${action.point.x},${action.point.y}) on the full desktop. Keep using full desktop coordinates.`,
+                    dataBase64: inspectResult.reticleJpegBase64,
+                  };
+                }
                 guiActionsExecuted += 1;
                 recentConfirmedCommands.push("inspect_active_window() [ok]");
               }
               continue;
             }
 
-            // 1. Validate CausalFrameFence BEFORE any confirm or mutating dispatch!
+            if (action.kind === "click" && clicks.length) {
+              const last = clicks.at(-1)!;
+              if (needsNewFrame && this.afterAction && nearby(last.point, action.point, basisFrame)) {
+                const stale = await observeAfterAction();
+                if (stale) return stale;
+              }
+              const current = this.getValidLatestFrame() ?? basisFrame;
+              if (!nearby(last.point, action.point, current) ||
+                  last.revision !== this.fence.getLatestNackRevision() || visualChange(last.frame, current)) {
+                clicks.length = 0;
+              } else if (!observedAX && (this.autoInspectOnStart || axTree || current.sentAtNtpMs !== undefined)) {
+                observeAX(await this.tryFastInspectSnapshot(current, signal, this.postActionFrameWaitMs, true));
+                signal.throwIfAborted();
+              }
+              if (clicks.length === 2 && clicks.every(c => nearby(c.point, action.point, current)) &&
+                  !visualChange(last.frame, this.getValidLatestFrame() ?? current)) {
+                callStatus = "error";
+                callDetail = "repeated_click";
+                feedback.push("Two clicks within 24px produced no visual or AX change. Use a keyboard shortcut, inspect_active_window with x and y to zoom in, or choose another path.");
+                break;
+              }
+            }
+
+            // The model saw the original turn basis, even if an in-batch observation advanced the frame.
             const fenceCheck = this.fence.validateDispatch(
-              basisFrame.frameId,
-              basisFrame.displayGeneration,
+              turnBasis.frameId,
+              turnBasis.displayGeneration,
               action,
             );
             if (!fenceCheck.allowed) {
@@ -1713,6 +1842,7 @@ export class CuaRunner {
             }
 
             // 3. Dispatch validated action to macOS client
+            if (isMutatingAction(action)) this.ax.invalidate();
             let execResult: CommandResultEnvelope;
             if (preview) {
               preview.ready = true;
@@ -1723,7 +1853,7 @@ export class CuaRunner {
               this.streamGeneration = undefined;
             } else {
               execResult = await this.callbacks.dispatchAndAwaitResult({
-                basisFrame,
+                basisFrame: matched ? resolvedFrame! : basisFrame,
                 action,
                 intent: mapped.intent,
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
@@ -1735,6 +1865,22 @@ export class CuaRunner {
             callDetail = execResult.detail;
 
             if (execResult.status === "ok") {
+              needsNewFrame = true;
+              if (isMutatingAction(action)) {
+                observedAX = false;
+                if (action.kind === "click" && !execResult.newDisplayGeneration) {
+                  if (clicks.length === 2) clicks.shift();
+                  clicks.push({ point: action.point, frame: basisFrame, revision: this.fence.getLatestNackRevision() });
+                } else {
+                  clicks.length = 0;
+                }
+                checkBrowser = action.kind === "click" || (action.kind === "type" && action.pressEnter === true) ||
+                  (action.kind === "hotkey" && action.keys.some(key => /^(?:enter|return|\[|\]|r|w|t)$/i.test(key)));
+                browserClick = action.kind === "click" ? action.point : undefined;
+              }
+              if (execResult.actionCompletedAtNtpMs !== undefined) {
+                this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: execResult.actionCompletedAtNtpMs };
+              }
               if (action.kind === "hold") {
                 heldFrame = basisFrame;
                 heldModifiers.push(...(action.keys ?? []).flatMap((key) => key.split("+"))
@@ -1808,6 +1954,7 @@ export class CuaRunner {
             callId: call.id,
             name: call.name,
             isError: callStatus === "error",
+            ...(reticle ? { reticle } : {}),
             result: {
               status: callStatus,
               ...(callDetail ? { detail: callDetail } : {}),
@@ -1865,7 +2012,6 @@ export class CuaRunner {
           break;
         }
 
-        const previousBasisBase64 = basisFrame.jpegBase64;
         let visualChanged: boolean | undefined;
 
         // Obtain the freshest post-action or post-NACK valid frame for the next turn
@@ -1920,7 +2066,7 @@ export class CuaRunner {
             };
           }
           visualChanged = true;
-        } else if (refused || onlyMemoryCallsThisTurn) {
+        } else if (!needsNewFrame) {
           nextFrame =
             this.getValidLatestFrame() ??
             (await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)) ??
@@ -1936,7 +2082,7 @@ export class CuaRunner {
             nextFrame &&
             performedMutatingGuiAction &&
             this.postActionFrameWaitMs >= 200 &&
-            !hasMeaningfulFrameChange(previousBasisBase64, nextFrame.jpegBase64)
+            !visualChange(basisFrame, nextFrame)
           ) {
             // Give slow web/menu/dialog transitions one additional frame interval (~280ms) to paint.
             const settledFrame = await this.waitForNewerValidFrame(
@@ -1948,7 +2094,7 @@ export class CuaRunner {
               nextFrame = settledFrame;
             }
           }
-          if (!nextFrame) {
+          if (!nextFrame && !this.afterAction) {
             nextFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
           }
           if (!nextFrame) {
@@ -1962,19 +2108,23 @@ export class CuaRunner {
             }
             return {
               status: "skipped_stale",
-              summary: "No valid screen frame available after user interruption.",
+              summary: "No valid screen frame captured after the action.",
               stepsExecuted,
               skippedStaleCount,
             };
           }
           if (performedMutatingGuiAction) {
-            visualChanged = hasMeaningfulFrameChange(
-              previousBasisBase64,
-              nextFrame.jpegBase64,
-            );
+            visualChanged = visualChange(basisFrame, nextFrame);
           }
         }
 
+        if (checkBrowser && !sawStaleThisTurn && requiredNextDisplayGeneration === undefined &&
+            isBrowser(nextFrame, axTree) && axTree && !observedAX) {
+          const previous = axTree;
+          observeAX(await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true));
+          signal.throwIfAborted();
+          if (observedAX && axTree) feedback.push(...browserChanges(previous, axTree, browserClick));
+        }
         basisFrame = nextFrame;
         const screenshotPayload: CuaScreenshot = {
           dataBase64: basisFrame.jpegBase64,
@@ -2005,6 +2155,7 @@ export class CuaRunner {
             heldModifiers,
             recentCommands: recentConfirmedCommands,
             visualChanged,
+            feedback,
             sawStaleInterruption: sawStaleThisTurn,
             partialTypedText: this.takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
@@ -2079,6 +2230,7 @@ export class CuaRunner {
     basisFrame: RecordedFrame,
     outerSignal: AbortSignal,
     timeoutMs: number,
+    localOnly = false,
   ): Promise<string | undefined> {
     const inspectController = new AbortController();
     const onOuterAbort = (): void => inspectController.abort();
@@ -2089,7 +2241,7 @@ export class CuaRunner {
     try {
       const res = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
         basisFrame,
-        action: { kind: "inspect" },
+        action: { kind: "inspect", ...(localOnly ? { localOnly: true } : {}) },
         signal: inspectController.signal,
       }));
       if (res.status === "ok" && typeof res.axSnapshot === "string" && res.axSnapshot.length > 0) {
@@ -2105,7 +2257,7 @@ export class CuaRunner {
   }
 
   private getValidLatestFrame(): RecordedFrame | null {
-    const latest = this.fence.latestFrame();
+    const latest = this.fence.latestFrame(this.afterAction);
     if (!latest) {
       return null;
     }

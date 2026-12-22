@@ -72,11 +72,13 @@ public protocol ScreenCapturing: AnyObject, Sendable {
     func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame?
     func invalidatePendingFrames() -> Int
     func captureNow() async -> CapturedScreenFrame?
+    func captureReticle(at point: NormalizedPoint, in display: DisplayGeometry, generation: Int) async -> Data?
     func stop() async
 }
 
 public extension ScreenCapturing {
     func invalidatePendingFrames() -> Int { 0 }
+    func captureReticle(at point: NormalizedPoint, in display: DisplayGeometry, generation: Int) async -> Data? { nil }
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?) {}
     func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?) {}
     func setSystemAudioEnabled(_ enabled: Bool) async {}
@@ -451,7 +453,8 @@ public final class SessionCoordinator: ObservableObject {
         self.startInputTap = inputMonitor.start(onHumanInterruption:)
         self.actionExecutor = actionExecutor ?? DesktopActionExecutor(
             inputMonitor: inputMonitor,
-            speedMultiplier: 2.6
+            speedMultiplier: 2.6,
+            clickPreflight: AXWindowInspector.preflightClick
         )
         self.screenCapturer = screenCapturer
         self.safetyEvaluator = safetyEvaluator
@@ -1567,7 +1570,7 @@ public final class SessionCoordinator: ObservableObject {
             }
             syncConfirmationGateWithCursorPanel()
 
-        case let .inspect(localOnly):
+        case let .inspect(localOnly, point):
             guard payload.op == .ready else { return }
             let commandId = payload.commandId
             let baseline = self.lastAXTreeBaseline
@@ -1584,6 +1587,12 @@ public final class SessionCoordinator: ObservableObject {
                     inspector(baseline, lineageID, targetDisplay, multiLayout)
                 }.value
                 guard !Task.isCancelled, let self else { return }
+                var reticle: Data?
+                if let point, !localOnly, generation == payload.displayGeneration, frameId > self.invalidatedFrameId,
+                   case let .largeView(local) = multiLayout?.classifyNormalizedPoint(point) ?? .largeView(localNormalized: point) {
+                    reticle = await self.screenCapturer.captureReticle(at: local, in: targetDisplay, generation: generation)
+                    guard !Task.isCancelled else { return }
+                }
                 self.inFlightCommandTasks.removeValue(forKey: commandId)
                 if !localOnly, result.newTreeBaseline.hasPrefix("TREE:\n") {
                     self.lastAXTreeBaseline = result.newTreeBaseline
@@ -1600,7 +1609,9 @@ public final class SessionCoordinator: ObservableObject {
                     )
                 }
                 self.sendOutboundAsync(.commandResult(CommandResultPayload(
-                    commandId: commandId, status: .ok, axSnapshot: localOnly ? nil : result.wireOutput, axControls: snapshot
+                    commandId: commandId, status: .ok,
+                    axSnapshot: localOnly ? snapshot.map { _ in result.newTreeBaseline } : result.wireOutput,
+                    axControls: snapshot, reticleJpegBase64: reticle?.base64EncodedString()
                 )))
             }
             inFlightCommandTasks[commandId] = inspectTask
@@ -1902,6 +1913,7 @@ public final class SessionCoordinator: ObservableObject {
     ) async {
         let id = stream.begin.commandId
         var result: (CommandResultStatus, String?) = (.error, "Invalid typing delta.")
+        var actionCompletedAtNtpMs: Int64?
         var gate = decision
         var literal = ""
         let sent = stream.sent
@@ -1914,7 +1926,8 @@ public final class SessionCoordinator: ObservableObject {
                 if isSessionActive {
                     sendOutboundAsync(.commandResult(CommandResultPayload(
                         commandId: id, status: result.0, detail: result.1,
-                        partialTypedText: result.0 == .ok ? nil : sent.withLock { $0 }
+                        partialTypedText: result.0 == .ok ? nil : sent.withLock { $0 },
+                        actionCompletedAtNtpMs: result.0 == .ok ? actionCompletedAtNtpMs : nil
                     )))
                 }
             }
@@ -1978,6 +1991,7 @@ public final class SessionCoordinator: ObservableObject {
                         self.cursorPanel.updateCursor(cgPoint: position, angleDegrees: angle, isPressed: pressed)
                         self.syncModelCursorForCurrentDisplay(display)
                     }
+                    actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
                     invalidatedFrameId = screenCapturer.invalidatePendingFrames()
                 }
                 if ready {
@@ -1990,6 +2004,9 @@ public final class SessionCoordinator: ObservableObject {
                 return
             } catch DesktopActionExecutorError.cancelledByInterruption {
                 result = resolveInterruptionCommandStatus()
+                return
+            } catch let issue as AXWindowInspector.ClickIssue {
+                result = (.error, clickFeedback(issue, in: display))
                 return
             } catch {
                 result = (.error, String(describing: error))
@@ -2066,6 +2083,15 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func clickFeedback(_ issue: AXWindowInspector.ClickIssue, in display: DisplayGeometry) -> String {
+        switch issue {
+        case .disabled: return "target_disabled"
+        case let .nearby(target):
+            let point = compositeNormalizedModelCursorPoint(for: target, in: display)
+            return "target_nearby \(point.x) \(point.y)"
+        }
+    }
+
     private func runMutatingControlAction(
         commandId: String,
         action: DesktopAction,
@@ -2079,6 +2105,7 @@ public final class SessionCoordinator: ObservableObject {
             ))
             return
         }
+        var actionCompletedAtNtpMs: Int64?
         let status: CommandResultStatus
         let detail: String?
 
@@ -2099,6 +2126,7 @@ public final class SessionCoordinator: ObservableObject {
                     let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
                     self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
                 }
+                actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
                 if action.kind != .move && action.kind != .wait {
                     invalidatedFrameId = screenCapturer.invalidatePendingFrames()
                 }
@@ -2113,6 +2141,9 @@ public final class SessionCoordinator: ObservableObject {
             (status, detail) = resolveInterruptionCommandStatus()
         } catch is CancellationError {
             (status, detail) = resolveInterruptionCommandStatus()
+        } catch let issue as AXWindowInspector.ClickIssue {
+            status = .error
+            detail = clickFeedback(issue, in: display)
         } catch {
             actionExecutor.emergencyReleaseAllHeldInputs()
             status = .error
@@ -2124,14 +2155,10 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
         guard isSessionActive else { return }
-        sendOutboundAsync(
-            .commandResult(
-                commandId: commandId,
-                status: status,
-                detail: detail,
-                axSnapshot: nil
-            )
-        )
+        sendOutboundAsync(.commandResult(CommandResultPayload(
+            commandId: commandId, status: status, detail: detail,
+            actionCompletedAtNtpMs: status == .ok ? actionCompletedAtNtpMs : nil
+        )))
 
         if status == .ok && action.kind != .authorizeOpen {
             let capturer = self.screenCapturer
@@ -2436,10 +2463,14 @@ public final class SessionCoordinator: ObservableObject {
             guard let self else { return }
             defer { self.outboundDrainTask = nil }
             while !Task.isCancelled, !self.outboundQueue.isEmpty {
-                let next = self.outboundQueue.removeFirst()
+                var next = self.outboundQueue.removeFirst()
                 guard let transport = self.activeTransport else {
                     self.outboundQueue.removeAll()
                     break
+                }
+                if var frame = next.mediaFrameValue {
+                    frame.sentAtNtpMs = Self.currentNtpMilliseconds()
+                    next = .mediaFramePayload(frame)
                 }
                 try? await transport.send(next)
             }

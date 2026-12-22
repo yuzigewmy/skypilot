@@ -70,6 +70,19 @@ export const CUA_INPUT_TOOLS: OpenAiToolDefinition["function"][] = [
     parameters: convertGeminiSchemaToJsonSchema(tool.parameters),
   })),
   {
+    name: "inspect_active_window",
+    description:
+      "Read the frontmost window's accessibility tree, focus, values, links and exact @(x,y) coordinates. For a small icon or unlabeled high-risk target, include both x and y for a 320×240 native crop with a magenta crosshair before clicking.",
+    parameters: {
+      type: "object",
+      properties: {
+        x: { type: "integer", minimum: 0, maximum: 1000 },
+        y: { type: "integer", minimum: 0, maximum: 1000 },
+        intent: { type: "string", description: "What UI element or state you are inspecting." },
+      },
+    },
+  },
+  {
     name: "hold",
     description: "Hold a button and/or keys at normalized (x, y). Call release before typing, shortcuts or finishing.",
     parameters: {
@@ -323,23 +336,6 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
           safety_decision: SAFETY_DECISION_SCHEMA,
         },
         required: ["keys", "intent"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "inspect_active_window",
-      description:
-        "Inspect the pruned macOS Accessibility (AXUIElement) tree of the frontmost window, including exact @(x,y) normalized 0..1000 element coordinates, the currently focused UI element, values, links, and selected text.",
-      parameters: {
-        type: "object",
-        properties: {
-          intent: {
-            type: "string",
-            description: "What UI element or state you are inspecting.",
-          },
-        },
       },
     },
   },
@@ -683,9 +679,10 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     }
 
     const history = this.buildNextHistory(request);
+    const crops = request.functionResults?.filter(fr => fr.reticle).length ?? 0;
     const outboundMessages = pruneHistoricalImages(
       history,
-      this.maxImagesInContext,
+      Math.max(this.maxImagesInContext, 1 + crops),
     );
 
     const responseJson = await this.invokeChatCompletions(
@@ -809,6 +806,10 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
                 url: `data:${latestScreenshot.mimeType};base64,${latestScreenshot.dataBase64}`,
               },
             },
+            ...request.functionResults.flatMap<ChatContentPart>(({ reticle }) => reticle ? [
+              { type: "text", text: reticle.caption },
+              { type: "image_url", image_url: { url: `data:image/jpeg;base64,${reticle.dataBase64}` } },
+            ] : []),
           ],
         });
       } else if (request.promptMetadata) {

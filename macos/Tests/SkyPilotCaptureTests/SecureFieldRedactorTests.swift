@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreImage
+import CoreMedia
 import Foundation
 import Testing
 @testable import SkyPilotCapture
@@ -25,11 +26,68 @@ struct SecureFieldRedactorTests {
         }
     }
 
+    @Test("Reticle requests cannot start a new desktop capture when the active stream is gone")
+    func reticleWithoutStream() async {
+        let capturer = ScreenStreamCapturer(preflightScreenCapture: {
+            Issue.record("Unexpected desktop capture")
+            return false
+        })
+        let current = capturer.allocateFrameMetadata(for: display)
+        let result = await capturer.captureReticle(at: NormalizedPoint(x: 500, y: 500), in: display,
+                                                   generation: current.displayGeneration)
+        #expect(result == nil)
+    }
+
+    @Test("Reticle uses native pixels on an offset Retina display, clipping edges without exposing masked data")
+    func reticleCrop() throws {
+        let source = CIImage(color: .white).cropped(to: image.extent)
+        let redactor = try #require(SecureFieldRedactor(rects: [field], focusedRect: nil,
+                                                       secureInput: false, displays: [display]))
+        let masked = try #require(redactor.redact(source, on: display))
+        let crop = ScreenStreamCapturer.reticleCrop(masked, at: NormalizedPoint(x: 500, y: 500), in: display)
+        let jpeg = try #require(MultiDisplayCompositor.encodeJPEGWithinBudget(ciImage: crop, ciContext: context))
+        let decoded = try #require(CIImage(data: jpeg.jpegData))
+        #expect(jpeg.jpegData.count <= ScreenStreamCapturer.maxRealtimeJPEGBytes)
+        #expect(decoded.extent == CGRect(x: 0, y: 0, width: 320, height: 240))
+        #expect(rgbSum(decoded, x: 80, y: 38) < 12)
+        #expect(rgbSum(decoded, x: 80, y: 116) > 700)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(decoded, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 160, y: 120, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        #expect(pixel[0] > 180 && pixel[1] < 90 && pixel[2] > 180)
+        let edge = ScreenStreamCapturer.reticleCrop(masked, at: NormalizedPoint(x: 0, y: 0), in: display)
+        #expect(edge.extent == crop.extent)
+        #expect(rgbSum(edge, x: 32, y: 32) == 0)
+        #expect(rgbSum(edge, x: 184, y: 152) > 700)
+    }
+
     @Test("Both secure roles and secure subroles suppress AX text")
     func secureRoles() {
         #expect(AXWindowInspector.isSecureTextField(role: "AXSecureTextField", subrole: nil))
         #expect(AXWindowInspector.isSecureTextField(role: "AXTextField", subrole: "AXSecureTextField"))
         #expect(!AXWindowInspector.isSecureTextField(role: "AXTextField", subrole: nil))
+    }
+
+    @Test("A stream frame displayed before input cannot become fresh by waiting in the sample queue")
+    func queuedStreamFrame() {
+        let arrival = ContinuousClock.now
+        let host = CMTime(value: 10_000, timescale: 1000)
+        var order = ScreenStreamCapturer.FrameOrder<Int>()
+        order.invalidate(at: arrival - .milliseconds(30))
+        func capture(_ time: UInt64?) -> (instant: ContinuousClock.Instant, ntpMs: Int64) {
+            ScreenStreamCapturer.streamCaptureTime(displayTime: time, hostTime: host,
+                                                   receivedAt: arrival, receivedNtpMs: 11_000)
+        }
+        let late = capture(CMClockConvertHostTimeToSystemUnits(CMTime(value: 99_596, timescale: 10_000)))
+        #expect(late.ntpMs == 10_959)
+        #expect(order.commit(late.instant) == false)
+        let fresh = capture(CMClockConvertHostTimeToSystemUnits(CMTime(value: 99_966, timescale: 10_000)))
+        #expect(fresh.ntpMs == 10_996)
+        #expect(order.commit(fresh.instant) == true)
+        for unavailable in [nil, 0, CMClockConvertHostTimeToSystemUnits(CMTime(value: 11, timescale: 1))] as [UInt64?] {
+            let fallback = capture(unavailable)
+            #expect(fallback.instant == arrival && fallback.ntpMs == 11_000)
+        }
     }
 
     @Test("Only one stream sample can await AX, and an older image cannot follow a newer capture or input")

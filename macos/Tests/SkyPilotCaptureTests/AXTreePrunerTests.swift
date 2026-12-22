@@ -10,6 +10,26 @@ import Testing
 @Suite("SkyPilotCapture — 9-Pass AXTreePruner, AXWindowInspector & ScreenStreamCapturer Tests")
 struct AXTreePrunerTests {
 
+    @Test("Only non-interactive labels may suggest nearby associated, enabled controls")
+    func clickPreflight() {
+        let point = CGPoint(x: -100, y: 24)
+        let frame = CGRect(x: -84, y: 20, width: 20, height: 14)
+        func issue(_ role: String = "AXStaticText", enabled: Bool? = true, actions: [String] = [],
+                   associated: String = "AXButton", dx: CGFloat = 0, active: Bool = true) -> AXWindowInspector.ClickIssue? {
+            AXWindowInspector.clickIssue(at: point, role: role, enabled: enabled, actions: actions,
+                                         associated: [(associated, frame.offsetBy(dx: dx, dy: 0), active)])
+        }
+        #expect(issue("AXButton", enabled: false) == .disabled)
+        #expect(issue("AXButton", enabled: nil) == nil)
+        #expect(issue(actions: ["AXPress"]) == nil)
+        #expect(issue(associated: "AXLink") == nil)
+        #expect(issue(dx: 1) == nil)
+        #expect(issue(active: false) == .disabled)
+        for role in ["AXButton", "AXCheckBox", "AXRadioButton", "AXTextField"] {
+            #expect(issue(associated: role) == .nearby(CGPoint(x: -74, y: 27)))
+        }
+    }
+
     // MARK: - Pass 1: Associate Title / Label Siblings & Inner Labels
 
     @Test("Pass 1 associates preceding AXStaticText label sibling or inner label child with unnamed control")

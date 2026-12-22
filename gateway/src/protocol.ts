@@ -180,6 +180,7 @@ export const WaitActionSchema = z.object({
 export const InspectActionSchema = z.object({
   kind: z.literal("inspect"),
   localOnly: z.literal(true).optional(),
+  point: NormalizedPointSchema.optional(),
 });
 
 export const ConfirmActionSchema = z.object({
@@ -385,6 +386,7 @@ export const MediaFrameEnvelopeSchema = z.object({
   type: z.literal("media.frame"),
   frameId: z.number().int().safe().positive(),
   captureNtpMs: z.number().int().safe().nonnegative(),
+  sentAtNtpMs: z.number().int().safe().nonnegative().optional(),
   displayGeneration: z.number().int().safe().positive(),
   widthPx: z.number().int().safe().positive(),
   heightPx: z.number().int().safe().positive(),
@@ -435,6 +437,8 @@ export const CommandResultEnvelopeSchema = z.object({
   commandId: z.string().min(1),
   status: CommandResultStatusSchema,
   detail: z.string().optional(),
+  actionCompletedAtNtpMs: z.number().int().safe().nonnegative().optional(),
+  reticleJpegBase64: z.string().min(1).optional(),
   axSnapshot: z.string().optional(),
   axControls: AXControlsSchema.optional(),
   partialTypedText: z.string().optional(),

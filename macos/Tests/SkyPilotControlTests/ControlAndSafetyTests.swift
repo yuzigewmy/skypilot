@@ -152,6 +152,22 @@ struct ControlAndSafetyTests {
         scaleFactor: 2.0
     )
 
+    @Test("Click preflight rejects input before cursor movement or event posting")
+    func clickPreflight() async {
+        let backend = MockEventPostingBackend()
+        let executor = DesktopActionExecutor(backend: backend, sleepBetweenFrames: false, clickPreflight: { point in
+            #expect(point == CGPoint(x: 247, y: 826))
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        })
+        let point = NormalizedPoint(x: 247, y: 826)
+        for action in [DesktopAction.click(point: point), .rightClick(point: point), .doubleClick(point: point)] {
+            await #expect(throws: DesktopActionExecutorError.targetWindowUnavailable) {
+                try await executor.execute(action, in: sampleDisplay) { _, _, _ in Issue.record("Cursor moved") }
+            }
+        }
+        #expect(backend.recordedEvents.isEmpty)
+    }
+
     // MARK: - 1. PointerKinematics Tests
 
     @Test("PointerKinematics durationSeconds handles fast, sub-2pt, non-finite, and 600pt logarithmic calibration")

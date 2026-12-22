@@ -17,6 +17,28 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ClientEnvelope Wire Tests
 
+    @Test("Inspect preserves optional composite coordinates, client timestamps and reticle JPEG data")
+    func reticleWire() throws {
+        for json in [
+            #"{"kind":"inspect"}"#,
+            #"{"kind":"inspect","localOnly":true}"#,
+            #"{"kind":"inspect","point":{"x":62,"y":800}}"#
+        ] {
+            let action = try decoder.decode(DesktopAction.self, from: Data(json.utf8))
+            #expect(try String(decoding: encoder.encode(action), as: UTF8.self) == json)
+        }
+        for json in [
+            #"{"type":"media.frame","frameId":7,"captureNtpMs":45,"displayGeneration":3,"widthPx":2,"heightPx":2,"jpegBase64":"YQ==","sentAtNtpMs":91}"#,
+            #"{"type":"command.result","commandId":"cmd","status":"ok","actionCompletedAtNtpMs":72}"#,
+            #"{"type":"command.result","commandId":"inspect","status":"ok","reticleJpegBase64":"YQ=="}"#
+        ] {
+            let data = Data(json.utf8)
+            let message = try decoder.decode(ClientEnvelope.self, from: data)
+            let encoded = try encoder.encode(message)
+            #expect(try JSONSerialization.jsonObject(with: encoded) as? NSDictionary == JSONSerialization.jsonObject(with: data) as? NSDictionary)
+        }
+    }
+
     @Test("Instant actions and the foreground bundle survive wire round trips")
     func instantActionWire() throws {
         let frame = MediaFramePayload(

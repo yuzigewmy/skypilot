@@ -819,11 +819,29 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
     }
 
     public func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame? {
-        await captureNow(periodic: false, switchTarget: (displayID, isPeeking))
+        await captureNow(periodic: false, switchTarget: (displayID, isPeeking))?.frame
     }
 
     public func captureNow() async -> CapturedScreenFrame? {
-        await captureNow(periodic: false)
+        await captureNow(periodic: false)?.frame
+    }
+
+    public func captureReticle(at point: NormalizedPoint, in display: DisplayGeometry, generation: Int) async -> Data? {
+        await captureNow(periodic: false, reticle: (point, display, generation))?.reticle
+    }
+
+    static func reticleCrop(_ maskedImage: CIImage, at point: NormalizedPoint, in display: DisplayGeometry) -> CIImage {
+        let target = CoordinateMapper.toScreenPoint(point, in: display)
+        let x = ((target.x - display.originX) * display.scaleFactor).rounded()
+        let y = ((target.y - display.originY) * display.scaleFactor).rounded()
+        let extent = CGRect(x: 0, y: 0, width: 320, height: 240)
+        let centered = maskedImage.transformed(by: CGAffineTransform(
+            translationX: 160 - x, y: 120 - (maskedImage.extent.height - y)
+        )).composited(over: CIImage(color: .black)).cropped(to: extent)
+        let magenta = CIImage(color: CIColor(red: 1, green: 0, blue: 1))
+        let horizontal = magenta.cropped(to: CGRect(x: 144, y: 118, width: 32, height: 4))
+        let vertical = magenta.cropped(to: CGRect(x: 158, y: 104, width: 4, height: 32))
+        return horizontal.composited(over: vertical.composited(over: centered))
     }
 
     public func invalidatePendingFrames() -> Int {
@@ -835,10 +853,16 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         }
     }
 
+    private struct CaptureResult {
+        var frame: CapturedScreenFrame?
+        var reticle: Data?
+    }
+
     private func captureNow(
         periodic: Bool,
-        switchTarget: (displayID: UInt32, isPeeking: Bool)? = nil
-    ) async -> CapturedScreenFrame? {
+        switchTarget: (displayID: UInt32, isPeeking: Bool)? = nil,
+        reticle: (point: NormalizedPoint, display: DisplayGeometry, generation: Int)? = nil
+    ) async -> CaptureResult? {
         guard let snapshot = stateLock.withLockUnchecked({ state -> State? in
             guard !state.isSwitchingDisplay else { return nil }
             if switchTarget != nil {
@@ -869,14 +893,19 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             }
         }
 
-        var cachedFrame: CapturedScreenFrame? {
-            periodic || switchTarget != nil ? nil : stateLock.withLockUnchecked { $0.latestFrame }
+        var cachedFrame: CaptureResult? {
+            guard !periodic, switchTarget == nil, reticle == nil else { return nil }
+            return stateLock.withLockUnchecked { $0.latestFrame.map { CaptureResult(frame: $0) } }
         }
         if let cachedFrame, let cachedAt = snapshot.frameGate.publishedAt,
            ContinuousClock.now - cachedAt < .milliseconds(40) {
             return cachedFrame
         }
 
+        if let reticle {
+            guard snapshot.stream != nil, snapshot.displayGeneration == reticle.generation,
+                  snapshot.currentGeometry == reticle.display else { return nil }
+        }
         guard snapshot.stream != nil || preflightScreenCapture() else { return nil }
         let preferredDisplayID = switchTarget?.displayID ?? snapshot.outputHandler?.displayID ?? snapshot.currentGeometry?.id
         guard let shareable = try? await SCShareableContent.excludingDesktopWindows(
@@ -915,6 +944,12 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             fps: snapshot.fps
         )
 
+        if let reticle {
+            guard geometry == reticle.display else { return nil }
+            configuration.width = Int((geometry.widthPoints * geometry.scaleFactor).rounded())
+            configuration.height = Int((geometry.heightPoints * geometry.scaleFactor).rounded())
+        }
+
         let capturedInstant = ContinuousClock.now
         let captureNtpMs = Self.currentNtpMilliseconds()
         guard let cgImage = try? await SCScreenshotManager.captureImage(
@@ -926,6 +961,18 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
         guard let redactor = await secureFields.snapshot(for: allGeometries),
               let safeImage = redactor.redact(cgImage, on: geometry, context: ciContext) else { return nil }
+        // Crops share the active filter and secure-field mask. Never publish them as full frames.
+        if let reticle {
+            let crop = Self.reticleCrop(CIImage(cgImage: safeImage), at: reticle.point, in: geometry)
+            guard let encoded = MultiDisplayCompositor.encodeJPEGWithinBudget(
+                ciImage: crop, ciContext: ciContext, initialQuality: 0.9, maxBytes: Self.maxRealtimeJPEGBytes
+            ), stateLock.withLockUnchecked({ state in
+                state.activeStreamGeneration == snapshot.activeStreamGeneration && state.stream === snapshot.stream
+                    && state.displayGeneration == snapshot.displayGeneration && !state.isSwitchingDisplay
+                    && state.excludedRevision == snapshot.excludedRevision
+            }) else { return nil }
+            return CaptureResult(reticle: encoded.jpegData)
+        }
         let thumbnailsSnapshot = stateLock.withLockUnchecked { $0.secondaryThumbnails }
 
         let layout: MultiDisplayLayout?
@@ -1009,7 +1056,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             if switchTarget != nil {
                 _ = scheduleSerializedConfigSyncLocked(&state, expectedGeneration: snapshot.activeStreamGeneration)
             }
-            return captured
+            return CaptureResult(frame: captured)
         }
     }
 
@@ -1124,14 +1171,18 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
         streamGeneration: UInt64
     ) {
         guard CMSampleBufferIsValid(sampleBuffer),
-              Self.shouldAcceptFrameStatus(Self.extractRawFrameStatus(from: sampleBuffer)),
+              let info = Self.frameInfo(from: sampleBuffer), Self.shouldAcceptFrameStatus(info.status),
               let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
         else {
             return
         }
 
-        let capturedInstant = ContinuousClock.now
-        let captureNtpMs = Self.currentNtpMilliseconds()
+        let arrival = ContinuousClock.now
+        let receivedNtpMs = Self.currentNtpMilliseconds()
+        let (capturedInstant, captureNtpMs) = Self.streamCaptureTime(
+            displayTime: info.displayTime, hostTime: CMClockGetTime(CMClockGetHostTimeClock()),
+            receivedAt: arrival, receivedNtpMs: receivedNtpMs
+        )
         let source = CIImage(cvPixelBuffer: imageBuffer)
         guard stateLock.withLockUnchecked({ state in
             guard state.activeStreamGeneration == streamGeneration, !state.isSwitchingDisplay,
@@ -1309,7 +1360,17 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
 
     // MARK: - Display, Filter & Encoding Helpers
 
-    private static func extractRawFrameStatus(from sampleBuffer: CMSampleBuffer) -> Int? {
+    static func streamCaptureTime(
+        displayTime: UInt64?, hostTime: CMTime, receivedAt: ContinuousClock.Instant, receivedNtpMs: Int64
+    ) -> (instant: ContinuousClock.Instant, ntpMs: Int64) {
+        guard let displayTime, displayTime > 0 else { return (receivedAt, receivedNtpMs) }
+        // WindowServer displayTime is in mach ticks. Count a partial millisecond as queued time.
+        let age = hostTime - CMClockMakeHostTimeFromSystemUnits(displayTime)
+        let delay = max(0, age.convertScale(1_000, method: .roundTowardPositiveInfinity).value)
+        return (receivedAt - .milliseconds(delay), receivedNtpMs - delay)
+    }
+
+    private static func frameInfo(from sampleBuffer: CMSampleBuffer) -> (status: Int?, displayTime: UInt64?)? {
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
             sampleBuffer,
             createIfNecessary: false
@@ -1319,13 +1380,8 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
             return nil
         }
         let rawValue = first[SCStreamFrameInfo.status.rawValue] ?? first[SCStreamFrameInfo.status]
-        if let intVal = rawValue as? Int {
-            return intVal
-        }
-        if let numVal = rawValue as? NSNumber {
-            return numVal.intValue
-        }
-        return nil
+        let displayTime = first[SCStreamFrameInfo.displayTime.rawValue] ?? first[SCStreamFrameInfo.displayTime]
+        return ((rawValue as? NSNumber)?.intValue, displayTime as? UInt64)
     }
 
     private static func selectTargetDisplay(
@@ -1518,7 +1574,7 @@ public final class ScreenStreamCapturer: NSObject, @unchecked Sendable {
                 return ContinuousClock.now - last >= .seconds(1 / state.fps)
             }
             guard needsFrame else { return }
-            frame = await captureNow(periodic: true)
+            frame = await captureNow(periodic: true)?.frame
         }
         guard let frame else { return }
         let callback = stateLock.withLockUnchecked { state in

@@ -776,6 +776,7 @@ class GatewaySessionConnection {
         const frame: RecordedFrame = {
           frameId: msg.frameId,
           captureNtpMs: msg.captureNtpMs,
+          ...(msg.sentAtNtpMs !== undefined ? { sentAtNtpMs: msg.sentAtNtpMs } : {}),
           displayGeneration: msg.displayGeneration,
           widthPx: msg.widthPx,
           heightPx: msg.heightPx,

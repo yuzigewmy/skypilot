@@ -1004,6 +1004,7 @@ public actor DesktopActionExecutor {
     nonisolated private let periodSubstitutionGuard: PeriodSubstitutionGuard
     nonisolated private let inputMonitor: PhysicalInputMonitor?
     nonisolated private let windowTargetResolver: WindowTargetResolver
+    private let clickPreflight: @Sendable (CGPoint) throws -> Void
     nonisolated private let preserveUserCursor: Bool
     nonisolated private let animationFPS: Double
     nonisolated private let speedMultiplier: Double
@@ -1023,12 +1024,14 @@ public actor DesktopActionExecutor {
         animationFPS: Double = 120.0,
         speedMultiplier: Double = 1.0,
         sleepBetweenFrames: Bool = true,
-        isInputMethodActiveProvider: (@Sendable () -> Bool)? = nil
+        isInputMethodActiveProvider: (@Sendable () -> Bool)? = nil,
+        clickPreflight: @escaping @Sendable (CGPoint) throws -> Void = { _ in }
     ) {
         self.backend = backend
         self.periodSubstitutionGuard = periodSubstitutionGuard
         self.inputMonitor = inputMonitor
         self.windowTargetResolver = windowTargetResolver
+        self.clickPreflight = clickPreflight
         self.preserveUserCursor = preserveUserCursor
         self.animationFPS = (animationFPS.isFinite && animationFPS > 0.0) ? animationFPS : 120.0
         self.speedMultiplier = (speedMultiplier.isFinite && speedMultiplier > 0.0) ? speedMultiplier : 1.0
@@ -1416,6 +1419,7 @@ public actor DesktopActionExecutor {
         generation: UInt64,
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
+        try clickPreflight(target)
         try await animateAICursor(
             to: target,
             preset: .balanced,

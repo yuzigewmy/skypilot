@@ -82,6 +82,9 @@ struct LiveTypingAndInkPreviewTests {
         try await waitFor { !results.isEmpty }
         #expect(Array(typed.utf8) == Array("🚀e\u{301}!".utf8))
         #expect(results.map(\.status) == [.ok])
+        let completed = try #require(results.first?.actionCompletedAtNtpMs)
+        let sent = try #require(socket.sentEnvelopes.compactMap(\.mediaFrameValue).first?.sentAtNtpMs)
+        #expect(completed >= sent)
     }
 
     @Test("All physical interruptions report the exact posted prefix once",

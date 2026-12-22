@@ -111,6 +111,63 @@ public enum AXWindowInspector {
 
     // MARK: - Public API
 
+    package enum ClickIssue: Error, Equatable {
+        case disabled
+        case nearby(CGPoint)
+    }
+
+    typealias AssociatedControl = (role: String, frame: CGRect, enabled: Bool?)
+
+    static func clickIssue(
+        at point: CGPoint, role: String?, enabled: Bool?,
+        actions: @autoclosure () -> [String], associated: @autoclosure () -> [AssociatedControl]
+    ) -> ClickIssue? {
+        if enabled == false { return .disabled }
+        guard role == kAXStaticTextRole, actions().isEmpty else { return nil }
+
+        var nearest: (distance: CGFloat, issue: ClickIssue)?
+        for (role, frame, active) in associated() {
+            guard [kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXTextFieldRole].contains(role) else { continue }
+            let distance = hypot(max(0, frame.minX - point.x, point.x - frame.maxX),
+                                 max(0, frame.minY - point.y, point.y - frame.maxY))
+            guard distance <= 16, distance < (nearest?.distance ?? .infinity) else { continue }
+            // A text child already inside its enabled parent needs no correction.
+            if frame.contains(point) { return active == false ? .disabled : nil }
+            nearest = (distance, active == false ? .disabled : .nearby(CGPoint(x: frame.midX, y: frame.midY)))
+        }
+        return nearest?.issue
+    }
+
+    package static func preflightClick(at point: CGPoint) throws {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, messagingTimeoutSeconds)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+              let hit else { return }
+        AXUIElementSetMessagingTimeout(hit, messagingTimeoutSeconds)
+        var aborted = false
+        let enabled = copyBoolAttribute(hit, attribute: kAXEnabledAttribute as CFString, aborted: &aborted)
+        let role = copyStringAttribute(hit, attribute: kAXRoleAttribute as CFString, aborted: &aborted)
+        func associatedControls() -> [AssociatedControl] {
+            var controls = copyAXElementArrayAttribute(
+                hit, attribute: kAXServesAsTitleForUIElementsAttribute as CFString, aborted: &aborted
+            ) ?? []
+            if let parent = copyAXElementAttribute(hit, attribute: kAXParentAttribute as CFString, aborted: &aborted) {
+                controls.append(parent)
+            }
+            return controls.compactMap { control in
+                AXUIElementSetMessagingTimeout(control, messagingTimeoutSeconds)
+                guard let role = copyStringAttribute(control, attribute: kAXRoleAttribute as CFString, aborted: &aborted),
+                      let frame = copyElementBounds(control, aborted: &aborted) else { return nil }
+                return (role, frame, copyBoolAttribute(control, attribute: kAXEnabledAttribute as CFString, aborted: &aborted))
+            }
+        }
+        if let issue = clickIssue(at: point, role: role, enabled: enabled,
+                                  actions: copyFilteredActions(hit, aborted: &aborted), associated: associatedControls()) {
+            throw issue
+        }
+    }
+
     public static func inspectFrontmostApplication(
         previousSnapshot: String? = nil,
         targetDisplay: DisplayGeometry? = nil,
