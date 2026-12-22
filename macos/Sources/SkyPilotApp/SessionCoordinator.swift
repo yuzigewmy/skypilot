@@ -1636,7 +1636,9 @@ public final class SessionCoordinator: ObservableObject {
         case let .sessionError(code, message):
             actionExecutor.emergencyReleaseAllHeldInputs()
             cancelAllInFlightCommandTasks()
-            let formatted = "Error [\(code)]: \(message)"
+            let formatted = code == "MISSING_API_KEY" && localGateway?.ownsBundledSession(at: gatewayURL) == true
+                ? "Set API key in ~/Library/Application Support/SkyPilot/gateway.env"
+                : "Error [\(code)]: \(message)"
             lastSessionErrorMessage = formatted
             statusMessage = formatted
             launcherPanel.updateStatusText(formatted)

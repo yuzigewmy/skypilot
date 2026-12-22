@@ -10,6 +10,7 @@ final class LocalGateway {
 
     private let manifest: Manifest
     private let environment: [String: String]
+    private let bundledEnvFile: URL?
     private(set) var process: Process?
     private var stopping = false
 
@@ -17,10 +18,23 @@ final class LocalGateway {
 
     init(
         manifestURL: URL = URL.applicationSupportDirectory.appending(path: "SkyPilot/gateway.json"),
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundleURL: URL = Bundle.main.bundleURL
     ) throws {
-        manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
+        let node = bundleURL.appending(path: "Contents/MacOS/node")
+        if FileManager.default.isExecutableFile(atPath: node.path) {
+            let gateway = bundleURL.appending(path: "Contents/Resources/gateway")
+            manifest = Manifest(node: node.path, directory: gateway.path, port: 8787)
+            bundledEnvFile = manifestURL.deletingLastPathComponent().appending(path: "gateway.env")
+        } else {
+            manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
+            bundledEnvFile = nil
+        }
         self.environment = environment
+    }
+
+    func ownsBundledSession(at url: URL) -> Bool {
+        bundledEnvFile != nil && manages(url) && process?.isRunning == true
     }
 
     func manages(_ url: URL) -> Bool {
@@ -43,7 +57,7 @@ final class LocalGateway {
                 let child = Process()
                 child.executableURL = URL(fileURLWithPath: manifest.node)
                 child.currentDirectoryURL = URL(fileURLWithPath: manifest.directory)
-                child.arguments = ["--env-file-if-exists=.env", "dist/server.js", "--app-managed"]
+                child.arguments = ["--env-file-if-exists=\(bundledEnvFile?.path ?? ".env")", "dist/server.js", "--app-managed"]
                 child.environment = environment
                 child.environment?["PORT"] = String(manifest.port)
                 child.standardInput = Pipe()

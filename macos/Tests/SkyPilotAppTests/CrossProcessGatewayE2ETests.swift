@@ -385,6 +385,69 @@ struct CrossProcessGatewayE2ETests {
 @Suite("Local gateway lifetime")
 @MainActor
 struct LocalGatewayTests {
+    @Test("A relocated portable app owns its node process and reads only the recipient's gateway.env",
+          .enabled(if: ProcessInfo.processInfo.environment["SKYPILOT_TEST_PORTABLE_APP"] != nil))
+    func portable() async throws {
+        let app = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["SKYPILOT_TEST_PORTABLE_APP"]))
+        let home = FileManager.default.temporaryDirectory.appending(path: "Recipient \(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let support = home.appending(path: "Library/Application Support/SkyPilot")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        func makeGateway() throws -> LocalGateway {
+            try LocalGateway(
+                manifestURL: support.appending(path: "gateway.json"),
+                environment: ["HOME": home.path, "PATH": "/usr/bin:/bin"],
+                bundleURL: app
+            )
+        }
+
+        let gateway = try makeGateway()
+        defer { gateway.stop() }
+        #expect(gateway.sessionURL.absoluteString == "ws://127.0.0.1:8787/v1/session")
+        try await gateway.ensureReady(for: URL(string: "wss://example.com/v1/session")!)
+        #expect(gateway.process == nil)
+        try await gateway.ensureReady(for: gateway.sessionURL)
+        let child = try #require(gateway.process)
+        #expect(child.executableURL?.path == app.appending(path: "Contents/MacOS/node").path)
+        let coordinator = SessionCoordinator(
+            gatewayURL: gateway.sessionURL,
+            initialDisplayGeometry: DisplayGeometry(id: 1, widthPoints: 800, heightPoints: 600, scaleFactor: 1),
+            voiceEngine: E2EVoiceEngine(), actionExecutor: E2EActionExecutor(),
+            screenCapturer: E2EScreenCapturer(), installHardwareEventTap: false
+        )
+        coordinator.localGateway = gateway
+        try await coordinator.startSession()
+        for _ in 0..<40 where coordinator.lastSessionErrorMessage == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(coordinator.statusMessage.contains("~/Library/Application Support/SkyPilot/gateway.env"))
+        await coordinator.shutdown()
+        let other = try makeGateway()
+        try await other.ensureReady(for: URL(string: "ws://localhost:8787/v1/session")!)
+        #expect(other.process == nil)
+        other.stop()
+        #expect(child.isRunning)
+        gateway.stop()
+        await gateway.waitForExit()
+        #expect(!child.isRunning)
+
+        let db = support.appending(path: "configured.sqlite3")
+        try "PORT=0\nSKYPILOT_DB_PATH=\"\(db.path)\"\n".write(
+            to: support.appending(path: "gateway.env"), atomically: true, encoding: .utf8
+        )
+        try "invalid stale manifest".write(to: support.appending(path: "gateway.json"), atomically: true, encoding: .utf8)
+        let configured = try makeGateway()
+        defer { configured.stop() }
+        try await configured.ensureReady(for: configured.sessionURL)
+        #expect(FileManager.default.fileExists(atPath: db.path))
+        let input = try #require(configured.process?.standardInput as? Pipe)
+        try input.fileHandleForWriting.close()
+        for _ in 0..<50 where configured.process?.isRunning == true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(configured.process?.isRunning == false)
+    }
+
     private var gatewayDirectory: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()

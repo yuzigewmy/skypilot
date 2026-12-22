@@ -6,6 +6,12 @@ MACOS_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${MACOS_ROOT}"
 
+swift_build=(swift build -c release)
+if [[ "${1:-}" == "--portable" ]]; then
+    SKYPILOT_STAGING_DIR="${SKYPILOT_STAGING_DIR:-${MACOS_ROOT}/build/portable}"
+    swift_build+=(-debug-info-format none -Xswiftc -DSKYPILOT_PORTABLE)
+fi
+
 APP_NAME="SkyPilot"
 BUILD_ROOT="${SKYPILOT_STAGING_DIR:-${MACOS_ROOT}/build}"
 APP_BUNDLE="${BUILD_ROOT}/${APP_NAME}.app"
@@ -29,12 +35,14 @@ if [[ -z "${SIGN_IDENTITY}" ]]; then
     fi
 fi
 
-"${SCRIPT_DIR}/build-gateway.sh"
+if [[ "${1:-}" != "--portable" ]]; then
+    "${SCRIPT_DIR}/build-gateway.sh"
+fi
 
 echo "==> Building ${APP_NAME} release executable via SwiftPM..."
-swift build -c release --product SkyPilotApp
-swift build -c release --product SkyPilotHelper
-BIN_DIR="$(swift build -c release --show-bin-path)"
+"${swift_build[@]}" --product SkyPilotApp
+"${swift_build[@]}" --product SkyPilotHelper
+BIN_DIR="$("${swift_build[@]}" --show-bin-path)"
 BUILT_BINARY="${BIN_DIR}/SkyPilotApp"
 
 if [[ ! -x "${BUILT_BINARY}" ]]; then
@@ -68,8 +76,18 @@ cp Resources/SkyPilotHelper-Info.plist "${HELPER_APP}/Contents/Info.plist"
 cp "${BIN_DIR}/SkyPilotHelper" "${HELPER_BIN}"
 strip -x "${HELPER_BIN}"
 
+if [[ "${1:-}" == "--portable" ]]; then
+    "${SCRIPT_DIR}/bundle-gateway.sh" "${CONTENTS_DIR}"
+    cp Resources/Portable/{gateway.env.example,README.txt} "${BUILD_ROOT}/"
+fi
+
 # Strip any Finder/extended attributes before codesigning so strict verification succeeds cleanly.
 xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
+
+if [[ "${1:-}" == "--portable" ]]; then
+    codesign --force --options runtime --entitlements Resources/Node.entitlements --sign "${SIGN_IDENTITY}" "${MACOS_DIR}/node"
+    codesign --verify --strict "${MACOS_DIR}/node"
+fi
 
 echo "==> Signing ${HELPER_APP}..."
 helper_sign=(--force --options runtime --sign "${SIGN_IDENTITY}")

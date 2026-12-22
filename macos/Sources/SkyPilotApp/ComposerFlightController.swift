@@ -100,16 +100,15 @@ final class DockFlightRenderer {
     private let queue: any MTLCommandQueue
 
     init(device: any MTLDevice) throws {
-        let url: URL
-        if let resource = Bundle.main.url(forResource: "DockMotionBlur", withExtension: "metal") {
-            url = resource
-        } else if Bundle.main.bundleURL.pathExtension != "app" {
+        var url = Bundle.main.url(forResource: "DockMotionBlur", withExtension: "metal")
+        #if !SKYPILOT_PORTABLE
+        if url == nil, Bundle.main.bundleURL.pathExtension != "app" {
             // The SwiftPM test runner doesn't have the packaged app's Resources directory.
             url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().appending(path: "Resources/DockMotionBlur.metal")
-        } else {
-            throw CocoaError(.fileNoSuchFile)
         }
+        #endif
+        guard let url else { throw CocoaError(.fileNoSuchFile) }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)
         let descriptor = MTLRenderPipelineDescriptor()

@@ -87,6 +87,21 @@ For production **Developer ID** distribution signing (before `xcrun notarytool s
 DEVELOPER_ID_CERT="Developer ID Application: Your Org (TEAMID)" ./scripts/bundle-app.sh
 ```
 
+### Portable build for Apple Silicon
+
+From the repository root, use the standalone macOS arm64 Node.js 24 distribution with its original `LICENSE` (tested with v24.20.0, minimum macOS 13.5). The app requires macOS 14 or later.
+
+```bash
+(cd gateway && npm ci)
+./macos/scripts/bundle-app.sh --portable
+```
+
+This stages `SkyPilot.app`, `gateway.env.example` and `README.txt` in `macos/build/portable/` or the directory selected by `SKYPILOT_STAGING_DIR`. It leaves the installed app and the development gateway configuration untouched. Only the build machine needs Node.js, npm, the checkout and Swift. Use Developer ID signing and notarization for public distribution.
+
+Before opening SkyPilot, copy `gateway.env.example` to `~/Library/Application Support/SkyPilot/gateway.env`, creating the folder if needed. Enter your own API key and restart the app after changes. Keep the completed file private. SkyPilot automatically connects on startup and can send screen content, prompts and enabled audio to the configured providers. The included gateway uses `127.0.0.1:8787`. A healthy gateway already running there keeps its own settings.
+
+Run `./macos/scripts/test-portable.sh` to verify the signatures, move the app and exercise startup without a global Node installation. The live test skips when port 8787 is occupied.
+
 ### 3. macOS Permissions & Shortcuts
 
 On normal startup, SkyPilot requests any missing Accessibility and Screen Recording permissions, starting with Accessibility. Choose **Request macOS Permissions…** from the SkyPilot menu bar icon to reopen the guide in **System Settings → Privacy & Security**.
