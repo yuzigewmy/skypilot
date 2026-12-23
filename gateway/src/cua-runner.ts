@@ -2188,7 +2188,7 @@ export class CuaRunner {
               nextFrame = settledFrame;
             }
           }
-          if (!nextFrame && !this.afterAction) {
+          if (!nextFrame) {
             nextFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
           }
           if (!nextFrame) {

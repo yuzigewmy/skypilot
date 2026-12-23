@@ -85,6 +85,44 @@ describe("post-action observations", () => {
     }
   });
 
+  it.each([false, true])("waits for a delayed post-click capture before typing (cancel=%s)", async cancel => {
+    vi.useFakeTimers();
+    try {
+      const fence = new CausalFrameFence();
+      fence.recordFrame(frame);
+      const controller = new AbortController();
+      const sent: string[] = [];
+      const runner = new CuaRunner({
+        fence, postActionFrameWaitMs: 280,
+        adapter: { modelName: "test", async nextTurn(request) {
+          const action = request.previousInteractionId ? call("type", { text: "上海", done: true }) : click(225, 143);
+          return { interactionId: "id", calls: [action] };
+        } },
+        callbacks: {
+          dispatchAndAwaitResult: async ({ action, basisFrame }) => {
+            sent.push(action.kind + "@" + basisFrame.frameId);
+            return { type: "command.result", commandId: "a", status: "ok", actionCompletedAtNtpMs: 200 };
+          },
+          dispatchConfirmAndAwaitDecision: async () => "approved",
+        },
+      });
+      const pending = runner.run({ goal: "Type 上海 in Maps", signal: controller.signal });
+      await vi.advanceTimersByTimeAsync(300);
+      const stale = { ...frame, frameId: 2, captureNtpMs: 190, sentAtNtpMs: 500 };
+      fence.recordFrame(stale);
+      runner.notifyFrameRecorded(stale);
+      if (cancel) controller.abort();
+      await vi.advanceTimersByTimeAsync(90);
+      const fresh = { ...frame, frameId: 3, captureNtpMs: 420, sentAtNtpMs: 590 };
+      fence.recordFrame(fresh);
+      runner.notifyFrameRecorded(fresh);
+      expect((await pending).status).toBe(cancel ? "cancelled_by_user" : "ok");
+      expect(sent).toEqual(cancel ? ["click@1"] : ["click@1", "type@3"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["same", "change", "rect", "far", "chain"])("checks both prior click positions in pixels and fresh AX (%s)", async mode => {
     const turns = [[click()], [call("take_screenshot")], [click(512)], [click(mode === "chain" ? 524 : mode === "far" ? 513 : 511)]];
     const { count, requests, actions } = await run(turns, (action, i, fence) => {
