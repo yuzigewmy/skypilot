@@ -443,6 +443,21 @@ struct AXTreePrunerTests {
 
     // MARK: - ScreenStreamCapturer Downscaling, Monotonic Frame IDs & Display Generation
 
+    @Test("Portrait frames fit companion model limits without reducing standalone capture")
+    func companionPortraitSize() {
+        let size = ScreenStreamCapturer.computeTargetPixelSize(
+            sourceWidthPx: 1440, sourceHeightPx: 2560, maxWidthPx: 1152
+        )
+        #if SKYPILOT_AGH_COMPANION
+        #expect(size.heightPx <= 1456)
+        #expect(size.widthPx >= 818)
+        #expect(size.widthPx % 2 == 0 && size.heightPx % 2 == 0)
+        #expect(abs(Double(size.heightPx) * 9 / 16 - Double(size.widthPx)) <= 1)
+        #else
+        #expect(size.widthPx == 1152 && size.heightPx == 2048)
+        #endif
+    }
+
     @Test("ScreenStreamCapturer.computeTargetPixelSize preserves aspect ratio, enforces even dimensions >= 2, and avoids upscaling")
     func computeTargetPixelSizeMath() {
         // 14" MacBook Pro Retina (1512x982 @ 2x = 3024x1964) downscaled to maxWidthPx 1440

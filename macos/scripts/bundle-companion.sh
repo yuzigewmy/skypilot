@@ -25,7 +25,7 @@ case "${1:-}" in
     *) echo 'Usage: bundle-companion.sh [--release]' >&2; exit 2 ;;
 esac
 
-build=(swift build --arch arm64 -c release -debug-info-format none -Xswiftc -DSKYPILOT_PORTABLE)
+build=(swift build --arch arm64 -c release -debug-info-format none -Xswiftc -DSKYPILOT_PORTABLE -Xswiftc -DSKYPILOT_AGH_COMPANION)
 "${build[@]}" --product SkyPilotApp
 binary="$("${build[@]}" --show-bin-path)/SkyPilotApp"
 mkdir -p "$destination"

@@ -674,6 +674,44 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await expect(WsTestClient.connect(url, headers)).rejects.toThrow("403");
     });
 
+    it("binds Live and CUA together at authorized upgrade and refreshes only on reconnect", async () => {
+      let revision = 1;
+      const live = new MockLiveAdapter();
+      const snapshot = vi.fn(() => {
+        if (!revision) return;
+        const tag = revision;
+        return {
+          liveFactory: () => Object.assign(live, { modelName: `live-${tag}` }),
+          cuaFactory: () => Object.assign(new ScriptedCuaAdapter([]), { modelName: `cua-${tag}` }),
+        };
+      });
+      gateway = createGatewayServer({ port: 0, managed: { ...options.managed, snapshot } });
+      const url = `ws://127.0.0.1:${await gateway.ready}/v1/session`;
+      await expect(WsTestClient.connect(url)).rejects.toThrow("403");
+      expect(snapshot).not.toHaveBeenCalled();
+      const first = await WsTestClient.connect(url, headers);
+      revision = 2;
+      first.send({ ...start, voiceName: "override" });
+      expect(await first.waitFor("session.ready")).toMatchObject({ modelLive: "live-1", modelCua: "cua-1" });
+      expect(live.connectCalls[0]?.voiceName).toBeUndefined();
+      live.callbacks?.onError?.(new Error("secret from upstream"));
+      expect((await first.waitFor("session.error")).message).not.toContain("secret");
+      live.callbacks?.onGoAway?.();
+      first.send({ type: "input.text", text: "hello" });
+      await waitForCondition(() => live.connectCalls.length === 2);
+      expect(live.modelName).toBe("live-1");
+      expect(snapshot).toHaveBeenCalledOnce();
+      await first.close();
+      const second = await WsTestClient.connect(url, headers);
+      second.send(start);
+      expect(await second.waitFor("session.ready")).toMatchObject({ modelLive: "live-2", modelCua: "cua-2" });
+      await second.close();
+      revision = 0;
+      await expect(WsTestClient.connect(url, headers)).rejects.toThrow("503");
+      snapshot.mockImplementationOnce(() => { throw new Error("unavailable"); });
+      await expect(WsTestClient.connect(url, headers)).rejects.toThrow("503");
+    });
+
     it("checks the activation on media without re-reading the release for each audio packet", async () => {
       const live = new MockLiveAdapter();
       const assertCurrent = vi.fn();

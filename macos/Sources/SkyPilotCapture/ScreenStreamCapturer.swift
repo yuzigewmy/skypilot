@@ -225,6 +225,10 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
             return (widthPx: 2, heightPx: 2)
         }
 
+        #if SKYPILOT_AGH_COMPANION
+        // The AGH user-image policy limits both axes, including portrait displays and tall windows.
+        let maxWidthPx = min(maxWidthPx, Int(1456.0 * Double(sourceWidthPx) / Double(sourceHeightPx)))
+        #endif
         let cappedMaxWidth = max(2, (maxWidthPx / 2) * 2)
 
         if sourceWidthPx <= cappedMaxWidth {

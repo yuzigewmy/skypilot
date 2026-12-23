@@ -48,6 +48,43 @@ class FakeRealtimeSocket extends EventEmitter implements RealtimeWebSocketLike {
 }
 
 describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
+  it("only rejects truncated JSON completions when the managed adapter requires a complete turn", async () => {
+    const options = { apiKey: "synthetic", fetchImpl: async () => Response.json({
+      choices: [{ finish_reason: "length", message: { content: "Partial" } }],
+    }) };
+    expect((await new Gpt62SolCuaAdapter(options).nextTurn({})).outputText).toBe("Partial");
+    const managed = new Gpt62SolCuaAdapter({ ...options, requireCompleteResponse: true });
+    await expect(managed.nextTurn({})).rejects.toThrow("Incomplete CUA response");
+  });
+
+  it("allows host inference to reuse CUA history, crops and typing checks without HTTP credentials", async () => {
+    const adapter = new Gpt62SolCuaAdapter({
+      modelName: "host-model",
+      apiKey: "",
+      async infer(messages, request) {
+        if (request.previousInteractionId) {
+          expect(messages.slice(-2)).toMatchObject([
+            { role: "tool", tool_call_id: "tool-1", isError: true },
+            { role: "user", content: [
+              { type: "text" }, { type: "image_url", image_url: { url: "data:image/png;base64,second" } },
+              { type: "text", text: "crop" }, { type: "image_url", image_url: { url: "data:image/jpeg;base64,crop" } },
+            ] },
+          ]);
+        }
+        const args = request.previousInteractionId ? {} : { text: "地图🌏" };
+        const tool_calls = [{ id: "tool-1", function: { name: "type", arguments: JSON.stringify(args) } }];
+        return { choices: [{ message: { tool_calls } }] };
+      },
+    });
+    const first = await adapter.nextTurn({ goal: "type", screenshot: { mimeType: "image/png", dataBase64: "first" } });
+    expect(first.calls).toEqual([{ id: "tool-1", name: "type", args: { text: "地图🌏" } }]);
+    await expect(adapter.nextTurn({
+      previousInteractionId: first.interactionId,
+      functionResults: [{ callId: "tool-1", name: "type", result: {}, isError: true,
+        screenshot: { mimeType: "image/png", dataBase64: "second" }, reticle: { caption: "crop", dataBase64: "crop" } }],
+    })).rejects.toThrow("Invalid typing text");
+  });
+
   it("derives Bailian workspace Realtime WebSocket URL and lowercase JSON Schema tools", () => {
     const wsUrl = resolveAliyunRealtimeWsUrl(
       "https://llm-pw47x8fn6gl7dphb.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",

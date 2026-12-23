@@ -58,6 +58,8 @@ private final class E2EActionExecutor: DesktopActionExecuting, @unchecked Sendab
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
         executed.withLock { $0.append(action) }
+        // Let a frame arrive before the click finishes, as it can on a busy Mac.
+        try await Task.sleep(for: .milliseconds(75))
         await cursorUpdater(CGPoint(x: 420, y: 300), 0.0, false)
     }
 
@@ -418,17 +420,14 @@ struct CrossProcessGatewayE2ETests {
         let handledTab = coordinator.cursorPanel.handleConfirmationShortcut(keyCode: 48, modifierFlags: [])
         #expect(handledTab == true)
 
-        // Wait for triple-click (clickCount == 3) to execute WITHOUT a second ConfirmPill, then emit frame 2 so CUA turn 2 finishes
+        // Repeat captures with increasing IDs. A pre-ACK frame cannot settle this action.
         for step in 0..<80 {
             let actions = executor.executed.withLock { $0 }
-            if !actions.isEmpty && step == 5 {
-                capturer.emitFrame(frameId: 2, displayGeneration: 1, geometry: display)
-            }
             if !actions.isEmpty && coordinator.latestTranscript.contains("Archived draft deleted.") {
                 break
             }
             if !actions.isEmpty {
-                capturer.emitFrame(frameId: 2, displayGeneration: 1, geometry: display)
+                capturer.emitFrame(frameId: step + 2, displayGeneration: 1, geometry: display)
             }
             try await Task.sleep(for: .milliseconds(25))
         }

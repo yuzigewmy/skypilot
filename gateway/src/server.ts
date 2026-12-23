@@ -55,10 +55,20 @@ import { annotationTargetDescription, mapLiveToolCallToDesktopActions } from "./
 
 export const SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
+interface GatewaySessionModels {
+  liveFactory: () => LiveModelAdapter;
+  cuaFactory: () => CuaModelAdapter;
+}
+
 export interface GatewayServerOptions {
   port: number;
   host?: string;
-  managed?: { token: string; assertCurrent(): void; assertActive?(): void };
+  managed?: {
+    token: string;
+    assertCurrent(): void;
+    assertActive?(): void;
+    snapshot?(): GatewaySessionModels | undefined;
+  };
   apiKey?: string;
   dbPath?: string;
   taskStore?: TaskCheckpointStore;
@@ -1141,7 +1151,7 @@ class GatewaySessionConnection {
         customInstructions: msg.customInstructions,
         ...(bootstrapMemory.length > 0 ? { memoryContext: bootstrapMemory } : {}),
         getMemoryContext: () => this.taskStore.buildBootstrapMemoryContext(),
-        voiceName: msg.voiceName,
+        voiceName: this.managed ? undefined : msg.voiceName,
         callbacks: {
           onReady: () => { this.liveTurn = undefined; },
           onAudio: (pcm24Base64) => {
@@ -1720,7 +1730,7 @@ class GatewaySessionConnection {
     this.sendEnvelope({
       type: "session.error",
       code,
-      message: error instanceof Error ? error.message : String(error),
+      message: this.managed ? "SkyPilot model request failed." : error instanceof Error ? error.message : String(error),
     });
   }
 }
@@ -1738,7 +1748,7 @@ export function createGatewayServer(
     if (token.length !== 32 || token.toString("base64url") !== managed.token) {
       throw new Error("Managed gateway requires a 32-byte base64url credential.");
     }
-    if (!opts.liveFactory || !cuaFactory || opts.cuaAdapter) {
+    if ((!managed.snapshot && (!opts.liveFactory || !cuaFactory)) || opts.cuaAdapter) {
       throw new Error("Managed gateway requires explicit Live and CUA factories.");
     }
   }
@@ -1756,7 +1766,7 @@ export function createGatewayServer(
       ephemeralPort: opts.port === 0,
     });
 
-  const usesDefaultLiveAdapter = opts.liveFactory === undefined;
+  const usesDefaultLiveAdapter = !managed && opts.liveFactory === undefined;
 
   // Disable internal adapter idle timer (idleTimeoutMs: 0) when supervised by LiveSessionSupervisor
   // so there is only ONE authoritative idle watchdog per session.
@@ -1978,19 +1988,32 @@ export function createGatewayServer(
       }
     }
 
+    let models: GatewaySessionModels | undefined;
+    if (managed?.snapshot) {
+      try {
+        models = managed.snapshot();
+      } catch {
+        // The managed profile or its providers may have been revoked.
+      }
+      if (!models) {
+        socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit("connection", ws, req);
+      wss.emit("connection", ws, req, models);
     });
   });
 
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws, _req, models?: GatewaySessionModels) => {
     rawSockets.add(ws);
     const sessionConn = new GatewaySessionConnection({
       ws,
       managed,
       taskStore,
-      liveFactory,
-      cuaFactory: resolveCuaAdapter,
+      liveFactory: models ? models.liveFactory : liveFactory,
+      cuaFactory: models ? models.cuaFactory : resolveCuaAdapter,
       requireGeminiApiKey: usesDefaultLiveAdapter,
       configuredApiKey: opts.apiKey,
       idleTimeoutMs,

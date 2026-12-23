@@ -504,6 +504,7 @@ type ChatMessage =
       role: "tool";
       tool_call_id: string;
       content: string;
+      isError?: boolean;
     };
 
 export type ReasoningEffortLevel = "low" | "medium" | "high";
@@ -518,6 +519,8 @@ export interface Gpt62SolCuaAdapterOptions {
   maxCachedSessions?: number;
   maxImagesInContext?: number;
   fetchImpl?: typeof fetch;
+  infer?: (messages: ChatMessage[], request: CuaTurnRequest) => Promise<Record<string, unknown>>;
+  requireCompleteResponse?: boolean;
 }
 
 export function resolveOpenAiChatCompletionsUrl(rawBaseUrl?: string): string {
@@ -634,32 +637,37 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   private readonly maxCachedSessions: number;
   private readonly maxImagesInContext: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly infer?: Gpt62SolCuaAdapterOptions["infer"];
+  private readonly requireCompleteResponse: boolean;
   private readonly disableThinking: boolean;
   private supportsReasoningEffort = true;
 
   private readonly sessionHistories = new Map<string, ChatMessage[]>();
 
   public constructor(options: Gpt62SolCuaAdapterOptions = {}) {
+    this.infer = options.infer;
+    this.requireCompleteResponse = options.requireCompleteResponse ?? false;
+    const env: NodeJS.ProcessEnv = this.infer ? {} : process.env;
     this.modelName =
       options.modelName?.trim() ||
-      process.env.OPENAI_CUA_MODEL?.trim() ||
+      env.OPENAI_CUA_MODEL?.trim() ||
       DEFAULT_OPENAI_CUA_MODEL;
     this.apiKey = (
       options.apiKey ??
-      process.env.OPENAI_API_KEY ??
-      process.env.ALIYUN_API_KEY ??
-      process.env.DASHSCOPE_API_KEY ??
+      env.OPENAI_API_KEY ??
+      env.ALIYUN_API_KEY ??
+      env.DASHSCOPE_API_KEY ??
       ""
     ).trim();
     this.endpointUrl = resolveOpenAiChatCompletionsUrl(
-      options.baseUrl ?? process.env.OPENAI_BASE_URL,
+      options.baseUrl ?? env.OPENAI_BASE_URL,
     );
     this.disableThinking =
       options.disableThinking ??
       this.endpointUrl.toLowerCase().includes("aliyuncs.com");
     const rawEffort = (
       options.reasoningEffort ??
-      process.env.OPENAI_REASONING_EFFORT ??
+      env.OPENAI_REASONING_EFFORT ??
       "low"
     )
       .trim()
@@ -674,7 +682,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   }
 
   public async nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse> {
-    if (!this.apiKey) {
+    if (!this.infer && !this.apiKey) {
       throw new Error("OPENAI_API_KEY environment variable is not set.");
     }
 
@@ -685,10 +693,9 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       Math.max(this.maxImagesInContext, 1 + crops),
     );
 
-    const responseJson = await this.invokeChatCompletions(
-      outboundMessages,
-      request,
-    );
+    const responseJson = this.infer
+      ? await this.infer(outboundMessages, request)
+      : await this.invokeChatCompletions(outboundMessages, request);
 
     const choices = Array.isArray(responseJson.choices)
       ? (responseJson.choices as Array<Record<string, unknown>>)
@@ -704,6 +711,12 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     const rawToolCalls = Array.isArray(message.tool_calls)
       ? (message.tool_calls as Array<Record<string, unknown>>)
       : [];
+    const finish = firstChoice?.finish_reason;
+    if (this.requireCompleteResponse && (responseJson.error ||
+        (finish !== undefined && finish !== "stop" && finish !== "tool_calls") ||
+        (finish === "tool_calls" && !rawToolCalls.length))) {
+      throw new Error("Incomplete CUA response");
+    }
 
     const parsedCalls: CuaFunctionCall[] = [];
     const wireToolCalls: ChatToolCallWire[] = [];
@@ -715,6 +728,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           : null;
       const fnName = fn && typeof fn.name === "string" ? fn.name.trim() : "";
       if (!fnName) {
+        if (this.requireCompleteResponse) throw new Error("Invalid CUA tool call");
         continue;
       }
       const callId =
@@ -726,7 +740,8 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           ? fn.arguments
           : JSON.stringify(fn?.arguments ?? {});
 
-      const args = safeParseJsonObject(rawArgsStr);
+      const args = this.requireCompleteResponse ? JSON.parse(rawArgsStr) : safeParseJsonObject(rawArgsStr);
+      if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Invalid CUA arguments");
       if ((fnName === "type" || fnName === "type_text_at") &&
           (typeof args.text !== "string" || /[\uD800-\uDFFF]/u.test(args.text) || hasRepeatedTypingKey(rawArgsStr))) {
         throw new Error("Invalid typing text");
@@ -785,6 +800,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           role: "tool",
           tool_call_id: fr.callId,
           content: JSON.stringify(fr.result),
+          ...(this.infer && fr.isError ? { isError: true } : {}),
         });
       }
 
@@ -944,6 +960,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     let refusal = "";
     let buffer = "";
     let finished = false;
+    let finishReason: string | undefined;
     request.onStreamStart?.();
     try {
       while (true) {
@@ -968,6 +985,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           if (!choice || (choice.index ?? 0) !== 0) continue;
           if (choice.finish_reason) {
             if (!["stop", "tool_calls"].includes(choice.finish_reason)) throw new Error("Incomplete CUA stream");
+            finishReason = choice.finish_reason;
             finished = true;
           }
           const delta = choice.delta;
@@ -996,7 +1014,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       for (const call of tool_calls) {
         JSON.parse(call.function.arguments || "{}");
       }
-      return { id, choices: [{ message: { content, refusal, tool_calls } }] };
+      return { id, choices: [{ finish_reason: finishReason, message: { content, refusal, tool_calls } }] };
     } finally {
       if (!request.abortSignal?.aborted) await reader.cancel();
     }
