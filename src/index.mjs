@@ -1,7 +1,10 @@
-import { release } from 'node:os'
 import { createPlugin } from './manager.mjs'
+import { createNativeLauncher, desktopSupported } from './native.mjs'
 
 export const main = createPlugin({
-  supported: process.platform === 'darwin' && process.arch === 'arm64' && parseInt(release()) >= 23,
+  supported: desktopSupported(),
+  startNative: createNativeLauncher({
+    async ensureApp() { throw new Error('No signed SkyPilot release is available') },
+  }),
   models: { configured: () => false, snapshot: () => undefined },
 })

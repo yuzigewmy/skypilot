@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -143,6 +144,7 @@ test('the shipping single file registers exactly the approved row offline withou
   }
   await assert.rejects(start(init))
   await start({ ...init, companion: { stateDirectory: cwd, assertActive() {} } })
+  assert.match((await call('companion.attest')).digest, /^[a-f0-9]{64}$/)
   const status = await call('companion.status')
   assert.equal(status.running, false)
   assert.equal(status.configured, false)
@@ -210,6 +212,31 @@ test('a failed native handoff closes the gateway and a retry uses a fresh token'
   assert.equal(gateways[0].closed, 1)
   assert.equal(gateways[1].closed, 1)
   assert.notEqual(gateways[0].opts.managed.token, gateways[1].opts.managed.token)
+})
+
+test('attestation exposes only the manager digest and the grant survives a native restart', async t => {
+  const { call, gateways, natives, stateDirectory, disable } = await fixture(t)
+  const attest = overrides => call('companion.attest', overrides)
+  const result = await attest()
+  assert.match(result.digest, /^[a-f0-9]{64}$/)
+  assert.deepEqual(gateways, [])
+  await assert.rejects(attest({ source: 'client-cli' }))
+  await assert.rejects(attest({ scope: { ...scope, profileId: 'other' } }))
+  assert.deepEqual(await call('launch'), { action: 'launched' })
+  const { hostGrant } = natives[0].params
+  assert.match(hostGrant, /^[a-f0-9]{64}$/)
+  assert.deepEqual(result, { digest: createHash('sha256').update(hostGrant, 'utf8').digest('hex') })
+  assert.ok(!JSON.stringify(gateways[0].opts).includes(hostGrant))
+  assert.deepEqual(await call('companion.status'), { supported: true, configured: true, running: true })
+  natives[0].exit('restart')
+  await setImmediate()
+  assert.equal(natives[1].params.hostGrant, hostGrant)
+  assert.deepEqual(await attest(), result)
+  assert.deepEqual(readdirSync(stateDirectory), [])
+  await disable()
+  await assert.rejects(attest())
+  const next = await fixture(t)
+  assert.notEqual((await next.call('companion.attest')).digest, result.digest)
 })
 
 test('stop and disable cancel a pending launch and clean up even a late native handle', async t => {

@@ -41,7 +41,7 @@
 
 ### Task 3 — M3 macOS 伴生版
 
-- [ ] 在 SkyPilotApp 的 SkyPilotMain、SessionCoordinator、PermissionGuideController 和协议中接入托管启动、重连、聚焦、停止和父进程看护。com.agnesai.skypilot.companion 无有效参数时拒绝启动，杜绝回落到独立网关。启动票据改由父子进程继承的双向专用管道一次性交付，避免在磁盘、参数或环境变量中保存令牌。核对宿主、实例和时效，限制目标为本机回环，禁止手改 URL。录屏授权重启请求宿主签发新票据。
+- [ ] 在 SkyPilotApp 的 SkyPilotMain、SessionCoordinator、PermissionGuideController 和协议中接入托管启动、重连、聚焦、停止和父进程看护。com.agnesai.skypilot.companion 无有效参数时拒绝启动，杜绝回落到独立网关。启动票据改由父子进程继承的双向专用管道一次性交付，避免在磁盘、参数或环境变量中保存令牌。核对宿主、实例和时效，限制目标为本机回环，禁止手改 URL。录屏授权重启请求宿主签发新票据。M3 独立审查发现 Node 签名不能辨认脚本。按用户要求，点击即启，无密码、无配对、无额外确认。由受控 CLI 经私有 IPC 向桌面主进程提交当前托管实例的授权摘要，Swift 通过 Unix socket 验证同一签名宿主和摘要，确认后才可申请必要的系统权限。
 - [ ] 伴生版保持 regular Dock、完整胶囊、运行期热键与急停，退出后不自启。保留独立版 Helper，防止两版争抢。用独立轻量打包脚本输出私有路径下的 App，不复制 Node、网关、配置或常驻 Agent。
 - [ ] 插件仓实现精确路径启动、实例归属与进程退出收尾。区分退出、选窗与掉线。模拟授权重启、禁用、异常退出和两版并存。验证独立包与伴生包自检。独立评审后提交。
 

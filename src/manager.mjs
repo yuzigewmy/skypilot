@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import pkg from '../package.json' with { type: 'json' }
 
@@ -72,7 +72,7 @@ function manager(init, { createGatewayServer = openGateway, startNative, models,
       assertCurrent()
       run.native = await startNative({
         endpoint: `ws://127.0.0.1:${port}/v1/session`,
-        token, afterRestart, stateDirectory, signal, assertCurrent,
+        token, hostGrant, afterRestart, stateDirectory, signal, assertCurrent,
       })
       assertCurrent()
       run.native.exited
@@ -88,7 +88,7 @@ function manager(init, { createGatewayServer = openGateway, startNative, models,
   }
 
   async function launch(request, afterRestart = false) {
-    if (!supported) throw new Error('SkyPilot requires macOS 14 or later on Apple silicon')
+    if (!supported) throw new Error('SkyPilot requires AGH Desktop on macOS 14 or later on Apple silicon')
     if (instance) {
       instance.signal.throwIfAborted()
       if (!instance.native) return instance.start
@@ -117,12 +117,15 @@ function manager(init, { createGatewayServer = openGateway, startNative, models,
   ))
   init.assertCurrent()
   if (!init.companion) throw new Error('SkyPilot companion grant required')
+  const hostGrant = randomBytes(32).toString('hex')
   init.ready()
   return async (name, signal) => {
     init.assertCurrent()
     switch (name) {
       case 'skypilot.companion.status':
         return { supported, configured: await models.configured(init), running: !!instance?.native }
+      case 'skypilot.companion.attest':
+        return { digest: createHash('sha256').update(hostGrant, 'utf8').digest('hex') }
       case 'skypilot.launch':
         return launch(signal)
       case 'skypilot.stop':

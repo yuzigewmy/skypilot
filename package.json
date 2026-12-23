@@ -32,7 +32,7 @@
             }
           }
         ],
-        "services": ["skypilot.companion.status", "skypilot.launch", "skypilot.stop"],
+        "services": ["skypilot.companion.status", "skypilot.companion.attest", "skypilot.launch", "skypilot.stop"],
         "capabilities": {
           "store": true,
           "managedServices": [
@@ -137,6 +137,20 @@
                   "running": { "type": "boolean" }
                 },
                 "required": ["supported", "configured", "running"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.companion.attest",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": { "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+                "required": ["digest"],
                 "additionalProperties": false
               },
               "timeoutMs": 30000,

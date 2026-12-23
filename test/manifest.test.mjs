@@ -47,7 +47,9 @@ test('the profile manager declares all six AGH services separately from companio
   assert.deepEqual(manager.listeners, [])
   const builtin = ['status', 'configuration', 'check', 'retry', 'reconcile', 'configure']
     .map(method => `skypilot.${method}`)
-  assert.deepEqual(row.services, ['skypilot.companion.status', 'skypilot.launch', 'skypilot.stop'])
+  assert.deepEqual(row.services, [
+    'skypilot.companion.status', 'skypilot.companion.attest', 'skypilot.launch', 'skypilot.stop',
+  ])
   assert.deepEqual(services.map(service => service.name).sort(), [...builtin, ...row.services].sort())
   for (const service of services) {
     assert.equal(service.scope, 'profile')
@@ -56,5 +58,11 @@ test('the profile manager declares all six AGH services separately from companio
     if (service.kind === 'effect') assert.equal(service.effectPolicy.replay, 'never')
   }
   const kinds = row.services.map(name => services.find(service => service.name === name).kind)
-  assert.deepEqual(kinds, ['query', 'effect', 'effect'])
+  assert.deepEqual(kinds, ['query', 'query', 'effect', 'effect'])
+  const status = services.find(service => service.name === 'skypilot.companion.status').outputSchema
+  assert.deepEqual(Object.keys(status.properties), ['supported', 'configured', 'running'])
+  const attest = services.find(service => service.name === 'skypilot.companion.attest').outputSchema
+  assert.deepEqual(attest.properties, { digest: { type: 'string', pattern: '^[a-f0-9]{64}$' } })
+  assert.deepEqual(attest.required, ['digest'])
+  assert.equal(attest.additionalProperties, false)
 })
