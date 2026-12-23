@@ -1061,6 +1061,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       client.send({ ...frame, frameId: 2, jpegBase64: "current" });
       await waitForCondition(() => cua.requests.length === 1, 500);
       expect(cua.requests[0]?.goal).toContain(goal);
+      // Qwen can echo the field-check instructions verbatim in its per-step intent.
+      expect(isHighRiskIntent({ kind: "type", text: "上海", pressEnter: false }, cua.requests[0]?.goal).highRisk).toBe(false);
+      expect(cua.requests[0]?.goal).toContain("press_enter=false");
       expect(cua.requests[0]?.screenshot?.dataBase64).toBe("current");
       expect(live.toolResponses).toHaveLength(0);
     });

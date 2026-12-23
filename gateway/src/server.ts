@@ -615,7 +615,7 @@ class GatewaySessionConnection {
     const finish = this.beginAutomation(request.text);
     try {
       const goal = "Check the current field first. If the target is unclear or the requested text is already present, do nothing. " +
-        "Otherwise complete only the requested field entry without submitting it. User request: " + request.text;
+        "Otherwise enter only the requested text with press_enter=false and leave the field in edit mode. User request: " + request.text;
       const outcome = await this.runDesktopTask(crypto.randomUUID(), {
         goal, signal: check.signal, afterFrameId: this.fence.latestFrame()?.frameId ?? 0,
       });
