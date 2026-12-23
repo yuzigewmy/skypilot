@@ -1181,6 +1181,7 @@ export interface CuaRunnerOptions {
 
 export interface CuaRunOutcome extends Record<string, unknown> {
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
+  reason?: "post_action_frame_timeout";
   summary: string;
   stepsExecuted: number;
   skippedStaleCount: number;
@@ -1544,7 +1545,7 @@ export class CuaRunner {
           const fresh = await this.waitForValidFrame(this.postActionFrameWaitMs, signal);
           signal.throwIfAborted();
           if (!fresh) {
-            return { status: "skipped_stale", summary: "No frame captured after the action.", stepsExecuted, skippedStaleCount } as const;
+            return { status: "skipped_stale", reason: "post_action_frame_timeout", summary: "No frame captured after the action.", stepsExecuted, skippedStaleCount } as const;
           }
           basisFrame = fresh;
           needsNewFrame = false;
@@ -2202,6 +2203,7 @@ export class CuaRunner {
             }
             return {
               status: "skipped_stale",
+              reason: "post_action_frame_timeout",
               summary: "No valid screen frame captured after the action.",
               stepsExecuted,
               skippedStaleCount,

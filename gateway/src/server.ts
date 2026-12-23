@@ -1218,6 +1218,7 @@ class GatewaySessionConnection {
             ? call.args.maxSteps
             : undefined;
 
+        this.pushTrace({ kind: "automation.start", callId: call.id });
         const finish = this.beginAutomation(goal);
         try {
           const { runner } = this.ensureCuaRunner();
@@ -1225,6 +1226,11 @@ class GatewaySessionConnection {
             goal,
             maxSteps,
             signal: toolEntry.controller.signal,
+          });
+          this.pushTrace({
+            kind: "automation.result", callId: call.id, status: outcome.status,
+            stepsExecuted: outcome.stepsExecuted, skippedStaleCount: outcome.skippedStaleCount,
+            reason: outcome.reason,
           });
 
           if (canSendToolResponse()) {

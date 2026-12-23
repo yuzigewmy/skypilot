@@ -648,6 +648,53 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     await client.close();
   });
 
+  it("distinguishes a stale action, speech alone and a fresh typing retry in the session trace", async () => {
+    const live = new MockLiveAdapter();
+    const cua = new ScriptedCuaAdapter([
+      () => ({ interactionId: "one", calls: [{ id: "click", name: "click", args: { x: 225, y: 143 } }] }),
+      () => ({ interactionId: "two", calls: [{ id: "type", name: "type", args: { text: "上海", done: true } }] }),
+    ]);
+    gateway = createGatewayServer({
+      port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: cua,
+      cuaPostActionFrameWaitMs: 5, cuaFreshFrameTimeoutMs: 20,
+    });
+    const port = await gateway.ready;
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({ type: "session.start", sessionId: "retry",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+    await client.waitFor("session.ready");
+    const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, sentAtNtpMs: 110,
+      displayGeneration: 1, widthPx: 1440, heightPx: 900, jpegBase64: "img" } as const;
+    client.send(frame);
+    await waitForCondition(() => live.videoFrames.length === 1);
+    const run = (id: string) => live.callbacks!.onToolCall!([
+      { name: "run_desktop_automation", id, args: { goal: "Private search goal" } },
+    ]);
+    run("first");
+    const click = await client.waitFor("command.dispatch");
+    expect(click.action.kind).toBe("click");
+    client.send({ type: "command.result", commandId: click.commandId, status: "ok", actionCompletedAtNtpMs: 200 });
+    await waitForCondition(() => live.toolResponses.length === 1);
+    live.callbacks!.onTranscript!({ role: "assistant", final: true, text: "我这就输入上海。" });
+    client.send({ ...frame, frameId: 2, captureNtpMs: 250, sentAtNtpMs: 290 });
+    run("retry");
+    const type = await client.waitFor("command.dispatch");
+    expect(type).toMatchObject({ basisFrameId: 2, action: { kind: "type", text: "上海" } });
+    client.send({ type: "command.result", commandId: type.commandId, status: "ok" });
+    await waitForCondition(() => live.toolResponses.length === 2);
+    const response = await fetch(`http://127.0.0.1:${port}/v1/session/status`);
+    const { sessions } = await response.json() as { sessions: { recentTrace: { kind: string }[] }[] };
+    const trace = sessions[0]!.recentTrace;
+    expect(trace.map(e => e.kind)).toEqual([
+      "automation.start", "command.dispatch", "command.result", "automation.result", "voice.transcript",
+      "automation.start", "command.dispatch", "command.result", "automation.result",
+    ]);
+    expect(trace[3]).toMatchObject({ callId: "first", status: "skipped_stale", reason: "post_action_frame_timeout", stepsExecuted: 1 });
+    expect(trace[8]).toMatchObject({ callId: "retry", status: "ok", stepsExecuted: 1 });
+    expect(JSON.stringify(trace)).not.toContain("Private search goal");
+    await client.close();
+  });
+
   describe("saved routines", () => {
     const bundleId = "test.editor";
     const step = (title: string) => ({ bundleId, role: "AXButton", title });

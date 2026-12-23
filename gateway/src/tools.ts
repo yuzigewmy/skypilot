@@ -259,7 +259,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     name: "run_desktop_automation",
     behavior: Behavior.NON_BLOCKING,
     description:
-      "Delegate a multi-step GUI automation goal to the background dual-cursor Computer Use agent while continuing to speak natural conversational progress updates.",
+      "Execute a single click, typing into a field, a search or a multi-step GUI task. Call this tool in the same turn as the request, including a requested retry.",
     parameters: {
       type: Type.OBJECT,
       properties: {

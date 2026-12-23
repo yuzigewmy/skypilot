@@ -160,6 +160,11 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(createdSocket.sentPayloads[0]?.session).toMatchObject({
       instructions: expect.stringMatching(/Chinese.*original.*English.*targetDescription/i),
     });
+    const session = createdSocket.sentPayloads[0]?.session as { instructions: string };
+    expect(session.instructions).toMatch(/run_desktop_automation.*same (?:turn|response)/i);
+    expect(session.instructions).toMatch(/skipped_stale.*retry.*only.*unfinished/i);
+    expect(buildQwenRealtimeTools().find(tool => tool.name === "run_desktop_automation")?.description)
+      .toMatch(/single.*typ/i);
 
     // Immediately primed 40ms silent PCM16 before any video frame can be sent
     expect(createdSocket.sentPayloads[1]?.type).toBe(
