@@ -32,6 +32,8 @@ const launch = (afterRestart, grant = hostGrant) => start({
 try {
   mkdirSync(join(contents, 'MacOS'), { recursive: true })
   copyFileSync(join(mac, 'build/companion/SkyPilot.app/Contents/Info.plist'), join(contents, 'Info.plist'))
+  // Keep the probe's single-instance check independent of a running SkyPilot.
+  execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleIdentifier', '-string', 'com.agnesai.skypilot.channel-probe', join(contents, 'Info.plist')])
   const compile = (...flags) => {
     execFileSync('/usr/bin/swiftc', [...flags,
       '-swift-version', '6', '-parse-as-library', join(mac, 'Sources/SkyPilotApp/CompanionChannel.swift'),
