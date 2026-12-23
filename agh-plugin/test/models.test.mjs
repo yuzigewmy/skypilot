@@ -1,0 +1,410 @@
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { bundle } from '../scripts/build.mjs'
+
+const wsUrl = 'wss://llm-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime'
+const baseUrl = 'https://test.invalid/v1'
+const defaults = {
+  revision: 0, mode: 'reuse',
+  live: { wsUrl: '', model: 'qwen3.8-omni-flash-realtime', voice: 'Tina', vadMs: 600, hasKey: false },
+  reuse: { route: '', model: '', thinking: '' },
+  manual: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: '', reasoningEffort: 'low', hasKey: false },
+}
+const reuse = { route: 'demo', model: 'vision', thinking: 'high' }
+const entry = { route: 'demo', id: 'vision', name: 'Vision', thinkingLevels: ['low', 'high'] }
+const response = () => Response.json({ choices: [{ message: { content: 'OK' } }] })
+const dir = mkdtempSync(join(tmpdir(), 'models-'))
+test.after(() => rmSync(dir, { recursive: true, force: true }))
+const file = join(dir, 'models.mjs')
+await bundle('src/models.mjs', file)
+const { createModels } = await import(file)
+
+function fixture({ fetchImpl = response, webSocketFactory = () => { throw new Error('unexpected socket') },
+  infer = async function* () { yield { type: 'text_delta', delta: 'OK' } } } = {}) {
+  const stateDirectory = mkdtempSync(join(dir, 'profile-'))
+  const lifetime = new AbortController()
+  const entries = [entry]
+  const init = {
+    signal: lifetime.signal, assertCurrent() { lifetime.signal.throwIfAborted() },
+    companion: { stateDirectory, models: { catalog: () => entries, infer }, assertActive() { lifetime.signal.throwIfAborted() } },
+  }
+  const open = () => createModels(init, { fetchImpl, webSocketFactory })
+  mkdirSync(join(stateDirectory, 'credentials'))
+  const path = (ref, extension = 'json') => join(stateDirectory, 'credentials', ref + '.' + extension)
+  function key(purpose, target, apiKey = 'synthetic-' + purpose) {
+    const ref = randomBytes(32).toString('hex')
+    writeFileSync(path(ref, 'pending'), JSON.stringify({ purpose, target, apiKey }), { mode: 0o600 })
+    return ref
+  }
+  const live = { wsUrl, model: defaults.live.model, voice: 'Test', vadMs: 900, keyRef: key('live', wsUrl) }
+  const manual = {
+    provider: 'openai', baseUrl, model: 'vision-2', reasoningEffort: 'medium',
+    keyRef: key('manual', 'openai|' + baseUrl),
+  }
+  const input = { revision: 0, mode: 'reuse', live, reuse, manual }
+  return { models: open(), open, input, entries, lifetime, key, path, stateDirectory }
+}
+
+test('stores only target-bound references, preserves both sets of settings and checks the revision', async () => {
+  const { models, open, input, key, path, stateDirectory, entries } = fixture()
+  assert.deepEqual(models.config(), defaults)
+  assert.equal(models.configured(), false)
+  assert.deepEqual(models.catalog(), [entry])
+  assert.deepEqual(models.save(input), { action: 'saved' })
+  const { keyRef: liveRef, ...live } = input.live
+  const { keyRef: manualRef, ...manual } = input.manual
+  assert.deepEqual(open().config(), {
+    revision: 1, mode: 'reuse', reuse,
+    live: { ...live, hasKey: true }, manual: { ...manual, hasKey: true },
+  })
+  assert.ok(!readFileSync(join(stateDirectory, 'models.json'), 'utf8').includes('synthetic-'))
+  assert.equal(models.configured(), true)
+  entries.pop()
+  assert.equal(models.configured(), false)
+  assert.deepEqual(await models.test('cua', new AbortController().signal), { action: 'unconfigured' })
+  const next = { ...input, live, manual, mode: 'manual', revision: 1 }
+  assert.deepEqual(open().save(next), { action: 'saved' })
+  assert.deepEqual(models.save(next), { action: 'conflict' })
+  assert.equal(models.configured(), true)
+  const replacement = key('manual', 'openai|' + baseUrl, 'rotated')
+  assert.deepEqual(models.save({ ...next, revision: 2,
+    live: { ...live, keyRef: '' }, manual: { ...manual, keyRef: replacement } }), { action: 'saved' })
+  assert.equal(existsSync(path(liveRef)), false)
+  assert.equal(existsSync(path(manualRef)), false)
+  assert.equal(existsSync(path(replacement)), true)
+  assert.equal(models.configured(), false)
+  assert.equal(models.config().live.hasKey, false)
+  assert.deepEqual(models.config().reuse, reuse)
+  assert.deepEqual(await models.test('cua', new AbortController().signal), { action: 'ok' })
+})
+
+test('validates retained keys after a model edit and lets unrelated changes through if a key was lost', () => {
+  const { models, input, path } = fixture()
+  assert.equal(models.save(input).action, 'saved')
+  const { keyRef, ...manual } = input.manual
+  const edited = { ...input, manual: { ...manual, model: '' }, revision: 1 }
+  assert.equal(models.save(edited).action, 'invalid')
+  assert.equal(models.config().revision, 1)
+  rmSync(path(keyRef))
+  assert.equal(models.config().manual.hasKey, false)
+  assert.equal(models.save(edited).action, 'saved')
+  assert.equal(models.config().revision, 2)
+  assert.equal(models.config().manual.hasKey, false)
+})
+
+test('only a validated save claims pending credentials and queries ignore pending files', () => {
+  const { models, input, path } = fixture()
+  const ref = input.live.keyRef
+  const pending = path(ref, 'pending')
+  assert.equal(models.save({ ...input, revision: 1 }).action, 'conflict')
+  assert.equal(models.save({ ...input, manual: { ...input.manual, keyRef: ref } }).action, 'invalid')
+  assert.equal(existsSync(pending), true)
+  assert.equal(existsSync(path(ref)), false)
+  writeFileSync(path(ref), 'existing')
+  assert.equal(models.save(input).action, 'invalid')
+  assert.equal(readFileSync(path(ref), 'utf8'), 'existing')
+  rmSync(path(ref))
+  assert.equal(models.save(input).action, 'saved')
+  assert.equal(existsSync(pending), false)
+  fs.renameSync(path(ref), pending)
+  assert.equal(models.config().live.hasKey, false)
+  assert.equal(models.snapshot(), undefined)
+})
+
+test('failed second claim or settings commit rolls back new files without touching saved credentials', t => {
+  const original = fs.renameSync
+  for (const failAt of ['second', 'commit']) {
+    const { models, input, path, key } = fixture()
+    assert.equal(models.save(input).action, 'saved')
+    const liveRef = key('live', wsUrl, 'new-live')
+    const manualRef = key('manual', 'openai|' + baseUrl, 'new-manual')
+    const rename = t.mock.method(fs, 'renameSync', (source, destination) => {
+      if (failAt === 'second' ? destination === path(manualRef) : destination.endsWith('/models.json'))
+        throw new Error('synthetic write failure')
+      return original(source, destination)
+    })
+    syncBuiltinESMExports()
+    try {
+      assert.equal(models.save({ ...input, revision: 1,
+        live: { ...input.live, keyRef: liveRef }, manual: { ...input.manual, keyRef: manualRef } }).action, 'invalid')
+    } finally {
+      rename.mock.restore()
+      syncBuiltinESMExports()
+    }
+    assert.equal(models.config().revision, 1)
+    assert.equal(models.config().live.hasKey, true)
+    assert.equal(models.config().manual.hasKey, true)
+    assert.equal(existsSync(path(liveRef)), false)
+    assert.equal(existsSync(path(manualRef)), false)
+    assert.equal(existsSync(path(liveRef, 'pending')), false)
+    assert.equal(existsSync(path(manualRef, 'pending')), failAt === 'second')
+  }
+})
+
+test('rejects cross-profile, forged, wrong-purpose and retargeted references before making requests', async () => {
+  const { models, input, key, path } = fixture()
+  const { keyRef: original, ...live } = input.live
+  const { keyRef, ...manual } = input.manual
+  for (const change of [
+    { live: { ...live, keyRef: '../bad' } },
+    { live: { ...live, keyRef: fixture().input.live.keyRef } },
+    { live: { ...live, keyRef: key('manual', wsUrl) } },
+    { live: { ...live, keyRef: key('live', wsUrl + '/') } },
+    { live: { ...live, keyRef: key('live', wsUrl, ' ') } },
+    { live: { ...live, apiKey: 'forged' } },
+    { manual: { ...manual, apiKey: 'forged' } },
+    { reuse: { ...reuse, baseUrl } },
+    { live: { ...live, model: 'other', keyRef: original } },
+    { live: { ...live, vadMs: 199 } },
+    { manual: { ...manual, provider: 'gemini' } },
+    ...['ws://dashscope.aliyuncs.com/api-ws/v1/realtime', 'wss://test.invalid/api-ws/v1/realtime',
+      'wss://dashscope.aliyuncs.com/api-ws/v1/realtime', wsUrl + '?secret', wsUrl + '#', wsUrl + '/other']
+      .map(url => ({ live: { ...live, wsUrl: url } })),
+    ...['http://test.invalid', 'https://user@host.test/v1', 'https://@host.test/v1', baseUrl + '?', baseUrl + '#hash', baseUrl + '\\v1']
+      .map(url => ({ manual: { ...manual, baseUrl: url } })),
+  ]) assert.deepEqual(models.save({ ...input, ...change }), { action: 'invalid' }, JSON.stringify(change))
+  assert.deepEqual(models.save(input), { action: 'saved' })
+  for (const change of [
+    { manual: { ...manual, provider: 'aliyun' } },
+    { manual: { ...manual, baseUrl: baseUrl + '/' } },
+    { live: { ...live, wsUrl: wsUrl.replace('cn-beijing', 'ap-southeast-1') } },
+  ]) assert.deepEqual(models.save({ ...input, live, manual, revision: 1, ...change }), { action: 'invalid' })
+  assert.ok(existsSync(path(keyRef)))
+  writeFileSync(path(original), JSON.stringify({ purpose: 'live', target: 'elsewhere', apiKey: 'secret' }))
+  assert.equal(models.config().live.hasKey, false)
+  assert.equal(models.snapshot(), undefined)
+  writeFileSync(path(original), '{"apiKey": "secret" broken')
+  assert.deepEqual(await models.test('live', new AbortController().signal), { action: 'unconfigured' })
+})
+
+test('host inference carries only AGH messages, images, tools and selected model across streamed turns', async () => {
+  const requests = []
+  const call = { name: 'type', args: { text: '广州🌏' }, toolUseId: 't1', ordinal: 0 }
+  const { models, input, entries } = fixture({
+    async *infer(request, signal) {
+      requests.push({ request, signal })
+      yield { type: 'text_delta', delta: '地' }
+      yield { type: 'text_delta', delta: '图' }
+      if (requests.length === 1) yield { type: 'toolcall_end', call }
+    },
+  })
+  assert.equal(models.save(input).action, 'saved')
+  const run = new AbortController()
+  const adapter = models.snapshot(run.signal).cuaFactory()
+  const turn = new AbortController()
+  let started = false
+  const result = await adapter.nextTurn({ goal: 'input', promptMetadata: 'map', abortSignal: turn.signal,
+    screenshot: { mimeType: 'image/png', dataBase64: 'AAAA' }, onStreamStart() { started = true } })
+  assert.ok(started)
+  assert.equal(result.outputText, '地图')
+  assert.deepEqual(result.calls, [{ name: 'type', args: { text: '广州🌏' }, id: 't1' }])
+  const { system, messages, tools, ...selected } = requests[0].request
+  assert.deepEqual(selected, reuse)
+  assert.ok(system.includes('macOS'))
+  assert.deepEqual(messages, [{ role: 'user', content: [
+    { type: 'text', text: 'input\n\nmap' }, { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+  ] }])
+  assert.ok(tools.some(tool => tool.name === 'type' && tool.parameters.type === 'object'))
+  assert.ok(!JSON.stringify(requests[0].request).includes('synthetic-'))
+  await adapter.nextTurn({ previousInteractionId: result.interactionId, functionResults: [
+    { name: 'type', callId: 't1', result: { status: 'error' }, isError: true,
+      screenshot: { mimeType: 'image/jpeg', dataBase64: 'BBBB' }, reticle: { caption: 'here', dataBase64: 'CCCC' } },
+  ] })
+  const next = requests[1].request.messages
+  assert.equal(next[1].toolCalls[0], call)
+  assert.deepEqual(next[1], {
+    role: 'assistant', content: [{ type: 'text', text: '地图' }],
+    toolCalls: [{ name: 'type', args: { text: '广州🌏' }, toolUseId: 't1', ordinal: 0 }],
+  })
+  assert.deepEqual(next[2], { role: 'tool_result', toolUseId: 't1', isError: true,
+    content: [{ type: 'text', text: '{"status":"error"}' }] })
+  assert.deepEqual(next[3].content.filter(p => p.type === 'image').map(p => p.data), ['BBBB', 'CCCC'])
+  entries.pop()
+  await assert.rejects(adapter.nextTurn({ goal: 'revoked' }))
+  assert.equal(requests.length, 2)
+})
+
+test('a stopped instance, disabled profile or cancelled request stops inference before action dispatch', async () => {
+  for (const reason of ['stop', 'disable', 'request']) {
+    const entered = Promise.withResolvers()
+    const { models, input, lifetime } = fixture({
+      async *infer(_request, signal) {
+        entered.resolve(signal)
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+        yield { type: 'toolcall_end', call: { name: 'click', args: {}, ordinal: 0, toolUseId: 't1' } }
+      },
+    })
+    models.save(input)
+    const run = new AbortController(), request = new AbortController()
+    const adapter = models.snapshot(run.signal).cuaFactory()
+    const pending = assert.rejects(adapter.nextTurn({ goal: 'cancel', abortSignal: request.signal }))
+    const signal = await entered.promise
+    ;({ stop: run, disable: lifetime, request })[reason].abort()
+    assert.equal(signal.aborted, true)
+    await pending
+  }
+})
+
+function socketPair() {
+  const sent = []
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    send(data) { sent.push(JSON.parse(data)) },
+    close() { this.readyState = 3 },
+  })
+  return { socket, sent }
+}
+
+test('Live probes use only explicit workspace settings, synthetic media and close on cancellation', async () => {
+  const sockets = []
+  const { models, input, lifetime } = fixture({
+    webSocketFactory(url, options) {
+      const { socket, sent } = socketPair()
+      sockets.push({ url, options, socket, sent })
+      if (sockets.length === 1) queueMicrotask(() => {
+        socket.emit('message', '{"type":"session.created"}')
+        socket.emit('message', '{"type":"session.updated"}')
+      })
+      return socket
+    },
+  })
+  assert.equal(models.save({ ...input, reuse: defaults.reuse }).action, 'saved')
+  assert.equal(models.configured(), false)
+  assert.deepEqual(await models.test('live', new AbortController().signal), { action: 'ok' })
+  const { url, options, socket, sent } = sockets[0]
+  assert.equal(url, wsUrl + '?model=' + input.live.model)
+  assert.equal(options.headers.Authorization, 'Bearer synthetic-live')
+  assert.equal(sent[0].session.voice, 'Test')
+  assert.equal(sent[0].session.turn_detection.silence_duration_ms, 900)
+  assert.equal(sent[0].session.input_audio_transcription.model, 'qwen3-asr-flash-realtime')
+  assert.equal(sent[1].type, 'input_audio_buffer.append')
+  assert.equal(Buffer.from(sent[1].audio, 'base64').some(Boolean), false)
+  assert.equal(sent[2].type, 'input_image_buffer.append')
+  assert.match(sent[2].image, /^\/9j\//)
+  assert.equal(socket.readyState, 3)
+  const pending = models.test('live', new AbortController().signal)
+  lifetime.abort()
+  assert.deepEqual(await pending, { action: 'failed' })
+  assert.equal(sockets[1].socket.readyState, 3)
+})
+
+test('manual transports pin credentials, reject redirects and send only synthetic screenshots for tests', async () => {
+  for (const provider of ['openai', 'aliyun', 'gemini']) {
+    const requests = []
+    const { models, input, key } = fixture({
+      async fetchImpl(url, opts) {
+        requests.push({ url, opts })
+        if (requests.length > 1) return Response.json({ error: { message: 'synthetic-manual' } }, { status: 403 })
+        return provider === 'gemini' ? Response.json({ id: 'example', output_text: 'OK' }) : response()
+      },
+    })
+    const target = { openai: baseUrl, aliyun: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      gemini: 'https://generativelanguage.googleapis.com' }[provider]
+    const manual = { ...input.manual, baseUrl: target, provider, keyRef: key('manual', provider + '|' + target) }
+    assert.equal(models.save({ ...input, mode: 'manual', manual }).action, 'saved')
+    assert.deepEqual(await models.test('cua', new AbortController().signal), { action: 'ok' })
+    const { url, opts } = requests[0]
+    assert.equal(opts.redirect, 'error')
+    assert.equal(opts.method, 'POST')
+    assert.ok(opts.signal instanceof AbortSignal)
+    assert.ok(!opts.body.includes('synthetic-'))
+    const body = JSON.parse(opts.body)
+    assert.equal(body.model, manual.model)
+    if (provider === 'gemini') {
+      assert.equal(url, target + '/v1/interactions')
+      assert.equal(opts.headers['x-goog-api-key'], 'synthetic-manual')
+      assert.match(body.input[1].data, /^\/9j\//)
+      assert.equal(body.tools[0].type, 'computer_use')
+    } else {
+      assert.equal(url, target + '/chat/completions')
+      assert.equal(opts.headers.Authorization, 'Bearer synthetic-manual')
+      assert.match(body.messages[1].content[1].image_url.url, /^data:image\/jpeg;base64,\/9j\//)
+      if (provider === 'openai') assert.equal(body.reasoning_effort, 'medium')
+      else assert.equal(body.enable_thinking, false)
+    }
+    assert.deepEqual(await models.test('cua', new AbortController().signal), { action: 'failed' })
+    const adapter = models.snapshot().cuaFactory()
+    await assert.rejects(adapter.nextTurn({ goal: 'error' }), error => !String(error).includes('synthetic-'))
+  }
+})
+
+test('real turns and probes reject empty, interrupted and truncated model replies before returning calls', async () => {
+  const cases = [
+    ['reuse', { async *infer() { yield { type: 'text_delta', delta: ' ' } } }],
+    ['reuse', { async *infer() {
+      yield { type: 'toolcall_end', call: { name: 'click', args: {}, toolUseId: 'interrupted', ordinal: 0 } }
+      throw new Error('interrupted')
+    } }],
+    ['openai', { fetchImpl: () => Response.json({ choices: [] }) }],
+    ['openai', { fetchImpl: () => Response.json({
+      choices: [{ finish_reason: 'length', message: { content: 'Partial' } }],
+    }) }],
+    ['openai', { fetchImpl: () => Response.json({
+      choices: [{ finish_reason: 'tool_calls', message: { content: 'Starting' } }],
+    }) }],
+    ['openai', { fetchImpl: () => Response.json({
+      choices: [{ message: { tool_calls: [{ function: { name: 'click', arguments: '{"x":' } }] } }],
+    }) }],
+    ['openai', { fetchImpl: () => new Response('data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n',
+      { headers: { 'Content-Type': 'text/event-stream' } }) }],
+    ...['length', 'tool_calls'].map(finish_reason => ['openai', { fetchImpl: () => new Response(
+      'data: ' + JSON.stringify({ choices: [{ finish_reason, delta: { content: 'Partial' } }] }) + '\n\ndata: [DONE]\n\n',
+      { headers: { 'Content-Type': 'text/event-stream' } }) }]),
+    ...['failed', 'incomplete', 'requires_continuation'].map(status => ['gemini', { fetchImpl: () => Response.json({
+      id: 'fake', status, output_text: 'Partial',
+      steps: [{ type: 'function_call', id: 't1', name: 'click', arguments: { x: 0, y: 0 } }],
+    }) }]),
+  ]
+  for (const [provider, transport] of cases) {
+    const { models, input, key } = fixture(transport)
+    if (provider !== 'reuse') input.mode = 'manual'
+    if (provider === 'gemini') {
+      const baseUrl = 'https://generativelanguage.googleapis.com'
+      input.manual = { ...input.manual, provider, baseUrl, keyRef: key('manual', provider + '|' + baseUrl) }
+    }
+    assert.equal(models.save(input).action, 'saved')
+    await assert.rejects(models.snapshot().cuaFactory().nextTurn({ goal: 'test' }), /execution model request failed/)
+    assert.deepEqual(await models.test('cua', new AbortController().signal), { action: 'failed' })
+  }
+})
+
+test('new snapshots see rotations, existing sessions keep both original providers without reading environment keys', async () => {
+  const headers = []
+  const { models, input, key } = fixture({
+    async fetchImpl(_url, opts) { headers.push(opts.headers.Authorization); return response() },
+    webSocketFactory(_url, opts) {
+      headers.push(opts.headers.Authorization)
+      const { socket } = socketPair()
+      queueMicrotask(() => socket.emit('message', '{"type":"session.updated"}'))
+      return socket
+    },
+  })
+  models.save({ ...input, mode: 'manual' })
+  const prior = models.snapshot()
+  models.save({ ...input, revision: 1, mode: 'manual',
+    live: { ...input.live, keyRef: key('live', wsUrl, 'new-live') },
+    manual: { ...input.manual, keyRef: key('manual', 'openai|' + baseUrl, 'new-manual') },
+  })
+  const original = process.env
+  process.env = new Proxy(original, { get(env, key) {
+    if (/^(ALIYUN|DASHSCOPE|GEMINI|GOOGLE|OPENAI|SKYPILOT)_/.test(key)) throw new Error('forbidden env access')
+    return env[key]
+  } })
+  try {
+    for (const snapshot of [prior, models.snapshot()]) {
+      const live = snapshot.liveFactory()
+      await live.connect({ callbacks: {} })
+      live.close()
+      await snapshot.cuaFactory().nextTurn({ goal: 'hello' })
+    }
+  } finally {
+    process.env = original
+  }
+  assert.deepEqual(headers, ['Bearer synthetic-live', 'Bearer synthetic-manual', 'Bearer new-live', 'Bearer new-manual'])
+})

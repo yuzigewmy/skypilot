@@ -1,0 +1,173 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { join } from 'node:path'
+import pkg from '../package.json' with { type: 'json' }
+
+const [row] = pkg.agnes.plugins
+const [managed] = row.capabilities.managedServices
+const services = row.capabilities.services.filter(service => row.services.includes(service.name))
+const configSchema = row.capabilities.services.find(service => service.name === 'skypilot.configure').inputSchema
+
+async function openGateway(options) {
+  const { createGatewayServer } = await import('../../gateway/src/server.ts')
+  return createGatewayServer(options)
+}
+
+async function manager(init, { createGatewayServer = openGateway, startNative, models, supported }, log) {
+  let instance
+
+  async function cleanup(run, restart) {
+    run.controller.abort()
+    const results = await Promise.allSettled([run.gateway?.close(), run.native?.stop()])
+    if (results.some(result => result.status === 'rejected')) throw new Error('SkyPilot shutdown unconfirmed')
+    instance = undefined
+    if (restart && !run.stopped && !init.signal.aborted) {
+      init.assertCurrent()
+      await launch(undefined, true)
+    }
+  }
+
+  function release(run, restart = false) {
+    return run.closing ??= cleanup(run, restart)
+  }
+
+  function exited(run, reason) {
+    if (run.signal.aborted) return
+    run.native = undefined
+    return release(run, reason === 'restart')
+  }
+
+  async function start(run, request, afterRestart) {
+    const cancel = () => run.controller.abort()
+    request?.addEventListener('abort', cancel, { once: true })
+    const { signal } = run
+    const assertCurrent = () => {
+      signal.throwIfAborted()
+      init.assertCurrent()
+    }
+    try {
+      const snapshot = await models.snapshot(signal)
+      assertCurrent()
+      if (!snapshot) {
+        await release(run)
+        return { action: 'configure' }
+      }
+      const { stateDirectory } = init.companion
+      const token = randomBytes(32).toString('base64url')
+      run.gateway = await createGatewayServer({
+        port: 0, host: '127.0.0.1', dbPath: join(stateDirectory, 'tasks.sqlite'),
+        managed: {
+          token,
+          assertCurrent,
+          snapshot: () => models.snapshot(signal),
+          assertActive() {
+            signal.throwIfAborted()
+            init.companion.assertActive()
+          },
+        },
+        liveFrameMinIntervalMs: 600,
+        cuaPostActionFrameWaitMs: 300,
+      })
+      const port = await run.gateway.ready
+      assertCurrent()
+      run.native = await startNative({
+        endpoint: `ws://127.0.0.1:${port}/v1/session`,
+        token, hostGrant, afterRestart, stateDirectory, signal, assertCurrent,
+      })
+      assertCurrent()
+      run.native.exited
+        .then(reason => exited(run, reason))
+        .catch(() => log.warn('SkyPilot failed to close or restart'))
+      return { action: 'launched' }
+    } catch (error) {
+      await release(run)
+      throw error
+    } finally {
+      request?.removeEventListener('abort', cancel)
+    }
+  }
+
+  async function launch(request, afterRestart = false) {
+    if (!supported) throw new Error('SkyPilot requires AGH Desktop on macOS 14 or later on Apple silicon')
+    if (instance) {
+      instance.signal.throwIfAborted()
+      if (!instance.native) return instance.start
+      await instance.native.focus()
+      return { action: 'focused' }
+    }
+    const controller = new AbortController()
+    const run = { controller, signal: AbortSignal.any([controller.signal, init.signal]) }
+    instance = run
+    run.start = start(run, request, afterRestart)
+    return run.start
+  }
+
+  async function stop() {
+    const run = instance
+    if (!run) return
+    run.stopped = true
+    run.controller.abort()
+    await run.start.catch(() => {})
+    await release(run)
+  }
+
+  init.onShutdown(() => stop().then(
+    () => ({ state: 'settled' }),
+    () => ({ state: 'unknown' }),
+  ))
+  init.assertCurrent()
+  if (!init.companion) throw new Error('SkyPilot companion grant required')
+  models ??= (await import('./models.mjs')).createModels(init)
+  init.assertCurrent()
+  const hostGrant = randomBytes(32).toString('hex')
+  init.ready()
+  return async (name, signal, input) => {
+    init.assertCurrent()
+    switch (name) {
+      case 'skypilot.companion.status':
+        return { supported, configured: await models.configured(), running: !!instance?.native }
+      case 'skypilot.companion.attest':
+        return { digest: createHash('sha256').update(hostGrant, 'utf8').digest('hex') }
+      case 'skypilot.launch':
+        return launch(signal)
+      case 'skypilot.stop':
+        await stop()
+        return { action: 'stopped' }
+      case 'skypilot.models.catalog':
+        return { models: models.catalog() }
+      case 'skypilot.config.get':
+        return models.config()
+      case 'skypilot.config.save':
+        return models.save(input)
+      case 'skypilot.test.live':
+        return models.test('live', signal)
+      case 'skypilot.test.cua':
+        return models.test('cua', signal)
+    }
+  }
+}
+
+export function createPlugin(adapters) {
+  return {
+    inject: row.inject,
+    apply(ctx) {
+      const profile = ctx.self.info.profileName
+      const resource = ctx.profileRuntime.register({
+        id: managed.id,
+        configSchema,
+        defaultConfig: {},
+        async start(init) { return manager(init, adapters, ctx.self.log) },
+      })
+      for (const service of services) ctx.services.register({
+        ...service,
+        async handler(input, context) {
+          if (context.source !== 'client-web' || context.scope?.kind !== 'profile' ||
+              context.scope.profileId !== profile || (service.kind === 'effect' && !context.admission))
+            throw new Error('SkyPilot requires a local AGH profile request')
+          const invoke = await resource.get()
+          context.signal.throwIfAborted()
+          return invoke(service.name, context.signal, input)
+        },
+      })
+    },
+  }
+}

@@ -1,0 +1,400 @@
+{
+  "name": "@yuzigewmy/skypilot",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yuzigewmy/agh-plugin-skypilot"
+  },
+  "engines": { "node": ">=24.10", "agh": ">=0.1.0 <1.0.0" },
+  "exports": { ".": "./dist/index.mjs" },
+  "files": ["dist", "agh.market.json", "README.md"],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test",
+    "package:local": "../macos/scripts/bundle-companion.sh && ../macos/scripts/package-companion.sh --local && node scripts/stage.mjs",
+    "stage": "node scripts/stage.mjs",
+    "release": "node scripts/release.mjs"
+  },
+  "agnes": {
+    "provides": ["service", "ui"],
+    "plugins": [
+      {
+        "id": "ext:yuzigewmy.skypilot/main",
+        "export": "main",
+        "apiRange": "^5.33.0",
+        "runtime": "in-process",
+        "default": false,
+        "inject": ["profileRuntime", "services", "self"],
+        "uiEntries": [
+          {
+            "id": "desktop-companion",
+            "placement": "sidebar",
+            "title": { "en": "SkyPilot", "zh-CN": "SkyPilot" },
+            "markdown": {
+              "en": "Configure **SkyPilot** in model settings, then launch the macOS companion from the sidebar.",
+              "zh-CN": "在专项模型中配置 **SkyPilot**，然后从侧栏启动 macOS 伴生应用。"
+            }
+          }
+        ],
+        "services": [
+          "skypilot.companion.status", "skypilot.companion.attest", "skypilot.launch", "skypilot.stop",
+          "skypilot.models.catalog", "skypilot.config.get", "skypilot.config.save", "skypilot.test.live", "skypilot.test.cua"
+        ],
+        "capabilities": {
+          "store": true,
+          "managedServices": [
+            {
+              "id": "skypilot",
+              "scope": "profile",
+              "artifact": { "kind": "in-process" },
+              "healthPath": "/health",
+              "listeners": [],
+              "startupTimeoutMs": 30000,
+              "shutdownTimeoutMs": 5000,
+              "apiVersion": "1.0.0",
+              "requires": []
+            }
+          ],
+          "services": [
+            {
+              "name": "skypilot.status",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.configuration",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.check",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.retry",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.reconcile",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.configure",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.companion.status",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": {
+                  "supported": { "type": "boolean" },
+                  "configured": { "type": "boolean" },
+                  "running": { "type": "boolean" }
+                },
+                "required": ["supported", "configured", "running"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.companion.attest",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": { "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+                "required": ["digest"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.launch",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": { "action": { "enum": ["launched", "focused", "configure"] } },
+                "required": ["action"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.stop",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": { "action": { "const": "stopped" } },
+                "required": ["action"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": false,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.models.catalog",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+              "outputSchema": {
+                "type": "object",
+                "properties": {
+                  "models": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "route": {"type": "string", "maxLength": 128},
+                        "id": {"type": "string", "maxLength": 256},
+                        "name": {"type": "string", "maxLength": 512},
+                        "thinkingLevels": {"type": "array", "items": {"type": "string", "maxLength": 64}}
+                      },
+                      "required": ["route", "id", "name", "thinkingLevels"],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": ["models"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 1048576
+            },
+            {
+              "name": "skypilot.config.get",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+              "outputSchema": {
+                "type": "object",
+                "properties": {
+                  "revision": {"type": "integer", "minimum": 0},
+                  "mode": {"enum": ["reuse", "manual"]},
+                  "live": {
+                    "type": "object",
+                    "properties": {
+                      "wsUrl": {"type": "string", "maxLength": 2048},
+                      "model": {"type": "string", "maxLength": 256},
+                      "voice": {"type": "string", "maxLength": 128},
+                      "vadMs": {"type": "integer", "minimum": 200, "maximum": 5000},
+                      "hasKey": {"type": "boolean"}
+                    },
+                    "required": ["wsUrl", "model", "voice", "vadMs", "hasKey"],
+                    "additionalProperties": false
+                  },
+                  "reuse": {
+                    "type": "object",
+                    "properties": {
+                      "route": {"type": "string", "maxLength": 128},
+                      "model": {"type": "string", "maxLength": 256},
+                      "thinking": {"type": "string", "maxLength": 64}
+                    },
+                    "required": ["route", "model", "thinking"],
+                    "additionalProperties": false
+                  },
+                  "manual": {
+                    "type": "object",
+                    "properties": {
+                      "provider": {"enum": ["openai", "aliyun", "gemini"]},
+                      "baseUrl": {"type": "string", "maxLength": 2048},
+                      "model": {"type": "string", "maxLength": 256},
+                      "reasoningEffort": {"enum": ["low", "medium", "high"]},
+                      "hasKey": {"type": "boolean"}
+                    },
+                    "required": ["provider", "baseUrl", "model", "reasoningEffort", "hasKey"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["revision", "mode", "live", "reuse", "manual"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.config.save",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "revision": {"type": "integer", "minimum": 0},
+                  "mode": {"enum": ["reuse", "manual"]},
+                  "live": {
+                    "type": "object",
+                    "properties": {
+                      "wsUrl": {"type": "string", "maxLength": 2048},
+                      "model": {"type": "string", "maxLength": 256},
+                      "voice": {"type": "string", "maxLength": 128},
+                      "vadMs": {"type": "integer", "minimum": 200, "maximum": 5000},
+                      "keyRef": {"type": "string", "pattern": "^(?:[a-f0-9]{64})?$"}
+                    },
+                    "required": ["wsUrl", "model", "voice", "vadMs"],
+                    "additionalProperties": false
+                  },
+                  "reuse": {
+                    "type": "object",
+                    "properties": {
+                      "route": {"type": "string", "maxLength": 128},
+                      "model": {"type": "string", "maxLength": 256},
+                      "thinking": {"type": "string", "maxLength": 64}
+                    },
+                    "required": ["route", "model", "thinking"],
+                    "additionalProperties": false
+                  },
+                  "manual": {
+                    "type": "object",
+                    "properties": {
+                      "provider": {"enum": ["openai", "aliyun", "gemini"]},
+                      "baseUrl": {"type": "string", "maxLength": 2048},
+                      "model": {"type": "string", "maxLength": 256},
+                      "reasoningEffort": {"enum": ["low", "medium", "high"]},
+                      "keyRef": {"type": "string", "pattern": "^(?:[a-f0-9]{64})?$"}
+                    },
+                    "required": ["provider", "baseUrl", "model", "reasoningEffort"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["revision", "mode", "live", "reuse", "manual"],
+                "additionalProperties": false
+              },
+              "outputSchema": {
+                "type": "object",
+                "properties": {"action": {"enum": ["saved", "conflict", "invalid"]}},
+                "required": ["action"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": false,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.test.live",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+              "outputSchema": {
+                "type": "object",
+                "properties": {"action": {"enum": ["ok", "failed", "unconfigured"]}},
+                "required": ["action"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.test.cua",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+              "outputSchema": {
+                "type": "object",
+                "properties": {"action": {"enum": ["ok", "failed", "unconfigured"]}},
+                "required": ["action"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
