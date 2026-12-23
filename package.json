@@ -10,7 +10,7 @@
   "engines": { "node": ">=24.10", "agh": ">=0.1.0 <1.0.0" },
   "exports": { ".": "./dist/index.mjs" },
   "files": ["dist", "agh.market.json", "README.md"],
-  "scripts": { "test": "node --test" },
+  "scripts": { "build": "node scripts/build.mjs", "test": "node --test" },
   "agnes": {
     "provides": ["service", "ui"],
     "plugins": [

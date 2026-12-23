@@ -23,7 +23,7 @@
 
 ### Task 0 — M0 发行身份与接口基线
 
-- [ ] 插件仓先用 node --test 固定仓库名、投稿证明和静态清单契约，再实现 package.json、agh.market.json 和说明。公开提交候选为 yuzigewmy/agh-plugin-skypilot，包 @yuzigewmy/skypilot，提交人数字 ID 96230222，行 ext:yuzigewmy.skypilot/main，版本 0.1.0。API ^5.33.0，Node >=24.10。产品 engines.agh 用当前测试版 0.1.0 起，最终按首个正式宿主调整。托管 id skypilot，业务状态 skypilot.companion.status。不要占用自动生成的六个服务。声明式入口 id desktop-companion，placement sidebar，标题 SkyPilot，Markdown 简介。后端预构建 dist/index.mjs 在 M2 接入。未获得再分发许可前用 UNLICENSED。
+- [ ] 插件仓先用 node --test 固定仓库名、投稿证明和静态清单契约，再实现 package.json、agh.market.json 和说明。公开提交候选为 yuzigewmy/agh-plugin-skypilot，包 @yuzigewmy/skypilot，提交人数字 ID 96230222，行 ext:yuzigewmy.skypilot/main，版本 0.1.0。API ^5.33.0，Node >=24.10。产品 engines.agh 用当前测试版 0.1.0 起，最终按首个正式宿主调整。托管 id skypilot，业务状态 skypilot.companion.status。不要占用自动生成的六个服务。声明式入口 id desktop-companion，placement sidebar，标题 SkyPilot，Markdown 简介。后端预构建 dist/index.mjs 在 M2 接入。用户已确认暂不对外授权。正式包使用 UNLICENSED，AGH 会拒绝信任，联调限隔离测试副本。
 - [ ] AGH 在 packages/package-manager/src 增加可复用的发行身份核验，覆盖仓库、40 位提交、版本、完整性、树摘要、行、导出和能力绑定。宿主独立指定批准记录，默认不授予未知版本。以现有可选包为参照，在 host-extensions/src/assemble/optional-row-grants.ts 验证实际快照和磁盘内容，保持现有内置包流程。先测同名冒充、同仓未审核提交、篡改、禁用、撤信和有效记录。
 - [ ] 发布新接口版本 5.33.0 并维护兼容性快照、文档和版本测试。运行 AGH 新增、授权与扩展 API 相关测试，再独立评审和提交。
 
@@ -35,13 +35,13 @@
 
 ### Task 2 — M2 进程内网关与托管服务
 
-- [ ] SkyPilot gateway/src/server.ts、protocol.ts 增加可选的托管会话、聚焦、停止、授权重启通知。独立版保持原样。仅回环随机端口，拒绝 Origin、错误凭据、并行抢占和未授权 HTTP 操作。一次启动票据只供一次交付，实例内存凭据允许原实例断线后重连，进程退出后作废。
+- [ ] SkyPilot gateway/src/server.ts 增加可选的托管会话。聚焦、停止和授权重启走 M3 的进程私有控制通道，保留独立版业务协议。独立版保持原样。仅回环随机端口，拒绝 Origin、错误凭据、并行抢占和未授权 HTTP 操作。一次启动票据只供一次交付，实例内存凭据允许原实例断线后重连，进程退出后作废。
 - [ ] AGH 将授权经 row-hosts.ts、row-runtime.ts、managed.ts 送至 ProfileManagedInit，给本 profile 稳定私有目录、可撤销授权和受限清理。插件仓实现 src/index.mjs、网关管理器和构建脚本。声明 managedServices、scope、健康与超时、内建和自定义服务能力。单次启动合并，失败回收。实际 macOS 进程适配在 M3，模型适配在 M4。esbuild 使用 createRequire，确保无项目依赖可导入。
 - [ ] 测试未授权拒绝、断线重连、关闭释放、重复启动、禁用、跨任务旧帧不复用及静态清单与真实注册一致。独立评审后提交。
 
 ### Task 3 — M3 macOS 伴生版
 
-- [ ] 在 SkyPilotApp 的 SkyPilotMain、SessionCoordinator、PermissionGuideController 和协议中接入托管启动、重连、聚焦、停止和父进程看护。com.agnesai.skypilot.companion 无有效参数时拒绝启动，杜绝回落到独立网关。票据只读取预期私有目录中的安全短期文件，限制目标为本机回环，禁止手改 URL。录屏授权重启请求宿主签发新票据。
+- [ ] 在 SkyPilotApp 的 SkyPilotMain、SessionCoordinator、PermissionGuideController 和协议中接入托管启动、重连、聚焦、停止和父进程看护。com.agnesai.skypilot.companion 无有效参数时拒绝启动，杜绝回落到独立网关。启动票据改由父子进程继承的双向专用管道一次性交付，避免在磁盘、参数或环境变量中保存令牌。核对宿主、实例和时效，限制目标为本机回环，禁止手改 URL。录屏授权重启请求宿主签发新票据。
 - [ ] 伴生版保持 regular Dock、完整胶囊、运行期热键与急停，退出后不自启。保留独立版 Helper，防止两版争抢。用独立轻量打包脚本输出私有路径下的 App，不复制 Node、网关、配置或常驻 Agent。
 - [ ] 插件仓实现精确路径启动、实例归属与进程退出收尾。区分退出、选窗与掉线。模拟授权重启、禁用、异常退出和两版并存。验证独立包与伴生包自检。独立评审后提交。
 

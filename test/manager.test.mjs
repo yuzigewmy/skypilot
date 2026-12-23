@@ -1,0 +1,339 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
+import { managedServiceCapabilities } from '../../agnes-harness/packages/extension-api/src/profile-runtime.ts'
+import WebSocket from '../../skypilot/gateway/node_modules/ws/wrapper.mjs'
+import pkg from '../package.json' with { type: 'json' }
+import { bundle } from '../scripts/build.mjs'
+import { createPlugin } from '../src/manager.mjs'
+
+const [row] = pkg.agnes.plugins
+const root = join(import.meta.dirname, '..')
+const scope = { kind: 'profile', profileId: 'home', activationId: 'current' }
+const factories = { liveFactory: () => {}, cuaFactory: () => {} }
+
+function directory(t) {
+  const path = mkdtempSync(join(tmpdir(), 'skypilot-test-'))
+  t.after(() => rmSync(path, { recursive: true, force: true }))
+  return path
+}
+
+function register(plugin) {
+  let definition, runtime
+  const services = new Map()
+  plugin.apply({
+    self: { info: { profileName: 'home' }, log: { warn() {} } },
+    profileRuntime: {
+      register(value) {
+        definition = value
+        return { get: async () => runtime }
+      },
+    },
+    services: {
+      register(service) {
+        assert.ok(!services.has(service.name))
+        services.set(service.name, service)
+      },
+    },
+  })
+  return {
+    definition, services,
+    async start(init) { runtime = await definition.start(init) },
+    call(name, overrides = {}) {
+      const service = services.get('skypilot.' + name)
+      return service.handler({}, {
+        source: 'client-web', scope,
+        signal: new AbortController().signal,
+        ...(service.kind === 'effect' ? { admission: { operationId: 'admitted' } } : {}),
+        ...overrides,
+      })
+    },
+  }
+}
+
+async function fixture(t, options = {}, pluginFactory = createPlugin) {
+  const stateDirectory = directory(t)
+  const lifetime = new AbortController()
+  const gateways = [], natives = []
+  let shutdown, ready = false, current = true
+  const host = register(pluginFactory({
+    supported: true,
+    models: { configured: async () => true, snapshot: async () => factories },
+    createGatewayServer(opts) {
+      const handle = { opts, ready: Promise.resolve(64000), closed: 0, async close() { this.closed++ } }
+      gateways.push(handle)
+      return handle
+    },
+    async startNative(params) {
+      const exit = Promise.withResolvers()
+      const app = {
+        params, exit: exit.resolve, exited: exit.promise, focused: 0, stopped: 0,
+        async focus() { this.focused++ },
+        async stop() { this.stopped++; exit.resolve('exit') },
+      }
+      natives.push(app)
+      return app
+    },
+    ...options,
+  }))
+  await host.start({
+    signal: lifetime.signal,
+    companion: {
+      stateDirectory,
+      assertActive() { if (!current) throw new Error('revoked') },
+    },
+    assertCurrent() {
+      lifetime.signal.throwIfAborted()
+      if (!current) throw new Error('revoked')
+    },
+    onShutdown(handler) { shutdown = handler },
+    ready() { ready = true },
+  })
+  assert.equal(ready, true)
+  const disable = async () => {
+    lifetime.abort()
+    return shutdown('disable')
+  }
+  t.after(disable)
+  return {
+    ...host, stateDirectory, gateways, natives, disable,
+    revoke() { current = false },
+  }
+}
+
+test('the shipping single file registers exactly the approved row offline without CLI or environment startup', async t => {
+  const cwd = directory(t)
+  const options = { cwd, env: { HOME: cwd, PATH: '', PORT: 'invalid', ALIYUN_API_KEY: 'synthetic' }, timeout: 10000 }
+  const run = (...args) => execFileSync(process.execPath, args, options).toString()
+  run(join(root, 'scripts/build.mjs'))
+  const file = join(cwd, 'index.mjs')
+  copyFileSync(join(root, pkg.exports['.']), file)
+  assert.equal(run(file), '')
+  assert.equal(run('--input-type=module', '-e', `
+    process.env = new Proxy(process.env, {
+      get(env, key) {
+        if (/^(ALIYUN|DASHSCOPE|GEMINI|GOOGLE|OPENAI|SKYPILOT)_/.test(key))
+          throw new Error('Provider initialization during plugin import')
+        return env[key]
+      },
+    })
+    await import('./index.mjs')
+  `), '')
+  const backend = await import(file)
+  assert.deepEqual(Object.keys(backend), [row.export])
+  const plugin = backend[row.export]
+  assert.deepEqual(plugin.inject, row.inject)
+  const { definition, services, start, call } = register(plugin)
+  const [managed] = row.capabilities.managedServices
+  assert.equal(definition.id, managed.id)
+  const expected = managedServiceCapabilities(definition.id, definition.configSchema, definition.checkSchema)
+  assert.deepEqual([...services.keys()], row.services)
+  assert.deepEqual([
+    ...expected, ...Array.from(services.values(), ({ handler, ...service }) => service),
+  ], row.capabilities.services)
+  let shutdown
+  const init = {
+    signal: new AbortController().signal, assertCurrent() {}, ready() {},
+    onShutdown(handler) { shutdown = handler },
+  }
+  await assert.rejects(start(init))
+  await start({ ...init, companion: { stateDirectory: cwd, assertActive() {} } })
+  const status = await call('companion.status')
+  assert.equal(status.running, false)
+  assert.equal(status.configured, false)
+  if (status.supported) assert.deepEqual(await call('launch'), { action: 'configure' })
+  assert.deepEqual(await shutdown('disable'), { state: 'settled' })
+  assert.deepEqual(readdirSync(cwd), ['index.mjs'])
+})
+
+test('queries, unsupported platforms, missing models and unauthorized requests cannot start a companion', async t => {
+  const host = await fixture(t)
+  assert.deepEqual(await host.call('companion.status'), { supported: true, configured: true, running: false })
+  for (const overrides of [
+    { source: 'client-cli' }, { scope: { ...scope, profileId: 'other' } }, { scope: undefined },
+    { admission: undefined }, { signal: AbortSignal.abort() },
+  ]) await assert.rejects(host.call('launch', overrides))
+  host.revoke()
+  await assert.rejects(host.call('launch'))
+  assert.deepEqual(host.gateways, [])
+  const unsupported = await fixture(t, { supported: false })
+  assert.equal((await unsupported.call('companion.status')).supported, false)
+  await assert.rejects(unsupported.call('launch'))
+  assert.deepEqual(unsupported.gateways, [])
+  const empty = await fixture(t, { models: { configured: () => false, snapshot: () => undefined } })
+  assert.deepEqual(await empty.call('launch'), { action: 'configure' })
+  assert.deepEqual(empty.gateways, [])
+})
+
+test('one launch per instance, later clicks focus, and repeated stop releases the listener once', async t => {
+  const { call, gateways, natives, stateDirectory } = await fixture(t)
+  const request = new AbortController()
+  const results = await Promise.all([call('launch', { signal: request.signal }), call('launch')])
+  assert.deepEqual(results, [{ action: 'launched' }, { action: 'launched' }])
+  request.abort()
+  assert.equal(gateways.length, 1)
+  assert.equal(natives.length, 1)
+  const { opts } = gateways[0]
+  assert.equal(opts.host, '127.0.0.1')
+  assert.equal(opts.port, 0)
+  assert.equal(opts.liveFrameMinIntervalMs, 600)
+  assert.equal(opts.cuaPostActionFrameWaitMs, 300)
+  assert.equal(opts.dbPath, join(stateDirectory, 'tasks.sqlite'))
+  assert.equal(opts.liveFactory, factories.liveFactory)
+  assert.equal(opts.cuaFactory, factories.cuaFactory)
+  const { params } = natives[0]
+  assert.equal(params.endpoint, 'ws://127.0.0.1:64000/v1/session')
+  assert.match(params.token, /^[A-Za-z0-9_-]{43}$/)
+  assert.equal(params.token, opts.managed.token)
+  assert.equal(params.afterRestart, false)
+  assert.equal(params.stateDirectory, stateDirectory)
+  assert.equal(params.signal.aborted, false)
+  assert.deepEqual(await call('launch'), { action: 'focused' })
+  assert.equal(natives[0].focused, 1)
+  assert.equal((await call('companion.status')).running, true)
+  assert.deepEqual(await Promise.all([call('stop'), call('stop')]), [{ action: 'stopped' }, { action: 'stopped' }])
+  assert.equal(natives[0].stopped, 1)
+  assert.equal(gateways[0].closed, 1)
+  assert.throws(opts.managed.assertCurrent)
+  assert.equal((await call('companion.status')).running, false)
+})
+
+test('a failed native handoff closes the gateway and a retry uses a fresh token', async t => {
+  const { call, gateways } = await fixture(t, { startNative: async () => { throw new Error('failed') } })
+  await assert.rejects(call('launch'))
+  await assert.rejects(call('launch'))
+  assert.equal(gateways[0].closed, 1)
+  assert.equal(gateways[1].closed, 1)
+  assert.notEqual(gateways[0].opts.managed.token, gateways[1].opts.managed.token)
+})
+
+test('stop and disable cancel a pending launch and clean up even a late native handle', async t => {
+  for (const via of ['stop', 'disable']) {
+    const pending = Promise.withResolvers(), started = Promise.withResolvers()
+    const { call, disable, gateways } = await fixture(t, {
+      startNative(params) { started.resolve(params); return pending.promise },
+    })
+    const launch = assert.rejects(call('launch'))
+    const { signal } = await started.promise
+    const stopped = via === 'stop' ? call('stop') : disable()
+    await setImmediate()
+    assert.ok(signal.aborted)
+    let closed = false
+    pending.resolve({ async stop() { closed = true }, exited: Promise.resolve('restart') })
+    await Promise.all([stopped, launch])
+    assert.ok(closed)
+    assert.equal(gateways.length, 1)
+    assert.equal(gateways[0].closed, 1)
+  }
+})
+
+test('only a native authorization restart relaunches with fresh credentials', async t => {
+  const { call, gateways, natives, disable } = await fixture(t)
+  await call('launch')
+  natives[0].exit('restart')
+  await setImmediate()
+  assert.equal(natives.length, 2)
+  assert.equal(natives[1].params.afterRestart, true)
+  assert.notEqual(natives[0].params.token, natives[1].params.token)
+  assert.equal(gateways[0].closed, 1)
+  assert.throws(gateways[0].opts.managed.assertCurrent)
+  natives[1].exit('exit')
+  await setImmediate()
+  assert.equal((await call('companion.status')).running, false)
+  assert.equal(gateways[1].closed, 1)
+  assert.equal(natives.length, 2)
+  await call('launch')
+  assert.deepEqual(await disable(), { state: 'settled' })
+  assert.equal(natives[2].stopped, 1)
+  assert.equal(gateways[2].closed, 1)
+  await assert.rejects(call('launch'))
+})
+
+test('the bundled gateway accepts reconnects only for the live native instance and releases the port', async t => {
+  const file = join(directory(t), 'gateway.mjs')
+  await bundle('src/manager.mjs', file)
+  const { createPlugin } = await import(file)
+  const { call, natives, stateDirectory, revoke, disable } = await fixture(t, { createGatewayServer: undefined }, createPlugin)
+  await call('launch')
+  const { endpoint, token } = natives[0].params
+  const connect = credential => {
+    const socket = new WebSocket(endpoint, { headers: { Authorization: 'Bearer ' + credential } })
+    return once(socket, 'open').then(() => socket)
+  }
+  await assert.rejects(connect('invalid'), /403/)
+  const first = await connect(token)
+  first.close()
+  await once(first, 'close')
+  const next = await connect(token)
+  assert.equal(natives.length, 1)
+  next.close()
+  await once(next, 'close')
+  revoke()
+  await assert.rejects(connect(token), /403/)
+  assert.deepEqual(await disable(), { state: 'settled' })
+  await assert.rejects(connect(token), { code: 'ECONNREFUSED' })
+  assert.deepEqual(readdirSync(stateDirectory), ['tasks.sqlite'])
+})
+
+test('revocation during model lookup prevents gateway creation', async t => {
+  const pending = Promise.withResolvers()
+  const host = await fixture(t, { models: { snapshot: () => pending.promise } })
+  const launch = assert.rejects(host.call('launch'))
+  await setImmediate()
+  host.revoke()
+  pending.resolve(factories)
+  await launch
+  assert.deepEqual(host.gateways, [])
+})
+
+test('a refused gateway bind closes its resources without handing off a token', async t => {
+  let closed = false
+  const host = await fixture(t, {
+    createGatewayServer: () => ({
+      ready: Promise.reject(new Error('bind failed')),
+      async close() { closed = true },
+    }),
+  })
+  await assert.rejects(host.call('launch'))
+  assert.ok(closed)
+  assert.deepEqual(host.natives, [])
+})
+
+test('stop during authorization restart wins over a pending gateway close', async t => {
+  const { call, gateways, natives } = await fixture(t)
+  await call('launch')
+  const closing = Promise.withResolvers()
+  gateways[0].close = () => closing.promise
+  natives[0].exit('restart')
+  await setImmediate()
+  const stopped = call('stop')
+  await setImmediate()
+  closing.resolve()
+  await stopped
+  assert.equal(natives.length, 1)
+  assert.equal((await call('companion.status')).running, false)
+})
+
+test('revocation fences both active frames and a reconnect without waiting for shutdown', async t => {
+  const { call, gateways, revoke } = await fixture(t)
+  await call('launch')
+  const { managed } = gateways[0].opts
+  revoke()
+  assert.throws(managed.assertCurrent, /revoked/)
+  assert.throws(managed.assertActive, /revoked/)
+  await assert.rejects(call('launch'), /revoked/)
+})
+
+test('an unconfirmed native stop still closes the gateway and reports unknown to AGH', async t => {
+  const { call, gateways, natives, disable } = await fixture(t)
+  await call('launch')
+  natives[0].stop = async () => { throw new Error('native stop failed') }
+  assert.deepEqual(await disable(), { state: 'unknown' })
+  assert.equal(gateways[0].closed, 1)
+  assert.throws(gateways[0].opts.managed.assertActive)
+})
