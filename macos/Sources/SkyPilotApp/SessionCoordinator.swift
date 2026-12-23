@@ -121,6 +121,15 @@ public enum WebSocketTransportError: Error, Sendable {
     case encodingFailed
 }
 
+private final class CompanionGatewayDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest
+    ) async -> URLRequest? {
+        nil
+    }
+}
+
 /// Production WebSocket transport backed by `URLSessionWebSocketTask` (`maximumMessageSize = 8 MiB`).
 public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unchecked Sendable {
     public static let maxMessageSizeBytes: Int = 8 * 1024 * 1024
@@ -130,8 +139,11 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
     private var isClosingIntentionally = false
+    private let companionToken: String?
 
-    public init() {}
+    public init(companionToken: String? = nil) {
+        self.companionToken = companionToken
+    }
 
     deinit {
         receiveLoopTask?.cancel()
@@ -146,10 +158,17 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
     ) async throws {
         await disconnect()
 
-        let config = URLSessionConfiguration.default
+        var request = URLRequest(url: url)
+        let config = companionToken == nil ? URLSessionConfiguration.default : .ephemeral
+        if let companionToken {
+            config.connectionProxyDictionary = [:]
+            request.setValue("Bearer \(companionToken)", forHTTPHeaderField: "Authorization")
+        }
         config.timeoutIntervalForRequest = 30
-        let urlSession = URLSession(configuration: config)
-        let task = urlSession.webSocketTask(with: url)
+        let urlSession = URLSession(
+            configuration: config, delegate: companionToken == nil ? nil : CompanionGatewayDelegate(), delegateQueue: nil
+        )
+        let task = urlSession.webSocketTask(with: request)
         task.maximumMessageSize = Self.maxMessageSizeBytes
 
         lock.withLock {
@@ -282,7 +301,8 @@ public final class SessionCoordinator: ObservableObject {
 
     var localGateway: LocalGateway?
     private var pendingGatewaySession: Task<Void, Error>?
-    @Published public var gatewayURL: URL
+    let isCompanion: Bool
+    @Published public private(set) var gatewayURL: URL
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var isMicrophoneActive: Bool = false
     @Published public var isSystemAudioEnabled: Bool {
@@ -414,14 +434,13 @@ public final class SessionCoordinator: ObservableObject {
 
     public init(
         gatewayURL: URL? = nil,
+        companion: (endpoint: URL, token: String)? = nil,
         initialDisplayGeometry: DisplayGeometry? = nil,
         launcherPanel: LauncherPanel? = nil,
         cursorPanel: AgentCursorPanel? = nil,
         annotationOverlay: DesktopAnnotationOverlay? = nil,
         frameFence: ClientFrameFence = ClientFrameFence(),
-        transportFactory: @escaping @Sendable () -> any SessionWebSocketTransport = {
-            URLSessionWebSocketTransport()
-        },
+        transportFactory: (@Sendable () -> any SessionWebSocketTransport)? = nil,
         voiceEngine: any VoiceAudioControlling = VoiceAudioEngine(),
         actionExecutor: (any DesktopActionExecuting)? = nil,
         screenCapturer: any ScreenCapturing = ScreenStreamCapturer(),
@@ -434,7 +453,7 @@ public final class SessionCoordinator: ObservableObject {
         installHardwareEventTap: Bool = true,
         localConfirmTimeoutMs: Int = 10_000
     ) {
-        let resolvedURL = gatewayURL ?? Self.resolveConfiguredGatewayURL()
+        let resolvedURL = companion?.endpoint ?? gatewayURL ?? Self.resolveConfiguredGatewayURL()
         let resolvedGeometry = initialDisplayGeometry ?? Self.resolveMainDisplayGeometry()
 
         let initialSystemAudioEnabled: Bool
@@ -458,6 +477,7 @@ public final class SessionCoordinator: ObservableObject {
         resolvedMixer.isEnabled = initialSystemAudioEnabled
         resolvedMixer.systemAudioVolume = initialSystemAudioVolume
 
+        self.isCompanion = companion != nil
         self.gatewayURL = resolvedURL
         self.isSystemAudioEnabled = initialSystemAudioEnabled
         self.systemAudioVolume = initialSystemAudioVolume
@@ -471,7 +491,7 @@ public final class SessionCoordinator: ObservableObject {
         self.canvasWindows = DesktopCanvasWindows(desktop: self.annotationOverlay)
         self.frameFence = frameFence
         self.screenAudioMixer = resolvedMixer
-        self.transportFactory = transportFactory
+        self.transportFactory = transportFactory ?? { URLSessionWebSocketTransport(companionToken: companion?.token) }
         self.voiceEngine = voiceEngine
         self.userDefaults = userDefaults
         self.inputMonitor = inputMonitor
@@ -634,6 +654,10 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     // MARK: - Session Lifecycle
+
+    func configureGatewayURL(_ url: URL) {
+        if !isCompanion { gatewayURL = url }
+    }
 
     public func startSession() async throws {
         if let scopeChange {

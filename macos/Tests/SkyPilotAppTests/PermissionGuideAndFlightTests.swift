@@ -108,6 +108,29 @@ struct PermissionGuideAndFlightTests {
         #expect(SkyPilotAppDelegate.showsLauncherOnStartup(arguments: []))
     }
 
+    @Test("A companion hands a new screen grant to its host exactly once")
+    func companionRestart() {
+        let guide = PermissionGuideController()
+        var restarts = 0
+        guide.onRestart = { restarts += 1 }
+        guide.observePermissions(screen: false, accessibility: true)
+        #expect(restarts == 0)
+        guide.observePermissions(screen: true, accessibility: true)
+        guide.observePermissions(screen: true, accessibility: true)
+        #expect(restarts == 1)
+    }
+
+    @Test("Standalone gateway selection remains available")
+    func standaloneEndpoint() async {
+        let coordinator = SessionCoordinator(voiceEngine: MockVoiceAudioController(), installHardwareEventTap: false)
+        let gateway = URL(string: "ws://localhost:9000/v1/session")!
+        coordinator.configureGatewayURL(gateway)
+        #expect(coordinator.gatewayURL == gateway)
+        let menu = SkyPilotAppDelegate().buildStatusMenu(for: coordinator)
+        #expect(menu.item(withTitle: "Configure Gateway URL…") != nil)
+        await coordinator.shutdown()
+    }
+
     @Test("The application menu offers Command-Q to quit SkyPilot")
     func mainMenuQuit() throws {
         let menu = SkyPilotAppDelegate().buildMainMenu()
@@ -265,6 +288,66 @@ struct HelperPackagingTests {
 @Suite("Hotkey ownership")
 @MainActor
 struct HotKeyOwnershipTests {
+    @Test("A standalone launch racing the companion release recovers Option+Space without disturbing emergency stop")
+    func delayedCompanionRelease() {
+        let notifications = NotificationCenter()
+        var owner: String?
+        var stops = 0
+        func monitor(_ name: String) -> GlobalHotKeyMonitor {
+            let monitor = GlobalHotKeyMonitor(register: { id, _ in
+                if id == GlobalHotKeyMonitor.emergencyStopHotKeyID { return {} }
+                guard owner == nil else { return nil }
+                owner = name
+                return { owner = nil }
+            })
+            monitor.start(onToggleLauncher: {}, onEmergencyStop: { stops += 1 }, helperOwnsToggle: true)
+            return monitor
+        }
+        let first = monitor("companion")
+        let second = monitor("standalone")
+        let companion = ShortcutConnection(hotKeys: first, notifications: notifications)
+        let standalone = ShortcutConnection(hotKeys: second, notifications: notifications)
+        companion.updateCompanionToggle([])
+        standalone.setHelperOwnsToggle(false)
+        #expect(owner == "companion")
+        companion.updateCompanionToggle([SkyPilotMain.expectedBundleID])
+        #expect(owner == "standalone")
+        for monitor in [first, second] {
+            #expect(monitor.dispatchHotKey(signature: GlobalHotKeyMonitor.hotKeySignature, id: 2))
+        }
+        #expect(stops == 2)
+        standalone.setHelperOwnsToggle(true)
+        companion.updateCompanionToggle([])
+        companion.updateCompanionToggle([SkyPilotShortcut.serviceName])
+        #expect(owner == nil)
+        companion.updateCompanionToggle([])
+        standalone.setHelperOwnsToggle(false)
+        companion.stop()
+        #expect(owner == "standalone")
+        standalone.stop()
+        #expect(owner == nil)
+    }
+
+    @Test("A companion yields Option+Space to either standalone process and reclaims it after both exit")
+    func companionHotKey() {
+        let companion = "com.agnesai.skypilot.companion"
+        var registered = Set<UInt32>()
+        let monitor = GlobalHotKeyMonitor(register: { id, _ in
+            registered.insert(id)
+            return { registered.remove(id) }
+        })
+        monitor.start(onToggleLauncher: {}, onEmergencyStop: {}, helperOwnsToggle: true)
+        let connection = ShortcutConnection(hotKeys: monitor, notifications: NotificationCenter())
+        for peer in ["dev.skypilot.mac", "dev.skypilot.helper"] {
+            connection.updateCompanionToggle([peer, companion])
+            #expect(registered == [2])
+            connection.updateCompanionToggle([companion])
+            #expect(registered == [1, 2])
+        }
+        connection.stop()
+        #expect(registered.isEmpty)
+    }
+
     @Test("Main yields only Option+Space and can take it back after helper loss")
     func ownership() {
         var registered = Set<UInt32>()

@@ -15,11 +15,26 @@ struct HelperProcessWatch {
 @MainActor
 final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
     private static let service = SMAppService.agent(plistName: SkyPilotShortcut.plist)
-    private let hotKeys = GlobalHotKeyMonitor()
+    private static let toggleReleased = Notification.Name("com.agnesai.skypilot.companion.toggleReleased")
+    private let hotKeys: GlobalHotKeyMonitor
+    private let notifications: NotificationCenter
+    private var companionCanToggle = false {
+        didSet {
+            if oldValue && !companionCanToggle {
+                notifications.post(name: Self.toggleReleased, object: nil)
+            }
+        }
+    }
     private var connection: NSXPCConnection?
     private var applications: NSKeyValueObservation?
     private var helper = HelperProcessWatch()
     private weak var coordinator: SessionCoordinator?
+
+    init(hotKeys: GlobalHotKeyMonitor = GlobalHotKeyMonitor(),
+         notifications: NotificationCenter = DistributedNotificationCenter.default()) {
+        self.hotKeys = hotKeys
+        self.notifications = notifications
+    }
 
     static func unregister() throws {
         if service.status == .enabled { try service.unregister() }
@@ -40,6 +55,10 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
         applications = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
             Task { @MainActor in self?.refreshHelper() }
         }
+        if coordinator.isCompanion {
+            refreshHelper()
+            return
+        }
         if Bundle.main.bundleIdentifier == SkyPilotMain.expectedBundleID, Self.shouldRegister(Self.service.status) {
             try? Self.service.register()
         }
@@ -52,7 +71,9 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
         connection?.invalidate()
         connection = nil
         coordinator = nil
+        notifications.removeObserver(self, name: Self.toggleReleased, object: nil)
         hotKeys.stop()
+        companionCanToggle = false
     }
 
     private var runningHelperPID: pid_t? {
@@ -62,9 +83,33 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
     }
 
     private func refreshHelper() {
+        if coordinator?.isCompanion == true {
+            let peers = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier)
+            updateCompanionToggle(peers)
+            return
+        }
         if applications != nil && helper.shouldReconnect(activePID: runningHelperPID, connected: connection != nil) {
             connect()
         }
+    }
+
+    func updateCompanionToggle(_ peers: [String]) {
+        let owned = peers.contains(SkyPilotMain.expectedBundleID) || peers.contains(SkyPilotShortcut.serviceName)
+        hotKeys.setHelperOwnsToggle(owned)
+        companionCanToggle = !owned
+    }
+
+    func setHelperOwnsToggle(_ owned: Bool) {
+        notifications.removeObserver(self, name: Self.toggleReleased, object: nil)
+        if !owned {
+            // Subscribe before registering because the companion may still be processing the standalone launch.
+            notifications.addObserver(self, selector: #selector(retryToggle(_:)), name: Self.toggleReleased, object: nil)
+        }
+        hotKeys.setHelperOwnsToggle(owned)
+    }
+
+    @objc private func retryToggle(_ notification: Notification) {
+        hotKeys.setHelperOwnsToggle(false)
     }
 
     // Sandboxed launches ignore NSWorkspace arguments. The normal startup show consumes the first press.
@@ -77,11 +122,11 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
         guard Self.service.status == .enabled,
               let requirement = SkyPilotShortcut.requirement(for: url, identifier: SkyPilotShortcut.serviceName)
         else {
-            hotKeys.setHelperOwnsToggle(false)
+            setHelperOwnsToggle(false)
             return
         }
         helper.pid = runningHelperPID
-        hotKeys.setHelperOwnsToggle(true)
+        setHelperOwnsToggle(true)
         let peer = NSXPCConnection(machServiceName: SkyPilotShortcut.serviceName)
         let identity = ObjectIdentifier(peer)
         connection = peer
@@ -94,7 +139,7 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
                 guard let self, self.connection.map(ObjectIdentifier.init) == identity else { return }
                 self.connection?.invalidate()
                 self.connection = nil
-                self.hotKeys.setHelperOwnsToggle(false)
+                self.setHelperOwnsToggle(false)
                 // A KeepAlive replacement may already have appeared before the old XPC invalidation.
                 self.refreshHelper()
             }
@@ -107,7 +152,7 @@ final class ShortcutConnection: NSObject, SkyPilotShortcutClient {
             Task { @MainActor in
                 guard let self, self.connection.map(ObjectIdentifier.init) == identity else { return }
                 self.helper.pid = self.connection?.processIdentifier
-                self.hotKeys.setHelperOwnsToggle(registered)
+                self.setHelperOwnsToggle(registered)
                 let count = Self.remainingToggles(pending, launcherShownOnStartup: launcherShownOnStartup)
                 for _ in 0..<count { self.coordinator?.toggleLauncher() }
             }

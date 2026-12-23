@@ -15,6 +15,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private var statusItem: NSStatusItem?
     private var coordinator: SessionCoordinator?
+    private let companion: CompanionChannel?
     private let shortcut = ShortcutConnection()
 
     private var connectMenuItem: NSMenuItem?
@@ -23,28 +24,52 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var startupConnectTask: Task<Void, Never>?
     private var isTerminating = false
 
+    init(companion: CompanionChannel? = nil) {
+        self.companion = companion
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let companion, !companion.canStart() {
+            NSApp.terminate(nil)
+            return
+        }
         DesktopTextLayout.startObservingOnMain()
         _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
 
-        let localGateway = try? LocalGateway()
-        let sessionCoordinator = SessionCoordinator(
-            gatewayURL: SessionCoordinator.resolveConfiguredGatewayURL(localURL: localGateway?.sessionURL)
-        )
-        sessionCoordinator.localGateway = localGateway
+        let sessionCoordinator: SessionCoordinator
+        if let companion {
+            sessionCoordinator = SessionCoordinator(companion: (companion.endpoint, companion.token))
+            sessionCoordinator.permissionGuide.onRestart = {
+                companion.requestRestart()
+                NSApp.terminate(nil)
+            }
+        } else {
+            let localGateway = try? LocalGateway()
+            sessionCoordinator = SessionCoordinator(
+                gatewayURL: SessionCoordinator.resolveConfiguredGatewayURL(localURL: localGateway?.sessionURL)
+            )
+            sessionCoordinator.localGateway = localGateway
+        }
         self.coordinator = sessionCoordinator
 
         setupStatusBarMenu()
 
-        let showLauncher = Self.showsLauncherOnStartup(arguments: CommandLine.arguments)
+        let showLauncher = companion.map { !$0.afterRestart } ?? Self.showsLauncherOnStartup(arguments: CommandLine.arguments)
         shortcut.start(coordinator: sessionCoordinator, launcherShownOnStartup: showLauncher)
+        companion?.start(
+            onFocus: { [weak sessionCoordinator] in
+                NSApp.activate()
+                sessionCoordinator?.showLauncher()
+            },
+            onStop: { NSApp.terminate(nil) }
+        )
+        guard !isTerminating else { return }
         if showLauncher {
             sessionCoordinator.showLauncher()
             sessionCoordinator.permissionGuide.request()
         }
 
-        let autoConnect = ProcessInfo.processInfo.environment["SKYPILOT_AUTO_CONNECT"] ?? "1"
-        if autoConnect != "0" {
+        if companion != nil || ProcessInfo.processInfo.environment["SKYPILOT_AUTO_CONNECT"] != "0" {
             startupConnectTask = Task { @MainActor [weak self, weak sessionCoordinator] in
                 guard let self, let sessionCoordinator else { return }
                 await self.connectWithStartupBackoff(coordinator: sessionCoordinator)
@@ -90,6 +115,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        companion?.close()
         coordinator?.localGateway?.stop()
     }
 
@@ -178,7 +204,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let toggleLauncherItem = NSMenuItem(
             title: "Toggle Launcher",
             action: #selector(handleToggleLauncher),
-            keyEquivalent: " "
+            keyEquivalent: coordinator?.isCompanion == true ? "" : " "
         )
         toggleLauncherItem.keyEquivalentModifierMask = [.option]
         toggleLauncherItem.target = self
@@ -231,14 +257,16 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         stopItem.target = self
         menu.addItem(stopItem)
 
-        let gatewayURLItem = NSMenuItem(
-            title: "Configure Gateway URL…",
-            action: #selector(handleConfigureGatewayURL),
-            keyEquivalent: ","
-        )
-        gatewayURLItem.keyEquivalentModifierMask = [.command]
-        gatewayURLItem.target = self
-        menu.addItem(gatewayURLItem)
+        if coordinator?.isCompanion != true {
+            let gatewayURLItem = NSMenuItem(
+                title: "Configure Gateway URL…",
+                action: #selector(handleConfigureGatewayURL),
+                keyEquivalent: ","
+            )
+            gatewayURLItem.keyEquivalentModifierMask = [.command]
+            gatewayURLItem.target = self
+            menu.addItem(gatewayURLItem)
+        }
 
         let permissionsItem = NSMenuItem(
             title: "Request macOS Permissions…",
@@ -364,7 +392,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func handleConfigureGatewayURL() {
-        guard let coordinator else { return }
+        guard let coordinator, !coordinator.isCompanion else { return }
         let alert = NSAlert()
         alert.messageText = "SkyPilot Gateway URL"
         alert.informativeText = "Enter the WebSocket session endpoint (e.g. ws://127.0.0.1:8787/v1/session):"
@@ -379,7 +407,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             let candidate = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if let url = URL(string: candidate), url.scheme != nil {
                 startupConnectTask?.cancel()
-                coordinator.gatewayURL = url
+                coordinator.configureGatewayURL(url)
                 Task { @MainActor [weak self] in
                     try? await coordinator.startSession()
                     self?.refreshMenuTitles()
@@ -405,9 +433,20 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 struct SkyPilotMain {
     static let appVersion = "0.1.0"
     static let expectedBundleID = "dev.skypilot.mac"
+    static let companionBundleID = "com.agnesai.skypilot.companion"
 
     static func main() {
-        let args = CommandLine.arguments
+        let args = CommandLine.arguments.dropFirst()
+        let companion: CompanionChannel?
+        if Bundle.main.bundleIdentifier == companionBundleID, args != ["--self-check"] {
+            guard args.isEmpty, let channel = try? CompanionChannel.open() else {
+                fputs("SkyPilot requires a valid launch from Agnes Harness.\n", stderr)
+                exit(1)
+            }
+            companion = channel
+        } else {
+            companion = nil
+        }
 
         if args.contains("--unregister-helper") {
             do {
@@ -444,7 +483,7 @@ struct SkyPilotMain {
 
         MainActor.assumeIsolated {
             let app = NSApplication.shared
-            let delegate = SkyPilotAppDelegate()
+            let delegate = SkyPilotAppDelegate(companion: companion)
             app.delegate = delegate
             app.setActivationPolicy(.regular)
             app.mainMenu = delegate.buildMainMenu()
@@ -495,9 +534,13 @@ struct SkyPilotMain {
 
         if Bundle.main.bundleURL.pathExtension == "app" {
             let helper = Bundle.main.bundleURL.appending(path: SkyPilotShortcut.helperPath)
-            guard SkyPilotShortcut.requirement(for: helper, identifier: SkyPilotShortcut.serviceName) != nil,
-                  SkyPilotShortcut.requirement(for: Bundle.main.bundleURL, identifier: expectedBundleID) != nil else {
-                fputs("SkyPilot self-check FAILED: Missing signed launcher or helper\n", stderr)
+            let companion = bundleID == companionBundleID
+            let validHelper = companion ? !FileManager.default.fileExists(atPath: helper.path)
+                : SkyPilotShortcut.requirement(for: helper, identifier: SkyPilotShortcut.serviceName) != nil
+            guard validHelper, SkyPilotShortcut.requirement(
+                for: Bundle.main.bundleURL, identifier: companion ? companionBundleID : expectedBundleID
+            ) != nil else {
+                fputs("SkyPilot self-check FAILED: Invalid signed launcher or helper layout\n", stderr)
                 return 1
             }
         }

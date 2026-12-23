@@ -51,6 +51,7 @@ final class PermissionGuideController {
     let arrow = PermissionGuideArrowWindow()
     var onWindowsChanged: (() -> Void)?
     var onAccessibilityGranted: (() -> Void)?
+    var onRestart: (() -> Void)?
     private var state = PermissionGuideState()
     private var timer: Timer?
     private var nextCheck: TimeInterval = 0
@@ -114,6 +115,10 @@ final class PermissionGuideController {
             }
         case .restart:
             shutdown()
+            if let onRestart {
+                onRestart()
+                return
+            }
             let app = Bundle.main.bundleURL
             guard app.pathExtension == "app" else { return }
             do {

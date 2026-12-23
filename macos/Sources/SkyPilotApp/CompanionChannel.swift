@@ -1,0 +1,346 @@
+import AppKit
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+@MainActor
+final class CompanionChannel {
+    typealias VerifyDesktop = (_ peer: Peer, _ host: URL) throws -> Bool
+
+    struct Peer {
+        let pid: pid_t
+        let audit: Data
+
+        init?(_ fd: Int32) {
+            var pid: pid_t = 0
+            var pidSize = socklen_t(MemoryLayout.size(ofValue: pid))
+            var audit = audit_token_t()
+            var auditSize = socklen_t(MemoryLayout.size(ofValue: audit))
+            guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pidSize) == 0,
+                  getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &audit, &auditSize) == 0 else { return nil }
+            self.pid = pid
+            self.audit = withUnsafeBytes(of: audit) { Data($0) }
+        }
+    }
+
+    private enum Failure: Error { case parent, busy, ticket, closed }
+    private struct Launch: Decodable {
+        let type: String
+        let id: String
+        let endpoint: String
+        let token: String
+        let hostGrant: String
+        let afterRestart: Bool
+        let parentPid: pid_t
+        let expiresAt: Int64
+    }
+    private struct Command: Decodable {
+        enum Kind: String, Decodable { case focus, stop }
+        let type: Kind
+        let id: String
+    }
+
+    let endpoint: URL
+    let token: String
+    let afterRestart: Bool
+    private let launchActive: @MainActor () -> Bool
+    private let id: String
+    private let socket: FileHandle
+    private let desktop: FileHandle
+    private let lock: FileHandle
+    private let parentPID: pid_t
+    private var lines = Lines()
+    private var reader: DispatchSourceRead?
+    private var desktopReader: DispatchSourceRead?
+    private var parent: DispatchSourceProcess?
+    private var onStop: (@MainActor () -> Void)?
+
+    private init(
+        launch: Launch, endpoint: URL, socket: FileHandle, desktop: FileHandle, lock: FileHandle,
+        canStart: @escaping @MainActor () -> Bool
+    ) {
+        self.endpoint = endpoint
+        token = launch.token
+        afterRestart = launch.afterRestart
+        id = launch.id
+        self.socket = socket
+        self.desktop = desktop
+        self.lock = lock
+        parentPID = launch.parentPid
+        launchActive = canStart
+    }
+
+    static func open() throws -> CompanionChannel {
+        try open(verifyDesktop: isTrustedDesktop)
+    }
+
+    static func open(verifyDesktop: VerifyDesktop) throws -> CompanionChannel {
+        let socket = FileHandle(fileDescriptor: 3, closeOnDealloc: true)
+        let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        return try open(
+            socket: socket, parent: getppid,
+            lockURL: caches.appending(path: "com.agnesai.skypilot.companion.lock"),
+            timeoutMS: 5_000, verifyParent: trustedHost, verifyDesktop: verifyDesktop
+        )
+    }
+
+    static func open(
+        socket: FileHandle, parent: @escaping () -> pid_t, lockURL: URL, timeoutMS: Int32,
+        verifyParent: (Data) -> URL?, verifyDesktop: VerifyDesktop
+    ) throws -> CompanionChannel {
+        let parentPID = parent()
+        let fd = socket.fileDescriptor
+        var type: Int32 = 0
+        var typeSize = socklen_t(MemoryLayout.size(ofValue: type))
+        guard parentPID > 1,
+              getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) == 0, type == SOCK_STREAM,
+              let peer = Peer(fd), peer.pid == parentPID, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              let host = verifyParent(peer.audit)
+        else { throw Failure.parent }
+
+        // All profiles contend for the same kernel lock. The file contains no session data.
+        let lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else { throw Failure.busy }
+        let lock = FileHandle(fileDescriptor: lockFD, closeOnDealloc: true)
+
+        let deadline = DispatchTime.now() + .milliseconds(Int(timeoutMS))
+        var lines = Lines()
+        while !lines.hasLine {
+            try waitForRead(fd, until: deadline)
+            try lines.receive(fd)
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let launch = lines.next(Launch.self), lines.isEmpty, launch.type == "launch", launch.parentPid == parentPID,
+              UUID(uuidString: launch.id) != nil, launch.token.wholeMatch(of: /[A-Za-z0-9_-]{43}/) != nil,
+              launch.hostGrant.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+              launch.expiresAt > now, launch.expiresAt <= now + 30_000,
+              let endpoint = URL(string: launch.endpoint), let port = endpoint.port, (1...65535).contains(port),
+              launch.endpoint == "ws://127.0.0.1:\(port)/v1/session"
+        else { throw Failure.ticket }
+        // The host sends no commands before ready except to cancel the pending launch.
+        let expires = ContinuousClock.now + .milliseconds(min(25_000, launch.expiresAt - now))
+        let canStart: @MainActor () -> Bool = {
+            var pending = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            return ContinuousClock.now < expires && parent() == parentPID && poll(&pending, 1, 0) == 0
+        }
+        guard canStart() else { throw Failure.ticket }
+        let desktop = try checkDesktop(
+            grant: launch.hostGrant, host: host, timeoutMS: min(timeoutMS, 2_000), verifyDesktop: verifyDesktop
+        )
+        guard canStart() else { throw Failure.ticket }
+        return CompanionChannel(
+            launch: launch, endpoint: endpoint, socket: socket, desktop: desktop, lock: lock, canStart: canStart
+        )
+    }
+
+    func canStart() -> Bool {
+        var pending = pollfd(fd: desktop.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        return launchActive() && poll(&pending, 1, 0) == 0
+    }
+
+    private static func waitForRead(_ fd: Int32, until deadline: DispatchTime) throws {
+        var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let remaining = Int64(deadline.uptimeNanoseconds) - Int64(DispatchTime.now().uptimeNanoseconds)
+        guard remaining > 0, poll(&pollFD, 1, Int32(remaining / 1_000_000)) == 1 else { throw Failure.ticket }
+    }
+
+    private static func checkDesktop(
+        grant: String, host: URL, timeoutMS: Int32, verifyDesktop: VerifyDesktop
+    ) throws -> FileHandle {
+        let deadline = DispatchTime.now() + .milliseconds(Int(timeoutMS))
+        let digest = SHA256.hash(data: Data(grant.utf8)).map { String(format: "%02x", $0) }.joined()
+        let path = "/tmp/agh-sp-\(digest).sock"
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Failure.parent }
+        let desktop = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw Failure.parent }
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0, let peer = Peer(fd), try verifyDesktop(peer, host) else { throw Failure.parent }
+
+        let expected = Data((digest + "\n").utf8)
+        var bytes = [UInt8](repeating: 0, count: expected.count + 1)
+        var reply = Data()
+        while reply.count < expected.count {
+            try waitForRead(fd, until: deadline)
+            let count = recv(fd, &bytes, bytes.count, MSG_DONTWAIT)
+            guard count > 0, reply.count + count <= expected.count else { throw Failure.ticket }
+            reply.append(contentsOf: bytes.prefix(count))
+        }
+        guard reply == expected else { throw Failure.ticket }
+        return desktop
+    }
+
+    func start(onFocus: @escaping @MainActor () -> Void, onStop: @escaping @MainActor () -> Void) {
+        guard canStart() else { return onStop() }
+        self.onStop = onStop
+        let parent = DispatchSource.makeProcessSource(identifier: parentPID, eventMask: .exit, queue: .main)
+        parent.setEventHandler { [weak self] in self?.stop() }
+        self.parent = parent
+        parent.activate()
+
+        // After the grant the desktop keeps this socket silent until it revokes the session.
+        let desktopReader = DispatchSource.makeReadSource(fileDescriptor: desktop.fileDescriptor, queue: .main)
+        desktopReader.setCancelHandler { [desktop] in try? desktop.close() }
+        desktopReader.setEventHandler { [weak self] in self?.stop() }
+        self.desktopReader = desktopReader
+        desktopReader.activate()
+
+        let reader = DispatchSource.makeReadSource(fileDescriptor: socket.fileDescriptor, queue: .main)
+        reader.setCancelHandler { [socket] in try? socket.close() }
+        reader.setEventHandler { [weak self] in
+            guard let self else { return }
+            do {
+                try self.lines.receive(self.socket.fileDescriptor)
+                self.handleCommands(onFocus)
+            } catch {
+                self.stop()
+            }
+        }
+        self.reader = reader
+        reader.activate()
+        reply("ready")
+    }
+
+    private func handleCommands(_ onFocus: @MainActor () -> Void) {
+        while lines.hasLine && onStop != nil {
+            guard let command = lines.next(Command.self), command.id == id, command.type == .focus else {
+                stop()
+                return
+            }
+            onFocus()
+            reply("focused")
+        }
+    }
+
+    func requestRestart() {
+        reply("restart")
+    }
+
+    private func reply(_ type: String) {
+        let message = "{\"type\":\"\(type)\",\"id\":\"\(id)\"}\n"
+        let sent = message.withCString { send(socket.fileDescriptor, $0, message.utf8.count, MSG_NOSIGNAL | MSG_DONTWAIT) }
+        if sent != message.utf8.count { stop() }
+    }
+
+    private func stop() {
+        let callback = onStop
+        disconnect()
+        callback?()
+    }
+
+    private func disconnect() {
+        onStop = nil
+        parent?.cancel()
+        reader?.cancel()
+        desktopReader?.cancel()
+        if desktopReader == nil { try? desktop.close() }
+        if reader == nil { try? socket.close() }
+    }
+
+    func close() {
+        disconnect()
+        try? lock.close()
+    }
+
+    private struct Lines {
+        private var data = Data()
+        var isEmpty: Bool { data.isEmpty }
+        var hasLine: Bool { data.contains(10) }
+
+        mutating func receive(_ fd: Int32) throws {
+            var bytes = [UInt8](repeating: 0, count: 4096 - data.count)
+            let count = recv(fd, &bytes, bytes.count, MSG_DONTWAIT)
+            guard count > 0 else { throw Failure.closed }
+            data.append(contentsOf: bytes.prefix(count))
+            if data.count == 4096 && !hasLine { throw Failure.closed }
+        }
+
+        mutating func next<T: Decodable>(_ type: T.Type) -> T? {
+            guard let end = data.firstIndex(of: 10) else { return nil }
+            defer { data.removeSubrange(...end) }
+            return try? JSONDecoder().decode(type, from: data[..<end])
+        }
+    }
+
+    private static func signedPath(_ audit: Data, matching requirement: SecRequirement) -> URL? {
+        var code: SecCode?
+        var binary: SecStaticCode?
+        var path: CFURL?
+        let attributes = [kSecGuestAttributeAudit: audit] as CFDictionary
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code,
+              SecCodeCheckValidity(code, [], requirement) == errSecSuccess,
+              SecCodeCopyStaticCode(code, [], &binary) == errSecSuccess, let binary,
+              SecCodeCopyPath(binary, [], &path) == errSecSuccess, let path
+        else { return nil }
+        return (path as URL).resolvingSymlinksInPath()
+    }
+
+    private static func trustedHost(_ audit: Data) -> URL? {
+        let suffix = "/Contents/Resources/node/node"
+        guard let node = developerID(identifier: "node", teamID: "HX7739G8FX"),
+              let executable = signedPath(audit, matching: node)?.path, executable.hasSuffix(".app" + suffix)
+        else { return nil }
+        let host = URL(fileURLWithPath: String(executable.dropLast(suffix.count)))
+        var app: SecStaticCode?
+        guard let requirement = pinnedHost,
+              SecStaticCodeCreateWithPath(host as CFURL, [], &app) == errSecSuccess, let app,
+              SecStaticCodeCheckValidity(app, [], requirement) == errSecSuccess else { return nil }
+        return host
+    }
+
+    static func isTrustedDesktop(_ peer: Peer, _ host: URL) -> Bool {
+        guard let requirement = pinnedHost,
+              signedPath(peer.audit, matching: requirement)?.path == host.path,
+              let app = NSRunningApplication(processIdentifier: peer.pid), let executable = app.executableURL
+        else { return false }
+        return matchesDesktop(executable, in: host, policy: app.activationPolicy)
+    }
+
+    static func matchesDesktop(_ executable: URL, in host: URL, policy: NSApplication.ActivationPolicy) -> Bool {
+        policy == .regular && executable.resolvingSymlinksInPath().path == Bundle(url: host)?.executableURL?.resolvingSymlinksInPath().path
+    }
+
+    private static var pinnedHost: SecRequirement? {
+        hostRequirement(
+            teamID: Bundle.main.infoDictionary?["SkyPilotAGHHostTeamID"] as? String,
+            cdHash: Bundle.main.infoDictionary?["SkyPilotAGHHostCDHash"] as? String
+        )
+    }
+
+    static func hostRequirement(teamID: String?, cdHash: String?) -> SecRequirement? {
+        let identifier = "com.agnesai.harness.desktop"
+        switch (teamID, cdHash) {
+        case (let team?, nil) where team.wholeMatch(of: /[A-Z0-9]{10}/) != nil:
+            return developerID(identifier: identifier, teamID: team)
+        case (nil, let hash?) where hash.wholeMatch(of: /[0-9a-fA-F]{40}/) != nil:
+            return requirement("identifier \"\(identifier)\" and cdhash H\"\(hash)\"")
+        default:
+            return nil
+        }
+    }
+
+    private static func developerID(identifier: String, teamID: String) -> SecRequirement? {
+        requirement("""
+            identifier "\(identifier)" and anchor apple generic
+            and certificate 1[field.1.2.840.113635.100.6.2.6] exists
+            and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
+            and certificate leaf[subject.OU] = "\(teamID)"
+            """)
+    }
+
+    private static func requirement(_ expression: String) -> SecRequirement? {
+        var result: SecRequirement?
+        guard SecRequirementCreateWithString(expression as CFString, [], &result) == errSecSuccess else { return nil }
+        return result
+    }
+}

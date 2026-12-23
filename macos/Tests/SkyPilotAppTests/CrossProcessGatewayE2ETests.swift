@@ -88,6 +88,73 @@ private func findNodeExecutable() -> String? {
 
 @Suite("Live Cross-Process Node Gateway <-> Swift URLSessionWebSocketTransport E2E")
 struct CrossProcessGatewayE2ETests {
+    @Test("A companion reconnects to its original managed gateway with the same in-memory credential")
+    @MainActor
+    func companionSession() async throws {
+        let gateway = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "gateway")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: try #require(findNodeExecutable()))
+        proc.currentDirectoryURL = gateway
+        proc.arguments = ["--input-type=module", "--eval", """
+        import { randomBytes } from 'node:crypto';
+        import { createGatewayServer } from './dist/server.js';
+        const token = randomBytes(32).toString('base64url');
+        const server = createGatewayServer({
+          port: 0, dbPath: ':memory:', managed: { token, assertCurrent() {} },
+          liveFactory: () => ({
+            modelName: 'test', isOpen: () => true,
+            async connect({ callbacks }) { callbacks.onReady(); }, close() {}
+          }),
+          cuaFactory: () => ({ modelName: 'test-executor' })
+        });
+        server.server.once('upgrade', (_, socket) => process.stdin.once('data', () => socket.destroy()));
+        process.stdout.write(JSON.stringify({ port: await server.ready, token }));
+        process.stdin.resume();
+        process.stdin.on('end', () => server.close());
+        """]
+        let output = Pipe()
+        let input = Pipe()
+        proc.standardOutput = output
+        proc.standardInput = input
+        try proc.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            if proc.isRunning { proc.terminate() }
+        }
+        struct Ticket: Decodable { let port: Int, token: String }
+        let ticket = try JSONDecoder().decode(Ticket.self, from: output.fileHandleForReading.availableData)
+        let endpoint = URL(string: "ws://127.0.0.1:\(ticket.port)/v1/session")!
+        let coordinator = SessionCoordinator(
+            gatewayURL: SessionCoordinator.defaultGatewayURL, companion: (endpoint, ticket.token),
+            voiceEngine: E2EVoiceEngine(), actionExecutor: E2EActionExecutor(),
+            screenCapturer: E2EScreenCapturer(), installHardwareEventTap: false
+        )
+        coordinator.configureGatewayURL(URL(string: "wss://example.com/v1/session")!)
+        try #require(coordinator.gatewayURL == endpoint)
+        #expect(coordinator.localGateway == nil)
+        let menu = SkyPilotAppDelegate().buildStatusMenu(for: coordinator)
+        #expect(menu.item(withTitle: "Configure Gateway URL…") == nil)
+        #expect(menu.item(withTitle: "Emergency Stop") != nil)
+        #expect(menu.item(withTitle: "Quit SkyPilot") != nil)
+        for attempt in 0..<2 {
+            try await coordinator.startSession()
+            for _ in 0..<40 where !coordinator.isConnected {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try #require(coordinator.isConnected)
+            if attempt == 0 {
+                try input.fileHandleForWriting.write(contentsOf: Data([1]))
+                for _ in 0..<40 where coordinator.isConnected {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                try #require(!coordinator.isConnected && !coordinator.hasActiveSession)
+            }
+        }
+        await coordinator.shutdown()
+    }
+
     @Test("Real TCP WebSocket handshake, MISSING_API_KEY error preservation, co-pilot platter/circle rendering, and userConfirmed high-risk triple-click without double ConfirmPill")
     @MainActor
     func liveCrossProcessRoundTrip() async throws {
