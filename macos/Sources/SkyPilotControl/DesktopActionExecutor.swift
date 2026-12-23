@@ -1970,8 +1970,8 @@ public actor DesktopActionExecutor {
 
         // Snapshot Carbon TIS input source & layout table strictly on `@MainActor` once per typing burst
         // so `HIToolbox` (`islGetInputSourceListWithAdditions`) never traps on the actor's background thread.
-        let baseSnapshot = await MainActor.run {
-            DesktopTextLayout.captureSnapshotOnMain()
+        let (baseSnapshot, foregroundPID) = await MainActor.run {
+            (DesktopTextLayout.captureSnapshotOnMain(), targetPID == nil ? windowTargetResolver.foregroundPID() : nil)
         }
         let typingSnapshot: DesktopTextLayout.InputSourceSnapshot
         if let customProvider = isInputMethodActiveProvider {
@@ -1991,13 +1991,21 @@ public actor DesktopActionExecutor {
             } else {
                 key = DesktopTextLayout.resolveTypingEvent(for: character, snapshot: typingSnapshot)
             }
+            // The HID tap can drop unmapped 0xFF events even when the Unicode payload is valid.
+            var keyPID = targetPID
+            if key.keyCode == DesktopTextLayout.unmappedUnicodeKeyCode && keyPID == nil {
+                guard let foregroundPID, await windowTargetResolver.foregroundPID() == foregroundPID else {
+                    throw DesktopActionExecutorError.targetWindowUnavailable
+                }
+                keyPID = foregroundPID
+            }
             if let didType {
                 if let liveTarget {
                     try await liveTarget.validateField(windowTargetResolver)
                 }
                 try pressKey(
                     keyCode: key.keyCode, flags: key.flags, unicodeText: key.unicodeText,
-                    generation: generation, targetPID: targetPID, onPosted: { didType(character) }
+                    generation: generation, targetPID: keyPID, onPosted: { didType(character) }
                 )
                 do {
                     defer { releaseKey(keyCode: key.keyCode, flags: key.flags) }
@@ -2007,7 +2015,7 @@ public actor DesktopActionExecutor {
             } else {
                 try tapSingleKey(
                     keyCode: key.keyCode, flags: key.flags, unicodeText: key.unicodeText,
-                    generation: generation, targetPID: targetPID
+                    generation: generation, targetPID: keyPID
                 )
                 if sleepBetweenFrames { try await Task.sleep(nanoseconds: 300_000) }
             }

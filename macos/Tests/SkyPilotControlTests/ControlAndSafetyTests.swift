@@ -322,6 +322,35 @@ struct ControlAndSafetyTests {
         #expect(attempts == (change == .alreadyFocused || change == .background ? 0 : 1))
     }
 
+    @Test("Foreground Unicode key pairs reach the original PID without following app switches", arguments: [true, false])
+    func foregroundUnicode(_ switchApp: Bool) async throws {
+        let foreground = OSAllocatedUnfairLock(initialState: pid_t(71))
+        let keys = OSAllocatedUnfairLock(initialState: [pid_t]())
+        let backend = CGEventPostingBackend(
+            eventSink: { _ in keys.withLock { $0.append(0) } },
+            targetedEventSink: { event, pid in
+                #expect(event.getIntegerValueField(.keyboardEventKeycode) == DesktopTextLayout.unmappedUnicodeKeyCode)
+                keys.withLock { $0.append(pid) }
+                if switchApp && event.type == .keyDown { foreground.withLock { $0 = 72 } }
+            }
+        )
+        let executor = DesktopActionExecutor(
+            backend: backend, periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            windowTargetResolver: WindowTargetResolver(foregroundPID: { foreground.withLock { $0 } }),
+            sleepBetweenFrames: false, isInputMethodActiveProvider: { false }
+        )
+        let type = { try await executor.execute(.type(text: "上海"), in: sampleDisplay) { _, _, _ in } }
+        if switchApp {
+            await #expect(throws: DesktopActionExecutorError.targetWindowUnavailable) { try await type() }
+        } else {
+            try await type()
+        }
+        #expect(keys.withLock { $0 } == (switchApp ? [71, 71] : [71, 71, 71, 71]))
+        keys.withLock { $0.removeAll() }
+        try await executor.execute(.type(text: "a"), in: sampleDisplay) { _, _, _ in }
+        #expect(keys.withLock { $0 } == [0, 0])
+    }
+
     @Test("Scoped click, scroll and key events stay process-directed and refuse a foreign text field")
     func scopedDelivery() async throws {
         let point = NormalizedPoint(x: 247, y: 826)

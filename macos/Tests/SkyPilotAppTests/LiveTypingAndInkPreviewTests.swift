@@ -515,17 +515,23 @@ struct LiveTypingAndInkPreviewTests {
         #expect(decision == .block(reason: "Secure text field at target point"))
     }
 
-    @Test("Foreground web control without pre-click AXTextField clicks once on first burst and streams deltas cleanly")
-    func foregroundWebControlClickFallbackDuringLiveTyping() async throws {
+    @Test("Foreground web control clicks once and streams mapped and IME text to their respective destinations", arguments: [false, true])
+    func foregroundWebControlClickFallbackDuringLiveTyping(_ imeActive: Bool) async throws {
         let recorded = OSAllocatedUnfairLock(initialState: [CGEventType]())
         let backend = CGEventPostingBackend(
             cursorLocationProvider: { CGPoint(x: 100, y: 100) },
             warpHandler: { _, _ in },
             eventSink: { event in
                 let kind = event.type
+                if kind == .keyDown || kind == .keyUp { #expect(!imeActive) }
                 recorded.withLock { $0.append(kind) }
             },
-            targetedEventSink: { _, _ in Issue.record("Expected foreground HID events after click fallback") }
+            targetedEventSink: { event, pid in
+                #expect(imeActive && pid == 501)
+                #expect(event.getIntegerValueField(.keyboardEventKeycode) == DesktopTextLayout.unmappedUnicodeKeyCode)
+                let kind = event.type
+                recorded.withLock { $0.append(kind) }
+            }
         )
         let resolver = WindowTargetResolver(
             backgroundPID: { _ in nil },
@@ -539,7 +545,8 @@ struct LiveTypingAndInkPreviewTests {
             inputMonitor: monitor,
             windowTargetResolver: resolver,
             preserveUserCursor: false,
-            sleepBetweenFrames: false
+            sleepBetweenFrames: false,
+            isInputMethodActiveProvider: { imeActive }
         )
         let coordinator = try await start(backend: realExecutor)
         defer { Task { await coordinator.shutdown() } }
