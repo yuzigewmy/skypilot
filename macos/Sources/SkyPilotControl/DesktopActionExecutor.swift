@@ -1136,7 +1136,7 @@ public actor DesktopActionExecutor {
     nonisolated private let periodSubstitutionGuard: PeriodSubstitutionGuard
     nonisolated private let inputMonitor: PhysicalInputMonitor?
     nonisolated private let windowTargetResolver: WindowTargetResolver
-    private let clickPreflight: @Sendable (CGPoint) throws -> Void
+    private let clickPreflight: @MainActor @Sendable (CGPoint) throws -> Void
     private let clickStack: (@Sendable (CGPoint) -> WindowTargetResolver.ClickStack)?
     private let backgroundAX: BackgroundAX?
     nonisolated private let preserveUserCursor: Bool
@@ -1159,7 +1159,7 @@ public actor DesktopActionExecutor {
         speedMultiplier: Double = 1.0,
         sleepBetweenFrames: Bool = true,
         isInputMethodActiveProvider: (@Sendable () -> Bool)? = nil,
-        clickPreflight: @escaping @Sendable (CGPoint) throws -> Void = { _ in },
+        clickPreflight: @escaping @MainActor @Sendable (CGPoint) throws -> Void = { _ in },
         backgroundAX: BackgroundAX? = nil
     ) {
         self.backend = backend
@@ -1604,7 +1604,7 @@ public actor DesktopActionExecutor {
         cursorUpdater: @escaping @MainActor @Sendable (CGPoint, Double, Bool) -> Void
     ) async throws {
         try requireTarget(at: target)
-        try clickPreflight(target)
+        try await clickPreflight(target)
         let initial = clickStack?(target)
         if let required = Self.requiredTarget, initial?.matches(pid: required.pid, windowID: required.windowID) != true {
             throw DesktopActionExecutorError.targetOccluded

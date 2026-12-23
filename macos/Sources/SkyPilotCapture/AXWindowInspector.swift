@@ -138,6 +138,8 @@ public enum AXWindowInspector {
         return nearest?.issue
     }
 
+    // System-wide AX hit testing can synchronously call hitTest on our own AppKit views.
+    @MainActor
     package static func preflightClick(at point: CGPoint) throws {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, messagingTimeoutSeconds)

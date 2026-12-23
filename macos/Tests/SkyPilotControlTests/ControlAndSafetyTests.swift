@@ -157,6 +157,7 @@ struct ControlAndSafetyTests {
     func clickPreflight() async {
         let backend = MockEventPostingBackend()
         let executor = DesktopActionExecutor(backend: backend, sleepBetweenFrames: false, clickPreflight: { point in
+            #expect(Thread.isMainThread)
             #expect(point == CGPoint(x: 247, y: 826))
             throw DesktopActionExecutorError.targetWindowUnavailable
         })
