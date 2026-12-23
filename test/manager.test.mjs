@@ -45,9 +45,9 @@ function register(plugin) {
   return {
     definition, services,
     async start(init) { runtime = await definition.start(init) },
-    call(name, overrides = {}) {
+    call(name, overrides = {}, input = {}) {
       const service = services.get('skypilot.' + name)
-      return service.handler({}, {
+      return service.handler(input, {
         source: 'client-web', scope,
         signal: new AbortController().signal,
         ...(service.kind === 'effect' ? { admission: { operationId: 'admitted' } } : {}),
@@ -64,7 +64,7 @@ async function fixture(t, options = {}, pluginFactory = createPlugin) {
   let shutdown, ready = false, current = true
   const host = register(pluginFactory({
     supported: true,
-    models: { configured: async () => true, snapshot: async () => factories },
+    models: { configured: async () => true, snapshot: () => factories },
     createGatewayServer(opts) {
       const handle = { opts, ready: Promise.resolve(64000), closed: 0, async close() { this.closed++ } }
       gateways.push(handle)
@@ -86,6 +86,7 @@ async function fixture(t, options = {}, pluginFactory = createPlugin) {
     signal: lifetime.signal,
     companion: {
       stateDirectory,
+      models: { catalog: () => [] },
       assertActive() { if (!current) throw new Error('revoked') },
     },
     assertCurrent() {
@@ -143,7 +144,7 @@ test('the shipping single file registers exactly the approved row offline withou
     onShutdown(handler) { shutdown = handler },
   }
   await assert.rejects(start(init))
-  await start({ ...init, companion: { stateDirectory: cwd, assertActive() {} } })
+  await start({ ...init, companion: { stateDirectory: cwd, assertActive() {}, models: { catalog: () => [] } } })
   assert.match((await call('companion.attest')).digest, /^[a-f0-9]{64}$/)
   const status = await call('companion.status')
   assert.equal(status.running, false)
@@ -151,6 +152,29 @@ test('the shipping single file registers exactly the approved row offline withou
   if (status.supported) assert.deepEqual(await call('launch'), { action: 'configure' })
   assert.deepEqual(await shutdown('disable'), { state: 'settled' })
   assert.deepEqual(readdirSync(cwd), ['index.mjs'])
+})
+
+test('the plugin exposes only the current profile settings and admitted effects', async t => {
+  const file = join(directory(t), 'manager.mjs')
+  await bundle('src/manager.mjs', file)
+  const { createPlugin } = await import(file)
+  const { call, gateways } = await fixture(t, { models: undefined }, createPlugin)
+  const config = await call('config.get')
+  assert.equal(config.revision, 0)
+  const { hasKey: liveKey, ...live } = config.live
+  const { hasKey: manualKey, ...manual } = config.manual
+  assert.equal(liveKey, false)
+  assert.equal(manualKey, false)
+  const input = { ...config, live, manual, mode: 'manual' }
+  for (const name of ['config.save', 'test.live', 'test.cua'])
+    await assert.rejects(call(name, { admission: undefined }, input))
+  await assert.rejects(call('config.get', { scope: { ...scope, profileId: 'other' } }))
+  assert.deepEqual(await call('config.save', {}, input), { action: 'saved' })
+  assert.deepEqual(await call('config.save', {}, input), { action: 'conflict' })
+  assert.equal((await call('config.get')).revision, 1)
+  assert.deepEqual(await call('test.live'), { action: 'unconfigured' })
+  assert.deepEqual(await call('test.cua'), { action: 'unconfigured' })
+  assert.deepEqual(gateways, [])
 })
 
 test('queries, unsupported platforms, missing models and unauthorized requests cannot start a companion', async t => {
@@ -186,8 +210,7 @@ test('one launch per instance, later clicks focus, and repeated stop releases th
   assert.equal(opts.liveFrameMinIntervalMs, 600)
   assert.equal(opts.cuaPostActionFrameWaitMs, 300)
   assert.equal(opts.dbPath, join(stateDirectory, 'tasks.sqlite'))
-  assert.equal(opts.liveFactory, factories.liveFactory)
-  assert.equal(opts.cuaFactory, factories.cuaFactory)
+  assert.deepEqual(opts.managed.snapshot(), factories)
   const { params } = natives[0]
   assert.equal(params.endpoint, 'ws://127.0.0.1:64000/v1/session')
   assert.match(params.token, /^[A-Za-z0-9_-]{43}$/)

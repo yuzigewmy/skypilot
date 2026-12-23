@@ -12,7 +12,7 @@ async function openGateway(options) {
   return createGatewayServer(options)
 }
 
-function manager(init, { createGatewayServer = openGateway, startNative, models, supported }, log) {
+async function manager(init, { createGatewayServer = openGateway, startNative, models, supported }, log) {
   let instance
 
   async function cleanup(run, restart) {
@@ -45,7 +45,7 @@ function manager(init, { createGatewayServer = openGateway, startNative, models,
       init.assertCurrent()
     }
     try {
-      const snapshot = await models.snapshot(init, signal)
+      const snapshot = await models.snapshot(signal)
       assertCurrent()
       if (!snapshot) {
         await release(run)
@@ -58,13 +58,12 @@ function manager(init, { createGatewayServer = openGateway, startNative, models,
         managed: {
           token,
           assertCurrent,
+          snapshot: () => models.snapshot(signal),
           assertActive() {
             signal.throwIfAborted()
             init.companion.assertActive()
           },
         },
-        liveFactory: snapshot.liveFactory,
-        cuaFactory: snapshot.cuaFactory,
         liveFrameMinIntervalMs: 600,
         cuaPostActionFrameWaitMs: 300,
       })
@@ -117,13 +116,15 @@ function manager(init, { createGatewayServer = openGateway, startNative, models,
   ))
   init.assertCurrent()
   if (!init.companion) throw new Error('SkyPilot companion grant required')
+  models ??= (await import('./models.mjs')).createModels(init)
+  init.assertCurrent()
   const hostGrant = randomBytes(32).toString('hex')
   init.ready()
-  return async (name, signal) => {
+  return async (name, signal, input) => {
     init.assertCurrent()
     switch (name) {
       case 'skypilot.companion.status':
-        return { supported, configured: await models.configured(init), running: !!instance?.native }
+        return { supported, configured: await models.configured(), running: !!instance?.native }
       case 'skypilot.companion.attest':
         return { digest: createHash('sha256').update(hostGrant, 'utf8').digest('hex') }
       case 'skypilot.launch':
@@ -131,6 +132,16 @@ function manager(init, { createGatewayServer = openGateway, startNative, models,
       case 'skypilot.stop':
         await stop()
         return { action: 'stopped' }
+      case 'skypilot.models.catalog':
+        return { models: models.catalog() }
+      case 'skypilot.config.get':
+        return models.config()
+      case 'skypilot.config.save':
+        return models.save(input)
+      case 'skypilot.test.live':
+        return models.test('live', signal)
+      case 'skypilot.test.cua':
+        return models.test('cua', signal)
     }
   }
 }
@@ -148,13 +159,13 @@ export function createPlugin(adapters) {
       })
       for (const service of services) ctx.services.register({
         ...service,
-        async handler(_input, context) {
+        async handler(input, context) {
           if (context.source !== 'client-web' || context.scope?.kind !== 'profile' ||
               context.scope.profileId !== profile || (service.kind === 'effect' && !context.admission))
             throw new Error('SkyPilot requires a local AGH profile request')
           const invoke = await resource.get()
           context.signal.throwIfAborted()
-          return invoke(service.name, context.signal)
+          return invoke(service.name, context.signal, input)
         },
       })
     },

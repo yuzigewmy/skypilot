@@ -49,16 +49,32 @@ test('the profile manager declares all six AGH services separately from companio
     .map(method => `skypilot.${method}`)
   assert.deepEqual(row.services, [
     'skypilot.companion.status', 'skypilot.companion.attest', 'skypilot.launch', 'skypilot.stop',
+    'skypilot.models.catalog', 'skypilot.config.get', 'skypilot.config.save', 'skypilot.test.live', 'skypilot.test.cua',
   ])
   assert.deepEqual(services.map(service => service.name).sort(), [...builtin, ...row.services].sort())
   for (const service of services) {
     assert.equal(service.scope, 'profile')
-    assert.deepEqual(service.inputSchema, { type: 'object', properties: {}, additionalProperties: false })
+    if (service.name !== 'skypilot.config.save')
+      assert.deepEqual(service.inputSchema, { type: 'object', properties: {}, additionalProperties: false })
     assert.ok(service.timeoutMs > 0 && service.timeoutMs <= 30000)
     if (service.kind === 'effect') assert.equal(service.effectPolicy.replay, 'never')
   }
   const kinds = row.services.map(name => services.find(service => service.name === name).kind)
-  assert.deepEqual(kinds, ['query', 'query', 'effect', 'effect'])
+  assert.deepEqual(kinds, ['query', 'query', 'effect', 'effect', 'query', 'query', 'effect', 'effect', 'effect'])
+  const save = services.find(service => service.name === 'skypilot.config.save').inputSchema
+  const get = services.find(service => service.name === 'skypilot.config.get').outputSchema
+  for (const schema of [save, get]) {
+    assert.equal(schema.additionalProperties, false)
+    assert.deepEqual(Object.keys(schema.properties.reuse.properties), ['route', 'model', 'thinking'])
+    for (const field of ['live', 'reuse', 'manual']) assert.equal(schema.properties[field].additionalProperties, false)
+    assert.ok(!JSON.stringify(schema).includes('apiKey'))
+  }
+  for (const field of ['live', 'manual']) {
+    assert.ok(!save.properties[field].required.includes('keyRef'))
+    assert.ok(save.properties[field].properties.keyRef.pattern)
+    assert.ok(get.properties[field].required.includes('hasKey'))
+  }
+  assert.ok(!JSON.stringify(get).includes('keyRef'))
   const status = services.find(service => service.name === 'skypilot.companion.status').outputSchema
   assert.deepEqual(Object.keys(status.properties), ['supported', 'configured', 'running'])
   const attest = services.find(service => service.name === 'skypilot.companion.attest').outputSchema

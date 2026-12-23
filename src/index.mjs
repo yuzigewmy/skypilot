@@ -6,5 +6,4 @@ export const main = createPlugin({
   startNative: createNativeLauncher({
     async ensureApp() { throw new Error('No signed SkyPilot release is available') },
   }),
-  models: { configured: () => false, snapshot: () => undefined },
 })
