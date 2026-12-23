@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+
+const read = name => JSON.parse(readFileSync(new URL(`../${name}`, import.meta.url), 'utf8'))
+
+test('market proof binds the submitter to the package owner and repository', () => {
+  const repository = 'https://github.com/yuzigewmy/agh-plugin-skypilot'
+  const pkg = read('package.json')
+  assert.equal(pkg.name, '@yuzigewmy/skypilot')
+  assert.equal(pkg.version, '0.1.0')
+  assert.equal(pkg.repository.url, repository)
+  assert.deepEqual(read('agh.market.json'), { repository, submitters: [96230222] })
+})
+
+test('the reviewed backend row declares a host-rendered sidebar entry', () => {
+  const pkg = read('package.json')
+  assert.deepEqual(pkg.engines, { node: '>=24.10', agh: '>=0.1.0 <1.0.0' })
+  assert.equal(pkg.exports['.'], './dist/index.mjs')
+  assert.deepEqual(pkg.agnes.provides, ['service', 'ui'])
+  assert.equal(pkg.agnes.clientDescriptors, undefined)
+  assert.equal(pkg.agnes.plugins.length, 1)
+  const [row] = pkg.agnes.plugins
+  assert.equal(row.id, 'ext:yuzigewmy.skypilot/main')
+  assert.equal(row.export, 'main')
+  assert.equal(row.apiRange, '^5.33.0')
+  assert.equal(row.runtime, 'in-process')
+  assert.equal(row.default, false)
+  assert.equal(row.uiEntries.length, 1)
+  const [entry] = row.uiEntries
+  assert.equal(entry.id, 'desktop-companion')
+  assert.equal(entry.placement, 'sidebar')
+  assert.equal(entry.title.en, 'SkyPilot')
+  assert.ok(entry.markdown.en.trim())
+  assert.ok(entry.markdown['zh-CN'].trim())
+})
+
+test('the profile manager declares all six AGH services separately from companion actions', () => {
+  const [row] = read('package.json').agnes.plugins
+  const { store, managedServices, services } = row.capabilities
+  assert.equal(store, true)
+  assert.equal(managedServices.length, 1)
+  const [manager] = managedServices
+  assert.equal(manager.id, 'skypilot')
+  assert.equal(manager.scope, 'profile')
+  assert.equal(manager.artifact.kind, 'in-process')
+  assert.deepEqual(manager.listeners, [])
+  const builtin = ['status', 'configuration', 'check', 'retry', 'reconcile', 'configure']
+    .map(method => `skypilot.${method}`)
+  assert.deepEqual(row.services, ['skypilot.companion.status', 'skypilot.launch', 'skypilot.stop'])
+  assert.deepEqual(services.map(service => service.name).sort(), [...builtin, ...row.services].sort())
+  for (const service of services) {
+    assert.equal(service.scope, 'profile')
+    assert.deepEqual(service.inputSchema, { type: 'object', properties: {}, additionalProperties: false })
+    assert.ok(service.timeoutMs > 0 && service.timeoutMs <= 30000)
+    if (service.kind === 'effect') assert.equal(service.effectPolicy.replay, 'never')
+  }
+  const kinds = row.services.map(name => services.find(service => service.name === name).kind)
+  assert.deepEqual(kinds, ['query', 'effect', 'effect'])
+})

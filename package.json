@@ -1,0 +1,192 @@
+{
+  "name": "@yuzigewmy/skypilot",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yuzigewmy/agh-plugin-skypilot"
+  },
+  "engines": { "node": ">=24.10", "agh": ">=0.1.0 <1.0.0" },
+  "exports": { ".": "./dist/index.mjs" },
+  "files": ["dist", "agh.market.json", "README.md"],
+  "scripts": { "test": "node --test" },
+  "agnes": {
+    "provides": ["service", "ui"],
+    "plugins": [
+      {
+        "id": "ext:yuzigewmy.skypilot/main",
+        "export": "main",
+        "apiRange": "^5.33.0",
+        "runtime": "in-process",
+        "default": false,
+        "inject": ["profileRuntime", "services", "self"],
+        "uiEntries": [
+          {
+            "id": "desktop-companion",
+            "placement": "sidebar",
+            "title": { "en": "SkyPilot", "zh-CN": "SkyPilot" },
+            "markdown": {
+              "en": "Configure **SkyPilot** in model settings, then launch the macOS companion from the sidebar.",
+              "zh-CN": "在专项模型中配置 **SkyPilot**，然后从侧栏启动 macOS 伴生应用。"
+            }
+          }
+        ],
+        "services": ["skypilot.companion.status", "skypilot.launch", "skypilot.stop"],
+        "capabilities": {
+          "store": true,
+          "managedServices": [
+            {
+              "id": "skypilot",
+              "scope": "profile",
+              "artifact": { "kind": "in-process" },
+              "healthPath": "/health",
+              "listeners": [],
+              "startupTimeoutMs": 30000,
+              "shutdownTimeoutMs": 5000,
+              "apiVersion": "1.0.0",
+              "requires": []
+            }
+          ],
+          "services": [
+            {
+              "name": "skypilot.status",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.configuration",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.check",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.retry",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.reconcile",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.configure",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.companion.status",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": {
+                  "supported": { "type": "boolean" },
+                  "configured": { "type": "boolean" },
+                  "running": { "type": "boolean" }
+                },
+                "required": ["supported", "configured", "running"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "skypilot.launch",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": { "action": { "enum": ["launched", "focused", "configure"] } },
+                "required": ["action"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "skypilot.stop",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {
+                "type": "object",
+                "properties": { "action": { "const": "stopped" } },
+                "required": ["action"],
+                "additionalProperties": false
+              },
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": false,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
