@@ -234,7 +234,11 @@ final class CompanionChannel {
     private func stop() {
         let callback = onStop
         disconnect()
-        callback?()
+        // AppKit's terminateLater spins a nested loop. Leave the dispatch source
+        // first so the main-actor shutdown task can run and reply to AppKit.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated { callback?() }
+        }
     }
 
     private func disconnect() {

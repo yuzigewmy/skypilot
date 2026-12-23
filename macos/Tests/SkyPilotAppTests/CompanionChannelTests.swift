@@ -128,6 +128,32 @@ struct CompanionChannelTests {
         }
     }
 
+    @Test func hostStopLetsAppKitFinishDeferredTermination() async throws {
+        defer { try? FileManager.default.removeItem(at: lock) }
+        let pair = try Pair()
+        try pair.send(launch())
+        let channel = try open(pair)
+        defer { channel.close() }
+        var stopped = false
+        var repliedBeforeReturn = false
+        channel.start(onFocus: { Issue.record("unexpected focus") }, onStop: {
+            // AppKit waits in a nested run loop for our main-actor shutdown task.
+            var replied = false
+            Task { @MainActor in replied = true }
+            let deadline = Date(timeIntervalSinceNow: 0.2)
+            while !replied && Date() < deadline {
+                _ = RunLoop.main.run(mode: .default, before: deadline)
+            }
+            repliedBeforeReturn = replied
+            stopped = true
+        })
+        #expect(try pair.reply() == ["type": "ready", "id": id])
+        try pair.send("{\"type\":\"stop\",\"id\":\"\(id)\"}\n")
+        for _ in 0..<100 where !stopped { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(stopped)
+        #expect(repliedBeforeReturn)
+    }
+
     @Test func desktopExitBeforeReadyPreventsStartup() throws {
         defer { try? FileManager.default.removeItem(at: lock) }
         let pair = try Pair()
