@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import os
@@ -281,6 +282,44 @@ struct ControlAndSafetyTests {
             }
             #expect(backend.recordedEvents.isEmpty)
         }
+    }
+
+    enum FocusChange: CaseIterable { case delayed, alreadyFocused, otherField, changedApp, moved, background, timeout }
+
+    @Test("Coordinate typing waits for the original foreground field once and never follows focus", arguments: FocusChange.allCases)
+    @MainActor
+    func catalystFocus(_ change: FocusChange) async throws {
+        let field = AXUIElementCreateApplication(71)
+        let container = AXUIElementCreateApplication(72)
+        var attempts = 0
+        var reads = 0
+        var resolver = WindowTargetResolver(
+            backgroundPID: { _ in change == .background ? 71 : nil },
+            focusForTyping: { _, _, _ in },
+            foregroundPID: { change == .changedApp && attempts > 0 ? 73 : 71 },
+            focusedField: { _ in
+                reads += 1
+                if change == .alreadyFocused { return field }
+                if change == .otherField && reads == 2 { return AXUIElementCreateApplication(73) }
+                return reads < 3 || change == .timeout ? container : field
+            },
+            fieldAtPoint: { _, _ in change == .moved && attempts > 0 ? nil : field }
+        )
+        resolver.pressCatalystField = { hit, current in
+            #expect(CFEqual(hit, field) && CFEqual(current, container))
+            attempts += 1
+            return true
+        }
+        let target = try LiveTypingTarget(point: .zero, resolver: resolver, generation: 0)
+        if change == .delayed || change == .alreadyFocused {
+            try await target.validateField(resolver)
+            try await target.validateField(resolver)
+        } else {
+            await #expect(throws: DesktopActionExecutorError.targetWindowUnavailable) {
+                try await target.validateField(resolver)
+            }
+        }
+        #expect(attempts == (change == .alreadyFocused || change == .background ? 0 : 1))
     }
 
     @Test("Scoped click, scroll and key events stay process-directed and refuse a foreign text field")

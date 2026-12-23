@@ -1057,7 +1057,8 @@ public final class LiveTypingTarget {
         if background { monitor.setAIBackgroundTargetPID(active ? pid : nil) }
     }
 
-    func validateField(_ resolver: WindowTargetResolver) throws {
+    func validateField(_ resolver: WindowTargetResolver) async throws {
+        let initialFocus = !didFocus && !background
         if !background && resolver.foregroundPID() != pid {
             throw DesktopActionExecutorError.targetWindowUnavailable
         }
@@ -1074,9 +1075,25 @@ public final class LiveTypingTarget {
                 didFocus = true
             }
         }
-        guard let current = resolver.focusedField(pid), CFEqual(field, current) else {
+        guard let current = resolver.focusedField(pid) else {
             throw DesktopActionExecutorError.targetWindowUnavailable
         }
+        if CFEqual(field, current) { return }
+
+        // Catalyst may accept AXFocused but leave the content group focused until AXPress completes.
+        guard initialFocus, let point, resolver.pressCatalystField(field, current) else {
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+        let deadline = ContinuousClock.now + .milliseconds(400)
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+            guard resolver.foregroundPID() == pid, let next = resolver.focusedField(pid) else { break }
+            if CFEqual(current, next) { continue }
+            guard CFEqual(field, next), try resolver.backgroundPID(point) == nil,
+                  let hit = resolver.fieldAtPoint(pid, point), CFEqual(field, hit) else { break }
+            return
+        }
+        throw DesktopActionExecutorError.targetWindowUnavailable
     }
 }
 

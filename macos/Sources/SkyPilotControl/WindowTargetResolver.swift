@@ -25,6 +25,20 @@ public struct WindowTargetResolver: Sendable {
     let frontmostApplication: @MainActor @Sendable () -> (pid: pid_t, bundleID: String?)?
     let focusedField: @MainActor @Sendable (pid_t) -> AXUIElement?
     let fieldAtPoint: @MainActor @Sendable (pid_t, CGPoint) -> AXUIElement?
+    var pressCatalystField: @MainActor @Sendable (AXUIElement, AXUIElement) -> Bool = { field, container in
+        guard SafetyGuard.copyAXStringAttribute(kAXSubroleAttribute as CFString, from: container) == "iOSContentGroup",
+              let role = SafetyGuard.copyAXStringAttribute(kAXRoleAttribute as CFString, from: field),
+              role == kAXTextFieldRole || role == kAXTextAreaRole else { return false }
+        var child = field
+        for _ in 0..<16 {
+            guard let parent = SafetyGuard.copyAXElementAttribute(kAXParentAttribute as CFString, from: child) else { break }
+            if CFEqual(parent, container) {
+                return AXUIElementPerformAction(field, kAXPressAction as CFString) == .success
+            }
+            child = parent
+        }
+        return false
+    }
 
     public init(
         backgroundPID: (@MainActor @Sendable (CGPoint) throws -> pid_t?)? = nil,
