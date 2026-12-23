@@ -58,11 +58,14 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
   });
 
   it("allows host inference to reuse CUA history, crops and typing checks without HTTP credentials", async () => {
+    const hostCalls = [{ name: "type", toolUseId: "tool-1", args: { text: "地图🌏" }, ordinal: 0 }];
     const adapter = new Gpt62SolCuaAdapter({
       modelName: "host-model",
       apiKey: "",
       async infer(messages, request) {
         if (request.previousInteractionId) {
+          const previous = messages.find((m) => m.role === "assistant");
+          expect(previous?.hostCalls).toBe(hostCalls);
           expect(messages.slice(-2)).toMatchObject([
             { role: "tool", tool_call_id: "tool-1", isError: true },
             { role: "user", content: [
@@ -73,7 +76,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
         }
         const args = request.previousInteractionId ? {} : { text: "地图🌏" };
         const tool_calls = [{ id: "tool-1", function: { name: "type", arguments: JSON.stringify(args) } }];
-        return { choices: [{ message: { tool_calls } }] };
+        return { choices: [{ message: { tool_calls, hostCalls } }] };
       },
     });
     const first = await adapter.nextTurn({ goal: "type", screenshot: { mimeType: "image/png", dataBase64: "first" } });

@@ -499,6 +499,7 @@ type ChatMessage =
       role: "assistant";
       content?: string | null;
       tool_calls?: ChatToolCallWire[];
+      hostCalls?: unknown;
     }
   | {
       role: "tool";
@@ -766,6 +767,8 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       role: "assistant",
       content: outputText ?? null,
       ...(wireToolCalls.length > 0 ? { tool_calls: wireToolCalls } : {}),
+      // Only the in-process host adapter can replay its original tool objects.
+      ...(this.infer && message.hostCalls ? { hostCalls: message.hostCalls } : {}),
     };
 
     const nextHistory: ChatMessage[] = [...history, assistantRecord];
