@@ -518,7 +518,20 @@ struct SpeechEnvelopeFFTTests {
 
 @Suite("BlossomOrbView & LauncherPanel")
 struct BlossomOrbAndLauncherTests {
-    @Test("BlossomOrbView compiles embedded and Resources/BlossomOrb.metal shaders and pauses CADisplayLink off-window")
+    @Test("While the display link owns the layer, a burst of render requests cannot block the main actor")
+    @MainActor
+    func orbDrawableBackpressure() {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let orb = BlossomOrbView(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+        let window = NSWindow(contentRect: orb.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = orb
+        #expect(!orb.isDisplayLinkPaused)
+        let start = ContinuousClock.now
+        for _ in 0..<60 { orb.renderFrame() }
+        #expect(ContinuousClock.now - start < .milliseconds(250))
+    }
+
+    @Test("BlossomOrbView compiles embedded and Resources/BlossomOrb.metal shaders and pauses CAMetalDisplayLink off-window")
     @MainActor
     func blossomOrbShaderCompilationAndDisplayLinkLifecycle() throws {
         // Verify Metal <-> Swift uniform alignment parity (time@0, speechLevel@4, workingAmount@8, resolution@16, stride=24).

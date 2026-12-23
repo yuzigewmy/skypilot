@@ -25,15 +25,15 @@ public struct BlossomOrbUniforms: Sendable, Equatable {
 }
 
 @MainActor
-private final class OrbDisplayLinkProxy: NSObject {
+private final class OrbDisplayLinkProxy: NSObject, @preconcurrency CAMetalDisplayLinkDelegate {
     weak var owner: BlossomOrbView?
 
-    @objc func handleDisplayLink(_ link: CADisplayLink) {
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
         guard let owner else {
             link.invalidate()
             return
         }
-        owner.stepAnimation(at: link.timestamp)
+        owner.stepAnimation(update)
     }
 }
 
@@ -263,7 +263,7 @@ public final class BlossomOrbView: NSView {
 
     private let metalLayer = CAMetalLayer()
     private let displayLinkProxy = OrbDisplayLinkProxy()
-    private var activeDisplayLink: CADisplayLink?
+    private var activeDisplayLink: CAMetalDisplayLink?
 
     private var device: (any MTLDevice)?
     private var commandQueue: (any MTLCommandQueue)?
@@ -337,14 +337,18 @@ public final class BlossomOrbView: NSView {
         return (fallbackLibrary, false)
     }
 
-    /// Renders a single Metal frame into `CAMetalLayer` (safe to invoke directly in smoke tests).
+    /// Offscreen only. An attached CAMetalDisplayLink owns drawable acquisition for its layer.
     public func renderFrame(at timestamp: CFTimeInterval = CACurrentMediaTime()) {
+        guard activeDisplayLink == nil, let drawable = metalLayer.nextDrawable() else { return }
+        renderFrame(at: timestamp, into: drawable)
+    }
+
+    private func renderFrame(at timestamp: CFTimeInterval, into drawable: any CAMetalDrawable) {
         updateDrawableSize()
         guard let commandQueue,
               pipelineState != nil,
               metalLayer.drawableSize.width >= 1.0,
               metalLayer.drawableSize.height >= 1.0,
-              let drawable = metalLayer.nextDrawable(),
               let commandBuffer = commandQueue.makeCommandBuffer()
         else {
             return
@@ -417,14 +421,14 @@ public final class BlossomOrbView: NSView {
 
     // MARK: - Private Metal & DisplayLink Setup
 
-    fileprivate func stepAnimation(at timestamp: CFTimeInterval) {
+    fileprivate func stepAnimation(_ update: CAMetalDisplayLink.Update) {
         guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else {
             if window == nil || isHiddenOrHasHiddenAncestor {
                 syncDisplayLinkLifecycle()
             }
             return
         }
-        renderFrame(at: timestamp)
+        renderFrame(at: update.targetTimestamp, into: update.drawable)
     }
 
     private func setupMetalBacking() {
@@ -509,10 +513,8 @@ public final class BlossomOrbView: NSView {
         if let existing = activeDisplayLink {
             existing.isPaused = false
         } else {
-            let link = self.displayLink(
-                target: displayLinkProxy,
-                selector: #selector(OrbDisplayLinkProxy.handleDisplayLink(_:))
-            )
+            let link = CAMetalDisplayLink(metalLayer: metalLayer)
+            link.delegate = displayLinkProxy
             link.isPaused = false
             link.add(to: .main, forMode: .common)
             activeDisplayLink = link
