@@ -185,14 +185,13 @@ test('rejects cross-profile, forged, wrong-purpose and retargeted references bef
 
 test('host inference carries only AGH messages, images, tools and selected model across streamed turns', async () => {
   const requests = []
+  const call = { name: 'type', args: { text: '广州🌏' }, toolUseId: 't1', ordinal: 0 }
   const { models, input, entries } = fixture({
     async *infer(request, signal) {
       requests.push({ request, signal })
       yield { type: 'text_delta', delta: '地' }
       yield { type: 'text_delta', delta: '图' }
-      if (requests.length === 1) yield {
-        type: 'toolcall_end', call: { name: 'type', args: { text: '广州🌏' }, toolUseId: 't1', ordinal: 0 },
-      }
+      if (requests.length === 1) yield { type: 'toolcall_end', call }
     },
   })
   assert.equal(models.save(input).action, 'saved')
@@ -218,6 +217,7 @@ test('host inference carries only AGH messages, images, tools and selected model
       screenshot: { mimeType: 'image/jpeg', dataBase64: 'BBBB' }, reticle: { caption: 'here', dataBase64: 'CCCC' } },
   ] })
   const next = requests[1].request.messages
+  assert.equal(next[1].toolCalls[0], call)
   assert.deepEqual(next[1], {
     role: 'assistant', content: [{ type: 'text', text: '地图' }],
     toolCalls: [{ name: 'type', args: { text: '广州🌏' }, toolUseId: 't1', ordinal: 0 }],

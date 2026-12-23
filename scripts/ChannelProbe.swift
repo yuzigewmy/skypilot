@@ -5,6 +5,8 @@ import Foundation
 struct ChannelProbe {
     @MainActor
     static func main() throws {
+        // The launcher sets cwd to the test profile. Foundation ignores HOME for its caches.
+        setenv("CFFIXED_USER_HOME", FileManager.default.currentDirectoryPath, 1)
         #if TEST_DESKTOP_PEER
         let opened = try? CompanionChannel.open(verifyDesktop: { _, _ in true })
         #else

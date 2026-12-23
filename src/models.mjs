@@ -7,7 +7,7 @@ import { modelSettings } from './model-settings.mjs'
 // A solid white 64 × 64 JPEG. Probes never open the desktop, task store or microphone.
 const probeImage = '/9j/4AAQSkZJRgABAQAASABIAAD/wAARCABAAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9sAQwACAgICAgIEAgIEBgQEBAYIBgYGBggKCAgICAgKDAoKCgoKCgwMDAwMDAwMDg4ODg4OEBAQEBASEhISEhISEhIS/9sAQwEDAwMFBAUIBAQIEw0LDRMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMT/90ABAAE/9oADAMBAAIRAxEAPwD9/KKKKACiiigAooooAKKKKAP/0P38ooooAKKKKACiiigAooooA//R/fyiiigAooooAKKKKACiiigD/9L9/KKKKACiiigAooooAKKKKAP/2Q=='
 
-function hostMessage({ role, content, tool_call_id, tool_calls, isError }) {
+function hostMessage({ role, content, tool_call_id, hostCalls, isError }) {
   if (role === 'user' && Array.isArray(content)) {
     return { role, content: content.map(part => {
       if (part.type === 'text') return part
@@ -17,13 +17,7 @@ function hostMessage({ role, content, tool_call_id, tool_calls, isError }) {
   }
   const text = content ? [{ type: 'text', text: content }] : []
   if (role === 'tool') return { role: 'tool_result', toolUseId: tool_call_id, content: text, isError: !!isError }
-  if (!tool_calls) return { role, content: text }
-  return {
-    role, content: text,
-    toolCalls: tool_calls.map(({ id, function: fn }, ordinal) => ({
-      name: fn.name, args: JSON.parse(fn.arguments), toolUseId: id, ordinal,
-    })),
-  }
+  return { role, content: text, ...(hostCalls?.length ? { toolCalls: hostCalls } : {}) }
 }
 
 function reuseAdapter(models, reuse, available) {
@@ -47,7 +41,7 @@ function reuseAdapter(models, reuse, available) {
       const tool_calls = calls.sort((a, b) => a.ordinal - b.ordinal).map(({ toolUseId, name, args }) => ({
         id: toolUseId, function: { name, arguments: JSON.stringify(args) },
       }))
-      return { choices: [{ message: { content, tool_calls } }] }
+      return { choices: [{ message: { content, tool_calls, hostCalls: calls } }] }
     },
   })
 }

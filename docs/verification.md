@@ -1,0 +1,72 @@
+# SkyPilot 与 AGH 隔离验收
+
+2026-12-23 在 Apple 芯片 Mac 上使用 macOS 26.6、Node.js 24.20.0、pnpm 10.34.5 和 Swift 6.3.3。AGH 从 `93cbabc0d` 开始，SkyPilot 独立版从 `5f726e3` 开始。以下均为隔离副本，仅供本地验证。
+
+## 验收结论
+
+配置齐全后点击设置同行最右侧的波形图标，插件只发起一次启动。第二次点击聚焦现有实例。未配置时跳转到 SkyPilot 专项模型。启动本身无需密码、配对或额外确认。操作系统首次使用录屏、辅助功能或麦克风的授权，以及高风险桌面操作原有的确认，仍然生效。
+
+各环节分别验证。AGH 受影响的 86 个测试文件共 10,341 项通过，守卫 637 项通过、1 项条件跳过，类型、协议生成、文档检查及前端构建通过。插件 51 项测试和隔离安装联调通过。测试没有用真实账号在已安装的 AGH 里操作桌面。
+
+| 验收面 | 已运行的检查 | 测试范围 |
+| --- | --- | --- |
+| 入口和设置 | 无头 Chrome 加载 AGH Web 构建资源和真实组件，使用插件管理器。验证启用前后位置与显隐、复用与手填、保存、一次启动、聚焦、撤信和不支持平台提示 | 测试启动器提供本地 profile、模型目录、网关和原生进程替身，检查无可见密码框或确认框 |
+| 受控调用 | 实际包管理器、信任、启用、快照、从清单生成运行配置、工作进程权限、HTTP 转发、配置写入和真实 WebSocket 网关。验证重复保存、密钥清除、跨 profile 和网页直连拒绝、403、409、重连、停止、主动退出、停用和卸载 | Git 来源、宿主发行记录、连接身份、桌面证明和原生进程使用测试替身。仅在临时目录内替换测试清单的许可字段 |
+| 原生启动 | 同一临时签名宿主在注册 AppKit 前拒绝，注册为 regular 后通过。真实签名 Node、桌面端 IPC、Unix socket、Swift 验签、FD3、聚焦和断开退出 | 无窗口 AppKit 宿主和非图形 Swift 入口。另用内嵌 Node 验证单独脚本被拒、模拟桌面端下的互斥和重启 |
+| 模型复用 | 实际插件适配器、AGH 模型桥、请求校验和 Gemini 兼容序列化。覆盖 25 个工具、中文与 emoji、截图与局部图、后续工具结果、账号切换、截断与撤销 | 传输层合成响应，未录屏或调用付费模型。服务商工具标记仅由原账号和模型针对原始调用批次恢复 |
+| 打包与发行 | 实际轻量 App 的本地 tar.gz 经生产检查被拒，显式注入本地签名检查后可暂存、自检并离线复用缓存。单文件后端离线导入、干净重建与 AGH 清单校验通过 | 市场上游脚本在可信临时克隆中运行，GitHub 响应由测试模拟。未上传、公证、投稿或更改宿主正式审核记录 |
+| 独立版 | 网关类型检查、构建及 289 项测试通过。Swift 全套 255 项中 254 项常规通过，剩余便携版用例在单独构建后通过。伴生编译条件下另跑 66 项采集测试 | 涵盖焦点、中文写入、输入中断、连续帧围栏、权限恢复、快捷键和便携版自带 Node 的实际启停。没有在用户地图窗口里输入文字 |
+
+## 复现方法
+
+从包含三个平级仓库的目录执行。开发机需备齐各仓库锁定的依赖、AGH 的 mise 工具链、已核对的 `agh-plugin-market` 同级克隆、带头文件的官方 Node、Chrome 和 Xcode Command Line Tools。签名通道测试需要图形登录会话，轻量构建只读核对默认安装路径下的 AGH 桌面版。本次使用的市场基准为 `51dd6205afa54062e5c753f0cf6afbb086c222bc`。
+
+```sh
+set -e
+(cd skypilot/gateway && npm run typecheck && npm run build && npm test)
+(
+  cd skypilot/macos
+  framework=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
+  swift test --no-parallel -Xswiftc -F -Xswiftc "$framework"
+  swift test --no-parallel --scratch-path build/companion-tests -Xswiftc -F -Xswiftc "$framework" \
+    -Xswiftc -DSKYPILOT_AGH_COMPANION --filter SkyPilotCaptureTests
+  ./scripts/test-companion.sh
+  ./scripts/test-package-companion.sh
+  ./scripts/package-companion.sh --local
+  ./scripts/test-portable.sh
+)
+(
+  cd agh-plugin-skypilot
+  npm run build
+  node --test
+  node scripts/check-host.mjs
+  node scripts/check-artifact.mjs
+  node scripts/check-desktop.mjs
+  "/Applications/Agnes Harness.app/Contents/Resources/node/node" scripts/check-channel.mjs
+)
+(
+  cd agnes-harness
+  run_agh_check() { mise exec -- node tools/toolchain/run.mjs "$@"; }
+  run_agh_check typecheck
+  run_agh_check test:guards
+  run_agh_check --filter @agnes/protocol gen:check
+  run_agh_check exec node tools/public-docs/verify.mjs
+  run_agh_check --filter @agnes/web build
+  run_agh_check exec node --import tsx ../agh-plugin-skypilot/scripts/check-models.mts
+  run_agh_check exec node ../agh-plugin-skypilot/scripts/check-browser.mjs
+  run_agh_check exec vitest run $(git diff --name-only 93cbabc0d | grep -E '\.test\.ts$') \
+    packages/host-extensions/test/profile-managed{,-restart}.test.ts \
+    packages/host/test/assemble/{optional-grants-in-place,profile-managed,plugin-extension-example,plugin-extension-hook-examples}.test.ts \
+    packages/package-manager/test/{plugin-capabilities,release-policy,trust-gate,plugin-manifest,package-plugin-loader}.test.ts \
+    packages/protocol/test packages/ai/test/pi-adapter.test.ts packages/ai/test/pi-reasoning-replay.slow.test.ts --maxWorkers=1
+)
+```
+
+在 zsh 或 Bash 中运行。浏览器脚本末尾可附加截图目录。若独立网关占用 8787，便携测试会跳过占用该端口的部分，保留现有进程。本次该端口可用，便携测试实际运行。AGH 的 schema 守卫中仅在仓库还没有 schema 时运行的占位用例按条件跳过。
+
+## 交付与限制
+
+- 正式包保持 `UNLICENSED`，宿主审核列表为空，`native-release.json` 为 `null`。当前测试件不可直接在已安装 AGH 中启用。隔离测试入口和注入代码均不会进入发行包。
+- 真实发行仍需取得许可、确定支持扩展 API 5.33 的正式宿主版本、签名和公证、公开 tag 与审核记录。见[市场说明](market.md)。完成这些条件后，应在干净的 Mac 上实测正式 Electron 宿主点击后 Dock 显示、系统权限引导、录屏授权重启、语音与地图输入、撤权和退出。私有安装不复制到应用程序目录，系统搜索的索引行为仍需在目标系统核验。
+- 手动凭据按 profile 保存在权限为 `0600` 的明文文件内。要移除时先在设置中移除并保存，再停用或卸载。复用模式只保存 AGH 路由、模型和推理偏好。
+- 若已缓存的原生包损坏，安装器拒绝执行。停用插件后，将当前 profile 的 `companions/<目录标识>/releases/<归档 SHA-256>` 移出缓存，再启用并点击启动以重取同一已审核版本。保留同级的模型配置、凭据和任务库。
