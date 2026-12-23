@@ -722,7 +722,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       cua = new ScriptedCuaAdapter(handlers);
       gateway = createGatewayServer({
         port: 0, host: "127.0.0.1", taskStore: store, liveFactory: () => live, cuaAdapter: cua,
-        cuaPostActionFrameWaitMs: 300,
+        cuaPostActionFrameWaitMs: 300, cuaFreshFrameTimeoutMs: 300,
       });
       client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`);
       client.send({ type: "session.start", sessionId: "routine",

@@ -85,18 +85,20 @@ describe("post-action observations", () => {
     }
   });
 
-  it.each([false, true])("waits for a delayed post-click capture before typing (cancel=%s)", async cancel => {
+  it.each(["next turn", "same batch", "cancel"])("waits for a delayed post-click capture before typing (%s)", async mode => {
     vi.useFakeTimers();
     try {
       const fence = new CausalFrameFence();
       fence.recordFrame(frame);
       const controller = new AbortController();
+      const cancel = mode === "cancel";
       const sent: string[] = [];
       const runner = new CuaRunner({
         fence, postActionFrameWaitMs: 280,
         adapter: { modelName: "test", async nextTurn(request) {
-          const action = request.previousInteractionId ? call("type", { text: "上海", done: true }) : click(225, 143);
-          return { interactionId: "id", calls: [action] };
+          const type = call("type", { text: "上海", done: true });
+          if (mode === "same batch") return { interactionId: "id", calls: [click(225, 143), call("take_screenshot"), type] };
+          return { interactionId: "id", calls: [request.previousInteractionId ? type : click(225, 143)] };
         } },
         callbacks: {
           dispatchAndAwaitResult: async ({ action, basisFrame }) => {

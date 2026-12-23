@@ -1542,7 +1542,7 @@ export class CuaRunner {
         let performedMutatingGuiAction = false;
         let needsNewFrame = false;
         const observeAfterAction = async () => {
-          const fresh = await this.waitForValidFrame(this.postActionFrameWaitMs, signal);
+          const fresh = await this.waitForValidFrame(Math.max(this.postActionFrameWaitMs, this.freshFrameTimeoutMs), signal);
           signal.throwIfAborted();
           if (!fresh) {
             return { status: "skipped_stale", reason: "post_action_frame_timeout", summary: "No frame captured after the action.", stepsExecuted, skippedStaleCount } as const;
