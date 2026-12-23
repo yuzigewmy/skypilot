@@ -1,9 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { InstantRouter } from "../src/instant-router.js";
+import { InstantRouter, isFieldEntryRequest } from "../src/instant-router.js";
 import { DesktopActionSchema, getActionFenceCategory } from "../src/protocol.js";
 
 describe("InstantRouter", () => {
   const router = new InstantRouter(() => false);
+
+  it("recognizes only direct single-field requests for the missing-tool check", () => {
+    for (const text of ["在地图输入框中输入上海", "请帮我在搜索栏里键入杭州。", "Type Seattle into the Maps search box."]) {
+      expect(isFieldEntryRequest(text), text).toBe(true);
+    }
+    for (const text of [
+      "在地图输入框中输入上海了吗？", "在搜索框中输入之后退出", "在搜索框里输入上海并回车", "在搜索框输入法失灵",
+      "在输入框中输入上海会怎样", "在输入框里不要输入上海", "在输入框里输入。", "在输入框里输入什么",
+      "Type Seattle and then Portland in the search field", "How do I type Seattle into the search box?",
+    ]) {
+      expect(isFieldEntryRequest(text), text).toBe(false);
+    }
+  });
 
   it.each([
     ["往下滚", -300], ["向下翻", -300], [" Scroll DOWN! ", -300], ["page down", -300],

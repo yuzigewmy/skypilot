@@ -127,6 +127,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       args: Record<string, unknown>;
     }> = [];
     const statuses: string[] = [];
+    const withoutTools: boolean[] = [];
     let interruptedCount = 0;
 
     const connectPromise = adapter.connect({
@@ -137,7 +138,10 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
         onInterrupted: () => {
           interruptedCount += 1;
         },
-        onInteractionStatus: (st) => statuses.push(st),
+        onInteractionStatus: (st, speechOnly) => {
+          statuses.push(st);
+          if (st === "IDLE") withoutTools.push(speechOnly === true);
+        },
         onToolCall: (calls) => toolCalls.push(...calls),
       },
     });
@@ -252,6 +256,14 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       { role: "assistant", text: "圆圈已画好。", final: true },
     ]);
     expect(statuses).toEqual(["IN_PROGRESS", "IDLE", "IN_PROGRESS", "IDLE"]);
+    adapter.sendText("在搜索框里输入上海");
+    createdSocket.serverEmit({ type: "response.created" });
+    createdSocket.serverEmit({ type: "response.done", response: { status: "completed" } });
+    adapter.sendText("在搜索框里输入杭州");
+    createdSocket.serverEmit({ type: "response.cancelled" });
+    adapter.sendText("在搜索框里输入宁波");
+    createdSocket.serverEmit({ type: "response.done", response: { status: "failed" } });
+    expect(withoutTools).toEqual([false, false, true, false, false]);
 
     // User barge-in speech_started emits onInterrupted
     createdSocket.serverEmit({ type: "input_audio_buffer.speech_started" });
@@ -262,6 +274,9 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       { role: "user", text: "往下滚", final: false },
       { role: "user", text: "往下滚然后阅读", final: true },
     ]);
+    createdSocket.serverEmit({ type: "response.created" });
+    createdSocket.serverEmit({ type: "response.done" });
+    expect(withoutTools.at(-1)).toBe(true);
 
     adapter.close();
     expect(adapter.isOpen()).toBe(false);

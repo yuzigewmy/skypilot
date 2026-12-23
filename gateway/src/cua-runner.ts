@@ -1284,6 +1284,7 @@ export class CuaRunner {
   public async run(params: {
     goal: string;
     routine?: RoutineCommand;
+    afterFrameId?: number;
     maxSteps?: number;
     signal?: AbortSignal;
   }): Promise<CuaRunOutcome> {
@@ -1344,7 +1345,9 @@ export class CuaRunner {
         await this.previewReceipt;
         signal.throwIfAborted();
       }
-      const initialFrame = await this.waitForValidFrame(this.freshFrameTimeoutMs, signal);
+      const initialFrame = params.afterFrameId === undefined
+        ? await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)
+        : await this.waitForNewerValidFrame(params.afterFrameId, this.freshFrameTimeoutMs, signal);
       if (!initialFrame) {
         if (signal.aborted) {
           return {

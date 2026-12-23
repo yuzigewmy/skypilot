@@ -233,6 +233,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private uncommittedAudioBytes = 0;
   private responseInProgress = false;
   private pendingResponseCreate = false;
+  private awaitingUserResponse = false;
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
   private readonly pendingFunctionCalls = new Map<string, LiveToolCall>();
@@ -519,6 +520,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       return;
     }
     this.cancelOutstandingToolCalls();
+    this.awaitingUserResponse = true;
     this.sendJsonOnSocket(this.ws, {
       event_id: this.nextEventId("msg"),
       type: "conversation.item.create",
@@ -599,6 +601,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        this.awaitingUserResponse = true;
         this.assistantTurnTranscriptBuffer = "";
         this.pendingAssistantTranscriptOpen = false;
         this.cancelOutstandingToolCalls();
@@ -786,7 +789,11 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         const calls = [...this.pendingFunctionCalls.values()];
         this.pendingFunctionCalls.clear();
 
-        callbacks.onInteractionStatus?.("IDLE");
+        // The spoken follow-up to a tool result must not trigger another action, even with late ASR.
+        const completedWithoutTools = this.awaitingUserResponse && type === "response.done" && !this.pendingResponseCreate &&
+          (respObj?.status === undefined || respObj.status === "completed") && calls.length === 0;
+        if (!this.pendingResponseCreate) this.awaitingUserResponse = false;
+        callbacks.onInteractionStatus?.("IDLE", completedWithoutTools);
 
         if (calls.length > 0) {
           for (const call of calls) {
@@ -867,6 +874,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.uncommittedAudioBytes = 0;
     this.responseInProgress = false;
     this.pendingResponseCreate = false;
+    this.awaitingUserResponse = false;
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     this.pendingFunctionCalls.clear();

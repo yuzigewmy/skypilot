@@ -1046,6 +1046,54 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       });
     });
 
+    it.each(["text", "speech"])("checks a missed explicit field request once on a new frame (%s)", async source => {
+      const goal = "在地图输入框中输入上海";
+      if (source === "text") {
+        client.send({ type: "input.text", text: goal });
+        await waitForCondition(() => live.textInputs.length === 1);
+      } else {
+        live.callbacks!.onTranscript!({ role: "user", final: true, text: goal });
+      }
+      live.callbacks!.onTranscript!({ role: "assistant", final: true, text: "已经输入了。" });
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      expect(cua.requests).toHaveLength(0);
+      client.send({ ...frame, frameId: 2, jpegBase64: "current" });
+      await waitForCondition(() => cua.requests.length === 1, 500);
+      expect(cua.requests[0]?.goal).toContain(goal);
+      expect(cua.requests[0]?.screenshot?.dataBase64).toBe("current");
+      expect(live.toolResponses).toHaveLength(0);
+    });
+
+    it("drops the missing-tool check if the user intervenes while waiting for a new frame", async () => {
+      live.callbacks!.onTranscript!({ role: "user", final: true, text: "在搜索框内输入杭州" });
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      expect(await client.waitFor("session.status")).toMatchObject({ interactionStatus: "IN_PROGRESS" });
+      client.send({ type: "input.nack", scope: "pointer", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 2010 });
+      client.send({ ...frame, frameId: 2, captureNtpMs: 2020 });
+      await client.waitFor("session.status", status => status.interactionStatus === "IDLE");
+      expect(cua.requests).toHaveLength(0);
+      expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
+    });
+
+    it("never replays an answered or interrupted field request or acts on questions or assistant speech", async () => {
+      const transcript = (text: string, role: "assistant" | "user" = "user") =>
+        live.callbacks!.onTranscript!({ role, final: true, text });
+      const finish = () => live.callbacks!.onInteractionStatus!("IDLE", true);
+      const goal = "请在搜索框里输入杭州";
+      transcript(goal, "assistant"); finish();
+      transcript("如何在搜索框里输入杭州？"); finish();
+      transcript(goal); live.callbacks!.onInterrupted!(); finish();
+      transcript(goal); live.callbacks!.onInteractionStatus!("IDLE", false); finish();
+      transcript(goal); live.callbacks!.onToolCall!([{ id: "one", name: "run_desktop_automation", args: { goal } }]);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      finish();
+      client.send({ ...frame, frameId: 2 });
+      client.ws.ping();
+      await once(client.ws, "pong");
+      expect(cua.requests).toHaveLength(1);
+    });
+
     it("routes typed and injected prompts, forwarding ordinary input unchanged", async () => {
       client.send({ type: "input.text", text: "刷新" });
       const dispatch = await client.waitFor("command.dispatch");

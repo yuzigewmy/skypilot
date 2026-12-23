@@ -55,7 +55,7 @@ export interface LiveAdapterCallbacks {
     final: boolean;
   }) => void;
   onInterrupted?: () => void;
-  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE") => void;
+  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean) => void;
   onToolCall?: (calls: LiveToolCall[]) => void;
   onToolCallCancellation?: (ids: string[]) => void;
   onSessionResumptionUpdate?: (handle: string | undefined) => void;
@@ -765,7 +765,7 @@ export class LiveSessionSupervisor {
         this.modelInProgress = false;
         baseOptions.callbacks.onInterrupted?.();
       },
-      onInteractionStatus: (status) => {
+      onInteractionStatus: (status, completedWithoutTools) => {
         if (!isCurrentEpoch()) {
           return;
         }
@@ -773,7 +773,7 @@ export class LiveSessionSupervisor {
         if (this.modelInProgress) {
           this.resetIdleWatchdog();
         }
-        baseOptions.callbacks.onInteractionStatus?.(status);
+        baseOptions.callbacks.onInteractionStatus?.(status, completedWithoutTools);
       },
       onToolCall: (calls) => {
         if (!isCurrentEpoch()) {

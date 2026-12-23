@@ -14,7 +14,7 @@ import {
   type CuaModelAdapter,
 } from "./cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
-import { InstantRouter, type InstantAction } from "./instant-router.js";
+import { InstantRouter, isFieldEntryRequest, type InstantAction } from "./instant-router.js";
 import { parseRoutineCommand } from "./saved-routines.js";
 import { supportsAuthorizeOpen } from "./macos-open.js";
 import {
@@ -354,6 +354,7 @@ interface ActiveToolCallEntry {
 }
 
 type InstantResult = Pick<CommandResultEnvelope, "status" | "detail">;
+type FieldRequest = { text: string; check?: AbortController };
 
 class GatewaySessionConnection {
   private readonly ws: WebSocket;
@@ -364,6 +365,7 @@ class GatewaySessionConnection {
   private readonly fence = new CausalFrameFence();
   private readonly instantRouter = new InstantRouter();
   private liveTurn?: { key: string; toolFirst: boolean; result?: Promise<InstantResult>; controller?: AbortController };
+  private fieldRequest?: FieldRequest;
   private firstFrameWait?: AbortController;
   private cuaRunner: CuaRunner | null = null;
   private readonly liveFrameMinIntervalMs: number;
@@ -602,7 +604,43 @@ class GatewaySessionConnection {
     };
   }
 
+  private trackFieldRequest(text?: string): void {
+    this.fieldRequest?.check?.abort("superseded");
+    this.fieldRequest = text && isFieldEntryRequest(text) ? { text } : undefined;
+  }
+
+  private async checkMissedFieldRequest(request: FieldRequest): Promise<void> {
+    const check = new AbortController();
+    request.check = check;
+    const finish = this.beginAutomation(request.text);
+    try {
+      const goal = "Check the current field first. If the target is unclear or the requested text is already present, do nothing. " +
+        "Otherwise complete only the requested field entry without submitting it. User request: " + request.text;
+      const outcome = await this.runDesktopTask(crypto.randomUUID(), {
+        goal, signal: check.signal, afterFrameId: this.fence.latestFrame()?.frameId ?? 0,
+      });
+      if (!check.signal.aborted && outcome.status !== "ok") {
+        this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
+      }
+    } finally {
+      if (this.fieldRequest === request) this.fieldRequest = undefined;
+      finish();
+    }
+  }
+
+  private async runDesktopTask(callId: string, params: Parameters<CuaRunner["run"]>[0]) {
+    this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
+    const outcome = await this.ensureCuaRunner().runner.run(params);
+    this.pushTrace({
+      kind: "automation.result", callId, status: outcome.status,
+      stepsExecuted: outcome.stepsExecuted, skippedStaleCount: outcome.skippedStaleCount,
+      reason: outcome.reason,
+    });
+    return outcome;
+  }
+
   private async handleText(text: string): Promise<void> {
+    this.trackFieldRequest(text);
     const action = this.routeInstant(text);
     if (action) {
       void this.startInstant(action);
@@ -613,6 +651,7 @@ class GatewaySessionConnection {
   }
 
   private handleLiveTranscript(text: string): void {
+    this.trackFieldRequest(text);
     const action = this.routeInstant(text);
     const key = JSON.stringify(action);
     if (this.liveTurn?.toolFirst && this.liveTurn.key === key) {
@@ -877,6 +916,7 @@ class GatewaySessionConnection {
       case "input.text": {
         const routine = parseRoutineCommand(msg.text);
         if (routine) {
+          this.trackFieldRequest();
           this.liveTurn = undefined;
           this.supervisor.touchActivity();
           const finish = this.beginAutomation(routine.goal ? "Save routine" : "Run routine");
@@ -893,6 +933,7 @@ class GatewaySessionConnection {
       }
 
       case "input.nack": {
+        this.trackFieldRequest();
         this.supervisor.touchActivity();
         this.firstFrameWait?.abort();
         this.firstFrameWait = undefined;
@@ -1091,13 +1132,21 @@ class GatewaySessionConnection {
             }
           },
           onInterrupted: () => {
+            this.trackFieldRequest();
             this.liveTurn = undefined;
             this.sendEnvelope({
               type: "voice.interrupted",
             });
           },
-          onInteractionStatus: (interactionStatus) => {
+          onInteractionStatus: (interactionStatus, completedWithoutTools) => {
             this.lastLiveStatus = interactionStatus;
+            if (interactionStatus === "IDLE" && this.fieldRequest && !this.fieldRequest.check) {
+              if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
+                void this.checkMissedFieldRequest(this.fieldRequest);
+                return;
+              }
+              this.trackFieldRequest();
+            }
             this.sendEnvelope({
               type: "session.status",
               interactionStatus:
@@ -1110,6 +1159,7 @@ class GatewaySessionConnection {
             });
           },
           onToolCall: (calls) => {
+            this.trackFieldRequest();
             let input: Promise<void> | undefined;
             let annotations: Promise<void> | undefined;
             for (const call of calls) {
@@ -1138,6 +1188,7 @@ class GatewaySessionConnection {
             }
           },
           onError: (err) => {
+            this.trackFieldRequest();
             this.reportUpstreamError("LIVE_UPSTREAM_ERROR", err);
           },
         },
@@ -1218,19 +1269,12 @@ class GatewaySessionConnection {
             ? call.args.maxSteps
             : undefined;
 
-        this.pushTrace({ kind: "automation.start", callId: call.id });
         const finish = this.beginAutomation(goal);
         try {
-          const { runner } = this.ensureCuaRunner();
-          const outcome = await runner.run({
+          const outcome = await this.runDesktopTask(call.id, {
             goal,
             maxSteps,
             signal: toolEntry.controller.signal,
-          });
-          this.pushTrace({
-            kind: "automation.result", callId: call.id, status: outcome.status,
-            stepsExecuted: outcome.stepsExecuted, skippedStaleCount: outcome.skippedStaleCount,
-            reason: outcome.reason,
           });
 
           if (canSendToolResponse()) {

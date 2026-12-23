@@ -47,6 +47,14 @@ const shortcuts: [RegExp, string[], boolean?][] = [
   [/^(新建标签页|new tab)$/, ["Command", "T"], true],
 ];
 
+// Only explicit user instructions naming a field and literal text qualify for a missing-tool check.
+export function isFieldEntryRequest(raw: string): boolean {
+  const text = raw.trim();
+  if (text.length > 64 || /[?？\r\n]|然后|随后|顺便|之后|再把|并|怎么|如何|为什么|什么|怎样|[吗呢][。！!]?$|\b(and|then|after)\b/i.test(text)) return false;
+  return /^(?:请)?(?:帮我)?(?:在|往|向)[\p{L}\d ._-]*(?:输入框|搜索框|文本框|搜索栏|地址栏)(?:中|里|内)? *(?:输入|键入|填入)(?!法) *[“「"]?[\p{L}\d][\p{L}\d ._-]*[”」"]?[。！!]?$/u.test(text) ||
+    /^(?:please )?(?:type|enter) [\w\p{L}][\w\p{L} .-]* (?:in|into) (?:the )?[\w\p{L} .-]*(?:field|text box|search box|search bar|address bar)[.!]?$/iu.test(text);
+}
+
 export class InstantRouter {
   private last?: { action: InstantAction; at: number };
 
