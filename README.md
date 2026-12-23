@@ -31,3 +31,19 @@ node --test
 构建输出为 `dist/index.mjs`。测试会验证清单与 AGH 实际注册契约、单文件离线加载、模拟伴生进程的生命周期，以及真实本地网关的鉴权和重连。测试无需模型密钥或录屏授权。
 
 发布前需确定首个支持扩展 API `^5.33.0` 的 AGH 正式版本，更新当前基于测试版的 `engines.agh`，确认再分发许可并补齐许可证、依赖声明和签名公证产物。插件包含非空能力声明，需经市场人工审核。
+
+## 隔离打包与发行审核
+
+本地构建伴生应用只使用临时签名。开发机需已有 AGH 桌面版及其内嵌 Node，AGH 源码仓库按该仓库说明准备好 mise 工具链，测试所需的可信市场仓库克隆放在同级的 `agh-plugin-market`。以下命令在插件仓库根目录执行，示例输出目录须尚不存在。
+
+```sh
+(cd ../skypilot/macos && ./scripts/bundle-companion.sh && ./scripts/package-companion.sh --local)
+npm run stage -- ../skypilot-test-package
+npm run release -- --inspect ../skypilot-test-package
+```
+
+本地归档在 `../skypilot/macos/build/companion-local`，含本机宿主签名摘要，仅供隔离演练。插件包只带预构建后端、清单、说明、依赖许可文本和原生发行元数据。当前 `native-release.json` 为 `null`，正式安装器会拒绝启动。离线检查仅输出内容摘要、API 版本与许可检查结果。
+
+正式发布需先解决授权与宿主版本问题。获准公证后，在 macOS 目录按 `scripts/package-companion.sh` 的要求设置签名身份、两个团队 ID 和已有的公证配置，显式执行 `./scripts/package-companion.sh --release --submit-notarization`。将成功公证产物对应的 `build/companion-release/companion.json` 作为插件的 `native-release.json`。只把重新生成的 stage 内容作为独立发行仓库的提交，发布对应稳定 tag 和原生归档。
+
+`npm run release -- MARKET_GIT PLUGIN_GIT NEW_OUTPUT_DIR` 会从发行 tag 的 Git 对象逐字节比对重建结果，调用 AGH 检查清单，在临时目录下载并检查对应原生归档，再运行可信市场仓库中的校验工具。生成的 `agh-review.json` 和 `market.patch` 仅供人工审查。宿主维护者须独立核验并纳入发行记录。详见开发仓库的 `docs/market.md`。
