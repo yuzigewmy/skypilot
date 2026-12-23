@@ -16,12 +16,16 @@ struct PermissionGuideState {
     private(set) var awaitsScreenGrant = false
     private var restarting = false
 
-    mutating func request(screen: Bool, accessibility: Bool) -> Action? {
+    mutating func request(screen: Bool, accessibility: Bool, screenFirst: Bool = false) -> Action? {
         if restarting { return nil }
         if screen && awaitsScreenGrant { return observe(screen: screen, accessibility: accessibility) }
         awaitsScreenGrant = !screen
         let previous = pending
-        pending = !accessibility ? .accessibility : (!screen ? .screenRecording : nil)
+        if !screen && (screenFirst || accessibility) {
+            pending = .screenRecording
+        } else {
+            pending = accessibility ? nil : .accessibility
+        }
         if let pending { return .guide(pending) }
         return previous == nil ? nil : .dismiss
     }
@@ -78,8 +82,9 @@ final class PermissionGuideController {
         screen: Bool = CGPreflightScreenCaptureAccess(), accessibility: Bool = AXIsProcessTrusted(), requested: Bool = false
     ) {
         if accessibility { onAccessibilityGranted?() }
+        let companion = Bundle.main.bundleIdentifier == SkyPilotMain.companionBundleID
         let action = requested
-            ? state.request(screen: screen, accessibility: accessibility)
+            ? state.request(screen: screen, accessibility: accessibility, screenFirst: companion)
             : state.observe(screen: screen, accessibility: accessibility)
         apply(action)
         if action == nil && state.pending == nil {

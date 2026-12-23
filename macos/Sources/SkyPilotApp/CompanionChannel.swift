@@ -76,10 +76,21 @@ final class CompanionChannel {
     }
 
     static func open(verifyDesktop: VerifyDesktop) throws -> CompanionChannel {
-        let socket = FileHandle(fileDescriptor: 3, closeOnDealloc: true)
+        // A direct child of Node inherits AGH's privacy identity. Hand the original
+        // control socket to the same signed app launched by LaunchServices.
+        guard let rendezvous = ProcessInfo.processInfo.environment[handoffKey] else {
+            guard let peer = Peer(3), peer.pid == getppid(), trustedHost(peer.audit) != nil else {
+                throw Failure.parent
+            }
+            try handOffToApplication()
+            exit(0)
+        }
+        guard let id = UUID(uuidString: rendezvous), getppid() == 1 else { throw Failure.parent }
+        let socket = try receiveControlSocket(id)
+        guard let worker = Peer(socket.fileDescriptor) else { throw Failure.parent }
         let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         return try open(
-            socket: socket, parent: getppid,
+            socket: socket, parent: { kill(worker.pid, 0) == 0 ? worker.pid : 0 },
             lockURL: caches.appending(path: "com.agnesai.skypilot.companion.lock"),
             timeoutMS: 5_000, verifyParent: trustedHost, verifyDesktop: verifyDesktop
         )
@@ -151,21 +162,9 @@ final class CompanionChannel {
         let deadline = DispatchTime.now() + .milliseconds(Int(timeoutMS))
         let digest = SHA256.hash(data: Data(grant.utf8)).map { String(format: "%02x", $0) }.joined()
         let path = "/tmp/agh-sp-\(digest).sock"
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
-
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw Failure.parent }
-        let desktop = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw Failure.parent }
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard result == 0, let peer = Peer(fd), try verifyDesktop(peer, host) else { throw Failure.parent }
+        let desktop = try localSocket(path, Darwin.connect)
+        let fd = desktop.fileDescriptor
+        guard let peer = Peer(fd), try verifyDesktop(peer, host) else { throw Failure.parent }
 
         let expected = Data((digest + "\n").utf8)
         var bytes = [UInt8](repeating: 0, count: expected.count + 1)
@@ -342,5 +341,97 @@ final class CompanionChannel {
         var result: SecRequirement?
         guard SecRequirementCreateWithString(expression as CFString, [], &result) == errSecSuccess else { return nil }
         return result
+    }
+}
+
+// The rendezvous identifies a socket only. No ticket or credential is passed
+// through LaunchServices, and the worker remains the peer of the transferred FD.
+private extension CompanionChannel {
+    static let handoffKey = "SKYPILOT_AGH_HANDOFF"
+
+    static func localSocket(
+        _ path: String, _ operation: (Int32, UnsafePointer<sockaddr>, socklen_t) -> Int32
+    ) throws -> FileHandle {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Failure.parent }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw Failure.parent }
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                operation(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0 else { throw Failure.parent }
+        return handle
+    }
+
+    static func sameApplication(_ peer: Peer) -> Bool {
+        var code: SecCode?
+        var binary: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &binary) == errSecSuccess, let binary,
+              SecCodeCopyDesignatedRequirement(binary, [], &requirement) == errSecSuccess, let requirement
+        else { return false }
+        return signedPath(peer.audit, matching: requirement)?.path == Bundle.main.bundleURL.resolvingSymlinksInPath().path
+    }
+
+    static func handOffToApplication() throws {
+        let id = UUID().uuidString
+        let path = "/tmp/agh-sp-\(id).sock"
+        let listener = try localSocket(path, Darwin.bind)
+        defer { unlink(path); try? listener.close() }
+        guard chmod(path, 0o600) == 0, listen(listener.fileDescriptor, 1) == 0 else { throw Failure.parent }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.activates = false
+        config.addsToRecentItems = false
+        config.promptsUserIfNeeded = false
+        config.environment = [handoffKey: id]
+        // The completion handler waits for AppKit, which starts only after authentication.
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config, completionHandler: nil)
+        try waitForRead(listener.fileDescriptor, until: .now() + .seconds(12))
+        let fd = accept(listener.fileDescriptor, nil, nil)
+        guard fd >= 0 else { throw Failure.parent }
+        defer { Darwin.close(fd) }
+        guard let peer = Peer(fd), sameApplication(peer) else { throw Failure.parent }
+        _ = try transferFD(on: fd, sending: 3)
+        // Remain available for the reciprocal code-signature check until the app closes the link.
+        try waitForRead(fd, until: .now() + .seconds(5))
+    }
+
+    static func receiveControlSocket(_ id: UUID) throws -> FileHandle {
+        let link = try localSocket("/tmp/agh-sp-\(id.uuidString).sock", Darwin.connect)
+        defer { try? link.close() }
+        let fd = link.fileDescriptor
+        guard let peer = Peer(fd), sameApplication(peer) else { throw Failure.parent }
+        try waitForRead(fd, until: .now() + .seconds(5))
+        return FileHandle(fileDescriptor: try transferFD(on: fd, sending: nil), closeOnDealloc: true)
+    }
+
+    // Darwin aligns SCM_RIGHTS payloads to 32 bits. Send exactly one descriptor.
+    static func transferFD(on fd: Int32, sending: Int32?) throws -> Int32 {
+        let size = socklen_t(MemoryLayout<cmsghdr>.size + MemoryLayout<Int32>.size)
+        var control = (cmsghdr(cmsg_len: size, cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS), sending ?? -1)
+        var byte: UInt8 = 1
+        let count = withUnsafeMutableBytes(of: &control) { bytes in
+            withUnsafeMutablePointer(to: &byte) { payload in
+                var vector = iovec(iov_base: payload, iov_len: 1)
+                return withUnsafeMutablePointer(to: &vector) { pointer in
+                    var message = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: pointer, msg_iovlen: 1,
+                                         msg_control: bytes.baseAddress, msg_controllen: size, msg_flags: 0)
+                    if sending != nil { return sendmsg(fd, &message, MSG_NOSIGNAL) }
+                    let result = recvmsg(fd, &message, 0)
+                    return message.msg_controllen == size && message.msg_flags & MSG_CTRUNC == 0 ? result : -1
+                }
+            }
+        }
+        guard count == 1, control.0.cmsg_level == SOL_SOCKET, control.0.cmsg_type == SCM_RIGHTS,
+              control.0.cmsg_len == size, control.1 >= 0 else { throw Failure.parent }
+        return control.1
     }
 }

@@ -58,6 +58,18 @@ struct PermissionGuideAndFlightTests {
         #expect(state.request(screen: false, accessibility: true) == .guide(.screenRecording))
     }
 
+    @Test("The companion requests recording even if Accessibility has not been granted")
+    func companionRequestsRecordingFirst() {
+        var state = PermissionGuideState()
+        #expect(state.request(screen: false, accessibility: false, screenFirst: true) == .guide(.screenRecording))
+        #expect(state.observe(screen: false, accessibility: true) == nil)
+        #expect(state.observe(screen: true, accessibility: false) == .restart)
+        var restarted = PermissionGuideState()
+        #expect(restarted.request(screen: true, accessibility: false, screenFirst: true) == .guide(.accessibility))
+        #expect(restarted.observe(screen: true, accessibility: true) == .dismiss)
+        #expect(restarted.request(screen: true, accessibility: true, screenFirst: true) == nil)
+    }
+
     @Test("Passive permission checks never show the guide and restart only once after a missing screen grant")
     func passivePermissions() {
         var state = PermissionGuideState()

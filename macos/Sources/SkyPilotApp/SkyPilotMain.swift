@@ -64,8 +64,8 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             onStop: { NSApp.terminate(nil) }
         )
         guard !isTerminating else { return }
-        if showLauncher {
-            sessionCoordinator.showLauncher()
+        if showLauncher { sessionCoordinator.showLauncher() }
+        if showLauncher || (companion != nil && CGPreflightScreenCaptureAccess() && !AXIsProcessTrusted()) {
             sessionCoordinator.permissionGuide.request()
         }
 
