@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
@@ -144,8 +145,8 @@ class WsTestClient {
     });
   }
 
-  public static async connect(url: string): Promise<WsTestClient> {
-    const ws = new WebSocket(url);
+  public static async connect(url: string, headers?: http.OutgoingHttpHeaders): Promise<WsTestClient> {
+    const ws = new WebSocket(url, { headers });
     const client = new WsTestClient(ws);
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
@@ -581,6 +582,186 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     }
     process.off("unhandledRejection", onUnhandledRejection);
     expect(unhandledRejections).toEqual([]);
+  });
+
+  describe("managed gateway", () => {
+    const token = randomBytes(32).toString("base64url");
+    const headers = { Authorization: `Bearer ${token}` };
+    const start = { type: "session.start", sessionId: "managed",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } } as const;
+    const options = {
+      port: 0,
+      managed: { token, assertCurrent() {} },
+      liveFactory: () => new MockLiveAdapter(),
+      cuaFactory: () => new ScriptedCuaAdapter([]),
+    };
+
+    it("requires an ephemeral loopback listener, a 32-byte credential and explicit model factories", () => {
+      for (const override of [
+        { port: 8787 }, { host: "0.0.0.0" }, { managed: { ...options.managed, token: "short" } },
+        { liveFactory: undefined }, { cuaFactory: undefined, cuaAdapter: options.cuaFactory() },
+        { managed: { token, assertCurrent() { throw new Error("revoked"); } } },
+      ]) {
+        expect(() => createGatewayServer({ ...options, ...override })).toThrow();
+      }
+    });
+
+    it("rejects unauthorized, browser, wrong-host and non-exact session upgrades", async () => {
+      gateway = createGatewayServer(options);
+      const port = await gateway.ready;
+      const url = `ws://127.0.0.1:${port}/v1/session`;
+      for (const request of [
+        {}, { Authorization: `Bearer ${randomBytes(32).toString("base64url")}` },
+        { ...headers, Origin: "http://127.0.0.1" }, { ...headers, Host: "example.com" },
+        { ...headers, Host: "127.0.0.1:1" }, { ...headers, "Sec-Fetch-Site": "cross-site" },
+      ]) {
+        await expect(WsTestClient.connect(url, request)).rejects.toThrow("403");
+      }
+      await expect(WsTestClient.connect(`${url}?token=${token}`, headers)).rejects.toThrow("404");
+      expect(gateway.server.address()).toMatchObject({ address: "127.0.0.1", port });
+    });
+
+    it("disables standalone diagnostics and input routes even with the WebSocket credential", async () => {
+      gateway = createGatewayServer(options);
+      const base = `http://127.0.0.1:${await gateway.ready}`;
+      expect((await fetch(`${base}/healthz`)).status).toBe(200);
+      expect((await fetch(`${base}/healthz`, { headers: { Origin: "http://localhost" } })).status).toBe(403);
+      for (const [method, route] of [
+        ["GET", "memory/files"], ["GET", "session/status"], ["POST", "session/prompt"], ["POST", "session/input"],
+      ]) {
+        const res = await fetch(`${base}/v1/${route}`, { method, headers });
+        expect(res.status).toBe(403);
+      }
+    });
+
+    it("cannot be held open by a rejected upgrade waiting for a client FIN", async () => {
+      gateway = createGatewayServer(options);
+      const port = await gateway.ready;
+      const socket = net.createConnection({ host: "127.0.0.1", port, allowHalfOpen: true });
+      socket.write(`GET /v1/session HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`);
+      socket.resume();
+      await once(socket, "end");
+      const timeout = setTimeout(() => socket.destroy(), 1000);
+      try {
+        await gateway.close();
+        expect(socket.destroyed).toBe(false);
+      } finally {
+        clearTimeout(timeout);
+        socket.destroy();
+      }
+    });
+
+    it("accepts only one client, permits reconnect and cuts off revoked authority", async () => {
+      let current = true;
+      const live = new MockLiveAdapter();
+      gateway = createGatewayServer({
+        ...options, liveFactory: () => live,
+        managed: { token, assertCurrent() { if (!current) throw new Error("revoked"); } },
+      });
+      const url = `ws://127.0.0.1:${await gateway.ready}/v1/session`;
+      const first = await WsTestClient.connect(url, headers);
+      await expect(WsTestClient.connect(url, headers)).rejects.toThrow("409");
+      await first.close();
+      const second = await WsTestClient.connect(url, headers);
+      second.send(start);
+      await second.waitFor("session.ready");
+      current = false;
+      const disconnected = once(second.ws, "close");
+      second.send({ type: "input.text", text: "revoked" });
+      await disconnected;
+      expect(live.textInputs).toEqual([]);
+      expect(live.closeCount).toBe(1);
+      await expect(WsTestClient.connect(url, headers)).rejects.toThrow("403");
+    });
+
+    it("checks the activation on media without re-reading the release for each audio packet", async () => {
+      const live = new MockLiveAdapter();
+      const assertCurrent = vi.fn();
+      const lifetime = new AbortController();
+      const managed = { token, assertCurrent, assertActive: () => lifetime.signal.throwIfAborted() };
+      gateway = createGatewayServer({ ...options, managed, liveFactory: () => live });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      client.send(start);
+      await client.waitFor("session.ready");
+      assertCurrent.mockClear();
+      const audio = { type: "media.audio", pcm16Base64: "AAAA", sampleRate: 16000 } as const;
+      client.send(audio);
+      await waitForCondition(() => live.audioInputs.length === 1);
+      expect(assertCurrent).not.toHaveBeenCalled();
+      lifetime.abort();
+      const disconnected = once(client.ws, "close");
+      client.send(audio);
+      await disconnected;
+      expect(live.audioInputs).toHaveLength(1);
+    });
+
+    it("closes a pending Live handshake when the host stops the gateway", async () => {
+      const live = new MockLiveAdapter();
+      let finish!: () => void;
+      const handshake = new Promise<void>((resolve) => { finish = resolve; });
+      const connect = vi.spyOn(live, "connect").mockReturnValue(handshake);
+      gateway = createGatewayServer({ ...options, liveFactory: () => live });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      client.send(start);
+      await waitForCondition(() => connect.mock.calls.length === 1);
+      await gateway.close();
+      finish();
+      expect(live.closeCount).toBe(1);
+    });
+
+    it("closes stalled HTTP, WebSocket and owned storage without using the standalone DB", async () => {
+      const close = vi.spyOn(TaskCheckpointStore.prototype, "close");
+      vi.stubEnv("SKYPILOT_DB_PATH", "/dev/null/standalone.sqlite3");
+      let pending: net.Socket | undefined;
+      try {
+        gateway = createGatewayServer(options);
+        const port = await gateway.ready;
+        const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`, headers);
+        client.ws.pause();
+        pending = net.createConnection(port, "127.0.0.1");
+        await once(pending, "connect");
+        pending.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        await gateway.close();
+        client.ws.resume();
+        expect(gateway.server.listening).toBe(false);
+        expect(close).toHaveBeenCalledOnce();
+      } finally {
+        pending?.destroy();
+        close.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    }, 2000);
+
+    it("inspects before each task and skips a late pre-click capture on the next task", async () => {
+      const live = new MockLiveAdapter();
+      const click = () => ({ interactionId: "step", calls: [
+        { id: "click", name: "click", args: { x: 500, y: 250, done: true } },
+      ] });
+      const cua = new ScriptedCuaAdapter([click, click]);
+      gateway = createGatewayServer({
+        ...options, liveFactory: () => live, cuaFactory: () => cua, liveFrameMinIntervalMs: 0,
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      client.send(start);
+      await client.waitFor("session.ready");
+      const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, sentAtNtpMs: 110,
+        displayGeneration: 1, widthPx: 2000, heightPx: 1000, jpegBase64: "desktop" } as const;
+      for (const n of [1, 2]) {
+        client.send(n === 1 ? frame : { ...frame, frameId: 2, captureNtpMs: 190, sentAtNtpMs: 280 });
+        await waitForCondition(() => live.videoFrames.length === n);
+        live.callbacks!.onToolCall!([{ id: String(n), name: "run_desktop_automation", args: { goal: `click ${n}` } }]);
+        if (n === 2) client.send({ ...frame, frameId: 3, captureNtpMs: 260, sentAtNtpMs: 300 });
+        for (const kind of ["inspect", "click"]) {
+          const command = await client.waitFor("command.dispatch");
+          expect(command).toMatchObject({ basisFrameId: n === 1 ? 1 : 3, action: { kind } });
+          client.send({ type: "command.result", commandId: command.commandId, status: "ok",
+            ...(kind === "click" ? { actionCompletedAtNtpMs: 200 * n } : {}) });
+        }
+        await waitForCondition(() => live.toolResponses.length === n);
+      }
+      expect(cua.requests[1]?.promptMetadata).toContain("Frame: #3");
+      await client.close();
+    });
   });
 
   it("resolves Live and CUA annotations from fresh local AX bounds without sending controls to providers", async () => {

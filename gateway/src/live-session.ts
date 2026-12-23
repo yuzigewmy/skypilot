@@ -574,6 +574,7 @@ export class LiveSessionSupervisor {
   private readonly isBusy?: () => boolean;
 
   private adapter: LiveModelAdapter | null = null;
+  private opening: LiveModelAdapter | null = null;
   private connectOptions: LiveConnectOptions | null = null;
   private connectingPromise: Promise<LiveModelAdapter | null> | null = null;
   private sendChain: Promise<void> = Promise.resolve();
@@ -824,6 +825,8 @@ export class LiveSessionSupervisor {
 
     const refreshedMemoryContext =
       baseOptions.getMemoryContext?.() ?? baseOptions.memoryContext;
+    // The handshake already owns a socket, but cannot receive outbound media yet.
+    this.opening = instance;
     await instance.connect({
       customInstructions: baseOptions.customInstructions,
       ...(refreshedMemoryContext !== undefined
@@ -839,13 +842,14 @@ export class LiveSessionSupervisor {
 
     if (this.permanentlyClosed || this.supervisorEpoch !== epoch) {
       try {
-        await instance.close();
+        if (instance.isOpen()) await instance.close();
       } catch {
         // Ignore teardown race errors.
       }
       return null;
     }
 
+    this.opening = null;
     this.adapter = instance;
     this.resetIdleWatchdog();
     return instance;
@@ -853,7 +857,8 @@ export class LiveSessionSupervisor {
 
   private async closeActiveAdapter(): Promise<void> {
     this.supervisorEpoch += 1;
-    const current = this.adapter;
+    const current = this.adapter ?? this.opening;
+    this.opening = null;
     this.adapter = null;
     this.modelInProgress = false;
     this.clearIdleWatchdog();

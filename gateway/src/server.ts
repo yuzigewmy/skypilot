@@ -58,6 +58,7 @@ export const SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 export interface GatewayServerOptions {
   port: number;
   host?: string;
+  managed?: { token: string; assertCurrent(): void; assertActive?(): void };
   apiKey?: string;
   dbPath?: string;
   taskStore?: TaskCheckpointStore;
@@ -77,6 +78,16 @@ export interface GatewayServerHandle {
   server: http.Server;
   ready: Promise<number>;
   close: () => Promise<void>;
+}
+
+function isManagedSessionCurrent(managed: NonNullable<GatewayServerOptions["managed"]>, full = true): boolean {
+  try {
+    if (full || !managed.assertActive) managed.assertCurrent();
+    else managed.assertActive();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export type LiveProviderKind = "aliyun" | "gemini";
@@ -305,6 +316,12 @@ export function isTrustedLocalNonBrowserRequest(
   return true;
 }
 
+function isTrustedManagedRequest(req: http.IncomingMessage): boolean {
+  return isTrustedLocalNonBrowserRequest(req) &&
+    req.headersDistinct.host?.length === 1 &&
+    req.headers.host === `127.0.0.1:${req.socket.localPort}`;
+}
+
 export function safeParsePathname(rawUrl: string | undefined): string | null {
   if (rawUrl === undefined) {
     return "/";
@@ -358,6 +375,7 @@ type FieldRequest = { text: string; check?: AbortController };
 
 class GatewaySessionConnection {
   private readonly ws: WebSocket;
+  private readonly managed?: GatewayServerOptions["managed"];
   private readonly supervisor: LiveSessionSupervisor;
   private readonly createCuaAdapter: () => CuaModelAdapter;
   private readonly taskStore: TaskCheckpointStore;
@@ -391,6 +409,7 @@ class GatewaySessionConnection {
 
   public constructor(params: {
     ws: WebSocket;
+    managed?: GatewayServerOptions["managed"];
     taskStore: TaskCheckpointStore;
     liveFactory: () => LiveModelAdapter;
     cuaFactory: () => CuaModelAdapter;
@@ -404,6 +423,7 @@ class GatewaySessionConnection {
     commandTimeoutMs: number;
   }) {
     this.ws = params.ws;
+    this.managed = params.managed;
     this.taskStore = params.taskStore;
     this.createCuaAdapter = params.cuaFactory;
     this.requireGeminiApiKey = params.requireGeminiApiKey;
@@ -435,7 +455,7 @@ class GatewaySessionConnection {
         postActionFrameWaitMs: this.cuaPostActionFrameWaitMs,
         confirmTimeoutMs: this.confirmTimeoutMs,
         commandTimeoutMs: this.commandTimeoutMs,
-        autoInspectOnStart: this.requireGeminiApiKey,
+        autoInspectOnStart: this.requireGeminiApiKey || this.managed !== undefined,
         callbacks: {
           applicationOpened: event => this.sendEnvelope(event),
           updatePreview: (commandId, op, action, userConfirmed) => {
@@ -730,6 +750,14 @@ class GatewaySessionConnection {
     return { status, ...(detail ? { detail } : {}) };
   }
 
+  private isActive(full = false): boolean {
+    if (this.closed) return false;
+    if (!this.managed || isManagedSessionCurrent(this.managed, full)) return true;
+    this.ws.terminate();
+    void this.teardown();
+    return false;
+  }
+
   private sendEnvelope(envelope: ServerEnvelope): void {
     if (envelope.type !== "voice.audio") {
       if (envelope.type === "command.dispatch") {
@@ -755,7 +783,7 @@ class GatewaySessionConnection {
         });
       }
     }
-    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.isActive(envelope.type === "command.dispatch") || this.ws.readyState !== WebSocket.OPEN) {
       return;
     }
     try {
@@ -766,7 +794,7 @@ class GatewaySessionConnection {
   }
 
   private async handleRawMessage(rawData: WebSocket.RawData): Promise<void> {
-    if (this.closed) {
+    if (!this.isActive()) {
       return;
     }
 
@@ -800,6 +828,9 @@ class GatewaySessionConnection {
       return;
     }
 
+    const { type } = validated.data;
+    if (this.managed && (type === "session.start" || type === "input.text" || type === "confirm.decision") &&
+        !this.isActive(true)) return;
     await this.handleEnvelope(validated.data);
   }
 
@@ -1221,7 +1252,7 @@ class GatewaySessionConnection {
     call: LiveToolCall,
     toolEntry: ActiveToolCallEntry,
   ): Promise<void> {
-    if (this.closed || toolEntry.cancelledByServer) {
+    if (!this.isActive(true) || toolEntry.cancelledByServer) {
       this.activeToolCalls.delete(call.id);
       return;
     }
@@ -1697,6 +1728,21 @@ class GatewaySessionConnection {
 export function createGatewayServer(
   opts: GatewayServerOptions,
 ): GatewayServerHandle {
+  const { managed, cuaFactory } = opts;
+  if (managed) {
+    managed.assertCurrent();
+    if (opts.port !== 0 || (opts.host !== undefined && opts.host !== "127.0.0.1")) {
+      throw new Error("Managed gateway requires an ephemeral IPv4 loopback port.");
+    }
+    const token = Buffer.from(managed.token, "base64url");
+    if (token.length !== 32 || token.toString("base64url") !== managed.token) {
+      throw new Error("Managed gateway requires a 32-byte base64url credential.");
+    }
+    if (!opts.liveFactory || !cuaFactory || opts.cuaAdapter) {
+      throw new Error("Managed gateway requires explicit Live and CUA factories.");
+    }
+  }
+  const host = managed ? "127.0.0.1" : opts.host;
   const idleTimeoutMs = opts.idleTimeoutMs ?? SKYPILOT_DEFAULT_IDLE_WATCHDOG_MS;
   const liveFrameMinIntervalMs = opts.liveFrameMinIntervalMs ?? 1000;
   const commandTimeoutMs = opts.commandTimeoutMs ?? 15000;
@@ -1706,6 +1752,7 @@ export function createGatewayServer(
     opts.taskStore ??
     new TaskCheckpointStore({
       dbPath: opts.dbPath,
+      env: managed ? {} : undefined,
       ephemeralPort: opts.port === 0,
     });
 
@@ -1734,8 +1781,8 @@ export function createGatewayServer(
     if (opts.cuaAdapter) {
       return opts.cuaAdapter;
     }
-    if (opts.cuaFactory) {
-      return opts.cuaFactory();
+    if (cuaFactory) {
+      return cuaFactory();
     }
     const resolved = resolveCuaProvider(process.env, opts.apiKey);
     if (resolved.provider === "aliyun" || resolved.provider === "openai") {
@@ -1766,7 +1813,7 @@ export function createGatewayServer(
       return;
     }
 
-    if (method === "GET" && pathname === "/healthz") {
+    if (method === "GET" && pathname === "/healthz" && (!managed || isTrustedManagedRequest(req))) {
       const payload = JSON.stringify({ ok: true });
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
@@ -1783,7 +1830,7 @@ export function createGatewayServer(
         (pathname === "/v1/session/prompt" ||
           pathname === "/v1/session/input"));
 
-    if (isProtectedLocalRoute && !isTrustedLocalNonBrowserRequest(req)) {
+    if (managed || (isProtectedLocalRoute && !isTrustedLocalNonBrowserRequest(req))) {
       const forbidden = JSON.stringify({ ok: false, error: "Forbidden" });
       res.writeHead(403, {
         "Content-Type": "application/json; charset=utf-8",
@@ -1908,10 +1955,27 @@ export function createGatewayServer(
       return;
     }
 
-    if (pathname !== "/v1/session") {
+    if ((managed ? req.url : pathname) !== "/v1/session") {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
+    }
+
+    if (managed) {
+      const actual = Buffer.from(req.headers.authorization ?? "");
+      const expected = Buffer.from(`Bearer ${managed.token}`);
+      if (closed || !isTrustedManagedRequest(req) ||
+          req.headersDistinct.authorization?.length !== 1 || actual.length !== expected.length ||
+          !crypto.timingSafeEqual(actual, expected) || !isManagedSessionCurrent(managed)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (rawSockets.size > 0) {
+        socket.write("HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -1923,6 +1987,7 @@ export function createGatewayServer(
     rawSockets.add(ws);
     const sessionConn = new GatewaySessionConnection({
       ws,
+      managed,
       taskStore,
       liveFactory,
       cuaFactory: resolveCuaAdapter,
@@ -1967,8 +2032,8 @@ export function createGatewayServer(
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    if (opts.host) {
-      server.listen(opts.port, opts.host);
+    if (host) {
+      server.listen(opts.port, host);
     } else {
       server.listen(opts.port);
     }
@@ -1990,7 +2055,8 @@ export function createGatewayServer(
 
     for (const ws of rawSockets) {
       try {
-        ws.close();
+        if (managed) ws.terminate();
+        else ws.close();
       } catch {
         // Ignore close errors.
       }
@@ -2004,6 +2070,7 @@ export function createGatewayServer(
     if (server.listening) {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
+        if (managed) server.closeAllConnections();
       });
     }
 
@@ -2029,7 +2096,7 @@ function isCliEntrypoint(): boolean {
   }
 }
 
-if (isCliEntrypoint()) {
+if (import.meta.main ?? isCliEntrypoint()) {
   const appManaged = process.argv.includes("--app-managed");
   const port = Number(process.env.PORT ?? 8787);
   const liveFrameMinIntervalMs = Number(
