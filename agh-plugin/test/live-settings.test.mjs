@@ -31,7 +31,8 @@ function fixture() {
     return ref
   }
   function save(live) {
-    return settings.save({ ...settings.read(), live }).action
+    const { revision, mode, reuse, manual } = settings.read()
+    return settings.save({ revision, mode, reuse, live, manual }).action
   }
   return { ...settings, save, key, path }
 }
@@ -57,6 +58,13 @@ test('legacy URL credentials survive a host upgrade until the user replaces the 
   assert.equal(config().live.hasKey, true)
   assert.equal(save({ ...edit, keyRef: key(edit.wsUrl) }), 'invalid')
   assert.equal(save({ ...edit, wsUrl: edit.wsUrl.replace('test.', 'other.') }), 'invalid')
+  const gemini = profiles[1]
+  const geminiRef = key(gemini.provider + '|' + gemini.wsUrl)
+  assert.equal(save({ ...gemini, keyRef: geminiRef }), 'saved')
+  assert.deepEqual(config().profiles.live, [{ ...edit, hasKey: true }])
+  assert.equal(save({ ...edit, wsUrl: edit.wsUrl.replace('test.', 'other.') }), 'invalid')
+  assert.equal(save(edit), 'saved')
+  assert.deepEqual(read().live, { ...legacy, vadMs: 850, keyRef })
   const rotated = key(provider + '|' + edit.wsUrl)
   assert.equal(save({ ...edit, keyRef: rotated }), 'saved')
   assert.equal(existsSync(path(keyRef)), false)
@@ -89,5 +97,12 @@ test('pins Live settings and keys to the declared provider, leaving execution cr
   assert.equal(save({ ...openai, model: 'gpt-realtime-mini', voice: 'cedar' }), 'saved')
   assert.equal(config().live.hasKey, true)
   assert.equal(save({ ...openai, keyRef: '' }), 'saved')
+  assert.equal(config().live.hasKey, false)
+  assert.deepEqual(config().profiles.live, profiles.slice(0, 3).map(live => ({ ...live, hasKey: true })))
+  for (const live of profiles.slice(0, 3)) {
+    assert.equal(save(live), 'saved')
+    assert.equal(config().live.hasKey, true)
+  }
+  assert.equal(save(openai), 'saved')
   assert.equal(config().live.hasKey, false)
 })

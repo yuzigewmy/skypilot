@@ -166,7 +166,9 @@ test('the plugin exposes only the current profile settings and admitted effects'
   const { hasKey: manualKey, ...manual } = config.manual
   assert.equal(liveKey, false)
   assert.equal(manualKey, false)
-  const input = { ...config, live, manual, mode: 'manual' }
+  assert.deepEqual(config.profiles, { live: [], manual: [] })
+  const input = { revision: config.revision, reuse: config.reuse, live, manual, mode: 'manual' }
+  assert.deepEqual(await call('config.save', {}, { ...input, profiles: config.profiles }), { action: 'invalid' })
   for (const name of ['config.save', 'test.live', 'test.cua'])
     await assert.rejects(call(name, { admission: undefined }, input))
   await assert.rejects(call('config.get', { scope: { ...scope, profileId: 'other' } }))

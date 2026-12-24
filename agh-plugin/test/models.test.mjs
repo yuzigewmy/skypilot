@@ -11,7 +11,7 @@ import { bundle } from '../scripts/build.mjs'
 const wsUrl = 'wss://llm-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime'
 const baseUrl = 'https://test.invalid/v1'
 const defaults = {
-  revision: 0, mode: 'reuse',
+  revision: 0, mode: 'reuse', profiles: { live: [], manual: [] },
   live: { wsUrl: '', model: 'qwen3.8-omni-flash-realtime', voice: 'Tina', vadMs: 600, hasKey: false },
   reuse: { route: '', model: '', thinking: '' },
   manual: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: '', reasoningEffort: 'low', hasKey: false },
@@ -60,7 +60,7 @@ test('stores only target-bound references, preserves both sets of settings and c
   const { keyRef: liveRef, ...live } = input.live
   const { keyRef: manualRef, ...manual } = input.manual
   assert.deepEqual(open().config(), {
-    revision: 1, mode: 'reuse', reuse,
+    revision: 1, mode: 'reuse', reuse, profiles: defaults.profiles,
     live: { ...live, hasKey: true }, manual: { ...manual, hasKey: true },
   })
   assert.ok(!readFileSync(join(stateDirectory, 'models.json'), 'utf8').includes('synthetic-'))
@@ -82,6 +82,38 @@ test('stores only target-bound references, preserves both sets of settings and c
   assert.equal(models.config().live.hasKey, false)
   assert.deepEqual(models.config().reuse, reuse)
   assert.deepEqual(await models.test('cua', new AbortController().signal), { action: 'ok' })
+})
+
+test('manual providers recover their own model and key on reopen without changing Live or AGH reuse', async () => {
+  const calls = []
+  const { open, models, input, key, path } = fixture({ fetchImpl(url, { headers }) {
+    calls.push([url, headers.Authorization ?? headers['x-goog-api-key']])
+    return headers.Authorization ? response() : Response.json({ id: 'test', output_text: 'OK' })
+  } })
+  const { keyRef: original, ...manual } = input.manual
+  assert.equal(models.save({ ...input, mode: 'manual' }).action, 'saved')
+  const gemini = { provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com',
+    model: 'gemini-test', reasoningEffort: 'high' }
+  const ref = key('manual', 'gemini|' + gemini.baseUrl, 'gemini-execution')
+  const save = entry => open().save({ ...input, revision: open().config().revision, mode: 'manual', manual: entry }).action
+  assert.equal(save({ ...gemini, keyRef: ref }), 'saved')
+  const config = open().config()
+  assert.deepEqual(config.profiles.manual, [{ ...manual, hasKey: true }])
+  assert.deepEqual(config.reuse, reuse)
+  assert.deepEqual(config.profiles.live, [])
+  assert.equal(config.live.hasKey, true)
+  assert.equal(save({ ...manual, baseUrl: manual.baseUrl + '/other' }), 'invalid')
+  assert.equal(save(manual), 'saved')
+  assert.equal((await open().test('cua', new AbortController().signal)).action, 'ok')
+  assert.equal(save(gemini), 'saved')
+  assert.equal((await open().test('cua', new AbortController().signal)).action, 'ok')
+  assert.deepEqual(calls, [[manual.baseUrl + '/chat/completions', 'Bearer synthetic-manual'],
+    [gemini.baseUrl + '/v1/interactions', 'gemini-execution']])
+  assert.equal(save({ ...gemini, keyRef: '' }), 'saved')
+  assert.equal(existsSync(path(ref)), false)
+  assert.equal(existsSync(path(original)), true)
+  assert.equal(save(manual), 'saved')
+  assert.equal(open().configured(), true)
 })
 
 test('validates retained keys after a model edit and lets unrelated changes through if a key was lost', () => {

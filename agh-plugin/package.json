@@ -259,6 +259,44 @@
                     "required": ["wsUrl", "model", "voice", "vadMs", "hasKey"],
                     "additionalProperties": false
                   },
+                  "profiles": {
+                    "type": "object",
+                    "properties": {
+                      "live": {
+                        "type": "array", "maxItems": 3,
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "provider": {"enum": ["aliyun", "gemini", "volcengine", "openai"]},
+                            "wsUrl": {"type": "string", "maxLength": 2048},
+                            "model": {"type": "string", "maxLength": 256},
+                            "voice": {"type": "string", "maxLength": 128},
+                            "vadMs": {"type": "integer", "minimum": 200, "maximum": 5000},
+                            "hasKey": {"type": "boolean"}
+                          },
+                          "required": ["provider", "wsUrl", "model", "voice", "vadMs", "hasKey"],
+                          "additionalProperties": false
+                        }
+                      },
+                      "manual": {
+                        "type": "array", "maxItems": 2,
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "provider": {"enum": ["openai", "aliyun", "gemini"]},
+                            "baseUrl": {"type": "string", "maxLength": 2048},
+                            "model": {"type": "string", "maxLength": 256},
+                            "reasoningEffort": {"enum": ["low", "medium", "high"]},
+                            "hasKey": {"type": "boolean"}
+                          },
+                          "required": ["provider", "baseUrl", "model", "reasoningEffort", "hasKey"],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": ["live", "manual"],
+                    "additionalProperties": false
+                  },
                   "reuse": {
                     "type": "object",
                     "properties": {

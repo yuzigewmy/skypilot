@@ -48,14 +48,14 @@ const grant = host.grant(lifetime.signal, () => lifetime.signal.throwIfAborted()
 const models = createModels({
   signal: lifetime.signal, companion: { stateDirectory: state.path, models: grant, assertActive() {} }, assertCurrent() {},
 }, { fetchImpl: assert.fail, webSocketFactory: assert.fail })
-const { live: { hasKey: liveHasKey, ...live }, manual: { hasKey: manualHasKey, ...manual }, ...rest } = models.config()
+const { live: { hasKey: liveHasKey, ...live }, manual: { hasKey: manualHasKey, ...manual }, revision, mode } = models.config()
 const wsUrl = 'wss://test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime'
 const keyRef = randomBytes(32).toString('hex')
 mkdirSync(join(state.path, 'credentials'), { mode: 0o700 })
 writeFileSync(join(state.path, 'credentials', keyRef + '.pending'),
   JSON.stringify({ purpose: 'live', target: wsUrl, apiKey: 'synthetic' }), { mode: 0o600 })
 const reuse = { route: model.route, model: model.id, thinking: 'high' }
-assert.equal(models.save({ ...rest, live: { ...live, wsUrl, keyRef }, manual, reuse }).action, 'saved')
+assert.equal(models.save({ revision, mode, live: { ...live, wsUrl, keyRef }, manual, reuse }).action, 'saved')
 assert.equal((await models.test('cua', lifetime.signal)).action, 'ok')
 const screenshot = { mimeType: 'image/jpeg', dataBase64: requests[0].messages[0].content[1].data }
 const adapter = models.snapshot().cuaFactory()

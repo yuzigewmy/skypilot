@@ -38,7 +38,7 @@ test('AGH and SkyPilot round-trip legacy and provider-bound credentials across u
     assert.doesNotMatch(JSON.stringify(config), /fixture-secret|apiKey|keyRef/)
     const saved = store.read()
     assert.deepEqual(readdirSync(join(directory, 'credentials')).sort(),
-      [saved.live.keyRef + '.json', saved.manual.keyRef + '.json'].sort())
+      [saved.live, saved.manual, ...(saved.profiles?.live ?? [])].map(entry => entry.keyRef + '.json').sort())
     assert.equal(store.credential('manual', saved.manual), 'fixture-secret-execution')
     return saved
   }
@@ -49,6 +49,7 @@ test('AGH and SkyPilot round-trip legacy and provider-bound credentials across u
   assert.equal(upgraded.live.keyRef, legacy.live.keyRef)
   assert.equal(store.credential('live', upgraded.live), 'fixture-secret-qwen')
 
+  const known = new Map([['aliyun', 'fixture-secret-qwen']])
   for (const [provider, model, voice] of [
     ['gemini', 'gemini-live-1', 'Puck'],
     ['volcengine', '1.3.0.0', 'zh_female_vv_jupiter_bigtts'],
@@ -59,10 +60,19 @@ test('AGH and SkyPilot round-trip legacy and provider-bound credentials across u
     const before = store.read()
     const change = { ...live, apiKey: 'fixture-secret-' + provider }
     assert.deepEqual(save(change, before.revision - 1, 'conflict'), before)
-    assert.deepEqual(save(live, before.revision, 'invalid'), before)
+    if (!known.has(provider)) assert.deepEqual(save(live, before.revision, 'invalid'), before)
     const saved = save(change, before.revision)
     assert.deepEqual(store.config().live, { ...live, hasKey: true })
     assert.equal(store.credential('live', saved.live), change.apiKey)
+    assert.deepEqual(saved.manual, legacy.manual)
+    known.set(provider, change.apiKey)
+  }
+
+  for (const provider of ['volcengine', 'gemini', 'openai', 'aliyun']) {
+    const { hasKey, ...entry } = modelSettings(directory).config().profiles.live.find(p => p.provider === provider)
+    assert.equal(hasKey, true)
+    const saved = save(entry, store.config().revision)
+    assert.equal(store.credential('live', saved.live), known.get(provider))
     assert.deepEqual(saved.manual, legacy.manual)
   }
 })

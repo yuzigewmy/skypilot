@@ -43,13 +43,23 @@ const settings = z.object({
   manual: z.object({
     provider: z.enum(['openai', 'aliyun', 'gemini']), baseUrl: z.string().max(2048), model: z.string().trim().max(256),
     reasoningEffort: z.enum(['low', 'medium', 'high']), keyRef,
-  }).strict(),
-}).strict().refine(({ manual }) => {
-  if (!manual.baseUrl) return !manual.keyRef
-  if (!/^https:\/\/[^\s?#\\/@]+(?:\/[^\s?#\\]*)?$/.test(manual.baseUrl) || !URL.canParse(manual.baseUrl)) return false
-  return (!manual.keyRef || !!manual.model) &&
-    (manual.provider !== 'gemini' || manual.baseUrl === 'https://generativelanguage.googleapis.com')
+  }).strict().refine(manual => {
+    if (!manual.baseUrl) return !manual.keyRef
+    if (!/^https:\/\/[^\s?#\\/@]+(?:\/[^\s?#\\]*)?$/.test(manual.baseUrl) || !URL.canParse(manual.baseUrl)) return false
+    return (!manual.keyRef || !!manual.model) &&
+      (manual.provider !== 'gemini' || manual.baseUrl === 'https://generativelanguage.googleapis.com')
+  }),
+}).strict()
+
+// Only the store writes inactive profiles. Save requests contain the two selected entries.
+const storedSettings = settings.extend({
+  profiles: z.object({
+    live: z.array(settings.shape.live).max(3),
+    manual: z.array(settings.shape.manual).max(2),
+  }).strict().optional(),
 })
+
+const provider = entry => entry.provider ?? 'aliyun'
 
 function target(purpose, entry) {
   if (purpose === 'manual') return entry.provider + '|' + entry.baseUrl
@@ -63,7 +73,7 @@ export function modelSettings(directory) {
   function read() {
     if (!existsSync(path)) return defaults
     try {
-      return settings.parse(JSON.parse(readFileSync(path, 'utf8')))
+      return storedSettings.parse(JSON.parse(readFileSync(path, 'utf8')))
     } catch {
       throw new Error('SkyPilot settings unavailable')
     }
@@ -88,14 +98,21 @@ export function modelSettings(directory) {
     }
   }
 
+  function redacted(purpose, entry) {
+    const { keyRef, ...fields } = entry
+    return { ...fields, hasKey: !!credential(purpose, entry) }
+  }
+
   function config() {
-    const { live, manual, ...rest } = read()
-    const { keyRef: liveRef, ...voice } = live
-    const { keyRef: manualRef, ...execution } = manual
+    const { live, manual, profiles, ...rest } = read()
     return {
       ...rest,
-      live: { ...voice, hasKey: !!credential('live', live) },
-      manual: { ...execution, hasKey: !!credential('manual', manual) },
+      live: redacted('live', live),
+      manual: redacted('manual', manual),
+      profiles: {
+        live: (profiles?.live ?? []).map(entry => ({ provider: provider(entry), ...redacted('live', entry) })),
+        manual: (profiles?.manual ?? []).map(entry => redacted('manual', entry)),
+      },
     }
   }
 
@@ -106,24 +123,30 @@ export function modelSettings(directory) {
     const next = result.data
     const previous = read()
     if (next.revision !== previous.revision) return { action: 'conflict' }
-    // Until a replacement key is supplied, preserve the existing URL-only Qwen binding on disk.
-    if (next.live.provider === 'aliyun' && !previous.live.provider && previous.live.keyRef &&
-        (next.live.keyRef === undefined || next.live.keyRef === previous.live.keyRef)) delete next.live.provider
     const pending = [], replaced = []
+    const profiles = { live: [], manual: [] }
     for (const purpose of ['live', 'manual']) {
       const entry = next[purpose]
-      const old = previous[purpose]
-      if (entry.keyRef === undefined && credential(purpose, old)) {
+      const current = previous[purpose]
+      const saved = [...(previous.profiles?.[purpose] ?? []), current]
+      const old = saved.find(item => provider(item) === provider(entry))
+      if (previous.revision) profiles[purpose] = saved.filter(item => item !== old)
+      if (!old && entry.keyRef === undefined && credential(purpose, current)) return { action: 'invalid' }
+      // A legacy Qwen key remains URL-bound, even after switching away and back.
+      if (purpose === 'live' && entry.provider === 'aliyun' && old?.keyRef && !old.provider &&
+          (entry.keyRef === undefined || entry.keyRef === old.keyRef)) delete entry.provider
+      if (entry.keyRef === undefined && old && credential(purpose, old)) {
         if (!entry.model || target(purpose, entry) !== target(purpose, old)) return { action: 'invalid' }
         entry.keyRef = old.keyRef
       } else if (entry.keyRef) {
-        const fresh = entry.keyRef !== old.keyRef
+        const fresh = entry.keyRef !== old?.keyRef
         if (fresh && existsSync(credentialPath(entry.keyRef))) return { action: 'invalid' }
         if (!credential(purpose, entry, fresh ? 'pending' : 'json')) return { action: 'invalid' }
         if (fresh) pending.push(entry.keyRef)
       }
-      if (old.keyRef && old.keyRef !== entry.keyRef) replaced.push(old.keyRef)
+      if (old?.keyRef && old.keyRef !== entry.keyRef) replaced.push(old.keyRef)
     }
+    if (profiles.live.length || profiles.manual.length) next.profiles = profiles
     next.revision++
     const claimed = []
     try {
