@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
@@ -672,6 +672,49 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(live.textInputs).toEqual([]);
       expect(live.closeCount).toBe(1);
       await expect(WsTestClient.connect(url, headers)).rejects.toThrow("403");
+    });
+
+    it("checks a missed Gemini request once on a fresh screen after background reasoning ends", async () => {
+      const socket = Object.assign(new EventEmitter(), {
+        readyState: 1, send: vi.fn(), close: vi.fn(),
+      });
+      const receive = (event: object) => socket.emit("message", Buffer.from(JSON.stringify(event)));
+      const cua = new ScriptedCuaAdapter([]);
+      gateway = createGatewayServer({
+        ...options, cuaFactory: () => cua,
+        liveFactory: () => new Gemini4LiveAdapter({
+          managed: true, apiKey: "fixture",
+          webSocketFactory: () => {
+            queueMicrotask(() => {
+              socket.emit("open");
+              receive({ setupComplete: {} });
+            });
+            return socket;
+          },
+        }),
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, displayGeneration: 1,
+          widthPx: 1440, heightPx: 900, jpegBase64: "before" } as const;
+        client.send(frame);
+        await waitForCondition(() => socket.send.mock.calls.some(([data]) => JSON.parse(data).realtimeInput?.video));
+        const text = "在地图输入框中输入上海";
+        receive({ serverContent: { inputTranscription: { text, finished: true } } });
+        receive({ serverContent: { turnComplete: true, interactionStatus: "IN_PROGRESS" } });
+        await client.waitFor("voice.transcript", msg => msg.role === "user" && msg.final);
+        expect(cua.requests).toHaveLength(0);
+        receive({ serverContent: { interactionStatus: "IDLE" } });
+        receive({ serverContent: { interactionStatus: "IDLE" } });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 200, jpegBase64: "after" });
+        await waitForCondition(() => cua.requests.length === 1);
+        expect(cua.requests[0]?.goal).toContain(text);
+        expect(cua.requests[0]?.screenshot?.dataBase64).toBe("after");
+      } finally {
+        await client.close();
+      }
     });
 
     it("binds Live and CUA together at authorized upgrade and refreshes only on reconnect", async () => {

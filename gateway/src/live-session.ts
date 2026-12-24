@@ -1,10 +1,13 @@
 import crypto from "node:crypto";
+import { WebSocket } from "ws";
+import type { RealtimeWebSocketFactory } from "./qwen-omni-live.js";
 import {
   GoogleGenAI,
   InteractionStatus,
   Modality,
   ThinkingLevel,
   TurnCoverage,
+  Type,
   type LiveServerMessage,
   type Session,
 } from "@google/genai";
@@ -70,6 +73,7 @@ export interface LiveConnectOptions {
   getMemoryContext?: () => string;
   voiceName?: string;
   resumptionHandle?: string;
+  tools?: typeof LIVE_COPILOT_TOOLS;
   callbacks: LiveAdapterCallbacks;
 }
 
@@ -86,6 +90,10 @@ export interface LiveModelAdapter {
 }
 
 export interface Gemini4LiveAdapterOptions {
+  managed?: boolean;
+  defaultVoice?: string;
+  vadSilenceDurationMs?: number;
+  webSocketFactory?: RealtimeWebSocketFactory;
   apiKey?: string;
   modelName?: string;
   idleTimeoutMs?: number;
@@ -106,12 +114,19 @@ export function buildLiveSystemInstruction(
   return parts.join("\n\n");
 }
 
+type GeminiSession = Pick<Session, "sendRealtimeInput" | "sendToolResponse" | "close">;
+
 export class Gemini4LiveAdapter implements LiveModelAdapter {
   public readonly modelName: string;
-  private readonly ai: Pick<GoogleGenAI, "live">;
+  private readonly ai?: Pick<GoogleGenAI, "live">;
+  private readonly managed?: Gemini4LiveAdapterOptions;
+  private nextFrameAt = 0;
+  private readonly calls = new Map<string, boolean>();
+  private userTranscriptFinal = false;
+  private suppressRetry = false;
   private readonly idleTimeoutMs: number;
 
-  private session: Session | null = null;
+  private session: GeminiSession | null = null;
   private connectOptions: LiveConnectOptions | null = null;
   private reconnectingPromise: Promise<void> | null = null;
   private sendChain: Promise<void> = Promise.resolve();
@@ -126,6 +141,13 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private explicitlyClosed = false;
 
   public constructor(options: Gemini4LiveAdapterOptions = {}) {
+    if (options.managed) {
+      if (!options.apiKey?.trim()) throw new Error("Gemini Live requires an explicit API key");
+      this.managed = options;
+      this.modelName = options.modelName ?? "gemini-live-1";
+      this.idleTimeoutMs = 0; // LiveSessionSupervisor owns the idle watchdog.
+      return;
+    }
     this.modelName = options.modelName ?? "gemini-4-live";
     this.idleTimeoutMs = options.idleTimeoutMs ?? SKYPILOT_DEFAULT_IDLE_WATCHDOG_MS;
     this.ai =
@@ -198,6 +220,11 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       if (!this.session || !this.open) {
         return;
       }
+      if (this.managed) {
+        const now = Date.now();
+        if (now < this.nextFrameAt) return;
+        this.nextFrameAt = now + 1000;
+      }
       this.session.sendRealtimeInput({
         video: {
           data: jpegBase64,
@@ -214,6 +241,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         return;
       }
       this.armIdleWatchdog();
+      if (this.managed) this.userTranscriptFinal = true;
       active.sendRealtimeInput({
         text,
       });
@@ -225,6 +253,16 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       return;
     }
     await this.enqueueOutbound(async () => {
+      if (this.managed) {
+        if (!this.open) return;
+        responses = responses.filter(({ id }) => {
+          if (!this.calls.get(id)) return false;
+          this.calls.set(id, false);
+          return true;
+        });
+        if (!responses.length) return;
+        this.suppressRetry = true;
+      }
       const active = await this.ensureConnectedForClientInput();
       if (!active) {
         return;
@@ -270,7 +308,10 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       options.getMemoryContext?.() ?? options.memoryContext,
     );
 
-    const connected = await this.ai.live.connect({
+    if (this.managed) {
+      return this.openManaged(this.managed, options, epoch, systemText);
+    }
+    const connected = await this.ai!.live.connect({
       model: this.modelName,
       config: {
         responseModalities: [Modality.AUDIO],
@@ -366,6 +407,94 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     this.armIdleWatchdog();
   }
 
+  // The Node SDK reads ambient credentials and endpoint overrides, and does
+  // not expose its socket until setupComplete. Own the managed handshake.
+  private openManaged(
+    config: Gemini4LiveAdapterOptions,
+    options: LiveConnectOptions,
+    epoch: number,
+    systemText: string,
+  ): Promise<void> {
+    const factory = config.webSocketFactory ?? ((url, opts) => new WebSocket(url, opts));
+    const socket = factory(
+      "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" +
+        encodeURIComponent(config.apiKey!),
+      { headers: {} },
+    );
+    const { callbacks } = options;
+    const current = () => this.connectionEpoch === epoch;
+    const send = (message: unknown) => socket.send(JSON.stringify(message));
+    this.calls.clear();
+    this.nextFrameAt = 0;
+    this.userTranscriptFinal = this.suppressRetry = false;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => fail("setup timed out"), 15_000);
+      const fail = (reason: string) => {
+        if (!current()) return;
+        const error = new Error("Gemini Live " + reason);
+        if (this.open) callbacks.onError?.(error);
+        else reject(error);
+        this.closeCurrentSessionOnly();
+      };
+      this.session = {
+        sendRealtimeInput: realtimeInput => send({ realtimeInput }),
+        sendToolResponse: toolResponse => send({ toolResponse }),
+        close: () => {
+          clearTimeout(timer);
+          reject(new Error("Gemini Live handshake closed"));
+          socket.close();
+        },
+      };
+      socket.on("open", () => {
+        if (!current()) return;
+        send({ setup: {
+          model: "models/" + this.modelName,
+          generationConfig: {
+            responseModalities: [Modality.AUDIO],
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: config.defaultVoice ?? "Puck" } } },
+          },
+          realtimeInputConfig: {
+            automaticActivityDetection: { silenceDurationMs: config.vadSilenceDurationMs ?? 600 },
+            turnCoverage: TurnCoverage.TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO,
+          },
+          proactivity: { proactiveVideo: true },
+          contextWindowCompression: { slidingWindow: {} },
+          sessionResumption: this.resumptionHandle ? { handle: this.resumptionHandle } : {},
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          tools: [{ functionDeclarations: options.tools ?? LIVE_COPILOT_TOOLS }],
+          systemInstruction: { parts: [{ text: systemText }] },
+        } });
+      });
+      socket.on("message", (data) => {
+        if (!current()) return;
+        let message;
+        try {
+          message = JSON.parse(data.toString());
+        } catch {
+          return fail("invalid response");
+        }
+        if (!message || message.error) return fail("request failed");
+        if (!this.open) {
+          if (!message.setupComplete) return fail("setup rejected");
+          clearTimeout(timer);
+          this.open = true;
+          callbacks.onReady?.();
+          resolve();
+          return;
+        }
+        this.handleServerMessage(message, callbacks);
+      });
+      socket.on("error", () => fail("connection failed"));
+      socket.on("close", (code) => {
+        if (!current()) return;
+        this.closeCurrentSessionOnly();
+        callbacks.onClose?.({ code });
+      });
+    });
+  }
+
   private handleServerMessage(
     msg: LiveServerMessage,
     callbacks: LiveAdapterCallbacks,
@@ -384,6 +513,9 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     }
 
     const content = msg.serverContent;
+    if (this.managed && (content?.interrupted || content?.waitingForInput ||
+      (content?.turnCompleteReason && content.turnCompleteReason !== "TURN_COMPLETE_REASON_UNSPECIFIED") ||
+      msg.toolCall || msg.toolCallCancellation)) this.suppressRetry = true;
     if (content) {
       if (content.modelTurn?.parts) {
         for (const part of content.modelTurn.parts) {
@@ -415,10 +547,12 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         });
       }
 
-      if (content.inputTranscription || (content.turnComplete && this.userTurnTranscriptBuffer)) {
+      const finishOnTurn = !this.managed && content.turnComplete;
+      if (content.inputTranscription || (finishOnTurn && this.userTurnTranscriptBuffer)) {
         this.userTurnTranscriptBuffer += content.inputTranscription?.text ?? "";
-        const final = Boolean(content.inputTranscription?.finished || content.turnComplete);
+        const final = Boolean(content.inputTranscription?.finished || finishOnTurn);
         if (this.userTurnTranscriptBuffer) {
+          if (this.managed && final) this.userTranscriptFinal = true;
           callbacks.onTranscript?.({ role: "user", text: this.userTurnTranscriptBuffer, final });
         }
         if (final) this.userTurnTranscriptBuffer = "";
@@ -464,20 +598,46 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       if (content.interactionStatus === InteractionStatus.IN_PROGRESS) {
         callbacks.onInteractionStatus?.("IN_PROGRESS");
       } else if (content.interactionStatus === InteractionStatus.IDLE) {
-        callbacks.onInteractionStatus?.("IDLE");
+        if (this.managed) {
+          // With async reasoning, a Talker turnComplete alone may precede a tool call.
+          const pending = Array.from(this.calls.values()).includes(true);
+          callbacks.onInteractionStatus?.("IDLE", this.userTranscriptFinal && !this.suppressRetry && !pending);
+          this.userTranscriptFinal = this.suppressRetry = false;
+        } else {
+          callbacks.onInteractionStatus?.("IDLE");
+        }
       }
     }
 
     if (msg.toolCall?.functionCalls && msg.toolCall.functionCalls.length > 0) {
-      const mappedCalls: LiveToolCall[] = msg.toolCall.functionCalls.map((fc) => ({
-        id: fc.id ?? `call_${crypto.randomUUID()}`,
-        name: fc.name ?? "",
-        args: ((fc.args as Record<string, unknown> | undefined) ?? {}),
-      }));
-      callbacks.onToolCall?.(mappedCalls);
+      const mappedCalls: LiveToolCall[] = [];
+      for (const fc of msg.toolCall.functionCalls) {
+        if (this.managed) {
+          const tools = this.connectOptions?.tools ?? LIVE_COPILOT_TOOLS;
+          const tool = tools.find(entry => entry.name === fc?.name);
+          if (!tool || typeof fc.id !== "string" || !fc.id.trim() || this.calls.has(fc.id)) continue;
+          const args = fc.args ?? {};
+          if (typeof args !== "object" || Array.isArray(args) || tool.parameters?.required?.some(key => {
+            const value = args[key];
+            return tool.parameters?.properties?.[key]?.type === Type.STRING
+              ? typeof value !== "string" || !value.trim()
+              : value == null;
+          })) continue;
+          this.calls.set(fc.id, true);
+        }
+        mappedCalls.push({
+          id: fc.id ?? `call_${crypto.randomUUID()}`,
+          name: fc.name ?? "",
+          args: fc.args ?? {},
+        });
+      }
+      if (mappedCalls.length) callbacks.onToolCall?.(mappedCalls);
     }
 
     if (msg.toolCallCancellation?.ids && msg.toolCallCancellation.ids.length > 0) {
+      if (this.managed) {
+        for (const id of msg.toolCallCancellation.ids) this.calls.set(id, false);
+      }
       callbacks.onToolCallCancellation?.(msg.toolCallCancellation.ids);
     }
 
@@ -487,7 +647,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     }
   }
 
-  private async ensureConnectedForClientInput(): Promise<Session | null> {
+  private async ensureConnectedForClientInput(): Promise<GeminiSession | null> {
     if (this.explicitlyClosed || !this.connectOptions) {
       return null;
     }
@@ -836,6 +996,7 @@ export class LiveSessionSupervisor {
         ? { getMemoryContext: baseOptions.getMemoryContext }
         : {}),
       voiceName: baseOptions.voiceName,
+      tools: baseOptions.tools,
       ...(this.resumptionHandle ? { resumptionHandle: this.resumptionHandle } : {}),
       callbacks: wrappedCallbacks,
     });
