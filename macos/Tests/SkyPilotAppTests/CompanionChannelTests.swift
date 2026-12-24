@@ -90,6 +90,20 @@ struct CompanionChannelTests {
         )
     }
 
+    @Test func marketApprovalPinsOnlyTheSignedDesktopForThisVersion() throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
+        let hash = String(repeating: "a", count: 40)
+        let signature = try key.signature(for: Data("skypilot-agh-host-v1:0.1.0:\(hash)".utf8))
+        let proof = Data(hash.utf8) + signature
+        #expect(CompanionChannel.approvedHostHash(proof, key: publicKey, version: "0.1.0") == hash)
+        #expect(CompanionChannel.approvedHostHash(proof, key: publicKey, version: "0.1.1") == nil)
+        #expect(CompanionChannel.approvedHostHash(proof.dropLast(), key: publicKey, version: "0.1.0") == nil)
+        #expect(CompanionChannel.approvedHostHash(proof, key: "invalid", version: "0.1.0") == nil)
+        let other = Data(String(repeating: "b", count: 40).utf8) + signature
+        #expect(CompanionChannel.approvedHostHash(other, key: publicKey, version: "0.1.0") == nil)
+    }
+
     @Test func desktopConnectionRemainsOpenThroughRestartRequestUntilClose() throws {
         defer { try? FileManager.default.removeItem(at: lock) }
         let pair = try Pair()

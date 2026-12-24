@@ -14,6 +14,14 @@ case "${1:-}" in
         pin="$(codesign -dvvv "$host" 2>&1 | sed -n 's/^CDHash=//p')"
         [[ "$pin" =~ ^[a-f0-9]{40}$ ]]
         ;;
+    --adhoc)
+        destination=build/companion-adhoc
+        identity=-
+        signing=(--timestamp=none)
+        pin_key=SkyPilotAGHApprovalKey
+        pin="${AGH_APPROVAL_PUBLIC_KEY:?Set the public host approval key}"
+        [[ "$pin" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+        ;;
     --release)
         destination=build/companion-release
         identity="${DEVELOPER_ID_CERT:?Set the Developer ID Application signing identity}"
@@ -22,7 +30,7 @@ case "${1:-}" in
         pin="${AGH_TEAM_ID:?Set the approved AGH Desktop signing team}"
         [[ "$pin" =~ ^[A-Z0-9]{10}$ ]]
         ;;
-    *) echo 'Usage: bundle-companion.sh [--release]' >&2; exit 2 ;;
+    *) echo 'Usage: bundle-companion.sh [--adhoc | --release]' >&2; exit 2 ;;
 esac
 
 build=(swift build --arch arm64 -c release -debug-info-format none -Xswiftc -DSKYPILOT_PORTABLE -Xswiftc -DSKYPILOT_AGH_COMPANION)
@@ -35,6 +43,7 @@ app="$stage/SkyPilot.app"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 cp Resources/Info.plist "$contents/"
+plutil -replace CFBundleShortVersionString -string "$(plutil -extract version raw ../agh-plugin/package.json)" "$contents/Info.plist"
 plutil -replace CFBundleIdentifier -string com.agnesai.skypilot.companion "$contents/Info.plist"
 plutil -replace NSMicrophoneUsageDescription -string 'SkyPilot uses the microphone for real-time voice guidance with your selected model.' "$contents/Info.plist"
 plutil -insert "$pin_key" -string "$pin" "$contents/Info.plist"

@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, createPublicKey, verify } from 'node:crypto'
 import {
   lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, renameSync, writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzipSync } from 'node:zlib'
 import pkg from '../package.json' with { type: 'json' }
@@ -25,9 +25,13 @@ export function validateRelease(release) {
   if (!release) throw new Error('No signed SkyPilot release is available')
   const { version, platform, arch, url, size, sha256, teamId, hostTeamId } = release
   const team = value => typeof value === 'string' && /^[A-Z0-9]{10}$/.test(value)
-  if (Object.keys(release).length !== 8 || version !== pkg.version || platform !== 'darwin' || arch !== 'arm64' ||
+  const identity = release.signing === 'adhoc'
+    ? Object.keys(release).length === 9 && typeof release.cdHash === 'string' && /^[a-f0-9]{40}$/.test(release.cdHash) &&
+      typeof release.hostKey === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(release.hostKey)
+    : Object.keys(release).length === 8 && team(teamId) && team(hostTeamId)
+  if (!identity || version !== pkg.version || platform !== 'darwin' || arch !== 'arm64' ||
       url !== releaseUrl || !Number.isSafeInteger(size) || size <= 0 || size > 32 * 1024 * 1024 ||
-      typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) || !team(teamId) || !team(hostTeamId))
+      typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256))
     throw new Error('Invalid SkyPilot release metadata')
   return release
 }
@@ -94,7 +98,7 @@ export function validateArchive(bytes, release) {
     offset += Math.ceil(length / 512) * 512
     if (tar.subarray(end, offset).some(Boolean)) throw new Error('Invalid SkyPilot archive padding')
   }
-  // The ad hoc rehearsal lacks a stapled ticket. Production checks it with syspolicy_check.
+  // Developer ID notarization is checked separately by syspolicy_check.
   remaining.delete(ticket)
   if (remaining.size || tar.length % 512 || tar.length - offset < 1024 || tar.subarray(offset).some(Boolean))
     throw new Error('Incomplete or trailing SkyPilot archive contents')
@@ -107,13 +111,23 @@ export async function verifyApp(app, release, signal) {
   // Mach-O 64-bit, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE.
   if (!binary.subarray(0, 16).equals(Buffer.from('cffaedfe0c0000010000000002000000', 'hex')))
     throw new Error('Expected a thin arm64 SkyPilot executable')
-  const requirement = `identifier "com.agnesai.skypilot.companion" and anchor apple generic
+  const bundle = `identifier "com.agnesai.skypilot.companion"
+    and info[CFBundleIdentifier] = "com.agnesai.skypilot.companion" and info[CFBundleExecutable] = "SkyPilot"
+    and info[CFBundleShortVersionString] = "${version}" and ! (info[SkyPilotAGHHostCDHash] exists)`
+  const options = { signal, env: {} }
+  if (release.signing === 'adhoc') {
+    const requirement = `${bundle} and cdhash H"${release.cdHash}"
+      and info[SkyPilotAGHApprovalKey] = "${release.hostKey}" and ! (info[SkyPilotAGHHostTeamID] exists)`
+    await run('/usr/bin/codesign', ['--verify', '--strict', '--deep', '-R=' + requirement, app], options)
+    const { stderr } = await run('/usr/bin/codesign', ['-dvvv', app], options)
+    if (!/^Signature=adhoc$/m.test(stderr) || !/^CodeDirectory .*flags=.*[(,]runtime[,)]/m.test(stderr))
+      throw new Error('Expected a hardened ad hoc companion')
+    return
+  }
+  const requirement = `${bundle} and anchor apple generic
     and certificate 1[field.1.2.840.113635.100.6.2.6] exists
     and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "${teamId}"
-    and info[CFBundleIdentifier] = "com.agnesai.skypilot.companion" and info[CFBundleExecutable] = "SkyPilot"
-    and info[CFBundleShortVersionString] = "${version}" and info[SkyPilotAGHHostTeamID] = "${hostTeamId}"
-    and ! (info[SkyPilotAGHHostCDHash] exists) and notarized`
-  const options = { signal, env: {} }
+    and info[SkyPilotAGHHostTeamID] = "${hostTeamId}" and notarized`
   await run('/usr/bin/codesign', ['--verify', '--strict', '-R=' + requirement, app], options)
   await run('/usr/bin/syspolicy_check', ['distribution', app], options)
 }
@@ -184,6 +198,49 @@ export function createInstaller(release, { fetch = globalThis.fetch, verifyApp: 
       writeFileSync(join(stage.path, name), data, { mode: name === executable ? 0o700 : 0o600, flag: 'wx' })
     await verifyInstallation(stage.path)
     renameSync(stage.path, destination)
+    return app
+  }
+}
+
+
+// Desktop embeds the reviewed plugin digest. Its final CDHash is therefore known only
+// after the plugin is frozen. The detached approval authorizes one Desktop build.
+export async function ensureHostProof(directory, release, hash, { signal, assertCurrent, fetch = globalThis.fetch }) {
+  if (!/^[a-f0-9]{40}$/.test(hash)) throw new Error('Unknown AGH host identity')
+  const key = createPublicKey({ format: 'jwk', key: {
+    kty: 'OKP', crv: 'Ed25519', x: Buffer.from(release.hostKey, 'base64').toString('base64url'),
+  } })
+  const message = Buffer.from(`skypilot-agh-host-v1:${release.version}:${hash}`)
+  const valid = signature => verify(null, message, key, signature)
+  const file = join(directory, 'agh-host.proof')
+  privateDirectory(directory)
+  if (lstatSync(file, { throwIfNoEntry: false })) {
+    const proof = cachedFile(file, 104)
+    if (proof.subarray(0, 40).toString() === hash && valid(proof.subarray(40))) return
+  }
+  const url = new URL('agh-' + hash + '.sig', release.url).href
+  const signature = await download({ url, size: 64 }, fetch, signal)
+  if (!valid(signature)) throw new Error('Invalid AGH host approval')
+  signal.throwIfAborted()
+  assertCurrent()
+  privateDirectory(directory)
+  using stage = mkdtempDisposableSync(join(directory, '.approval-'))
+  const next = join(stage.path, 'proof')
+  writeFileSync(next, Buffer.concat([Buffer.from(hash), signature]), { mode: 0o600, flag: 'wx' })
+  renameSync(next, file)
+}
+
+export function createMarketInstaller(release) {
+  const install = createInstaller(release)
+  return async context => {
+    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(9500)])
+    const app = await install({ ...context, signal })
+    if (release.signing === 'adhoc') {
+      const desktop = resolve(process.execPath, '../../../..')
+      const { stderr } = await run('/usr/bin/codesign', ['-dvvv', desktop], { signal, env: {} })
+      const hash = stderr.match(/^CDHash=([a-f0-9]{40})$/m)?.[1]
+      await ensureHostProof(dirname(app), release, hash, { signal, assertCurrent: context.assertCurrent })
+    }
     return app
   }
 }

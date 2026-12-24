@@ -2,13 +2,21 @@
 
 Skypilot 面向运行 macOS 14 及以上版本的 Apple 芯片 Mac。用户在专项模型中配置语音与执行模型，从侧栏设置旁启动或聚焦伴生应用，从 Dock 退出。
 
-插件、网关和原生伴生应用在 [SkyPilot 主仓库](https://github.com/yuzigewmy/skypilot) 统一维护。自有代码采用 [MIT 许可](https://github.com/yuzigewmy/skypilot/blob/main/LICENSE)，第三方依赖保留各自的许可。当前版本仅供隔离测试，尚未上架。
+插件、网关和原生伴生应用在 [SkyPilot 主仓库](https://github.com/yuzigewmy/skypilot) 统一维护。自有代码采用 [MIT 许可](https://github.com/yuzigewmy/skypilot/blob/main/LICENSE)，第三方依赖保留各自的许可。
+
+## 安装与更新
+
+需要 AGH 桌面版 0.1.0、扩展 API 5.33.0 和双方审核通过的发行记录。请先核对 [AGH 的伴生应用支持](https://github.com/AgnesAI-Labs/agnes-harness/pull/946)。仅有 5.32.0 API 的旧预览版无法启用此插件。
+
+从市场安装、信任并启用 Skypilot，配置模型后点击侧栏图标。首次启动会从本仓库的 GitHub Release 下载预编译的 macOS 应用和当前 AGH 构建对应的授权文件。校验通过后可复用本地缓存。更新前请先从 Dock 退出 Skypilot，再在市场更新。更新保留同一 profile 的配置，用户无需安装编译工具、手动签名或安装其他运行环境。
+
+应用采用 Ad-hoc 签名，未经 Apple 公证。macOS 可能提示安全确认、要求重新授予权限或阻止打开。请遵守设备的安全策略。若 AGH 版本尚未获准或下载不完整，启动会停止。请使用双方已审核的版本。
 
 ## 运行方式
 
 插件默认关闭。AGH 仅为已审核、受信任且启用的版本提供受控入口和当前本地 profile 的私有目录。安装、启用和查询状态不会启动网关。用户启动时，管理器为本次实例分配本机回环端口和内存凭据。应用退出或插件停用后释放端口。AGH 使用自己的 Node.js 运行单文件后端，用户无需安装 Node.js 或 npm 依赖。
 
-点击设置旁的 SkyPilot 图标即可启动。AGH 桌面主进程经私有通道为当前插件实例提供启动凭证，伴生版自动核对宿主签名、进程身份与凭证，无需输入密码或确认。若 macOS 尚未授予录屏、辅助功能等权限，仍需在系统中授权。
+点击设置旁的 Skypilot 图标即可启动。AGH 桌面主进程经私有通道为当前插件实例提供启动凭证，伴生版自动核对宿主签名、进程身份与凭证，无需额外的配对密码。若 macOS 尚未授予录屏、辅助功能等权限，仍需在系统中授权。
 
 ## 专项模型
 
@@ -32,7 +40,7 @@ node --test
 
 构建输出为 `dist/index.mjs`。测试会验证清单与 AGH 实际注册契约、单文件离线加载、模拟伴生进程的生命周期，以及真实本地网关的鉴权和重连。测试无需模型密钥或录屏授权。
 
-发布前需确定首个支持扩展 API `^5.33.0` 的 AGH 正式版本，更新当前基于测试版的 `engines.agh`，核对依赖声明并补齐签名公证产物。插件包含非空能力声明，需经市场人工审核。
+插件包含非空能力声明，需经市场人工审核。
 
 ## 隔离打包与发行审核
 
@@ -43,8 +51,4 @@ npm run package:local -- ../macos/build/plugin-local
 npm run release -- --inspect ../macos/build/plugin-local
 ```
 
-本地归档在 `../macos/build/companion-local`，含本机宿主签名摘要，仅供隔离演练。插件包只带预构建后端、清单、说明、MIT 许可证、第三方许可文本和原生发行元数据。当前 `native-release.json` 为 `null`，正式安装器会拒绝启动。离线检查仅输出内容摘要、API 版本与许可检查结果。
-
-正式发布需先确认宿主版本和签名团队。获准公证后，在 macOS 目录按 `scripts/package-companion.sh` 的要求设置签名身份、两个团队 ID 和已有的公证配置，显式执行 `./scripts/package-companion.sh --release --submit-notarization`。将成功公证产物对应的 `build/companion-release/companion.json` 作为插件的 `native-release.json`。在同一仓库中将重新生成的 stage 内容放在独立发行提交的根目录，在该提交上发布稳定 tag 和原生归档。
-
-`npm run release -- MARKET_GIT PLUGIN_GIT NEW_OUTPUT_DIR` 会从发行 tag 的 Git 对象逐字节比对重建结果，调用 AGH 检查清单，在临时目录下载并检查对应原生归档，再运行可信市场仓库中的校验工具。生成的 `agh-review.json` 和 `market.patch` 仅供人工审查。宿主维护者须独立核验并纳入发行记录。详见开发仓库的 `docs/market.md`。
+本地归档在 `../macos/build/companion-local`，含本机宿主签名摘要，仅供隔离演练。市场发行使用单独的 `--adhoc` 构建，插件清单中的原生归档摘要只对应公开发行文件。发布者需先完成[发行审核与宿主授权](https://github.com/yuzigewmy/skypilot/blob/main/agh-plugin/docs/market.md)。

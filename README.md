@@ -8,7 +8,9 @@ SkyPilot adds full-duplex voice, a second pointer and desktop automation to Agne
 
 The plugin, gateway and native companion are available under the [MIT License](LICENSE). Third-party dependencies retain their own licenses.
 
-The current build is for isolated testing. Public distribution is pending signing, notarization and approval of a specific release by AGH. See the [release checklist](agh-plugin/docs/market.md).
+Skypilot ships a prebuilt plugin and macOS companion. Installation and updates require no local compilation. The first launch of each build downloads the companion and checks the desktop approval. The ad hoc build is not Apple-notarized. macOS may prompt or prevent launch.
+
+Use AGH Desktop 0.1.0 with extension API 5.33.0 and the exact reviewed release of the plugin. Desktop previews missing [the companion integration](https://github.com/AgnesAI-Labs/agnes-harness/pull/946) cannot launch it. See the [release checklist](agh-plugin/docs/market.md).
 
 1. In a compatible AGH desktop build, enable the approved plugin and open **Settings → Models and Accounts → Specialized Models → SkyPilot**.
 2. Keep Qwen as the default or select another Live provider, then choose an existing multimodal route or a manually configured execution model. SkyPilot remembers the saved settings and key for each provider separately for Live and manual execution.

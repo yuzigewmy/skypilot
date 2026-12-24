@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { assertCandidate, stagePackage } from '../scripts/stage.mjs'
+import { validateRelease } from '../src/installer.mjs'
 import { readCandidate, inspectRelease, reviewRelease } from '../scripts/release.mjs'
 
 test('stages only the audited package payload, offline entry point and dependency notices', async t => {
@@ -24,7 +25,9 @@ test('stages only the audited package payload, offline entry point and dependenc
   assert.equal(pkg.scripts, undefined)
   const notices = readFileSync(join(dir, 'THIRD-PARTY-NOTICES.txt'), 'utf8')
   for (const name of ['ws', 'zod', '@google/genai']) assert.ok(notices.includes(name + '@'), name)
-  assert.equal(JSON.parse(readFileSync(join(dir, 'native-release.json'))), null)
+  const release = validateRelease(JSON.parse(readFileSync(join(dir, 'native-release.json'))))
+  assert.equal(release.version, pkg.version)
+  assert.equal(release.localOnly, undefined)
   await assert.rejects(stagePackage(dir), /EEXIST/)
   assertCandidate(dir, dir)
   const inspection = inspectRelease(dir)
@@ -65,6 +68,9 @@ test('stages only the audited package payload, offline entry point and dependenc
   assert.throws(() => readCandidate(dir, unexpected, join(temp, 'extra')), /payload/)
 })
 
-test('release requires a supported AGH version range before contacting the market', async () => {
-  await assert.rejects(reviewRelease({}), /Set engines\.agh/)
+test('review refuses an untagged release before contacting the market', async t => {
+  const plugin = mkdtempSync(join(tmpdir(), 'skypilot-untagged-'))
+  t.after(() => rmSync(plugin, { recursive: true, force: true }))
+  execFileSync('git', ['init', '-q', plugin])
+  await assert.rejects(reviewRelease({ plugin }), /refs\/tags\/v0\.1\.0/)
 })

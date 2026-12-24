@@ -313,11 +313,28 @@ final class CompanionChannel {
         policy == .regular && executable.resolvingSymlinksInPath().path == Bundle(url: host)?.executableURL?.resolvingSymlinksInPath().path
     }
 
+    static func approvedHostHash(_ proof: Data, key: String, version: String) -> String? {
+        guard proof.count == 104, let hash = String(data: proof.prefix(40), encoding: .utf8),
+              hash.wholeMatch(of: /[a-f0-9]{40}/) != nil,
+              let bytes = Data(base64Encoded: key),
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: bytes),
+              publicKey.isValidSignature(proof.suffix(64), for: Data("skypilot-agh-host-v1:\(version):\(hash)".utf8))
+        else { return nil }
+        return hash
+    }
+
     private static var pinnedHost: SecRequirement? {
-        hostRequirement(
-            teamID: Bundle.main.infoDictionary?["SkyPilotAGHHostTeamID"] as? String,
-            cdHash: Bundle.main.infoDictionary?["SkyPilotAGHHostCDHash"] as? String
-        )
+        let info = Bundle.main.infoDictionary
+        let team = info?["SkyPilotAGHHostTeamID"] as? String
+        let hash = info?["SkyPilotAGHHostCDHash"] as? String
+        if let key = info?["SkyPilotAGHApprovalKey"] as? String {
+            let url = Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "agh-host.proof")
+            guard team == nil, hash == nil, let version = info?["CFBundleShortVersionString"] as? String,
+                  let proof = try? Data(contentsOf: url),
+                  let approved = approvedHostHash(proof, key: key, version: version) else { return nil }
+            return hostRequirement(teamID: nil, cdHash: approved)
+        }
+        return hostRequirement(teamID: team, cdHash: hash)
     }
 
     static func hostRequirement(teamID: String?, cdHash: String?) -> SecRequirement? {

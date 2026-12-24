@@ -8,13 +8,17 @@ fail() {
     exit 1
 }
 
-version=0.1.0
+version="$(plutil -extract version raw ../agh-plugin/package.json)"
 filename="SkyPilot-companion-$version-darwin-arm64.tar.gz"
 if [[ $# == 1 && "$1" == --local ]]; then
     # Rehearse with the ad hoc app already staged by bundle-companion.sh.
     source_dir=build/companion
     output=build/companion-local
     identity='"teamId":null,"hostTeamId":null,"localOnly":true'
+elif [[ $# == 1 && "$1" == --adhoc ]]; then
+    ./scripts/bundle-companion.sh --adhoc
+    source_dir=build/companion-adhoc
+    output="$source_dir"
 elif [[ $# == 2 && "$1" == --release && "$2" == --submit-notarization ]]; then
     : "${DEVELOPER_ID_CERT:?Set the Developer ID Application signing identity}"
     [[ "$DEVELOPER_ID_CERT" != - ]] || fail 'A Developer ID Application identity is required.'
@@ -26,7 +30,7 @@ elif [[ $# == 2 && "$1" == --release && "$2" == --submit-notarization ]]; then
     output="$source_dir"
     identity="\"teamId\":\"$SKYPILOT_TEAM_ID\",\"hostTeamId\":\"$AGH_TEAM_ID\""
 else
-    fail 'Usage: package-companion.sh --local | --release --submit-notarization'
+    fail 'Usage: package-companion.sh --local | --adhoc | --release --submit-notarization'
 fi
 
 app="$source_dir/SkyPilot.app"
@@ -57,6 +61,16 @@ if [[ "$1" == --release ]]; then
     grep -q '^Timestamp=' <<< "$signature" || fail 'Secure timestamp required.'
     [[ "$(plutil -extract SkyPilotAGHHostTeamID raw "$plist")" == "$AGH_TEAM_ID" ]] || fail 'Unexpected host team.'
     if plutil -type SkyPilotAGHHostCDHash "$plist" &>/dev/null; then fail 'Local host pin in release.'; fi
+elif [[ "$1" == --adhoc ]]; then
+    grep -Fxq 'Signature=adhoc' <<< "$signature" || fail 'Expected ad hoc signing.'
+    key="$(plutil -extract SkyPilotAGHApprovalKey raw "$plist")"
+    [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || fail 'Invalid host approval key.'
+    for field in SkyPilotAGHHostCDHash SkyPilotAGHHostTeamID; do
+        if plutil -type "$field" "$plist" &>/dev/null; then fail 'Mixed host identities.'; fi
+    done
+    hash="$(sed -n 's/^CDHash=//p' <<< "$signature")"
+    [[ "$hash" =~ ^[a-f0-9]{40}$ ]] || fail 'Missing code directory hash.'
+    identity="\"signing\":\"adhoc\",\"cdHash\":\"$hash\",\"hostKey\":\"$key\""
 else
     grep -Fxq 'Signature=adhoc' <<< "$signature" || fail 'Local rehearsal requires ad hoc signing.'
     [[ "$(plutil -extract SkyPilotAGHHostCDHash raw "$plist")" =~ ^[a-f0-9]{40}$ ]] || fail 'Missing local host pin.'

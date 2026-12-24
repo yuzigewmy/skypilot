@@ -7,7 +7,7 @@
     "type": "git",
     "url": "https://github.com/yuzigewmy/skypilot"
   },
-  "engines": { "node": ">=24.10", "agh": ">=0.1.0 <1.0.0" },
+  "engines": { "node": ">=24.10", "agh": "0.1.0" },
   "exports": { ".": "./dist/index.mjs" },
   "files": ["dist", "agh.market.json", "README.md"],
   "scripts": {

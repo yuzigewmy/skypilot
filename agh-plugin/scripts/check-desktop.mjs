@@ -1,9 +1,9 @@
 // Run with an official arm64 Node distribution on macOS. No installed app is started.
 import assert from 'node:assert/strict'
 import { execFileSync, fork, spawnSync } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes, sign as signProof } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -85,11 +85,17 @@ function runFixture() {
     '-R=identifier "node" and anchor apple generic and certificate leaf[subject.OU] = "HX7739G8FX"', node])
   const details = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=4', desktop], { env, encoding: 'utf8' })
   const [, hash] = details.stderr.match(/^CDHash=([a-f0-9]{40})$/m)
-  const probe = bundle('SkyPilot', 'com.agnesai.skypilot.companion', { SkyPilotAGHHostCDHash: hash })
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const key = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64')
+  const probe = bundle('SkyPilot', 'com.agnesai.skypilot.companion', {
+    SkyPilotAGHApprovalKey: key, CFBundleShortVersionString: '0.1.0',
+  })
   run('swiftc', ['-swift-version', '6', '-parse-as-library',
     resolve(import.meta.dirname, '../../macos/Sources/SkyPilotApp/CompanionChannel.swift'),
     join(import.meta.dirname, 'ChannelProbe.swift'), '-o', join(probe, 'MacOS/SkyPilot')])
   sign(probe)
+  const approval = signProof(null, Buffer.from('skypilot-agh-host-v1:0.1.0:' + hash), privateKey)
+  writeFileSync(join(home.path, 'agh-host.proof'), Buffer.concat([Buffer.from(hash), approval]))
   execFileSync(desktop, [import.meta.filename, 'desktop'], {
     env, cwd: home.path, stdio: ['ignore', 'inherit', 'inherit'], timeout: 30000,
   })

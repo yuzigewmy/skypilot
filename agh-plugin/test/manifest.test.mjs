@@ -15,7 +15,7 @@ test('market proof binds the submitter to the package owner and repository', () 
 
 test('the reviewed backend row declares a host-rendered sidebar entry', () => {
   const pkg = read('package.json')
-  assert.deepEqual(pkg.engines, { node: '>=24.10', agh: '>=0.1.0 <1.0.0' })
+  assert.deepEqual(pkg.engines, { node: '>=24.10', agh: '0.1.0' })
   assert.equal(pkg.exports['.'], './dist/index.mjs')
   assert.deepEqual(pkg.agnes.provides, ['service', 'ui'])
   assert.equal(pkg.agnes.clientDescriptors, undefined)

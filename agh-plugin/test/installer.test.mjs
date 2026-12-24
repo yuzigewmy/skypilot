@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import {
   existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync,
   symlinkSync, writeFileSync,
@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { gzipSync } from 'node:zlib'
-import { createInstaller, validateArchive, validateRelease, verifyApp } from '../src/installer.mjs'
+import { createInstaller, validateArchive, validateRelease, verifyApp, ensureHostProof } from '../src/installer.mjs'
 
 const url = 'https://github.com/yuzigewmy/skypilot/releases/download/v0.1.0/SkyPilot-companion-0.1.0-darwin-arm64.tar.gz'
 const app = 'SkyPilot.app'
@@ -223,4 +223,35 @@ test('macOS rejects a real ad hoc signature matching the expected companion iden
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--options', 'runtime', path], options)
   execFileSync('/usr/bin/codesign', ['--verify', '--strict', path], options)
   await assert.rejects(verifyApp(path, release), /codesign/)
+})
+
+test('a market ad hoc release binds the exact binary and caches only signed approvals for this desktop', async t => {
+  const { stateDirectory: dir, signal, assertCurrent } = fixture(t).context
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const hostKey = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64')
+  const { teamId, hostTeamId, ...base } = release
+  const adhoc = { ...base, signing: 'adhoc', cdHash: 'a'.repeat(40), hostKey }
+  assert.equal(validateRelease(adhoc), adhoc)
+  for (const fields of [{ signing: 'local' }, { localOnly: true }, { teamId }, { hostTeamId },
+    { cdHash: 'a'.repeat(39) }, { hostKey: 'x' }, { hostKey: hostKey + '!' }]) {
+    assert.throws(() => validateRelease({ ...adhoc, ...fields }), /Invalid/)
+  }
+  const host = 'b'.repeat(40), next = 'c'.repeat(40)
+  const proof = (hash, version = adhoc.version) =>
+    sign(null, Buffer.from('skypilot-agh-host-v1:' + version + ':' + hash), privateKey)
+  const ensure = (hash, fetch) => ensureHostProof(dir, adhoc, hash, { signal, assertCurrent, fetch })
+  const asset = bytes => async () => new Response(bytes)
+  await assert.rejects(ensure(host, asset(proof(next))), /approval/)
+  await assert.rejects(ensure(host, asset(proof(host, '0.0.1'))), /approval/)
+  assert.deepEqual(readdirSync(dir), [])
+  await ensure(host, async url => {
+    assert.equal(url, adhoc.url.slice(0, adhoc.url.lastIndexOf('/') + 1) + 'agh-' + host + '.sig')
+    return new Response(proof(host))
+  })
+  await ensure(host, assert.fail)
+  await assert.rejects(ensure(next, asset(proof(host))), /approval/)
+  await ensure(host, assert.fail)
+  await ensure(next, asset(proof(next)))
+  await ensure(next, assert.fail)
+  assert.deepEqual(readFileSync(join(dir, 'agh-host.proof')), Buffer.concat([Buffer.from(next), proof(next)]))
 })

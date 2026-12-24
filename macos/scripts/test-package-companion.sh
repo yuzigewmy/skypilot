@@ -12,7 +12,11 @@ mkdir -p "$HOME" "$work/scripts" "$work/$contents/"{MacOS,Resources}
 cp scripts/package-companion.sh "$work/scripts/"
 cp Resources/Info.plist "$work/$contents/"
 cp ../LICENSE Resources/{BlossomOrb.metal,DockMotionBlur.metal,SkyPilot.icns} "$work/$contents/Resources/"
-cd "$work"
+mkdir "$work/agh-plugin"
+cp ../agh-plugin/package.json "$work/agh-plugin/"
+mkdir "$work/macos"
+mv "$work/scripts" "$work/build" "$work/macos/"
+cd "$work/macos"
 
 # Use a disposable ad hoc bundle without inspecting or starting an installed app.
 plist="$contents/Info.plist"
@@ -125,3 +129,20 @@ PATH="$PWD/scripts:$PATH" DEVELOPER_ID_CERT=unused NOTARY_KEYCHAIN_PROFILE=unuse
     SKYPILOT_TEAM_ID=ABCD123456 AGH_TEAM_ID=ABCDEF1234 reject --release --submit-notarization
 grep -q 'Unexpected signing team' log
 test ! -e build/companion-release/companion.json
+
+# A local host pin and a release approval key are different distribution modes.
+mkdir build/companion-adhoc
+mv "$app" build/companion-adhoc/
+app=build/companion-adhoc/SkyPilot.app
+plist="$app/Contents/Info.plist"
+plutil -remove SkyPilotAGHHostTeamID "$plist"
+plutil -insert SkyPilotAGHApprovalKey -string 'y7KyrhHLy+5rgHNuH1eK9W/1G+g3Ic8vg55Qc16z1r0=' "$plist"
+sign --options runtime
+./scripts/package-companion.sh --adhoc
+proof=build/companion-adhoc/companion.json
+test "$(plutil -extract signing raw "$proof")" = adhoc
+test "$(plutil -extract hostKey raw "$proof")" = "$(plutil -extract SkyPilotAGHApprovalKey raw "$plist")"
+test "$(plutil -extract cdHash raw "$proof")" = "$(codesign -dvvv "$app" 2>&1 | sed -n 's/^CDHash=//p')"
+plutil -insert SkyPilotAGHHostCDHash -string 0123456789abcdef0123456789abcdef01234567 "$plist"
+sign --options runtime
+reject --adhoc

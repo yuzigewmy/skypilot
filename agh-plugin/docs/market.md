@@ -8,11 +8,34 @@
 
 ## 原生应用分发
 
-市场目录校验与 macOS 发行校验分开进行。[打包脚本](../../macos/scripts/package-companion.sh)要求原生应用使用 Developer ID Application 签名并通过 Apple 公证。[安装器](../src/installer.mjs)核对发行摘要、签名、公证和宿主团队标识。临时签名仅用于绑定指定 AGH 构建的本地测试。
+发行目标为 AGH Desktop `0.1.0` 中支持扩展 API `5.33.0` 的构建。宿主和插件需要分别审核。AGH 在构建时固定已审核的插件提交、文件与能力摘要。AGH 打包完成后，发布者才可对该构建的 CDHash 签发授权文件。这一顺序避免了在插件内预先写入尚未生成的宿主签名。
+
+### 发布预编译版本
+
+1. 在发布机上用 Node.js 24 和 Swift 6.3 准备构建，更新插件 `package.json` 的稳定版号。在插件目录运行 `npm ci --prefix ../gateway`。私有签发密钥保存在仓库之外。用下列命令导出公钥并打包。签发密钥仅用于授权已审核的桌面版本，不能替代 Apple 的 Developer ID。
+
+```sh
+export AGH_APPROVAL_PUBLIC_KEY="$(node --input-type=module -e '
+  import {createPublicKey} from "node:crypto"
+  import {readFileSync} from "node:fs"
+  const key = createPublicKey(readFileSync(process.argv[1])).export({ format: "jwk" })
+  console.log(Buffer.from(key.x, "base64url").toString("base64"))
+' "$APPROVAL_KEY_FILE")"
+../macos/scripts/package-companion.sh --adhoc
+cp ../macos/build/companion-adhoc/companion.json native-release.json
+node scripts/stage.mjs "$STAGED_DIR"
+```
+
+2. 核对发行目录的文件、许可证、依赖声明和预编译入口。把这些文件放在独立 Git 提交根目录。发布 `vX.Y.Z` 标签，并在同名 GitHub Release 上传对应的 `SkyPilot-companion-X.Y.Z-darwin-arm64.tar.gz`。禁止用本地演练包替代。已发布的归档与标签不得覆盖。
+3. 在插件目录执行 `node scripts/release.mjs "$MARKET_GIT" "$RELEASE_GIT" "$NEW_OUTPUT_DIR"`。检查 `market.patch` 和 `agh-review.json`。由 AGH 维护者独立核实并把该版本的准确身份加入 `APPROVED_COMPANION_RELEASES` 后构建桌面版。保留仍需支持的旧版记录。
+4. 手工核验最终分发的 AGH 安装包来源、发布摘要、集成代码与插件授权记录。仅针对已审核的应用运行 `node scripts/approve-host.mjs "$REVIEWED_DESKTOP_APP" "$APPROVAL_KEY_FILE" "$PROOF_DIR"`。把输出的 `agh-<CDHash>.sig` 单独附加到本插件版本的 GitHub Release。不得为未核验的任意应用签发。宿主重新签名后要重新审核并附加新文件。插件升级也需要新版本的授权文件。
+5. 在干净的 Mac 上测试市场安装、授权、更新和回退。插件校验归档 SHA-256、应用 CDHash、资源签名和版本。原生端用 CryptoKit 校验包含版本和宿主 CDHash 的 Ed25519 签名，再核验实际进程与私有通道。缓存的授权文件无法用于另一版本或未获准的宿主。
+
+Ad-hoc 发行包未经 Apple 公证，系统可能阻止启动。[本地演练](../README.md)仍使用指定宿主的 CDHash。`--release --submit-notarization` 保留 Developer ID 团队校验和公证要求。三种模式互相独立。
 
 ## 候选与市场基准
 
-正式流程由 [release.mjs](../scripts/release.mjs) 审核发行包。通过离线载入、构建内容和原生发行验证后，调用 [market.mjs](../scripts/market.mjs) 的 `prepareMarketPatch({ market, plugin, tag, commit })`。
+正式流程由 [release.mjs](../scripts/release.mjs) 审核发行包。通过离线载入、构建内容和原生归档验证后，调用 [market.mjs](../scripts/market.mjs) 的 `prepareMarketPatch({ market, plugin, tag, commit })`。
 
 - `plugin` 指向包含发行提交和标签的本地 Git 仓库。稳定 tag 采用 `vX.Y.Z`，解引用后的提交必须等于已审核的 `commit`。脚本从该提交读取根 `package.json`、`agh.market.json` 和 `LICENSE`。投稿证明须授权 GitHub 数字账号 `96230222`。发布树不得包含链接、子模块、`node_modules` 或 `fixtures/out`。
 - `market` 指向已核对过的 [AGH 市场上游](https://github.com/AgnesAI-Labs/agh-plugin-market) 本地 Git 仓库。准备投稿时以最新可信的 `main` 为基准。脚本会在临时克隆中执行该仓库 `HEAD` 的工具，请核对来源和提交。
