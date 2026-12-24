@@ -9,7 +9,7 @@ import { gunzipSync } from 'node:zlib'
 import pkg from '../package.json' with { type: 'json' }
 
 const run = promisify(execFile)
-const releaseUrl = `https://github.com/yuzigewmy/agh-plugin-skypilot/releases/download/v${pkg.version}/SkyPilot-companion-${pkg.version}-darwin-arm64.tar.gz`
+const releaseUrl = `https://github.com/yuzigewmy/skypilot/releases/download/v${pkg.version}/SkyPilot-companion-${pkg.version}-darwin-arm64.tar.gz`
 const directories = ['SkyPilot.app/', 'SkyPilot.app/Contents/', 'SkyPilot.app/Contents/MacOS/',
   'SkyPilot.app/Contents/Resources/', 'SkyPilot.app/Contents/_CodeSignature/']
 const executable = 'SkyPilot.app/Contents/MacOS/SkyPilot'

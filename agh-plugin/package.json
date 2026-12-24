@@ -5,7 +5,7 @@
   "license": "UNLICENSED",
   "repository": {
     "type": "git",
-    "url": "https://github.com/yuzigewmy/agh-plugin-skypilot"
+    "url": "https://github.com/yuzigewmy/skypilot"
   },
   "engines": { "node": ">=24.10", "agh": ">=0.1.0 <1.0.0" },
   "exports": { ".": "./dist/index.mjs" },
@@ -19,6 +19,18 @@
   },
   "agnes": {
     "provides": ["service", "ui"],
+    "metadata": {
+      "displayName": "Skypilot",
+      "summary": "A voice and screen assistant for Apple silicon Macs running macOS 14 or later.",
+      "description": "Configure voice and action models in AGH, then launch Skypilot from the sidebar to ask about your screen and operate desktop apps.",
+      "locales": {
+        "zh-CN": {
+          "displayName": "Skypilot",
+          "summary": "语音和屏幕助手，适用于搭载 Apple 芯片、运行 macOS 14 或更高版本的 Mac。",
+          "description": "在 AGH 专项模型中配置语音和执行模型，从侧栏启动 Skypilot，即可就屏幕内容提问或操作桌面应用。"
+        }
+      }
+    },
     "plugins": [
       {
         "id": "ext:yuzigewmy.skypilot/main",
@@ -31,10 +43,10 @@
           {
             "id": "desktop-companion",
             "placement": "sidebar",
-            "title": { "en": "SkyPilot", "zh-CN": "SkyPilot" },
+            "title": { "en": "Skypilot", "zh-CN": "Skypilot" },
             "markdown": {
-              "en": "Configure **SkyPilot** in model settings, then launch the macOS companion from the sidebar.",
-              "zh-CN": "在专项模型中配置 **SkyPilot**，然后从侧栏启动 macOS 伴生应用。"
+              "en": "Configure **Skypilot** in model settings, then launch the macOS companion from the sidebar.",
+              "zh-CN": "在专项模型中配置 **Skypilot**，然后从侧栏启动 macOS 伴生应用。"
             }
           }
         ],

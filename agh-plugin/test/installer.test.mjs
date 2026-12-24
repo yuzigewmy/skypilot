@@ -11,7 +11,7 @@ import test from 'node:test'
 import { gzipSync } from 'node:zlib'
 import { createInstaller, validateArchive, validateRelease, verifyApp } from '../src/installer.mjs'
 
-const url = 'https://github.com/yuzigewmy/agh-plugin-skypilot/releases/download/v0.1.0/SkyPilot-companion-0.1.0-darwin-arm64.tar.gz'
+const url = 'https://github.com/yuzigewmy/skypilot/releases/download/v0.1.0/SkyPilot-companion-0.1.0-darwin-arm64.tar.gz'
 const app = 'SkyPilot.app'
 const executable = 'Contents/MacOS/SkyPilot'
 const entries = [

@@ -22,6 +22,7 @@ import {
   emptyLock, hashDirectory, lockState, parseSource, readLock, writeLock,
 } from '../../../agnes-harness/packages/package-manager/src/index.js'
 import { decodeRuntimeTargetArtifact, type RuntimeTargetArtifact } from '../../../agnes-harness/packages/plugin-runtime/src/host/index.js'
+import { resolvePluginMetadata } from '../../../agnes-harness/packages/protocol/src/configs.js'
 import type { Client } from '../../../agnes-harness/packages/sdk/src/index.node.js'
 import { companionClient } from '../../../agnes-harness/packages/web/src/declarative-ui/companion-client.js'
 import { createWorkerServiceAuthority } from '../../../agnes-harness/packages/worker-runtime/src/service-authority.js'
@@ -45,7 +46,7 @@ vi.mock('../../../agnes-harness/packages/package-manager/src/index.js', async or
 
 const profile = 'local-dev'
 const agnesVersion = '0.1.0'
-const repository = 'yuzigewmy/agh-plugin-skypilot'
+const repository = 'yuzigewmy/skypilot'
 const commit = '1'.repeat(40)
 const source = parseSource(`git:https://github.com/${repository}.git#${commit}`)
 const artifact = join(scratch(), 'candidate')
@@ -113,6 +114,10 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
   expect(blockers).toEqual([])
   const treeIntegrity = hashDirectory(artifact, { exclude: [] })
   await pm.install(profileDir, source, { expectedIntegrity: integrity })
+  const [item] = (await pm.inventory(profileDir)).packages
+  for (const locale of ['en', 'zh-CN'] as const) {
+    expect(resolvePluginMetadata(item.entry.metadata, locale)?.displayName).toBe('Skypilot')
+  }
   expect((await project()).entries).toEqual([])
   await pm.trust(profileDir, id, { integrity, capabilityHash })
   await pm.enable(profileDir, id, true)
@@ -121,7 +126,9 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
     packageId: id, repository, commit, version: pkg.version, integrity, treeIntegrity, capabilityHash,
     rowId: row.id, exportName: row.export, companion: 'skypilot',
   })
-  expect((await project()).entries).toMatchObject([{ companion: 'skypilot', rowId: row.id }])
+  expect((await project()).entries).toMatchObject([{
+    companion: 'skypilot', rowId: row.id, title: { en: 'Skypilot', 'zh-CN': 'Skypilot' },
+  }])
 
   const pinId = activeRuntimePinId({ packageId: id, integrity })
   const { snapshot } = await pm.pinRuntimeSnapshot(profileDir, {

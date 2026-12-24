@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const name = '@yuzigewmy/skypilot'
-const url = 'https://github.com/yuzigewmy/agh-plugin-skypilot'
+const url = 'https://github.com/yuzigewmy/skypilot'
 const submitter = 96230222
 const stable = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/
 const catalog = ['README.md', 'README.zh-CN.md', 'docs/index.json', 'plugins.txt']
@@ -52,10 +52,10 @@ function addRelease(text, release, update) {
   }
   const row = {
     name,
-    title: { en: 'SkyPilot', 'zh-cn': 'SkyPilot' },
+    title: { en: 'Skypilot', 'zh-cn': 'Skypilot' },
     description: {
-      en: 'Launch the SkyPilot voice companion on Apple silicon Macs running macOS 14 or later.',
-      'zh-cn': '在搭载 Apple 芯片且运行 macOS 14 或更高版本的 Mac 上启动 SkyPilot 语音伴生应用。',
+      en: 'Use voice to ask about your screen and control desktop apps on Apple silicon Macs running macOS 14 or later.',
+      'zh-cn': '通过语音询问屏幕内容或操作桌面应用。需要 Apple 芯片 Mac 和 macOS 14 或更高版本。',
     },
     repository: { url }, versions: [release],
   }

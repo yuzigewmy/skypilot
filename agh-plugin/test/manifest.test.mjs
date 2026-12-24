@@ -5,7 +5,7 @@ import test from 'node:test'
 const read = name => JSON.parse(readFileSync(new URL(`../${name}`, import.meta.url), 'utf8'))
 
 test('market proof binds the submitter to the package owner and repository', () => {
-  const repository = 'https://github.com/yuzigewmy/agh-plugin-skypilot'
+  const repository = 'https://github.com/yuzigewmy/skypilot'
   const pkg = read('package.json')
   assert.equal(pkg.name, '@yuzigewmy/skypilot')
   assert.equal(pkg.version, '0.1.0')
@@ -30,7 +30,9 @@ test('the reviewed backend row declares a host-rendered sidebar entry', () => {
   const [entry] = row.uiEntries
   assert.equal(entry.id, 'desktop-companion')
   assert.equal(entry.placement, 'sidebar')
-  assert.equal(entry.title.en, 'SkyPilot')
+  assert.deepEqual(entry.title, { en: 'Skypilot', 'zh-CN': 'Skypilot' })
+  assert.equal(pkg.agnes.metadata.displayName, 'Skypilot')
+  assert.equal(pkg.agnes.metadata.locales['zh-CN'].displayName, 'Skypilot')
   assert.ok(entry.markdown.en.trim())
   assert.ok(entry.markdown['zh-CN'].trim())
 })

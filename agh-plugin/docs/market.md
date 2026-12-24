@@ -1,16 +1,18 @@
-# SkyPilot 市场投稿准备
+# Skypilot 市场投稿准备
 
 当前插件使用 `UNLICENSED`，仅允许隔离测试。公开发行前须获得再分发许可、提交对应的根 `LICENSE`，并人工确认依赖声明和首个支持扩展 API `^5.33.0` 的正式 AGH 版本。许可证声明和文件存在性检查无法证明已获授权。
 
-源码统一在 `yuzigewmy/skypilot` 维护。以下命令从 `skypilot/agh-plugin` 执行。市场只读取发行提交根目录的插件文件。现有清单和安装器保留原定的发行地址，当前该地址由已归档的私有开发仓库占用。正式发行前可给归档改名，再在预留地址建立仅存放发行文件的公开仓库。开发和测试无需访问旧仓库。
+源码和发行包使用同一个公开仓库 [yuzigewmy/skypilot](https://github.com/yuzigewmy/skypilot)。以下命令从 `skypilot/agh-plugin` 执行。中英文市场标题、安装后的 `agnes.metadata.displayName` 和侧栏标题均为 `Skypilot`。市场要求保留技术包名 `@yuzigewmy/skypilot`。
+
+市场从版本标签对应的提交根目录读取插件。请将 `scripts/stage.mjs` 的输出作为独立发行提交的根目录，审核文件后在该提交上打标签。保持 `main` 的源码布局，避免直接给源码提交打发行标签。原生伴生包上传至同一标签的 GitHub Release。
 
 ## 候选与市场基准
 
 正式流程由 [release.mjs](../scripts/release.mjs) 审核发行包。通过离线载入、构建内容和原生发行验证后，调用 [market.mjs](../scripts/market.mjs) 的 `prepareMarketPatch({ market, plugin, tag, commit })`。
 
-- `plugin` 指向独立的发行包 Git 仓库。稳定 tag 采用 `vX.Y.Z`，解引用后的提交必须等于已审核的 `commit`。脚本从该提交读取根 `package.json`、`agh.market.json` 和 `LICENSE`。投稿证明须授权 GitHub 数字账号 `96230222`。发布树不得包含链接、子模块、`node_modules` 或 `fixtures/out`。
+- `plugin` 指向包含发行提交和标签的本地 Git 仓库。稳定 tag 采用 `vX.Y.Z`，解引用后的提交必须等于已审核的 `commit`。脚本从该提交读取根 `package.json`、`agh.market.json` 和 `LICENSE`。投稿证明须授权 GitHub 数字账号 `96230222`。发布树不得包含链接、子模块、`node_modules` 或 `fixtures/out`。
 - `market` 指向已核对过的 [AGH 市场上游](https://github.com/AgnesAI-Labs/agh-plugin-market) 本地 Git 仓库。准备投稿时以最新可信的 `main` 为基准。脚本会在临时克隆中执行该仓库 `HEAD` 的工具，请核对来源和提交。
-- 公开仓库 `https://github.com/yuzigewmy/agh-plugin-skypilot` 须具有 GitHub Topic `agh-plugin`，匿名访问的同名 tag 须指向同一提交。缺少公开证据、无法访问 GitHub 或触发限流时，校验会失败。
+- 公开仓库 `https://github.com/yuzigewmy/skypilot` 须具有 GitHub Topic `agh-plugin`，匿名访问的同名 tag 须指向同一提交。缺少公开证据、无法访问 GitHub 或触发限流时，校验会失败。
 
 首次上架只向 `plugins.txt` 添加仓库 URL，在 `docs/index.json` 末尾添加带 `en` 和 `zh-cn` 的条目。更新须高于全部已列版本，保留历史记录，追加对应的 `# pin` 行。每个版本使用提交者的 Unix 秒数 `%ct`，保留清单中的 `engines.agh` 原文及 `agnes.provides` 的顺序。
 

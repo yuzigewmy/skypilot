@@ -8,7 +8,7 @@ import { prepareMarketPatch } from '../scripts/market.mjs'
 
 const sibling = resolve(import.meta.dirname, '../../../agh-plugin-market')
 const market = existsSync(sibling) ? sibling : resolve(import.meta.dirname, '../../../work/agh-audit/market')
-const source = 'https://github.com/yuzigewmy/agh-plugin-skypilot'
+const source = 'https://github.com/yuzigewmy/skypilot'
 const epoch = 1795086102
 const env = {
   PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
@@ -67,7 +67,7 @@ function github(t, { plugin, commit, tag }) {
     const preload = join(plugin, 'github.mjs')
     writeFileSync(preload, `
       const routes = ${JSON.stringify(routes)}
-      const prefix = 'https://api.github.com/repos/yuzigewmy/agh-plugin-skypilot/'
+      const prefix = 'https://api.github.com/repos/yuzigewmy/skypilot/'
       globalThis.fetch = async (url, options) => {
         if (!url.startsWith(prefix) || new Headers(options.headers).has('authorization')) throw Error('Unexpected request')
         return Response.json(routes[url.slice(prefix.length)])
@@ -131,12 +131,15 @@ test('projects the tag, checks the public Topic and pin, and returns only the fo
   const entry = after.plugins.pop()
   assert.deepEqual(after, before)
   assert.equal(read(copy, 'plugins.txt'), sources + source + '\n')
-  assert.ok(entry.title['zh-cn'] && entry.description['zh-cn'])
+  assert.deepEqual(entry.title, { en: 'Skypilot', 'zh-cn': 'Skypilot' })
+  assert.ok(entry.description['zh-cn'])
   assert.deepEqual(entry.versions, [{
     version: '1.2.3', publishTimestamp: epoch, source: { type: 'git', url: source, commit },
     engines: { agh: '>=0.2.0   <0.3.0' }, provides: ['ui', 'service'],
   }])
-  for (const name of ['README.md', 'README.zh-CN.md']) assert.ok(read(copy, name).includes('@yuzigewmy/skypilot'))
+  for (const name of ['README.md', 'README.zh-CN.md']) {
+    assert.ok(read(copy, name).includes('[Skypilot](' + source + ') | `@yuzigewmy/skypilot`'))
+  }
   routes.topics.names = []
   await assert.rejects(prepareMarketPatch(input), /required GitHub Topic agh-plugin/)
   routes.topics.names = ['agh-plugin']

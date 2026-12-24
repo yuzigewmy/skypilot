@@ -94,7 +94,7 @@ sha256="$(shasum -a 256 "$archive" | cut -d ' ' -f1)"
 cat > "$stage/companion.json" <<EOF
 {
   "version":"$version","platform":"darwin","arch":"arm64",
-  "url":"https://github.com/yuzigewmy/agh-plugin-skypilot/releases/download/v$version/$filename",
+  "url":"https://github.com/yuzigewmy/skypilot/releases/download/v$version/$filename",
   "size":$size,"sha256":"$sha256",
   $identity
 }
