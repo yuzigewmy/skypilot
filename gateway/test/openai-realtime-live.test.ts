@@ -92,19 +92,26 @@ it("pins GA, enables transcription and server VAD, converts PCM and waits for co
   adapter.close();
 });
 
-it("deletes only acknowledged old images and preserves user text", async () => {
-  const { adapter, socket, setup } = fixture();
+it("keeps the two newest acknowledged screenshots across a long session with silent scrolling", async () => {
+  let frame = screen;
+  const { adapter, socket, setup, onUsage } = fixture({ latestFrame: () => frame });
   await setup();
-  const ids = [];
-  for (const text of ["first", "second", "third"]) {
+  const ids: string[] = [];
+  for (let turn = 1; turn <= 128; turn++) {
+    const text = `turn-${turn}`;
+    frame = { ...screen, frameId: turn, captureNtpMs: turn * 10, jpegBase64: `page-${turn}` };
     adapter.sendText(text);
     const image = socket.sent.at(-1)!.item;
     ids.push(image.id);
+    expect(image.content[0].image_url).toBe("data:image/jpeg;base64," + frame.jpegBase64);
     expect(socket.sent.at(-2)?.item.content).toEqual([{ type: "input_text", text }]);
     socket.acknowledge(image.id);
     socket.respond(text);
   }
-  expect(socket.all("conversation.item.delete")).toEqual([{ type: "conversation.item.delete", item_id: ids[0] }]);
+  expect(socket.all("conversation.item.delete")).toEqual(
+    ids.slice(0, -2).map(item_id => ({ type: "conversation.item.delete", item_id })),
+  );
+  expect(onUsage).toHaveBeenCalledTimes(ids.length);
   adapter.close();
 });
 

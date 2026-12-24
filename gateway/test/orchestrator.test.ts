@@ -929,6 +929,49 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await client.close();
     });
 
+    it("uses the current repository and PR rows after silent scrolling while Live video is throttled", async () => {
+      const live = new MockLiveAdapter();
+      const rows = [
+        { goal: "点击 Agnes Harness 仓库", page: "other-repo/agnes-harness", y: 440 },
+        { goal: "点击第一个 PR", page: "pr-search/first-pr", y: 320 },
+      ];
+      // The old row at y=200 now contains another repository or the PR search field.
+      const cua = new ScriptedCuaAdapter(rows.map(({ page, y }) => (req: CuaTurnRequest) => ({
+        interactionId: page, calls: [{ id: page, name: "click",
+          args: { x: 410, y: req.screenshot?.dataBase64 === page ? y : 200, done: true } }],
+      })));
+      gateway = createGatewayServer({
+        ...options, liveFactory: () => live, cuaFactory: () => cua, liveFrameMinIntervalMs: 60_000,
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      client.send(start);
+      await client.waitFor("session.ready");
+      const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, displayGeneration: 1,
+        widthPx: 1440, heightPx: 900, jpegBase64: "before" } as const;
+      client.send(frame);
+      await waitForCondition(() => live.videoFrames.length === 1);
+      const { latestFrame } = live.connectCalls[0]!;
+      for (const [i, { goal, page, y }] of rows.entries()) {
+        const frameId = i + 2;
+        client.send({ ...frame, frameId, captureNtpMs: frameId * 100, jpegBase64: page,
+          changedRect: { x1: 100, y1: 100, x2: 900, y2: 900 }, busyAnimation: true });
+        await waitForCondition(() => latestFrame!()?.frameId === frameId);
+        live.callbacks!.onToolCall!([{ id: page, name: "run_desktop_automation", args: { goal }, basis: frame }]);
+        const inspect = await client.waitFor("command.dispatch");
+        expect(inspect).toMatchObject({ basisFrameId: frameId, action: { kind: "inspect" } });
+        client.send({ type: "command.result", commandId: inspect.commandId, status: "ok" });
+        const click = await client.waitFor("command.dispatch");
+        expect(click).toMatchObject({ basisFrameId: frameId, action: { kind: "click", point: { x: 410, y } } });
+        client.send({ type: "command.result", commandId: click.commandId, status: "ok",
+          actionCompletedAtNtpMs: frameId * 100 + 10 });
+        await waitForCondition(() => live.toolResponses.length === i + 1);
+      }
+      expect(live.videoFrames).toEqual(["before"]);
+      expect(cua.requests.map(req => req.goal)).toEqual(rows.map(row => row.goal));
+      expect(client.drainReceived().some(e => e.type === "command.dispatch")).toBe(false);
+      await client.close();
+    });
+
     it("inspects before each task and skips a late pre-click capture on the next task", async () => {
       const live = new MockLiveAdapter();
       const click = () => ({ interactionId: "step", calls: [
