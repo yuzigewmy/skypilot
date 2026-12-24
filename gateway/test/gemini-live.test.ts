@@ -148,7 +148,7 @@ it("does not dispatch a managed tool without an ID, declared name or required in
   await setup();
   socket.receive({ toolCall: { functionCalls: [
     { ...call, id: undefined }, { ...call, name: undefined }, { ...call, name: "unavailable" },
-    { ...call, args: {} }, { ...call, args: [] }, { ...call, args: { goal: " " } },
+    { ...call, args: {} }, { ...call, args: [] }, { ...call, name: "inspect_active_window", args: null }, { ...call, args: { goal: " " } },
   ] } });
   expect(callbacks.onToolCall).not.toHaveBeenCalled();
   socket.receive(tool);

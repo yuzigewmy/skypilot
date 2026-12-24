@@ -43,6 +43,22 @@ export interface LiveToolCall {
   args: Record<string, unknown>;
 }
 
+// Managed providers can only dispatch calls for tools offered on this connection.
+export function validatedLiveCall(
+  id: unknown, name: unknown, args: unknown, tools = LIVE_COPILOT_TOOLS,
+): LiveToolCall | undefined {
+  if (typeof id !== "string" || !id.trim() || typeof name !== "string") return;
+  const tool = tools.find(entry => entry.name === name);
+  if (!tool || !args || typeof args !== "object" || Array.isArray(args)) return;
+  const values = args as Record<string, unknown>;
+  for (const key of tool.parameters?.required ?? []) {
+    const value = values[key];
+    if (value == null || (tool.parameters?.properties?.[key]?.type === Type.STRING &&
+      (typeof value !== "string" || !value.trim()))) return;
+  }
+  return { id, name, args: values };
+}
+
 export interface LiveToolResponseItem {
   id: string;
   name: string;
@@ -613,17 +629,11 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       const mappedCalls: LiveToolCall[] = [];
       for (const fc of msg.toolCall.functionCalls) {
         if (this.managed) {
-          const tools = this.connectOptions?.tools ?? LIVE_COPILOT_TOOLS;
-          const tool = tools.find(entry => entry.name === fc?.name);
-          if (!tool || typeof fc.id !== "string" || !fc.id.trim() || this.calls.has(fc.id)) continue;
-          const args = fc.args ?? {};
-          if (typeof args !== "object" || Array.isArray(args) || tool.parameters?.required?.some(key => {
-            const value = args[key];
-            return tool.parameters?.properties?.[key]?.type === Type.STRING
-              ? typeof value !== "string" || !value.trim()
-              : value == null;
-          })) continue;
-          this.calls.set(fc.id, true);
+          const call = validatedLiveCall(fc?.id, fc?.name, fc?.args === undefined ? {} : fc.args, this.connectOptions?.tools);
+          if (!call || this.calls.has(call.id)) continue;
+          this.calls.set(call.id, true);
+          mappedCalls.push(call);
+          continue;
         }
         mappedCalls.push({
           id: fc.id ?? `call_${crypto.randomUUID()}`,
