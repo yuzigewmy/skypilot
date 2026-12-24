@@ -261,6 +261,39 @@ function socketPair() {
   return { socket, sent }
 }
 
+test('a legacy Qwen profile keeps its URL-bound key and handshake after an execution model edit', async () => {
+  const { socket, sent } = socketPair()
+  const live = { wsUrl, model: 'qwen3.8-omni-flash-realtime', voice: 'Test', vadMs: 900 }
+  const { open, input, key, path, stateDirectory } = fixture({
+    webSocketFactory(url, options) {
+      assert.equal(url, wsUrl + '?model=' + live.model)
+      assert.equal(options.headers.Authorization, 'Bearer legacy-live')
+      queueMicrotask(() => {
+        socket.emit('message', '{"type":"session.created"}')
+        socket.emit('message', '{"type":"session.updated"}')
+      })
+      return socket
+    },
+  })
+  const keyRef = key('live', wsUrl, 'legacy-live')
+  const { keyRef: manualRef, ...manual } = input.manual
+  fs.renameSync(path(keyRef, 'pending'), path(keyRef))
+  fs.renameSync(path(manualRef, 'pending'), path(manualRef))
+  const file = join(stateDirectory, 'models.json')
+  writeFileSync(file, JSON.stringify({ ...input, live: { ...live, keyRef }, revision: 4 }))
+  const { hasKey, ...saved } = open().config().live
+  assert.equal(hasKey, true)
+  assert.deepEqual(saved, live)
+  assert.equal(open().save({ revision: 4, mode: 'reuse', live: saved, manual,
+    reuse: { ...reuse, thinking: 'low' } }).action, 'saved')
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).live, { ...live, keyRef })
+  const adapter = open().snapshot().liveFactory()
+  await adapter.connect({ callbacks: {} })
+  adapter.close()
+  assert.equal(sent[0].session.voice, live.voice)
+  assert.equal(sent[0].session.turn_detection.silence_duration_ms, live.vadMs)
+})
+
 test('Live probes use only explicit workspace settings, synthetic media and close on cancellation', async () => {
   const sockets = []
   const { models, input, lifetime } = fixture({

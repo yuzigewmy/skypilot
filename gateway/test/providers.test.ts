@@ -322,6 +322,66 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(adapter.isOpen()).toBe(false);
   });
 
+  it("delivers a Qwen desktop request once and ignores its late result after barge-in and reconnect", async () => {
+    const sockets: FakeRealtimeSocket[] = [];
+    const adapter = new QwenOmniLiveAdapter({
+      apiKey: "synthetic",
+      wsUrl: "wss://llm-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+      webSocketFactory: () => {
+        const socket = new FakeRealtimeSocket();
+        sockets.push(socket);
+        queueMicrotask(() => {
+          socket.emit("open");
+          socket.serverEmit({ type: "session.created" });
+          socket.serverEmit({ type: "session.updated" });
+        });
+        return socket;
+      },
+    });
+    const calls: string[] = [];
+    const cancelled: string[] = [];
+    const audio: string[] = [];
+    const connect = () => adapter.connect({
+      callbacks: {
+        onToolCall: (items) => calls.push(...items.map(item => item.id)),
+        onToolCallCancellation: (ids) => cancelled.push(...ids),
+        onAudio: (chunk) => audio.push(chunk),
+      },
+    });
+    await connect();
+    const first = sockets[0]!;
+    const request = {
+      call_id: "maps", name: "run_desktop_automation",
+      arguments: JSON.stringify({ goal: "在地图输入框中输入上海" }),
+    };
+    const item = { type: "function_call", ...request };
+    first.serverEmit({ type: "input_audio_buffer.speech_started" });
+    first.serverEmit({ type: "response.created" });
+    first.serverEmit({ type: "response.function_call_arguments.done", ...request });
+    first.serverEmit({ type: "response.output_item.done", item });
+    first.serverEmit({ type: "response.done", response: { output: [item] } });
+    expect(calls).toEqual(["maps"]);
+
+    first.serverEmit({ type: "input_audio_buffer.speech_started" });
+    expect(cancelled).toEqual(["maps"]);
+    const result = { id: "maps", name: request.name, response: { status: "ok" } };
+    const sent = first.sentPayloads.length;
+    adapter.sendToolResponse([result]);
+    expect(first.sentPayloads).toHaveLength(sent);
+
+    await connect();
+    const second = sockets[1]!;
+    const initial = second.sentPayloads.length;
+    adapter.sendToolResponse([result]);
+    expect(second.sentPayloads).toHaveLength(initial);
+    first.serverEmit({ type: "response.audio.delta", delta: "old" });
+    first.serverEmit({ type: "response.done", response: { output: [item] } });
+    second.serverEmit({ type: "response.audio.delta", delta: "current" });
+    expect(audio).toEqual(["current"]);
+    expect(calls).toEqual(["maps"]);
+    adapter.close();
+  });
+
   it("drives multi-turn Gpt62SolCuaAdapter tool calls, prunes historical screenshots, and falls back if reasoning_effort is unsupported", async () => {
     expect(resolveOpenAiChatCompletionsUrl("https://www.yydsapi.uno")).toBe(
       "https://www.yydsapi.uno/v1/chat/completions",
