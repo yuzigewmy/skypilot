@@ -110,7 +110,7 @@ struct ProtocolAndFenceTests {
         }
     }
 
-    @Test("ClientEnvelope round-trips all 8 message types and rejects invalid decoded display dimensions")
+    @Test("ClientEnvelope round-trips each message type and rejects invalid decoded display dimensions")
     func clientEnvelopeRoundTripsAllCasesAndExactJSONShape() throws {
         let display = DisplayGeometry(
             id: 69733382,
@@ -147,6 +147,10 @@ struct ProtocolAndFenceTests {
             (
                 .mediaAudioEnd,
                 "media.audio_end"
+            ),
+            (
+                .mediaPlayed(playbackId: "chunk-1"),
+                "media.played"
             ),
             (
                 .mediaFrame(
@@ -521,7 +525,7 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ServerEnvelope Wire Tests
 
-    @Test("ServerEnvelope round-trips all 7 message types with TranscriptRole and flattened command.dispatch")
+    @Test("ServerEnvelope round-trips each message type with TranscriptRole and flattened command.dispatch")
     func serverEnvelopeRoundTripsAllCasesWithFlattenedCommandDispatch() throws {
         let dispatchPayload = CommandDispatchPayload(
             commandId: "cmd_42",
@@ -544,6 +548,10 @@ struct ProtocolAndFenceTests {
             ),
             (
                 .voiceAudio(pcm24Base64: "AQIDBA=="),
+                "voice.audio"
+            ),
+            (
+                .voiceAudio(pcm24Base64: "AQIDBA==", playbackId: "chunk-1"),
                 "voice.audio"
             ),
             (
@@ -581,6 +589,11 @@ struct ProtocolAndFenceTests {
             let raw = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
             #expect(raw["type"] as? String == expectedType)
 
+            if case let .voiceAudio(_, id) = envelope {
+                #expect(raw["playbackId"] as? String == id)
+                #expect(raw.keys.contains("playbackId") == (id != nil))
+            }
+
             if expectedType == "command.dispatch" {
                 #expect(raw["commandId"] as? String == "cmd_42")
                 #expect(raw["basisFrameId"] as? Int == 19)
@@ -594,6 +607,17 @@ struct ProtocolAndFenceTests {
 
             let decoded = try decoder.decode(ServerEnvelope.self, from: data)
             #expect(decoded == envelope)
+        }
+
+        for invalid in ["", String(repeating: "x", count: 257)] {
+            #expect(throws: DecodingError.self) {
+                try decoder.decode(ServerEnvelope.self, from: encoder.encode(
+                    ServerEnvelope.voiceAudio(pcm24Base64: "AQIDBA==", playbackId: invalid)
+                ))
+            }
+            #expect(throws: DecodingError.self) {
+                try decoder.decode(ClientEnvelope.self, from: encoder.encode(ClientEnvelope.mediaPlayed(playbackId: invalid)))
+            }
         }
 
         #expect(TranscriptRole.user.rawValue == "user")

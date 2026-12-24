@@ -291,6 +291,7 @@ public final class SessionCoordinator: ObservableObject {
         case capturedFrame(CapturedScreenFrame)
         case humanInterruption(InterruptionScope, observedAtNtpMs: Int64)
         case serverEnvelope(ServerEnvelope)
+        case audioPlayed(String)
         case transportDisconnected(String?)
     }
 
@@ -1445,6 +1446,9 @@ public final class SessionCoordinator: ObservableObject {
         case let .serverEnvelope(envelope):
             await handleServerEnvelope(envelope)
 
+        case let .audioPlayed(id):
+            sendOutboundAsync(.mediaPlayed(playbackId: id))
+
         case let .transportDisconnected(reason):
             let message = lastSessionErrorMessage
                 ?? (reason.map { "Disconnected: \($0)" } ?? "Disconnected")
@@ -1612,9 +1616,16 @@ public final class SessionCoordinator: ObservableObject {
             launcherPanel.updateStatusText(statusMessage)
             updateSystemOnlyAudioDrainLoopState()
 
-        case let .voiceAudio(pcm24Base64):
+        case let .voiceAudio(pcm24Base64, playbackId):
             if let pcmData = Data(base64Encoded: pcm24Base64), !pcmData.isEmpty {
-                voiceEngine.enqueuePlaybackPCM24(pcmData)
+                if let playbackId, let continuation = eventContinuation {
+                    // A late completion belongs to this session's stream, never its successor.
+                    voiceEngine.enqueuePlaybackPCM24(pcmData) {
+                        continuation.yield(.audioPlayed(playbackId))
+                    }
+                } else {
+                    voiceEngine.enqueuePlaybackPCM24(pcmData)
+                }
                 screenAudioMixer.flush()
             }
 

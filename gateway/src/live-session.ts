@@ -1,3 +1,4 @@
+import type { RecordedFrame } from "./frame-fence.js";
 import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import type { RealtimeWebSocketFactory } from "./qwen-omni-live.js";
@@ -37,7 +38,10 @@ export const SKYPILOT_LIVE_SYSTEM_INSTRUCTION = [
   "Keep spoken responses warm, concise, and immediately actionable.",
 ].join("\n");
 
+export type LiveFrameBasis = Pick<RecordedFrame, "frameId" | "displayGeneration" | "captureNtpMs">;
+
 export interface LiveToolCall {
+  basis?: LiveFrameBasis | null;
   id: string;
   name: string;
   args: Record<string, unknown>;
@@ -67,13 +71,13 @@ export interface LiveToolResponseItem {
 
 export interface LiveAdapterCallbacks {
   onReady?: () => void;
-  onAudio?: (pcm24Base64: string) => void;
+  onAudio?: (pcm24Base64: string, playbackId?: string) => void;
   onTranscript?: (event: {
     role: "user" | "assistant";
     text: string;
     final: boolean;
   }) => void;
-  onInterrupted?: () => void;
+  onInterrupted?: (replacementText?: string) => void;
   onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean) => void;
   onToolCall?: (calls: LiveToolCall[]) => void;
   onToolCallCancellation?: (ids: string[]) => void;
@@ -90,6 +94,8 @@ export interface LiveConnectOptions {
   voiceName?: string;
   resumptionHandle?: string;
   tools?: typeof LIVE_COPILOT_TOOLS;
+  latestFrame?: () => RecordedFrame | null;
+  afterToolFrame?: (basis: LiveFrameBasis, signal: AbortSignal) => Promise<RecordedFrame | null>;
   callbacks: LiveAdapterCallbacks;
 }
 
@@ -98,7 +104,9 @@ export interface LiveModelAdapter {
   connect(options: LiveConnectOptions): Promise<void>;
   sendAudio(pcm16Base64: string, sampleRate?: number): Promise<void> | void;
   sendAudioEnd(): Promise<void> | void;
-  sendVideoFrame(jpegBase64: string, mimeType?: string): Promise<void> | void;
+  readonly primeScreenOnConnect?: boolean;
+  acknowledgePlayback?(playbackId: string): void;
+  sendVideoFrame(jpegBase64: string, mimeType?: string, basis?: LiveFrameBasis): Promise<void> | void;
   sendText(text: string): Promise<void> | void;
   sendToolResponse(responses: LiveToolResponseItem[]): Promise<void> | void;
   close(): Promise<void> | void;
@@ -137,6 +145,9 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private readonly ai?: Pick<GoogleGenAI, "live">;
   private readonly managed?: Gemini4LiveAdapterOptions;
   private nextFrameAt = 0;
+  private sentFrame: LiveFrameBasis | null = null;
+  private turnFrame?: LiveFrameBasis | null;
+  get primeScreenOnConnect(): boolean { return !!this.managed; }
   private readonly calls = new Map<string, boolean>();
   private userTranscriptFinal = false;
   private suppressRetry = false;
@@ -224,6 +235,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   public async sendVideoFrame(
     jpegBase64: string,
     mimeType = "image/jpeg",
+    basis?: LiveFrameBasis,
   ): Promise<void> {
     await this.enqueueOutbound(async () => {
       if (this.explicitlyClosed) {
@@ -240,6 +252,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         const now = Date.now();
         if (now < this.nextFrameAt) return;
         this.nextFrameAt = now + 1000;
+        this.sentFrame = basis ?? null;
       }
       this.session.sendRealtimeInput({
         video: {
@@ -257,7 +270,10 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         return;
       }
       this.armIdleWatchdog();
-      if (this.managed) this.userTranscriptFinal = true;
+      if (this.managed) {
+        this.userTranscriptFinal = true;
+        this.turnFrame = this.sentFrame;
+      }
       active.sendRealtimeInput({
         text,
       });
@@ -442,6 +458,8 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     const send = (message: unknown) => socket.send(JSON.stringify(message));
     this.calls.clear();
     this.nextFrameAt = 0;
+    this.sentFrame = null;
+    this.turnFrame = undefined;
     this.userTranscriptFinal = this.suppressRetry = false;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => fail("setup timed out"), 15_000);
@@ -529,6 +547,10 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     }
 
     const content = msg.serverContent;
+    if (this.managed && this.turnFrame === undefined &&
+        (content?.inputTranscription || content?.modelTurn || content?.interactionStatus === InteractionStatus.IN_PROGRESS)) {
+      this.turnFrame = this.sentFrame;
+    }
     if (this.managed && (content?.interrupted || content?.waitingForInput ||
       (content?.turnCompleteReason && content.turnCompleteReason !== "TURN_COMPLETE_REASON_UNSPECIFIED") ||
       msg.toolCall || msg.toolCallCancellation)) this.suppressRetry = true;
@@ -619,6 +641,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
           const pending = Array.from(this.calls.values()).includes(true);
           callbacks.onInteractionStatus?.("IDLE", this.userTranscriptFinal && !this.suppressRetry && !pending);
           this.userTranscriptFinal = this.suppressRetry = false;
+          if (!msg.toolCall) this.turnFrame = undefined;
         } else {
           callbacks.onInteractionStatus?.("IDLE");
         }
@@ -631,6 +654,9 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         if (this.managed) {
           const call = validatedLiveCall(fc?.id, fc?.name, fc?.args === undefined ? {} : fc.args, this.connectOptions?.tools);
           if (!call || this.calls.has(call.id)) continue;
+          if (this.connectOptions?.latestFrame || this.sentFrame) {
+            call.basis = this.turnFrame === undefined ? this.sentFrame : this.turnFrame;
+          }
           this.calls.set(call.id, true);
           mappedCalls.push(call);
           continue;
@@ -644,6 +670,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       if (mappedCalls.length) callbacks.onToolCall?.(mappedCalls);
     }
 
+    if (this.managed && msg.toolCall && content?.interactionStatus === InteractionStatus.IDLE) this.turnFrame = undefined;
     if (msg.toolCallCancellation?.ids && msg.toolCallCancellation.ids.length > 0) {
       if (this.managed) {
         for (const id of msg.toolCallCancellation.ids) this.calls.set(id, false);
@@ -815,9 +842,14 @@ export class LiveSessionSupervisor {
     });
   }
 
+  public acknowledgePlayback(playbackId: string): void {
+    this.adapter?.acknowledgePlayback?.(playbackId);
+  }
+
   public async sendVideoFrame(
     jpegBase64: string,
     mimeType = "image/jpeg",
+    basis?: LiveFrameBasis,
   ): Promise<void> {
     await this.enqueueOutbound(async () => {
       if (this.permanentlyClosed) {
@@ -830,7 +862,7 @@ export class LiveSessionSupervisor {
       if (this.permanentlyClosed || !this.adapter || !this.adapter.isOpen()) {
         return;
       }
-      await this.adapter.sendVideoFrame(jpegBase64, mimeType);
+      await this.adapter.sendVideoFrame(jpegBase64, mimeType, basis);
     });
   }
 
@@ -915,12 +947,12 @@ export class LiveSessionSupervisor {
         }
         baseOptions.callbacks.onReady?.();
       },
-      onAudio: (pcm24Base64) => {
+      onAudio: (pcm24Base64, playbackId) => {
         if (!isCurrentEpoch()) {
           return;
         }
         this.resetIdleWatchdog();
-        baseOptions.callbacks.onAudio?.(pcm24Base64);
+        baseOptions.callbacks.onAudio?.(pcm24Base64, playbackId);
       },
       onTranscript: (ev) => {
         if (!isCurrentEpoch()) {
@@ -929,12 +961,12 @@ export class LiveSessionSupervisor {
         this.resetIdleWatchdog();
         baseOptions.callbacks.onTranscript?.(ev);
       },
-      onInterrupted: () => {
+      onInterrupted: (replacementText) => {
         if (!isCurrentEpoch()) {
           return;
         }
         this.modelInProgress = false;
-        baseOptions.callbacks.onInterrupted?.();
+        baseOptions.callbacks.onInterrupted?.(replacementText);
       },
       onInteractionStatus: (status, completedWithoutTools) => {
         if (!isCurrentEpoch()) {
@@ -1007,6 +1039,8 @@ export class LiveSessionSupervisor {
         : {}),
       voiceName: baseOptions.voiceName,
       tools: baseOptions.tools,
+      latestFrame: baseOptions.latestFrame,
+      afterToolFrame: baseOptions.afterToolFrame,
       ...(this.resumptionHandle ? { resumptionHandle: this.resumptionHandle } : {}),
       callbacks: wrappedCallbacks,
     });
@@ -1020,6 +1054,16 @@ export class LiveSessionSupervisor {
       return null;
     }
 
+    // Passive frames are deliberately dropped while idle. On wake, prime continuous
+    // providers with the current screen before forwarding the first user input.
+    if (instance.primeScreenOnConnect) {
+      const frame = baseOptions.latestFrame?.();
+      if (frame) {
+        const { frameId, displayGeneration, captureNtpMs } = frame;
+        await instance.sendVideoFrame(frame.jpegBase64, "image/jpeg", { frameId, displayGeneration, captureNtpMs });
+        if (!isCurrentEpoch()) return null;
+      }
+    }
     this.opening = null;
     this.adapter = instance;
     this.resetIdleWatchdog();

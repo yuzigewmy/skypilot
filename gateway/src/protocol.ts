@@ -382,6 +382,12 @@ export const MediaAudioEndEnvelopeSchema = z.object({
 });
 export type MediaAudioEndEnvelope = z.infer<typeof MediaAudioEndEnvelopeSchema>;
 
+const playbackId = z.string().min(1).max(256);
+export const MediaPlayedEnvelopeSchema = z.object({
+  type: z.literal("media.played"),
+  playbackId,
+});
+
 export const MediaFrameEnvelopeSchema = z.object({
   type: z.literal("media.frame"),
   frameId: z.number().int().safe().positive(),
@@ -459,6 +465,7 @@ export const ClientEnvelopeSchema = z.discriminatedUnion("type", [
   SessionStartEnvelopeSchema,
   MediaAudioEnvelopeSchema,
   MediaAudioEndEnvelopeSchema,
+  MediaPlayedEnvelopeSchema,
   MediaFrameEnvelopeSchema,
   InputTextEnvelopeSchema,
   InputNackEnvelopeSchema,
@@ -478,6 +485,7 @@ export type SessionReadyEnvelope = z.infer<typeof SessionReadyEnvelopeSchema>;
 export const VoiceAudioEnvelopeSchema = z.object({
   type: z.literal("voice.audio"),
   pcm24Base64: z.string().min(1),
+  playbackId: playbackId.optional(),
 });
 export type VoiceAudioEnvelope = z.infer<typeof VoiceAudioEnvelopeSchema>;
 

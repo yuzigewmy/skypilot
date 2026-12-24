@@ -98,6 +98,7 @@ final class MockVoiceAudioController: VoiceAudioControlling, @unchecked Sendable
     private let lock = NSLock()
     private var _isCapturing = false
     private var _enqueuedPlaybackChunks: [Data] = []
+    private var playbackCompletions: [@Sendable () -> Void] = []
     private var _flushCount = 0
     private var _shutdownCount = 0
     private var chunkHandler: (@Sendable (Data, Float) -> Void)?
@@ -146,8 +147,20 @@ final class MockVoiceAudioController: VoiceAudioControlling, @unchecked Sendable
         lock.unlock()
     }
 
+    func enqueuePlaybackPCM24(_ pcm24Data: Data, onPlayed: (@Sendable () -> Void)?) {
+        lock.withLock {
+            _enqueuedPlaybackChunks.append(pcm24Data)
+            if let onPlayed { playbackCompletions.append(onPlayed) }
+        }
+    }
+
+    func takeCompletion() -> (@Sendable () -> Void)? {
+        lock.withLock { playbackCompletions.isEmpty ? nil : playbackCompletions.removeFirst() }
+    }
+
     func flushPlaybackImmediately() {
         lock.lock()
+        playbackCompletions.removeAll()
         _flushCount += 1
         _enqueuedPlaybackChunks.removeAll()
         lock.unlock()
@@ -992,6 +1005,47 @@ struct SessionCoordinatorClosedLoopTests {
         try await Task.sleep(for: .milliseconds(30), clock: .continuous)
         #expect(h.voice.flushCount == 1)
         #expect(h.voice.enqueuedPlaybackChunks.isEmpty)
+    }
+
+    @Test("Only played, marked audio acknowledges its original session")
+    @MainActor
+    func markedAudioPlaybackReceipts() async throws {
+        let h = makeHarness()
+        defer { Task { @MainActor in await h.coordinator.stopSession() } }
+        try await h.coordinator.startSession()
+        let pcm = "AQIDBA=="
+        h.transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: pcm))
+        h.transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: pcm, playbackId: "played"))
+        h.transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: pcm, playbackId: "flushed"))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while h.voice.enqueuedPlaybackChunks.count < 3 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(h.transport.sentEnvelopes.count == 1)
+        let played = try #require(h.voice.takeCompletion())
+        played()
+        #expect(await h.transport.waitForSentCount(2).last == .mediaPlayed(playbackId: "played"))
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        h.transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: pcm, playbackId: "old-session"))
+        while h.voice.flushCount == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        while h.voice.enqueuedPlaybackChunks.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let stale = try #require(h.voice.takeCompletion())
+        #expect(h.voice.takeCompletion() == nil)
+        await h.coordinator.stopSession()
+        try await h.coordinator.startSession()
+        stale()
+        h.transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: pcm, playbackId: "current"))
+        while h.voice.enqueuedPlaybackChunks.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let current = try #require(h.voice.takeCompletion())
+        current()
+        let sent = await h.transport.waitForSentCount(4)
+        #expect(sent.compactMap { if case let .mediaPlayed(id) = $0 { id } else { nil } } == ["played", "current"])
     }
 
     @Test("Co-pilot platter + ink dispatches update DesktopAnnotationOverlay and emit command.result(.ok)")

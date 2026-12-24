@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
+import { LiveSessionSupervisor } from "../src/live-session.js";
 import { SeedRealtimeLiveAdapter } from "../src/seed-realtime-live.js";
 
 class Socket extends EventEmitter {
@@ -184,4 +185,54 @@ it("never executes a duplicate or interrupted ASR item and accepts the next utte
   socket.receive({ ...asr, item_id: "three" });
   expect(callbacks.onTranscript).toHaveBeenCalledTimes(2);
   adapter.close();
+});
+
+it("keeps the actual Seed response frame when another screen arrives before the tool call", async () => {
+  vi.useFakeTimers();
+  const { adapter, socket, setup, callbacks } = fixture();
+  await setup();
+  const basis = { frameId: 1, displayGeneration: 1, captureNtpMs: 100 };
+  adapter.sendVideoFrame("before", "image/jpeg", basis);
+  socket.receive({ type: "response.created" });
+  vi.advanceTimersByTime(550);
+  adapter.sendVideoFrame("after", "image/jpeg", { frameId: 2, displayGeneration: 2, captureNtpMs: 650 });
+  socket.receive(tool);
+  expect(callbacks.onToolCall.mock.calls[0]?.[0][0].basis).toEqual(basis);
+  adapter.close();
+});
+
+it("primes a resumed session with the current display before the first microphone packet", async () => {
+  vi.useFakeTimers();
+  const sockets: Socket[] = [];
+  const supervisor = new LiveSessionSupervisor({
+    idleTimeoutMs: 1000,
+    liveFactory: () => new SeedRealtimeLiveAdapter({
+      apiKey: "fixture",
+      webSocketFactory: () => {
+        const socket = new Socket();
+        sockets.push(socket);
+        queueMicrotask(() => {
+          socket.emit("open");
+          socket.receive({ type: "session.created" });
+        });
+        return socket;
+      },
+    }),
+  });
+  let screen = "before";
+  await supervisor.start({ callbacks: {}, latestFrame: () => ({
+    frameId: 1, captureNtpMs: 1200, displayGeneration: 1, jpegBase64: screen, widthPx: 100, heightPx: 90,
+  }) });
+  await vi.advanceTimersByTimeAsync(1001);
+  await supervisor.sendVideoFrame("not delivered");
+  expect(sockets).toHaveLength(1);
+  screen = "current";
+  await supervisor.sendAudio(Buffer.alloc(640).toString("base64"));
+  expect(sockets[1]?.sent.slice(-3)).toMatchObject([
+    { type: "input_image_buffer.append", image: "current" },
+    { type: "input_audio_unmute.commit" },
+    { type: "input_audio_buffer.append" },
+  ]);
+  await supervisor.close();
+  expect(vi.getTimerCount()).toBe(0);
 });

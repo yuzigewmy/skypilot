@@ -1,7 +1,7 @@
 import { WebSocket } from "ws";
 import {
   buildLiveSystemInstruction, validatedLiveCall,
-  type LiveConnectOptions, type LiveModelAdapter, type LiveToolCall, type LiveToolResponseItem,
+  type LiveConnectOptions, type LiveFrameBasis, type LiveModelAdapter, type LiveToolCall, type LiveToolResponseItem,
 } from "./live-session.js";
 import {
   buildQwenRealtimeTools, type RealtimeWebSocketFactory, type RealtimeWebSocketLike,
@@ -22,6 +22,8 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
   private socket?: RealtimeWebSocketLike;
   private stop?: () => void;
   private options?: LiveConnectOptions;
+  readonly primeScreenOnConnect = true;
+  private sentFrame: LiveFrameBasis | null = null;
   private nextImageAt = 0;
   private muted = true;
   private audio: (string | null)[] = [];
@@ -40,6 +42,8 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
     const factory = this.config.webSocketFactory ?? ((url, opts) => new WebSocket(url, opts));
     const socket = factory(SEED_LIVE_URL, { headers: { "X-Api-Key": this.config.apiKey } });
     this.nextImageAt = 0;
+    this.sentFrame = null;
+    let responseFrame: LiveFrameBasis | null = null;
     this.muted = true;
     this.hadTool = false;
     this.calls.clear();
@@ -128,6 +132,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
             break;
           case "response.created":
             speaking = true;
+            responseFrame = this.sentFrame;
             question = event.question_id;
             assistant = "";
             callbacks.onInteractionStatus?.("IN_PROGRESS");
@@ -157,6 +162,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
               const call = validatedLiveCall(item.call_id, item.name, args, options.tools);
               if (call) {
                 this.calls.set(call.id, true);
+                if (options.latestFrame || this.sentFrame) call.basis = responseFrame;
                 calls.push(call);
               }
             }
@@ -215,10 +221,11 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
     this.audioTimer = setTimeout(() => this.pumpAudio(next), next - Date.now());
   }
 
-  sendVideoFrame(jpegBase64: string): void {
+  sendVideoFrame(jpegBase64: string, _mimeType?: string, basis?: LiveFrameBasis): void {
     const now = Date.now();
     if (!this.socket || now < this.nextImageAt) return;
     this.nextImageAt = now + 500;
+    this.sentFrame = basis ?? null;
     this.send({ type: "input_image_buffer.append", image: jpegBase64 });
   }
 

@@ -166,3 +166,18 @@ it("never treats a partial transcript at a Talker boundary as a completed instru
   expect(callbacks.onTranscript).toHaveBeenLastCalledWith({ role: "user", text: call.args.goal, final: true });
   adapter.close();
 });
+
+it("does not label a Gemini tool with a later frame or a frame dropped by rate limiting", async () => {
+  vi.useFakeTimers();
+  const { adapter, socket, setup, callbacks } = fixture();
+  await setup();
+  const basis = { frameId: 1, displayGeneration: 1, captureNtpMs: 100 };
+  await adapter.sendVideoFrame("accepted", "image/jpeg", basis);
+  await adapter.sendVideoFrame("dropped", "image/jpeg", { ...basis, frameId: 2 });
+  socket.receive(input);
+  vi.advanceTimersByTime(1200);
+  await adapter.sendVideoFrame("new", "image/jpeg", { ...basis, frameId: 3, displayGeneration: 2 });
+  socket.receive(tool);
+  expect(callbacks.onToolCall.mock.calls[0]?.[0][0].basis).toEqual(basis);
+  adapter.close();
+});

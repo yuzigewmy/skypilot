@@ -21,6 +21,7 @@ import {
   Gemini4LiveAdapter,
   LiveSessionSupervisor,
   SKYPILOT_DEFAULT_IDLE_WATCHDOG_MS,
+  type LiveFrameBasis,
   type LiveModelAdapter,
   type LiveToolCall,
 } from "./live-session.js";
@@ -37,6 +38,7 @@ import {
 } from "./qwen-omni-live.js";
 import {
   ClientEnvelopeSchema,
+  isFenceExemptAction,
   isMutatingAction,
   type ClientEnvelope,
   type CommandResultEnvelope,
@@ -391,6 +393,8 @@ class GatewaySessionConnection {
   private readonly taskStore: TaskCheckpointStore;
   private cuaAdapter: CuaModelAdapter | null = null;
   private readonly fence = new CausalFrameFence();
+  private lastAction?: { frameId: number; completedAtNtpMs: number };
+  private readonly liveFrameChecks = new Set<() => void>();
   private readonly instantRouter = new InstantRouter();
   private liveTurn?: { key: string; toolFirst: boolean; result?: Promise<InstantResult>; controller?: AbortController };
   private fieldRequest?: FieldRequest;
@@ -537,6 +541,7 @@ class GatewaySessionConnection {
       return;
     }
     this.closed = true;
+    for (const check of this.liveFrameChecks) check();
     this.firstFrameWait?.abort();
 
     for (const [, toolEntry] of this.activeToolCalls) {
@@ -885,7 +890,8 @@ class GatewaySessionConnection {
 
     switch (msg.type) {
       case "media.frame": {
-        const prevGeneration = this.fence.getCurrentDisplayGeneration();
+        const previous = this.fence.latestFrame();
+        if (previous && (msg.frameId <= previous.frameId || msg.displayGeneration < previous.displayGeneration)) break;
         const frame: RecordedFrame = {
           frameId: msg.frameId,
           captureNtpMs: msg.captureNtpMs,
@@ -912,10 +918,8 @@ class GatewaySessionConnection {
         };
         // Always record every incoming frame in CausalFrameFence for CuaRunner & visual stamping!
         this.fence.recordFrame(frame);
-        if (
-          prevGeneration !== null &&
-          this.fence.getCurrentDisplayGeneration() !== prevGeneration
-        ) {
+        for (const check of this.liveFrameChecks) check();
+        if (previous && frame.displayGeneration !== previous.displayGeneration) {
           this.invalidateStalePendingDispatches({ isEscapeNack: false });
         }
         this.cuaRunner?.notifyFrameRecorded(frame);
@@ -928,11 +932,17 @@ class GatewaySessionConnection {
         if (now - this.lastLiveFrameSentAtMs >= intervalMs) {
           this.lastLiveFrameSentAtMs = now;
           try {
-            await this.supervisor.sendVideoFrame(msg.jpegBase64, "image/jpeg");
+            const { frameId, displayGeneration, captureNtpMs } = frame;
+            await this.supervisor.sendVideoFrame(msg.jpegBase64, "image/jpeg", { frameId, displayGeneration, captureNtpMs });
           } catch (error) {
             this.reportUpstreamError("LIVE_VIDEO_SEND_FAILED", error);
           }
         }
+        break;
+      }
+
+      case "media.played": {
+        this.supervisor.acknowledgePlayback(msg.playbackId);
         break;
       }
 
@@ -1003,6 +1013,10 @@ class GatewaySessionConnection {
         });
         const pending = this.pendingCommands.get(msg.commandId);
         if (pending) {
+          if (msg.actionCompletedAtNtpMs !== undefined &&
+              msg.actionCompletedAtNtpMs > (this.lastAction?.completedAtNtpMs ?? 0)) {
+            this.lastAction = { frameId: pending.basisFrameId, completedAtNtpMs: msg.actionCompletedAtNtpMs };
+          }
           // An interrupted client may report the prefix before its NACK or new display frame.
           if (pending.preview === "begin" || (pending.preview === "ready" && msg.status !== "ok")) {
             this.sendEnvelope({
@@ -1117,6 +1131,32 @@ class GatewaySessionConnection {
     }
   }
 
+  private latestLiveFrame(after = this.lastAction): RecordedFrame | null {
+    const frame = this.fence.latestFrame(after);
+    return frame && frame.frameId >= this.fence.getMinimumValidFrameId() ? frame : null;
+  }
+
+  private afterToolFrame(basis: LiveFrameBasis, signal: AbortSignal): Promise<RecordedFrame | null> {
+    // Client and gateway share the Mac clock. A host-only tool has no client completion timestamp.
+    const action = this.lastAction;
+    const after = action && action.completedAtNtpMs > basis.captureNtpMs
+      ? action : { frameId: basis.frameId, completedAtNtpMs: Date.now() };
+    return new Promise(resolve => {
+      const stop = AbortSignal.any([signal, AbortSignal.timeout(this.cuaFreshFrameTimeoutMs ?? 1000)]);
+      const check = () => {
+        const invalid = this.closed || stop.aborted || this.fence.getCurrentDisplayGeneration() !== basis.displayGeneration;
+        const frame = invalid ? null : this.latestLiveFrame(after);
+        if (!invalid && !frame) return;
+        this.liveFrameChecks.delete(check);
+        stop.removeEventListener("abort", check);
+        resolve(frame);
+      };
+      this.liveFrameChecks.add(check);
+      stop.addEventListener("abort", check);
+      check();
+    });
+  }
+
   private async handleSessionStart(msg: SessionStartEnvelope): Promise<void> {
     if (this.requireGeminiApiKey) {
       const resolvedLive = resolveLiveProvider(
@@ -1152,12 +1192,15 @@ class GatewaySessionConnection {
         ...(bootstrapMemory.length > 0 ? { memoryContext: bootstrapMemory } : {}),
         getMemoryContext: () => this.taskStore.buildBootstrapMemoryContext(),
         voiceName: this.managed ? undefined : msg.voiceName,
+        latestFrame: () => this.latestLiveFrame(),
+        afterToolFrame: (basis, signal) => this.afterToolFrame(basis, signal),
         callbacks: {
           onReady: () => { this.liveTurn = undefined; },
-          onAudio: (pcm24Base64) => {
+          onAudio: (pcm24Base64, playbackId) => {
             this.sendEnvelope({
               type: "voice.audio",
               pcm24Base64,
+              ...(playbackId ? { playbackId } : {}),
             });
           },
           onTranscript: ({ role, text, final }) => {
@@ -1172,8 +1215,8 @@ class GatewaySessionConnection {
               else if (!this.liveTurn?.toolFirst) this.liveTurn = undefined;
             }
           },
-          onInterrupted: () => {
-            this.trackFieldRequest();
+          onInterrupted: (replacementText) => {
+            this.trackFieldRequest(replacementText);
             this.liveTurn = undefined;
             this.sendEnvelope({
               type: "voice.interrupted",
@@ -1416,11 +1459,16 @@ class GatewaySessionConnection {
         return;
       }
 
-      const frame = this.fence.latestFrame();
+      // Older adapters do not tag calls. An explicit null means the provider saw no screen.
+      const frame = call.basis === undefined ? this.fence.latestFrame() : call.basis;
       const basisFrameId = frame?.frameId ?? 0;
       const basisCaptureNtpMs = frame?.captureNtpMs ?? 0;
       const displayGeneration = frame?.displayGeneration ?? 0;
 
+      const isCurrent = (action: DesktopAction) =>
+        this.fence.validateDispatch(basisFrameId, displayGeneration, action).allowed &&
+        (call.basis === undefined || isFenceExemptAction(action) ||
+          (!this.fence.changedSince(basisFrameId) && basisCaptureNtpMs > (this.lastAction?.completedAtNtpMs ?? -1)));
       let finalStatus: CommandResultEnvelope["status"] = "ok";
       let finalDetail: string | undefined;
 
@@ -1428,12 +1476,7 @@ class GatewaySessionConnection {
         if (toolEntry.cancelledByServer) {
           return;
         }
-        const check = this.fence.validateDispatch(
-          basisFrameId,
-          displayGeneration,
-          action,
-        );
-        if (!check.allowed) {
+        if (!isCurrent(action)) {
           finalStatus = "skipped_stale";
           finalDetail =
             frame === null
@@ -1459,7 +1502,7 @@ class GatewaySessionConnection {
                 ? decision : "cancelled_by_user";
               break;
             }
-            if (!this.fence.validateDispatch(basisFrameId, displayGeneration, action).allowed) {
+            if (!isCurrent(action)) {
               finalStatus = "skipped_stale";
               break;
             }
@@ -1635,7 +1678,7 @@ class GatewaySessionConnection {
   }
 
   private async dispatchConfirmAndAwaitDecision(params: {
-    basisFrame: RecordedFrame;
+    basisFrame: LiveFrameBasis;
     confirmId: string;
     point: NormalizedPoint;
     title: string;

@@ -1046,6 +1046,18 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
     }
 }
 
+private struct PlaybackID: Decodable {
+    let value: String
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        value = try container.decode(String.self)
+        guard (1...256).contains(value.utf16.count) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid playbackId length")
+        }
+    }
+}
+
 public enum ClientEnvelope: Codable, Sendable, Equatable {
     case sessionStart(
         sessionId: String,
@@ -1055,6 +1067,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     )
     case mediaAudio(pcm16Base64: String, sampleRate: Int = 16_000)
     case mediaAudioEnd
+    case mediaPlayed(playbackId: String)
     case mediaFrame(
         frameId: Int,
         captureNtpMs: Int64,
@@ -1171,6 +1184,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case sessionStart = "session.start"
         case mediaAudio = "media.audio"
         case mediaAudioEnd = "media.audio_end"
+        case mediaPlayed = "media.played"
         case mediaFrame = "media.frame"
         case inputText = "input.text"
         case inputNack = "input.nack"
@@ -1185,6 +1199,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case customInstructions
         case voiceName
         case pcm16Base64
+        case playbackId
         case sampleRate
         case frameId
         case captureNtpMs
@@ -1275,6 +1290,9 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
 
         case .mediaAudioEnd:
             self = .mediaAudioEnd
+
+        case .mediaPlayed:
+            self = .mediaPlayed(playbackId: try container.decode(PlaybackID.self, forKey: .playbackId).value)
 
         case .mediaFrame:
             let frameId = try container.decode(Int.self, forKey: .frameId)
@@ -1418,6 +1436,10 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
 
         case .mediaAudioEnd:
             try container.encode(MessageType.mediaAudioEnd, forKey: .type)
+
+        case let .mediaPlayed(playbackId):
+            try container.encode(MessageType.mediaPlayed, forKey: .type)
+            try container.encode(playbackId, forKey: .playbackId)
 
         case let .mediaFrame(frameId, captureNtpMs, displayGeneration, widthPx, heightPx, jpegBase64):
             try container.encode(MessageType.mediaFrame, forKey: .type)
@@ -1578,7 +1600,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
 
 public enum ServerEnvelope: Codable, Sendable, Equatable {
     case sessionReady(sessionId: String, modelLive: String, modelCua: String)
-    case voiceAudio(pcm24Base64: String)
+    case voiceAudio(pcm24Base64: String, playbackId: String? = nil)
     case voiceTranscript(role: TranscriptRole, text: String, `final`: Bool)
     case voiceInterrupted
     case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil)
@@ -1603,6 +1625,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case modelLive
         case modelCua
         case pcm24Base64
+        case playbackId
         case role
         case text
         case `final`
@@ -1641,7 +1664,10 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
                     debugDescription: "voice.audio pcm24Base64 must be non-empty"
                 )
             }
-            self = .voiceAudio(pcm24Base64: pcm24Base64)
+            self = .voiceAudio(
+                pcm24Base64: pcm24Base64,
+                playbackId: try container.decodeIfPresent(PlaybackID.self, forKey: .playbackId)?.value
+            )
 
         case .voiceTranscript:
             self = .voiceTranscript(
@@ -1699,9 +1725,10 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
             try container.encode(modelLive, forKey: .modelLive)
             try container.encode(modelCua, forKey: .modelCua)
 
-        case let .voiceAudio(pcm24Base64):
+        case let .voiceAudio(pcm24Base64, playbackId):
             try container.encode(MessageType.voiceAudio, forKey: .type)
             try container.encode(pcm24Base64, forKey: .pcm24Base64)
+            try container.encodeIfPresent(playbackId, forKey: .playbackId)
 
         case let .voiceTranscript(role, text, isFinal):
             try container.encode(MessageType.voiceTranscript, forKey: .type)

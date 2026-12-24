@@ -12,6 +12,7 @@ public protocol VoiceAudioControlling: AnyObject, Sendable {
     func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws
     func stopCapture()
     func enqueuePlaybackPCM24(_ pcm24Data: Data)
+    func enqueuePlaybackPCM24(_ pcm24Data: Data, onPlayed: (@Sendable () -> Void)?)
     func noteExternalPlaybackActive(durationSeconds: TimeInterval)
     func flushPlaybackImmediately()
     func shutdown()
@@ -19,6 +20,9 @@ public protocol VoiceAudioControlling: AnyObject, Sendable {
 
 public extension VoiceAudioControlling {
     var isEchoSuppressionActive: Bool { false }
+    func enqueuePlaybackPCM24(_ pcm24Data: Data, onPlayed: (@Sendable () -> Void)?) {
+        enqueuePlaybackPCM24(pcm24Data)
+    }
     func noteExternalPlaybackActive(durationSeconds: TimeInterval) {}
 }
 
@@ -272,6 +276,10 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     }
 
     public func enqueuePlaybackPCM24(_ pcm24Data: Data) {
+        enqueuePlaybackPCM24(pcm24Data, onPlayed: nil)
+    }
+
+    public func enqueuePlaybackPCM24(_ pcm24Data: Data, onPlayed: (@Sendable () -> Void)?) {
         guard !pcm24Data.isEmpty else { return }
 
         let expectedGeneration: UInt64 = {
@@ -341,17 +349,21 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             self.playerNode.scheduleBuffer(
                 buffer,
                 completionCallbackType: .dataPlayedBack
-            ) { [weak self] _ in
+            ) { [weak self] completionType in
                 guard let self else { return }
                 self.playbackGenerationLock.lock()
-                defer { self.playbackGenerationLock.unlock() }
-                guard self.playbackGeneration == expectedGeneration else { return }
+                guard self.playbackGeneration == expectedGeneration else {
+                    self.playbackGenerationLock.unlock()
+                    return
+                }
                 self.activePlaybackBuffers = max(0, self.activePlaybackBuffers - 1)
                 if self.activePlaybackBuffers == 0 && self.pendingPlaybackEnqueues == 0 {
                     let now = ProcessInfo.processInfo.systemUptime
                     self.scheduledPlaybackEndUptime = -.infinity
                     self.echoTailDeadlineUptime = now + Self.echoSuppressionTailSeconds
                 }
+                self.playbackGenerationLock.unlock()
+                if completionType == .dataPlayedBack { onPlayed?() }
             }
             if !self.playerNode.isPlaying {
                 self.playerNode.play()

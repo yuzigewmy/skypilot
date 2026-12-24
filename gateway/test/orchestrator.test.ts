@@ -4,6 +4,7 @@ import { EventEmitter, once } from "node:events";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
+import { OpenAIRealtimeLiveAdapter } from "../src/openai-realtime-live.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import { TaskCheckpointStore } from "../src/task-store.js";
 import { IncrementalToolArgStreamer } from "../src/tool-stream-parser.js";
@@ -674,6 +675,48 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await expect(WsTestClient.connect(url, headers)).rejects.toThrow("403");
     });
 
+    it("keeps the replacement field request when typing interrupts a pending OpenAI screenshot", async () => {
+      const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+      const receive = (event: object) => socket.emit("message", Buffer.from(JSON.stringify(event)));
+      const images = () => socket.send.mock.calls.map(([data]) => JSON.parse(data).item)
+        .filter(item => item?.content?.[0].type === "input_image");
+      const cua = new ScriptedCuaAdapter([]);
+      gateway = createGatewayServer({
+        ...options, cuaFactory: () => cua,
+        liveFactory: () => new OpenAIRealtimeLiveAdapter({
+          apiKey: "fixture", webSocketFactory: () => {
+            queueMicrotask(() => {
+              receive({ type: "session.created" });
+              receive({ type: "session.updated" });
+            });
+            return socket;
+          },
+        }),
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, displayGeneration: 1,
+          widthPx: 1440, heightPx: 900, jpegBase64: "before" } as const;
+        client.send(frame);
+        client.send({ type: "input.text", text: "介绍这个页面" });
+        await waitForCondition(() => images().length === 1);
+        const text = "在地图输入框中输入上海";
+        client.send({ type: "input.text", text });
+        await waitForCondition(() => images().length === 2);
+        receive({ type: "conversation.item.done", item: images()[1] });
+        receive({ type: "response.created", response: { id: "new" } });
+        receive({ type: "response.done", response: { id: "new", status: "completed", output: [] } });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 200, jpegBase64: "after" });
+        await waitForCondition(() => cua.requests.length === 1, 750);
+        expect(cua.requests[0]?.goal).toContain(text);
+        expect(cua.requests[0]?.screenshot?.dataBase64).toBe("after");
+      } finally {
+        await client.close();
+      }
+    });
+
     it("checks a missed Gemini request once on a fresh screen after background reasoning ends", async () => {
       const socket = Object.assign(new EventEmitter(), {
         readyState: 1, send: vi.fn(), close: vi.fn(),
@@ -812,6 +855,79 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         vi.unstubAllEnvs();
       }
     }, 2000);
+
+    it("forwards client playback acknowledgements and keeps unmarked audio unchanged", async () => {
+      const live = Object.assign(new MockLiveAdapter(), { acknowledgePlayback: vi.fn() });
+      gateway = createGatewayServer({ ...options, liveFactory: () => live });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      client.send(start);
+      await client.waitFor("session.ready");
+      live.callbacks!.onAudio!("AQID");
+      expect(await client.waitFor("voice.audio")).toEqual({ type: "voice.audio", pcm24Base64: "AQID" });
+      live.callbacks!.onAudio!("BAUG", "chunk-1");
+      expect(await client.waitFor("voice.audio")).toMatchObject({ playbackId: "chunk-1" });
+      expect(live.acknowledgePlayback).not.toHaveBeenCalled();
+      client.send({ type: "media.played", playbackId: "chunk-1" });
+      await waitForCondition(() => live.acknowledgePlayback.mock.calls.length === 1);
+      expect(live.acknowledgePlayback).toHaveBeenCalledWith("chunk-1");
+      await client.close();
+    });
+
+    it("binds coordinates to sent frames and waits for a same-display post-command capture off the media queue", async () => {
+      const live = new MockLiveAdapter();
+      const sent = vi.spyOn(live, "sendVideoFrame");
+      gateway = createGatewayServer({ ...options, liveFactory: () => live,
+        liveFrameMinIntervalMs: 0, cuaFreshFrameTimeoutMs: 300 });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      client.send(start);
+      await client.waitFor("session.ready");
+      const { latestFrame, afterToolFrame } = live.connectCalls[0]!;
+      const basis = { frameId: 1, captureNtpMs: 100, displayGeneration: 1 };
+      const frame = { type: "media.frame", ...basis, widthPx: 1440, heightPx: 900, jpegBase64: "before" } as const;
+      client.send(frame);
+      await waitForCondition(() => live.videoFrames.length === 1);
+      expect(sent).toHaveBeenCalledWith("before", "image/jpeg", basis);
+      client.send({ ...frame, frameId: 2, captureNtpMs: 110, busyAnimation: true });
+      client.send(frame);
+      await waitForCondition(() => latestFrame!()?.frameId === 2);
+      const hold = { id: "hold", name: "hold", args: { point: { x: 20, y: 30 }, keys: ["Shift"] }, basis };
+      live.callbacks!.onToolCall!([hold]);
+      const command = await client.waitFor("command.dispatch");
+      expect(command).toMatchObject({ basisFrameId: 1, basisCaptureNtpMs: 100, displayGeneration: 1 });
+      client.send({ type: "command.result", commandId: command.commandId, status: "ok", actionCompletedAtNtpMs: 200 });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      const controller = new AbortController();
+      const fresh = afterToolFrame!(basis, controller.signal);
+      client.send({ ...frame, frameId: 3, captureNtpMs: 180, sentAtNtpMs: 240, busyAnimation: true });
+      client.send({ type: "media.audio", pcm16Base64: "AAAA", sampleRate: 16000 });
+      await waitForCondition(() => live.audioInputs.length === 1);
+      expect(latestFrame!()).toBeNull();
+      live.callbacks!.onToolCall!([{ ...hold, id: "late", basis: { ...basis, frameId: 3, captureNtpMs: 180 } }]);
+      await waitForCondition(() => live.toolResponses.length === 2);
+      client.send({ ...frame, frameId: 4, captureNtpMs: 260, jpegBase64: "new", busyAnimation: true,
+        changedRect: { x1: 1, y1: 1, x2: 100, y2: 100 } });
+      expect(await fresh).toMatchObject({ jpegBase64: "new", frameId: 4 });
+      expect(live.videoFrames).toEqual(["before"]);
+      const current = latestFrame!()!;
+      const cancelled = afterToolFrame!(current, controller.signal);
+      controller.abort();
+      expect(await cancelled).toBeNull();
+      expect(await afterToolFrame!(current, new AbortController().signal)).toBeNull();
+      live.callbacks!.onToolCall!([{ ...hold, id: "moved", basis: { ...basis, captureNtpMs: 220 } }]);
+      await waitForCondition(() => live.toolResponses.length === 3);
+      const switched = afterToolFrame!(current, new AbortController().signal);
+      client.send({ ...frame, frameId: 5, captureNtpMs: 300, displayGeneration: 2, jpegBase64: "next" });
+      client.send({ ...frame, frameId: 6, captureNtpMs: 310, displayGeneration: 1, jpegBase64: "retired" });
+      expect(await switched).toBeNull();
+      client.ws.ping();
+      await once(client.ws, "pong");
+      expect(live.videoFrames).toEqual(["before", "next"]);
+      live.callbacks!.onToolCall!([{ ...hold, id: "other", basis: current }, { ...hold, id: "none", basis: null }]);
+      await waitForCondition(() => live.toolResponses.length === 5);
+      expect(live.toolResponses.slice(1).map(items => items[0]?.response.status)).toEqual(Array(4).fill("skipped_stale"));
+      expect(client.drainReceived().some(event => event.type === "command.dispatch")).toBe(false);
+      await client.close();
+    });
 
     it("inspects before each task and skips a late pre-click capture on the next task", async () => {
       const live = new MockLiveAdapter();
