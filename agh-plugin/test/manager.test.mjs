@@ -161,6 +161,7 @@ test('the plugin exposes only the current profile settings and admitted effects'
   const { call, gateways } = await fixture(t, { models: undefined }, createPlugin)
   const config = await call('config.get')
   assert.equal(config.revision, 0)
+  assert.equal(config.live.provider, 'aliyun')
   const { hasKey: liveKey, ...live } = config.live
   const { hasKey: manualKey, ...manual } = config.manual
   assert.equal(liveKey, false)

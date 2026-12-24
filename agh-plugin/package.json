@@ -249,6 +249,7 @@
                   "live": {
                     "type": "object",
                     "properties": {
+                      "provider": {"enum": ["aliyun", "gemini", "volcengine", "openai"]},
                       "wsUrl": {"type": "string", "maxLength": 2048},
                       "model": {"type": "string", "maxLength": 256},
                       "voice": {"type": "string", "maxLength": 128},
@@ -299,6 +300,7 @@
                   "live": {
                     "type": "object",
                     "properties": {
+                      "provider": {"enum": ["aliyun", "gemini", "volcengine", "openai"]},
                       "wsUrl": {"type": "string", "maxLength": 2048},
                       "model": {"type": "string", "maxLength": 256},
                       "voice": {"type": "string", "maxLength": 128},

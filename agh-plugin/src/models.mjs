@@ -1,5 +1,8 @@
 import { aborted } from 'node:util'
 import { Gemini4HydrogenCuaAdapter } from '../../gateway/src/cua-runner.ts'
+import { Gemini4LiveAdapter } from '../../gateway/src/live-session.ts'
+import { OpenAIRealtimeLiveAdapter } from '../../gateway/src/openai-realtime-live.ts'
+import { SeedRealtimeLiveAdapter } from '../../gateway/src/seed-realtime-live.ts'
 import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from '../../gateway/src/openai-cua.ts'
 import { DEFAULT_ALIYUN_TRANSCRIPTION_MODEL, QwenOmniLiveAdapter } from '../../gateway/src/qwen-omni-live.ts'
 import { modelSettings } from './model-settings.mjs'
@@ -86,10 +89,20 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
   function liveModel({ live }) {
     const apiKey = credential('live', live)
     if (!apiKey) return
-    return () => new QwenOmniLiveAdapter({
-      apiKey, wsUrl: live.wsUrl, modelName: live.model, defaultVoice: live.voice,
-      transcriptionModel: DEFAULT_ALIYUN_TRANSCRIPTION_MODEL, vadSilenceDurationMs: live.vadMs, webSocketFactory,
-    })
+    const options = { apiKey, modelName: live.model, defaultVoice: live.voice,
+      vadSilenceDurationMs: live.vadMs, webSocketFactory }
+    switch (live.provider ?? 'aliyun') {
+      case 'aliyun':
+        return () => new QwenOmniLiveAdapter({
+          ...options, wsUrl: live.wsUrl, transcriptionModel: DEFAULT_ALIYUN_TRANSCRIPTION_MODEL,
+        })
+      case 'gemini':
+        return () => new Gemini4LiveAdapter({ ...options, managed: true })
+      case 'volcengine':
+        return () => new SeedRealtimeLiveAdapter({ apiKey, defaultVoice: live.voice, webSocketFactory })
+      case 'openai':
+        return () => new OpenAIRealtimeLiveAdapter(options)
+    }
   }
 
   function executionModel({ mode, reuse, manual }, signal) {
@@ -139,7 +152,10 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
         try {
           await Promise.race([adapter.connect({ callbacks: {} }), aborted(signal, adapter)])
           signal.throwIfAborted()
-          adapter.sendVideoFrame(probeImage)
+          // Only check connectivity. Event-driven adapters cache this frame without creating a response.
+          await adapter.sendVideoFrame(probeImage, 'image/jpeg', { frameId: 1, displayGeneration: 1, captureNtpMs: 0 })
+          signal.throwIfAborted()
+          if (!adapter.isOpen()) return { action: 'failed' }
         } finally {
           adapter.close()
         }

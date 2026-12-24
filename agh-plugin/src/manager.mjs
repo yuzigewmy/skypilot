@@ -134,8 +134,11 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
         return { action: 'stopped' }
       case 'skypilot.models.catalog':
         return { models: models.catalog() }
-      case 'skypilot.config.get':
-        return models.config()
+      case 'skypilot.config.get': {
+        // Presence of provider advertises the new contract without rewriting a legacy profile.
+        const config = models.config()
+        return { ...config, live: { provider: 'aliyun', ...config.live } }
+      }
       case 'skypilot.config.save':
         return models.save(input)
       case 'skypilot.test.live':

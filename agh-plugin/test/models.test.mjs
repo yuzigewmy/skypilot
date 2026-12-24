@@ -327,6 +327,73 @@ test('Live probes use only explicit workspace settings, synthetic media and clos
   assert.equal(sockets[1].socket.readyState, 3)
 })
 
+for (const [provider, endpoint, model, voice] of [
+  ['gemini', 'wss://generativelanguage.googleapis.com', 'gemini-live-1', 'Aoede'],
+  ['volcengine', 'wss://openspeech.bytedance.com/api/v3/realtime', '1.3.0.0', 'zh_female_vv_jupiter_bigtts'],
+  ['openai', 'wss://api.openai.com/v1/realtime', 'gpt-realtime-mini', 'coral'],
+]) test(`managed ${provider} isolates credentials, handshake probes and snapshots across changes`, async () => {
+  const sockets = []
+  const { models, input, key } = fixture({
+    webSocketFactory(url, { headers }) {
+      const { socket, sent } = socketPair()
+      sockets.push({ url, headers, socket, sent })
+      if (sockets.length <= 2) queueMicrotask(() => {
+        socket.emit('open')
+        if (provider === 'gemini') socket.emit('message', '{"setupComplete":{}}')
+        else {
+          socket.emit('message', '{"type":"session.created"}')
+          if (provider === 'openai') socket.emit('message', '{"type":"session.updated"}')
+        }
+        if (sockets.length === 2) socket.emit('close', 1008, Buffer.from('setup rejected'))
+      })
+      return socket
+    },
+  })
+  assert.equal(models.save(input).action, 'saved')
+  const prior = models.snapshot()
+  const live = { provider, model, wsUrl: endpoint, voice, vadMs: 850, keyRef: key('live', provider + '|' + endpoint, 'new-key') }
+  assert.equal(models.save({ ...input, live, revision: 1 }).action, 'saved')
+  const original = process.env
+  process.env = new Proxy(original, { get(env, key) {
+    if (/^(ALIYUN|DASHSCOPE|GEMINI|GOOGLE|OPENAI|VOLCENGINE|SKYPILOT)_/.test(key)) throw new Error('ambient provider')
+    return env[key]
+  } })
+  try {
+    assert.equal(prior.liveFactory().modelName, input.live.model)
+    assert.equal(models.snapshot().liveFactory().modelName, model)
+    assert.deepEqual(await models.test('live', new AbortController().signal), { action: 'ok' })
+    const { socket, sent, url, headers } = sockets[0]
+    assert.equal(socket.readyState, 3)
+    if (provider === 'gemini') {
+      assert.equal(url, endpoint + '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=new-key')
+      const { setup } = sent[0]
+      assert.equal(setup.model, 'models/' + model)
+      assert.equal(setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, voice)
+      assert.equal(setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 850)
+      assert.match(sent[1].realtimeInput.video.data, /^\/9j\//)
+    } else if (provider === 'volcengine') {
+      assert.equal(url, endpoint)
+      assert.deepEqual(headers, { 'X-Api-Key': 'new-key' })
+      assert.equal(sent[0].session.audio.output.voice, voice)
+      assert.match(sent.at(-1).image, /^\/9j\//)
+    } else {
+      assert.equal(url, endpoint + '?model=' + model)
+      assert.deepEqual(headers, { Authorization: 'Bearer new-key' })
+      assert.equal(sent[0].session.audio.output.voice, voice)
+      assert.equal(sent[0].session.audio.input.turn_detection.silence_duration_ms, 850)
+      assert.deepEqual(sent.map(event => event.type), ['session.update'])
+    }
+    assert.deepEqual(await models.test('live', new AbortController().signal), { action: 'failed' })
+    const request = new AbortController()
+    const pending = models.test('live', request.signal)
+    request.abort()
+    assert.deepEqual(await pending, { action: 'failed' })
+    assert.equal(sockets[2].socket.readyState, 3)
+  } finally {
+    process.env = original
+  }
+})
+
 test('manual transports pin credentials, reject redirects and send only synthetic screenshots for tests', async () => {
   for (const provider of ['openai', 'aliyun', 'gemini']) {
     const requests = []

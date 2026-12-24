@@ -4,6 +4,8 @@ import { z } from '../../gateway/node_modules/zod/index.js'
 import {
   DEFAULT_ALIYUN_LIVE_MODEL, DEFAULT_ALIYUN_LIVE_VOICE, DEFAULT_ALIYUN_VAD_SILENCE_MS,
 } from '../../gateway/src/qwen-omni-live.ts'
+import { SEED_LIVE_MODEL, SEED_LIVE_URL } from '../../gateway/src/seed-realtime-live.ts'
+import { OPENAI_LIVE_MODEL, OPENAI_LIVE_URL } from '../../gateway/src/openai-realtime-live.ts'
 
 const defaults = {
   revision: 0, mode: 'reuse',
@@ -14,33 +16,45 @@ const defaults = {
   manual: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: '', reasoningEffort: 'low' },
 }
 
+const openAiVoices = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar']
+
+function validLive({ provider, model, voice, wsUrl, keyRef }) {
+  if (provider === 'gemini') return wsUrl === 'wss://generativelanguage.googleapis.com' && model === 'gemini-live-1'
+  if (provider === 'volcengine') return wsUrl === SEED_LIVE_URL && model === SEED_LIVE_MODEL
+  if (provider === 'openai') return wsUrl === OPENAI_LIVE_URL &&
+    (model === OPENAI_LIVE_MODEL || model === 'gpt-realtime-mini') && openAiVoices.includes(voice)
+  if (!/^qwen[a-z0-9.-]*-omni[a-z0-9.-]*-realtime(?:-[a-z0-9.-]+)?$/.test(model)) return false
+  if (!wsUrl) return !keyRef
+  const workspace = /^wss:\/\/[a-z0-9-]+\.(cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com\/api-ws\/v1\/realtime$/
+  const legacy = /^wss:\/\/dashscope(-intl)?\.aliyuncs\.com\/api-ws\/v1\/realtime$/
+  return workspace.test(wsUrl) || (!model.startsWith('qwen3.8') && legacy.test(wsUrl))
+}
+
 const keyRef = z.string().regex(/^(?:[a-f0-9]{64})?$/).optional()
 const settings = z.object({
   revision: z.number().int().nonnegative().safe(),
   mode: z.enum(['reuse', 'manual']),
   live: z.object({
-    wsUrl: z.string().max(2048),
-    model: z.string().max(256).regex(/^qwen[a-z0-9.-]*-omni[a-z0-9.-]*-realtime(?:-[a-z0-9.-]+)?$/),
+    provider: z.enum(['aliyun', 'gemini', 'volcengine', 'openai']).optional(),
+    wsUrl: z.string().max(2048), model: z.string().max(256),
     voice: z.string().trim().min(1).max(128), vadMs: z.number().int().min(200).max(5000), keyRef,
-  }).strict(),
+  }).strict().refine(validLive),
   reuse: z.object({ route: z.string().max(128), model: z.string().max(256), thinking: z.string().max(64) }).strict(),
   manual: z.object({
     provider: z.enum(['openai', 'aliyun', 'gemini']), baseUrl: z.string().max(2048), model: z.string().trim().max(256),
     reasoningEffort: z.enum(['low', 'medium', 'high']), keyRef,
   }).strict(),
-}).strict().refine(({ live, manual }) => {
-  if (live.wsUrl) {
-    const workspace = /^wss:\/\/[a-z0-9-]+\.(cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com\/api-ws\/v1\/realtime$/
-    const legacy = /^wss:\/\/dashscope(-intl)?\.aliyuncs\.com\/api-ws\/v1\/realtime$/
-    if (!workspace.test(live.wsUrl) && (live.model.startsWith('qwen3.8') || !legacy.test(live.wsUrl))) return false
-  } else if (live.keyRef) return false
+}).strict().refine(({ manual }) => {
   if (!manual.baseUrl) return !manual.keyRef
   if (!/^https:\/\/[^\s?#\\/@]+(?:\/[^\s?#\\]*)?$/.test(manual.baseUrl) || !URL.canParse(manual.baseUrl)) return false
   return (!manual.keyRef || !!manual.model) &&
     (manual.provider !== 'gemini' || manual.baseUrl === 'https://generativelanguage.googleapis.com')
 })
 
-const target = (purpose, entry) => purpose === 'live' ? entry.wsUrl : entry.provider + '|' + entry.baseUrl
+function target(purpose, entry) {
+  if (purpose === 'manual') return entry.provider + '|' + entry.baseUrl
+  return entry.provider ? entry.provider + '|' + entry.wsUrl : entry.wsUrl
+}
 
 export function modelSettings(directory) {
   const path = join(directory, 'models.json')
@@ -92,6 +106,9 @@ export function modelSettings(directory) {
     const next = result.data
     const previous = read()
     if (next.revision !== previous.revision) return { action: 'conflict' }
+    // Until a replacement key is supplied, preserve the existing URL-only Qwen binding on disk.
+    if (next.live.provider === 'aliyun' && !previous.live.provider && previous.live.keyRef &&
+        (next.live.keyRef === undefined || next.live.keyRef === previous.live.keyRef)) delete next.live.provider
     const pending = [], replaced = []
     for (const purpose of ['live', 'manual']) {
       const entry = next[purpose]

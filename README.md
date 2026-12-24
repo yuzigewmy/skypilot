@@ -9,7 +9,7 @@ SkyPilot adds full-duplex voice, a second pointer and desktop automation to Agne
 The current build is for isolated testing. Public distribution is pending licensing, signing, notarization and approval of a specific release by AGH. See the [release checklist](agh-plugin/docs/market.md).
 
 1. In a compatible AGH desktop build, enable the approved plugin and open **Settings → Models and Accounts → Specialized Models → SkyPilot**.
-2. Configure Qwen voice and choose an existing multimodal route or a manually configured execution model.
+2. Keep Qwen as the default or select a preview Live provider, then choose an existing multimodal route or a manually configured execution model.
 3. Click the SkyPilot logo next to Settings to launch or focus the companion. Quit from the Dock to stop the session and its gateway.
 
 AGH supplies Node.js. The plugin starts the gateway on demand and launches the companion through macOS LaunchServices. Screen content, prompts and enabled audio may be sent to the configured providers. See [configuration and privacy details](agh-plugin/README.md).
