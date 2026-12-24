@@ -196,7 +196,8 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
     const state = pluginStateDirectory(join(dataDir, 'companions'), profile, id)
     expect(existsSync(join(state, 'tasks.sqlite'))).toBe(false)
 
-    const empty = await client.config()
+    const { profiles, ...empty } = await client.config()
+    expect(profiles).toEqual({ live: [], manual: [] })
     expect(empty).toMatchObject({ revision: 0, live: { hasKey: false }, manual: { hasKey: false } })
     expect(Array.isArray(await client.catalog())).toBe(true)
     const { hasKey: liveKey, ...live } = empty.live
