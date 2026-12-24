@@ -11,7 +11,7 @@ contents="$app/Contents"
 mkdir -p "$HOME" "$work/scripts" "$work/$contents/"{MacOS,Resources}
 cp scripts/package-companion.sh "$work/scripts/"
 cp Resources/Info.plist "$work/$contents/"
-cp Resources/{BlossomOrb.metal,DockMotionBlur.metal,SkyPilot.icns} "$work/$contents/Resources/"
+cp ../LICENSE Resources/{BlossomOrb.metal,DockMotionBlur.metal,SkyPilot.icns} "$work/$contents/Resources/"
 cd "$work"
 
 # Use a disposable ad hoc bundle without inspecting or starting an installed app.

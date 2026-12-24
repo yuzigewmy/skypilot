@@ -39,7 +39,7 @@ plutil -replace CFBundleIdentifier -string com.agnesai.skypilot.companion "$cont
 plutil -replace NSMicrophoneUsageDescription -string 'SkyPilot uses the microphone for real-time voice guidance with your selected model.' "$contents/Info.plist"
 plutil -insert "$pin_key" -string "$pin" "$contents/Info.plist"
 printf 'APPL????' > "$contents/PkgInfo"
-cp Resources/BlossomOrb.metal Resources/DockMotionBlur.metal Resources/SkyPilot.icns "$contents/Resources/"
+cp ../LICENSE Resources/BlossomOrb.metal Resources/DockMotionBlur.metal Resources/SkyPilot.icns "$contents/Resources/"
 cp "$binary" "$contents/MacOS/SkyPilot"
 xattr -cr "$app"
 codesign --force --options runtime "${signing[@]}" --entitlements Resources/SkyPilot.entitlements --sign "$identity" "$app"

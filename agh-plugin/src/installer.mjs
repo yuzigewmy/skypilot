@@ -17,7 +17,8 @@ const ticket = 'SkyPilot.app/Contents/CodeResources'
 const files = [
   executable, 'SkyPilot.app/Contents/Info.plist', 'SkyPilot.app/Contents/PkgInfo',
   'SkyPilot.app/Contents/Resources/BlossomOrb.metal', 'SkyPilot.app/Contents/Resources/DockMotionBlur.metal',
-  'SkyPilot.app/Contents/Resources/SkyPilot.icns', 'SkyPilot.app/Contents/_CodeSignature/CodeResources',
+  'SkyPilot.app/Contents/Resources/LICENSE', 'SkyPilot.app/Contents/Resources/SkyPilot.icns',
+  'SkyPilot.app/Contents/_CodeSignature/CodeResources',
 ]
 
 export function validateRelease(release) {

@@ -2,7 +2,7 @@
   "name": "@yuzigewmy/skypilot",
   "version": "0.1.0",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/yuzigewmy/skypilot"

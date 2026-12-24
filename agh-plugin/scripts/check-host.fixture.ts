@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -92,9 +92,7 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
   const native = nativeFixture()
   const manifest = join(artifact, 'package.json')
   const pkg = JSON.parse(readFileSync(manifest, 'utf8'))
-  // Only the disposable offline fixture is eligible for the host trust gate.
-  expect(pkg.license).toBe('UNLICENSED')
-  writeFileSync(manifest, JSON.stringify({ ...pkg, license: 'MIT' }))
+  expect(pkg.license).toBe('MIT')
   const [row] = pkg.agnes.plugins
   const id = pkg.name
   const owner = pluginRowSource(row.id)

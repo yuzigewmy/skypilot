@@ -13,7 +13,8 @@ if plutil -extract SkyPilotAGHHostTeamID raw "$plist" &>/dev/null; then exit 1; 
 test "$(ls -A "$app/Contents/MacOS")" = SkyPilot
 test ! -e "$app/Contents/Library"
 test ! -e "$app/Contents/SharedSupport"
-test "$(ls -A "$app/Contents/Resources" | LC_ALL=C sort)" = $'BlossomOrb.metal\nDockMotionBlur.metal\nSkyPilot.icns'
+test "$(ls -A "$app/Contents/Resources" | LC_ALL=C sort)" = $'BlossomOrb.metal\nDockMotionBlur.metal\nLICENSE\nSkyPilot.icns'
+cmp ../LICENSE "$app/Contents/Resources/LICENSE"
 test "$(lipo -archs "$app/Contents/MacOS/SkyPilot")" = arm64
 codesign --verify --strict --deep "$app"
 if LC_ALL=C grep -aFrl -e "$PWD" -e "$HOME/" "$app"; then

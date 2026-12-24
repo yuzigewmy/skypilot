@@ -9,7 +9,7 @@ import { bundle } from './build.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 export const files = ['package.json', 'agh.market.json', 'README.md', 'native-release.json', 'dist/index.mjs',
-  'THIRD-PARTY-NOTICES.txt', ...(pkg.license === 'UNLICENSED' ? [] : ['LICENSE'])]
+  'THIRD-PARTY-NOTICES.txt', 'LICENSE']
 
 function dependencyNotices(inputs) {
   const packages = new Map()
@@ -46,8 +46,9 @@ export async function stagePackage(directory) {
   try {
     const { scripts, files: sourceFiles, ...manifest } = pkg
     writeFileSync(join(directory,'package.json'), JSON.stringify(manifest, null, 2) + '\n')
-    for (const file of ['README.md','agh.market.json','native-release.json','LICENSE']) {
-      if (files.includes(file)) copyFileSync(join(root, file), join(directory, file))
+    copyFileSync(join(root, '..', 'LICENSE'), join(directory, 'LICENSE'))
+    for (const file of ['README.md','agh.market.json','native-release.json']) {
+      copyFileSync(join(root, file), join(directory, file))
     }
     const entry = resolve(directory, 'dist/index.mjs')
     const { metafile } = await bundle('src/index.mjs', entry)

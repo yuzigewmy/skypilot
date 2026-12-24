@@ -34,7 +34,7 @@ contents="$app/Contents"
 plist="$contents/Info.plist"
 directories=("$app" "$contents" "$contents/"{MacOS,Resources,_CodeSignature})
 files=("$contents/"{Info.plist,PkgInfo,MacOS/SkyPilot,_CodeSignature/CodeResources}
-       "$contents/Resources/"{BlossomOrb.metal,DockMotionBlur.metal,SkyPilot.icns})
+       "$contents/Resources/"{BlossomOrb.metal,DockMotionBlur.metal,LICENSE,SkyPilot.icns})
 check_contents() {
     diff -u <(printf '%s\n' "${directories[@]}" "${files[@]}" | sort) \
             <(find "$app" -print | sort)

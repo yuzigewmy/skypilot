@@ -1,10 +1,14 @@
 # Skypilot 市场投稿准备
 
-当前插件使用 `UNLICENSED`，仅允许隔离测试。公开发行前须获得再分发许可、提交对应的根 `LICENSE`，并人工确认依赖声明和首个支持扩展 API `^5.33.0` 的正式 AGH 版本。许可证声明和文件存在性检查无法证明已获授权。
+插件、网关和原生伴生应用的自有代码采用 [MIT 许可](../../LICENSE)。打包时将仓库根目录的 `LICENSE` 原样复制到发行根目录，另行生成 `THIRD-PARTY-NOTICES.txt`。原生应用也在签名前将同一份许可证放入 `Contents/Resources/LICENSE`。公开发行前须核对依赖声明和首个支持扩展 API `^5.33.0` 的正式 AGH 版本。
 
 源码和发行包使用同一个公开仓库 [yuzigewmy/skypilot](https://github.com/yuzigewmy/skypilot)。以下命令从 `skypilot/agh-plugin` 执行。中英文市场标题、安装后的 `agnes.metadata.displayName` 和侧栏标题均为 `Skypilot`。市场要求保留技术包名 `@yuzigewmy/skypilot`。
 
 市场从版本标签对应的提交根目录读取插件。请将 `scripts/stage.mjs` 的输出作为独立发行提交的根目录，审核文件后在该提交上打标签。保持 `main` 的源码布局，避免直接给源码提交打发行标签。原生伴生包上传至同一标签的 GitHub Release。
+
+## 原生应用分发
+
+市场目录校验与 macOS 发行校验分开进行。[打包脚本](../../macos/scripts/package-companion.sh)要求原生应用使用 Developer ID Application 签名并通过 Apple 公证。[安装器](../src/installer.mjs)核对发行摘要、签名、公证和宿主团队标识。临时签名仅用于绑定指定 AGH 构建的本地测试。
 
 ## 候选与市场基准
 

@@ -2,7 +2,7 @@
 
 Skypilot 面向运行 macOS 14 及以上版本的 Apple 芯片 Mac。用户在专项模型中配置语音与执行模型，从侧栏设置旁启动或聚焦伴生应用，从 Dock 退出。
 
-插件、网关和原生伴生应用在 [SkyPilot 主仓库](https://github.com/yuzigewmy/skypilot) 统一维护。当前仅供隔离环境中的本地测试，尚未上架，也未获得再分发许可。
+插件、网关和原生伴生应用在 [SkyPilot 主仓库](https://github.com/yuzigewmy/skypilot) 统一维护。自有代码采用 [MIT 许可](https://github.com/yuzigewmy/skypilot/blob/main/LICENSE)，第三方依赖保留各自的许可。当前版本仅供隔离测试，尚未上架。
 
 ## 运行方式
 
@@ -32,7 +32,7 @@ node --test
 
 构建输出为 `dist/index.mjs`。测试会验证清单与 AGH 实际注册契约、单文件离线加载、模拟伴生进程的生命周期，以及真实本地网关的鉴权和重连。测试无需模型密钥或录屏授权。
 
-发布前需确定首个支持扩展 API `^5.33.0` 的 AGH 正式版本，更新当前基于测试版的 `engines.agh`，确认再分发许可并补齐许可证、依赖声明和签名公证产物。插件包含非空能力声明，需经市场人工审核。
+发布前需确定首个支持扩展 API `^5.33.0` 的 AGH 正式版本，更新当前基于测试版的 `engines.agh`，核对依赖声明并补齐签名公证产物。插件包含非空能力声明，需经市场人工审核。
 
 ## 隔离打包与发行审核
 
@@ -43,8 +43,8 @@ npm run package:local -- ../macos/build/plugin-local
 npm run release -- --inspect ../macos/build/plugin-local
 ```
 
-本地归档在 `../macos/build/companion-local`，含本机宿主签名摘要，仅供隔离演练。插件包只带预构建后端、清单、说明、依赖许可文本和原生发行元数据。当前 `native-release.json` 为 `null`，正式安装器会拒绝启动。离线检查仅输出内容摘要、API 版本与许可检查结果。
+本地归档在 `../macos/build/companion-local`，含本机宿主签名摘要，仅供隔离演练。插件包只带预构建后端、清单、说明、MIT 许可证、第三方许可文本和原生发行元数据。当前 `native-release.json` 为 `null`，正式安装器会拒绝启动。离线检查仅输出内容摘要、API 版本与许可检查结果。
 
-正式发布需先解决授权与宿主版本问题。获准公证后，在 macOS 目录按 `scripts/package-companion.sh` 的要求设置签名身份、两个团队 ID 和已有的公证配置，显式执行 `./scripts/package-companion.sh --release --submit-notarization`。将成功公证产物对应的 `build/companion-release/companion.json` 作为插件的 `native-release.json`。在同一仓库中将重新生成的 stage 内容放在独立发行提交的根目录，在该提交上发布稳定 tag 和原生归档。
+正式发布需先确认宿主版本和签名团队。获准公证后，在 macOS 目录按 `scripts/package-companion.sh` 的要求设置签名身份、两个团队 ID 和已有的公证配置，显式执行 `./scripts/package-companion.sh --release --submit-notarization`。将成功公证产物对应的 `build/companion-release/companion.json` 作为插件的 `native-release.json`。在同一仓库中将重新生成的 stage 内容放在独立发行提交的根目录，在该提交上发布稳定 tag 和原生归档。
 
 `npm run release -- MARKET_GIT PLUGIN_GIT NEW_OUTPUT_DIR` 会从发行 tag 的 Git 对象逐字节比对重建结果，调用 AGH 检查清单，在临时目录下载并检查对应原生归档，再运行可信市场仓库中的校验工具。生成的 `agh-review.json` 和 `market.patch` 仅供人工审查。宿主维护者须独立核验并纳入发行记录。详见开发仓库的 `docs/market.md`。

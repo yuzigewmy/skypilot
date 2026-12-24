@@ -17,7 +17,8 @@ const executable = 'Contents/MacOS/SkyPilot'
 const entries = [
   '', 'Contents/', 'Contents/_CodeSignature/', 'Contents/Resources/', 'Contents/MacOS/',
   'Contents/Info.plist', 'Contents/PkgInfo', 'Contents/CodeResources', 'Contents/_CodeSignature/CodeResources',
-  'Contents/Resources/BlossomOrb.metal', 'Contents/Resources/DockMotionBlur.metal', 'Contents/Resources/SkyPilot.icns', executable,
+  'Contents/Resources/BlossomOrb.metal', 'Contents/Resources/DockMotionBlur.metal', 'Contents/Resources/LICENSE',
+  'Contents/Resources/SkyPilot.icns', executable,
 ]
 
 function entry(path, data = 'synthetic', type = path.endsWith('/') ? '5' : '0') {
@@ -120,6 +121,7 @@ test('only complete, checksummed ustar contents with canonical paths and types a
   badChecksum[100]++
   for (const malformed of [
     Buffer.concat(files), gzipSync(Buffer.concat(files)), archive(...files.slice(1)),
+    archive(...files.filter((_, i) => entries[i] !== 'Contents/Resources/LICENSE')),
     Buffer.concat([bytes, Buffer.from('\0hidden')]),
     archive(...files, files[0]), archive(...files, entry(app + '/Contents/other')), archive(...files, entry('../outside')),
     archive(...files, entry('/tmp/outside')), archive(...files, entry('pax', 'path=elsewhere', 'x')),

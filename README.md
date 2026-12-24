@@ -6,7 +6,9 @@ SkyPilot adds full-duplex voice, a second pointer and desktop automation to Agne
 
 ## Using SkyPilot
 
-The current build is for isolated testing. Public distribution is pending licensing, signing, notarization and approval of a specific release by AGH. See the [release checklist](agh-plugin/docs/market.md).
+The plugin, gateway and native companion are available under the [MIT License](LICENSE). Third-party dependencies retain their own licenses.
+
+The current build is for isolated testing. Public distribution is pending signing, notarization and approval of a specific release by AGH. See the [release checklist](agh-plugin/docs/market.md).
 
 1. In a compatible AGH desktop build, enable the approved plugin and open **Settings → Models and Accounts → Specialized Models → SkyPilot**.
 2. Keep Qwen as the default or select another Live provider, then choose an existing multimodal route or a manually configured execution model. SkyPilot remembers the saved settings and key for each provider separately for Live and manual execution.
