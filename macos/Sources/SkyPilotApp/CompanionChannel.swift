@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Darwin
 import Foundation
+import LocalAuthentication
 import Security
 
 @MainActor
@@ -55,6 +56,7 @@ final class CompanionChannel {
     private var desktopReader: DispatchSourceRead?
     private var parent: DispatchSourceProcess?
     private var onStop: (@MainActor () -> Void)?
+    private var pendingOwner: (host: URL, hash: String)?
 
     private init(
         launch: Launch, endpoint: URL, socket: FileHandle, desktop: FileHandle, lock: FileHandle,
@@ -72,7 +74,17 @@ final class CompanionChannel {
     }
 
     static func open() throws -> CompanionChannel {
-        try open(verifyDesktop: isTrustedDesktop)
+        var owner: (URL, String)?
+        let channel = try open { peer, host in
+            guard isTrustedDesktop(peer, host) else { return false }
+            if ownerPolicy {
+                guard let hash = desktopHash(host) else { return false }
+                owner = (host, hash)
+            }
+            return true
+        }
+        channel.pendingOwner = owner
+        return channel
     }
 
     static func open(verifyDesktop: VerifyDesktop) throws -> CompanionChannel {
@@ -146,8 +158,32 @@ final class CompanionChannel {
     }
 
     func canStart() -> Bool {
+        pendingOwner == nil && connected()
+    }
+
+    private func connected() -> Bool {
         var pending = pollfd(fd: desktop.fileDescriptor, events: Int16(POLLIN), revents: 0)
         return launchActive() && poll(&pending, 1, 0) == 0
+    }
+
+    func authorizeDevice() async throws {
+        guard let (host, hash) = pendingOwner else { return }
+        guard connected() else { throw Failure.closed }
+        let context = LAContext()
+        let monitor = Task { @MainActor in
+            while connected() && !Task.isCancelled { try await Task.sleep(for: .milliseconds(150)) }
+            context.invalidate()
+        }
+        defer {
+            monitor.cancel()
+            context.invalidate()
+        }
+        let cached = await Task.detached { DeviceApproval.approved(hash) }.value
+        let receipt = cached ? nil : try await DeviceApproval.request(hash, host: host, context: context)
+        guard connected(), let peer = Peer(desktop.fileDescriptor), Self.desktopHash(host) == hash,
+              Self.isTrustedDesktop(peer, host), connected() else { throw Failure.parent }
+        if let receipt { DeviceApproval.remember(receipt, hash: hash) }
+        pendingOwner = nil
     }
 
     private static func waitForRead(_ fd: Int32, until deadline: DispatchTime) throws {
@@ -295,14 +331,14 @@ final class CompanionChannel {
         else { return nil }
         let host = URL(fileURLWithPath: String(executable.dropLast(suffix.count)))
         var app: SecStaticCode?
-        guard let requirement = pinnedHost,
+        guard let requirement = hostRequirement(for: host),
               SecStaticCodeCreateWithPath(host as CFURL, [], &app) == errSecSuccess, let app,
               SecStaticCodeCheckValidity(app, [], requirement) == errSecSuccess else { return nil }
         return host
     }
 
     static func isTrustedDesktop(_ peer: Peer, _ host: URL) -> Bool {
-        guard let requirement = pinnedHost,
+        guard let requirement = hostRequirement(for: host),
               signedPath(peer.audit, matching: requirement)?.path == host.path,
               let app = NSRunningApplication(processIdentifier: peer.pid), let executable = app.executableURL
         else { return false }
@@ -323,10 +359,28 @@ final class CompanionChannel {
         return hash
     }
 
-    private static var pinnedHost: SecRequirement? {
+    private static var ownerPolicy: Bool {
+        Bundle.main.infoDictionary?["SkyPilotAGHHostPolicy"] as? String == "device-owner-v1"
+    }
+
+    private static func desktopHash(_ host: URL) -> String? {
+        var app: SecStaticCode?
+        var details: CFDictionary?
+        guard SecStaticCodeCreateWithPath(host as CFURL, [], &app) == errSecSuccess, let app,
+              SecCodeCopySigningInformation(app, [], &details) == errSecSuccess,
+              let hash = (details as? [String: Any])?[kSecCodeInfoUnique as String] as? Data,
+              hash.count == 20 else { return nil }
+        return hash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hostRequirement(for host: URL) -> SecRequirement? {
         let info = Bundle.main.infoDictionary
         let team = info?["SkyPilotAGHHostTeamID"] as? String
         let hash = info?["SkyPilotAGHHostCDHash"] as? String
+        if info?["SkyPilotAGHHostPolicy"] != nil {
+            guard ownerPolicy, team == nil, hash == nil, info?["SkyPilotAGHApprovalKey"] == nil else { return nil }
+            return hostRequirement(teamID: nil, cdHash: desktopHash(host))
+        }
         if let key = info?["SkyPilotAGHApprovalKey"] as? String {
             let url = Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "agh-host.proof")
             guard team == nil, hash == nil, let version = info?["CFBundleShortVersionString"] as? String,

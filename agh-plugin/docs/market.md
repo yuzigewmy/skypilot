@@ -6,32 +6,29 @@
 
 市场从版本标签对应的提交根目录读取插件。请将 `scripts/stage.mjs` 的输出作为独立发行提交的根目录，审核文件后在该提交上打标签。保持 `main` 的源码布局，避免直接给源码提交打发行标签。原生伴生包上传至同一标签的 GitHub Release。
 
-## 原生应用分发
+## 首次上线顺序
 
-发行目标为 AGH Desktop `0.1.0` 中支持扩展 API `5.33.0` 的构建。宿主和插件需要分别审核。AGH 在构建时固定已审核的插件提交、文件与能力摘要。AGH 打包完成后，发布者才可对该构建的 CDHash 签发授权文件。这一顺序避免了在插件内预先写入尚未生成的宿主签名。
+先发布支持 Skypilot 发行签名的 AGH 桌面版，再上线新版插件。仅含原始 #946 的客户端固定了 0.1.0 的提交与文件摘要，无法通过市场更新获得新策略。新版 AGH 保留原包的精确匹配。原包仍按旧规则验证对应的宿主授权文件。
 
-### 发布预编译版本
+新版 AGH 使用内置的发布者公钥验证插件、来源仓库、文件内容和能力范围。只要接口和权限范围兼容，同一份 AGH 就能接收新版插件。用户在本机首次确认 AGH 构建，发布者无需逐个签发宿主授权。保留标准应用标识、内嵌 Node 和伴生接口的自编译桌面版走相同流程。
 
-1. 在发布机上用 Node.js 24 和 Swift 6.3 准备构建，更新插件 `package.json` 的稳定版号。在插件目录运行 `npm ci --prefix ../gateway`。私有签发密钥保存在仓库之外。用下列命令导出公钥并打包。签发密钥仅用于授权已审核的桌面版本，不能替代 Apple 的 Developer ID。
+## 发布预编译版本
+
+1. 准备 Node.js 24、Swift 6.3 和同级目录中支持新策略的 AGH 仓库。更新插件 `package.json` 的稳定版号。发布密钥文件保存在仓库之外，`APPROVAL_KEY_FILE` 指向与 AGH 内置公钥匹配的 Ed25519 私钥，`STAGED_DIR` 使用尚不存在的目录。已有与 `native-release.json` 完全匹配的已验收原生归档时可复用，跳过下面两条涉及 `companion-owner` 构建和复制的命令。
 
 ```sh
-export AGH_APPROVAL_PUBLIC_KEY="$(node --input-type=module -e '
-  import {createPublicKey} from "node:crypto"
-  import {readFileSync} from "node:fs"
-  const key = createPublicKey(readFileSync(process.argv[1])).export({ format: "jwk" })
-  console.log(Buffer.from(key.x, "base64url").toString("base64"))
-' "$APPROVAL_KEY_FILE")"
-../macos/scripts/package-companion.sh --adhoc
-cp ../macos/build/companion-adhoc/companion.json native-release.json
-node scripts/stage.mjs "$STAGED_DIR"
+npm ci --prefix ../gateway
+../macos/scripts/package-companion.sh --owner
+cp ../macos/build/companion-owner/companion.json native-release.json
+node scripts/release.mjs --stage "$APPROVAL_KEY_FILE" "$STAGED_DIR"
 ```
 
-2. 核对发行目录的文件、许可证、依赖声明和预编译入口。把这些文件放在独立 Git 提交根目录。发布 `vX.Y.Z` 标签，并在同名 GitHub Release 上传对应的 `SkyPilot-companion-X.Y.Z-darwin-arm64.tar.gz`。禁止用本地演练包替代。已发布的归档与标签不得覆盖。
-3. 在插件目录执行 `node scripts/release.mjs "$MARKET_GIT" "$RELEASE_GIT" "$NEW_OUTPUT_DIR"`。检查 `market.patch` 和 `agh-review.json`。由 AGH 维护者独立核实并把该版本的准确身份加入 `APPROVED_COMPANION_RELEASES` 后构建桌面版。保留仍需支持的旧版记录。
-4. 手工核验最终分发的 AGH 安装包来源、发布摘要、集成代码与插件授权记录。仅针对已审核的应用运行 `node scripts/approve-host.mjs "$REVIEWED_DESKTOP_APP" "$APPROVAL_KEY_FILE" "$PROOF_DIR"`。把输出的 `agh-<CDHash>.sig` 单独附加到本插件版本的 GitHub Release。不得为未核验的任意应用签发。宿主重新签名后要重新审核并附加新文件。插件升级也需要新版本的授权文件。
-5. 在干净的 Mac 上测试市场安装、授权、更新和回退。插件校验归档 SHA-256、应用 CDHash、资源签名和版本。原生端用 CryptoKit 校验包含版本和宿主 CDHash 的 Ed25519 签名，再核验实际进程与私有通道。缓存的授权文件无法用于另一版本或未获准的宿主。
+2. 每个插件发行包签名一次。暂存脚本计算未签名文件树和能力摘要，将签名写入 `dist/companion.sig`。核对许可证、依赖声明、预编译入口、签名和原生归档 SHA-256。把暂存目录的全部文件作为独立 Git 发行提交的根目录，确认 `dist/index.mjs` 和 `dist/companion.sig` 均被跟踪。签名后改变任何文件都需要重新生成发行包。
+3. 在发行提交上建立 `vX.Y.Z` 标签，在对应的 GitHub Release 上传匹配的 `SkyPilot-companion-X.Y.Z-darwin-arm64.tar.gz`。保留已经发布的标签和归档。无需运行 `approve-host.mjs` 或上传各宿主的 `.sig` 文件。
+4. 执行 `node scripts/release.mjs "$MARKET_GIT" "$RELEASE_GIT" "$NEW_OUTPUT_DIR"`。脚本从标签读取 Git 对象，对比干净构建，调用同级 AGH 的实际审核策略，校验在线原生归档并生成投稿材料。核对 `agh-review.json` 中的 `hostApproved: true`、版本、提交及 `market.patch` 后再投稿。
+5. 在干净的 Mac 上用官方和标准自编译桌面版各验证一次市场安装、配置、本机确认、再次启动、升级和回退。更换宿主构建需要重新确认。macOS 录屏、辅助功能和麦克风授权单独处理。Ad-hoc 发行包未经 Apple 公证，设备策略可能限制打开。
 
-Ad-hoc 发行包未经 Apple 公证，系统可能阻止启动。[本地演练](../README.md)仍使用指定宿主的 CDHash。`--release --submit-notarization` 保留 Developer ID 团队校验和公证要求。三种模式互相独立。
+`--adhoc` 保留给旧版逐构建签发流程。`--local` 只用于固定宿主的本地演练。`--release --submit-notarization` 使用 Developer ID 与公证流程。各模式的身份验证互相独立。
 
 ## 候选与市场基准
 

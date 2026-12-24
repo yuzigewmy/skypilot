@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
 import { once } from 'node:events'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -48,7 +48,7 @@ const profile = 'local-dev'
 const agnesVersion = '0.1.0'
 const repository = 'yuzigewmy/skypilot'
 const commit = '1'.repeat(40)
-const source = parseSource(`git:https://github.com/${repository}.git#${commit}`)
+let source = parseSource(`git:https://github.com/${repository}.git#${commit}`)
 const artifact = join(scratch(), 'candidate')
 vi.mock('../../../agnes-harness/packages/package-manager/src/git-source.js', () => ({
   async checkoutGitSource(ref: string, directory: string) {
@@ -108,30 +108,53 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
   writeLock(profileDir, lock)
   const pm = createPackageManager({ dataDir, cwd: dataDir, agnesVersion, references: async () => [] })
   const project = async () => projectPluginUiEntries(profile, await pm.inventory(profileDir, { settled: true }))
-  const { blockers, capabilityHash, integrity } = await pm.inspect(profileDir, source)
+  const { blockers, capabilityHash, integrity: initial } = await pm.inspect(profileDir, source)
   expect(blockers).toEqual([])
-  const treeIntegrity = hashDirectory(artifact, { exclude: [] })
-  await pm.install(profileDir, source, { expectedIntegrity: integrity })
+  await pm.install(profileDir, source, { expectedIntegrity: initial })
   const [item] = (await pm.inventory(profileDir)).packages
   for (const locale of ['en', 'zh-CN'] as const) {
     expect(resolvePluginMetadata(item.entry.metadata, locale)?.displayName).toBe('Skypilot')
   }
   expect((await project()).entries).toEqual([])
-  await pm.trust(profileDir, id, { integrity, capabilityHash })
+  await pm.trust(profileDir, id, { integrity: initial, capabilityHash })
   await pm.enable(profileDir, id, true)
   expect((await project()).entries[0]).not.toHaveProperty('companion')
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   pins.push({
-    packageId: id, repository, commit, version: pkg.version, integrity, treeIntegrity, capabilityHash,
+    packageId: id, repository, commit, version: pkg.version, integrity: initial, treeIntegrity: initial, capabilityHash,
+    publisherKey: publicKey.export({ format: 'jwk' }).x!,
     rowId: row.id, exportName: row.export, companion: 'skypilot',
   })
   expect((await project()).entries).toMatchObject([{
     companion: 'skypilot', rowId: row.id, title: { en: 'Skypilot', 'zh-CN': 'Skypilot' },
   }])
 
+  async function update(version: string, revision: string, previous: string) {
+    source = parseSource(`git:https://github.com/${repository}.git#${revision}`)
+    writeFileSync(manifest, JSON.stringify({ ...pkg, version }))
+    const payload = hashDirectory(artifact, { exclude: ['dist/companion.sig'] })
+    const message = Buffer.from(`skypilot-agh-plugin-v1:${version}:${capabilityHash}:${payload}`)
+    writeFileSync(join(artifact, 'dist/companion.sig'), sign(null, message, privateKey))
+    const preview = await pm.inspect(profileDir, source)
+    expect(preview.blockers).toEqual([])
+    expect(preview.capabilityHash).toBe(capabilityHash)
+    const integrity = preview.integrity
+    await pm.update(profileDir, id, source, {
+      expectedIntegrity: integrity, activation: { expectedInstalledIntegrity: previous, trust: { integrity, capabilityHash } },
+    })
+    expect((await project()).entries[0]).toMatchObject({ companion: 'skypilot', integrity })
+    return integrity
+  }
+  const integrity = await update('0.2.1', '2'.repeat(40), initial)
+  const next = await update('1.1.0', '3'.repeat(40), integrity)
+  await pm.rollback(profileDir, id, {
+    expectedTargetIntegrity: integrity, activation: { expectedInstalledIntegrity: next, trust: { integrity, capabilityHash } },
+  })
+  expect((await project()).entries[0]).toMatchObject({ companion: 'skypilot', integrity })
   const pinId = activeRuntimePinId({ packageId: id, integrity })
   const { snapshot } = await pm.pinRuntimeSnapshot(profileDir, {
     pinId, operationId: 'test', packageId: id, purpose: 'active',
-    selector: { kind: 'installed', expectedIntegrity: integrity, expectedTreeIntegrity: treeIntegrity },
+    selector: { kind: 'installed', expectedIntegrity: integrity, expectedTreeIntegrity: integrity },
   })
   let desired: RuntimeTargetArtifact | undefined
   async function target(operation: 'enable' | 'disable') {

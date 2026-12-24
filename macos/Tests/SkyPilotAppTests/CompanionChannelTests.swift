@@ -90,6 +90,16 @@ struct CompanionChannelTests {
         )
     }
 
+    @Test func deviceApprovalBindsTheDesktopBuildAndDeviceKey() throws {
+        let key = P256.Signing.PrivateKey()
+        let hash = String(repeating: "b", count: 40)
+        let signature = try key.signature(for: DeviceApproval.message(hash)).rawRepresentation
+        #expect(DeviceApproval.verify(signature, hash: hash, key: key.publicKey))
+        #expect(!DeviceApproval.verify(signature, hash: String(repeating: "a", count: 40), key: key.publicKey))
+        #expect(!DeviceApproval.verify(signature, hash: hash, key: P256.Signing.PrivateKey().publicKey))
+        #expect(!DeviceApproval.verify(signature.dropLast(), hash: hash, key: key.publicKey))
+    }
+
     @Test func marketApprovalPinsOnlyTheSignedDesktopForThisVersion() throws {
         let key = Curve25519.Signing.PrivateKey()
         let publicKey = key.publicKey.rawRepresentation.base64EncodedString()

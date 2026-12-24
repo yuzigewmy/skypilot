@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, fork, spawnSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes, sign as signProof } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -27,7 +27,11 @@ async function checkChannel(regular) {
     endpoint: 'ws://127.0.0.1:51429/v1/session', token: randomBytes(32).toString('base64url'),
     assertCurrent() { signal.throwIfAborted() },
   })
-  if (!regular) return assert.rejects(started, /control channel closed/)
+  if (!regular || process.argv[4] === 'owner') {
+    await assert.rejects(started, /control channel closed/)
+    assert.equal(existsSync(join(stateDirectory, 'pending-owner')), regular)
+    return
+  }
   const companion = await started
   try {
     assert.ok(existsSync(join(stateDirectory, 'Library/Caches/com.agnesai.skypilot.companion.lock')))
@@ -44,7 +48,7 @@ async function runDesktop() {
   // Keep the same signed process and pin for both cases. Only AppKit registration changes.
   for (const policy of ['unregistered', 'regular']) {
     if (policy === 'regular') createRequire(import.meta.url)(resolve(process.execPath, '../../Resources/appkit.node'))
-    const child = fork(import.meta.filename, ['cli', policy], {
+    const child = fork(import.meta.filename, ['cli', policy, process.argv[3]], {
       execPath: resolve(process.execPath, '../../Resources/node/node'),
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     })
@@ -92,14 +96,21 @@ function runFixture() {
   })
   run('swiftc', ['-swift-version', '6', '-parse-as-library',
     resolve(import.meta.dirname, '../../macos/Sources/SkyPilotApp/CompanionChannel.swift'),
+    resolve(import.meta.dirname, '../../macos/Sources/SkyPilotApp/DeviceApproval.swift'),
     join(import.meta.dirname, 'ChannelProbe.swift'), '-o', join(probe, 'MacOS/SkyPilot')])
   sign(probe)
   const approval = signProof(null, Buffer.from('skypilot-agh-host-v1:0.1.0:' + hash), privateKey)
   writeFileSync(join(home.path, 'agh-host.proof'), Buffer.concat([Buffer.from(hash), approval]))
-  execFileSync(desktop, [import.meta.filename, 'desktop'], {
+  const check = mode => execFileSync(desktop, [import.meta.filename, 'desktop', mode], {
     env, cwd: home.path, stdio: ['ignore', 'inherit', 'inherit'], timeout: 30000,
   })
-  console.log('Rejected the unregistered host. Passed signed Desktop and Node verification, private IPC, FD3 focus and revocation.')
+  check('legacy')
+  rmSync(join(home.path, 'agh-host.proof'))
+  run('plutil', ['-remove', 'SkyPilotAGHApprovalKey', join(probe, 'Info.plist')])
+  run('plutil', ['-insert', 'SkyPilotAGHHostPolicy', '-string', 'device-owner-v1', join(probe, 'Info.plist')])
+  sign(probe)
+  check('owner')
+  console.log('Passed signed desktop and Node checks, private IPC, FD3 focus, revocation and pending owner consent.')
 }
 
 if (process.argv[2] === 'cli') await checkChannel(process.argv[3] === 'regular')

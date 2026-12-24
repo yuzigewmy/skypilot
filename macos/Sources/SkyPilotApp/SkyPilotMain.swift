@@ -29,6 +29,19 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let companion else { return startSession() }
+        startupConnectTask = Task { @MainActor in
+            do {
+                try await companion.authorizeDevice()
+                try Task.checkCancellation()
+                startSession()
+            } catch {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func startSession() {
         if let companion, !companion.canStart() {
             NSApp.terminate(nil)
             return

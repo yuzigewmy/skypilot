@@ -14,6 +14,13 @@ case "${1:-}" in
         pin="$(codesign -dvvv "$host" 2>&1 | sed -n 's/^CDHash=//p')"
         [[ "$pin" =~ ^[a-f0-9]{40}$ ]]
         ;;
+    --owner)
+        destination=build/companion-owner
+        identity=-
+        signing=(--timestamp=none)
+        pin_key=SkyPilotAGHHostPolicy
+        pin=device-owner-v1
+        ;;
     --adhoc)
         destination=build/companion-adhoc
         identity=-
@@ -30,7 +37,7 @@ case "${1:-}" in
         pin="${AGH_TEAM_ID:?Set the approved AGH Desktop signing team}"
         [[ "$pin" =~ ^[A-Z0-9]{10}$ ]]
         ;;
-    *) echo 'Usage: bundle-companion.sh [--adhoc | --release]' >&2; exit 2 ;;
+    *) echo 'Usage: bundle-companion.sh [--owner | --adhoc | --release]' >&2; exit 2 ;;
 esac
 
 build=(swift build --arch arm64 -c release -debug-info-format none -Xswiftc -DSKYPILOT_PORTABLE -Xswiftc -DSKYPILOT_AGH_COMPANION)

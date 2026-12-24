@@ -15,6 +15,13 @@ struct ChannelProbe {
         guard let channel = opened else { exit(1) }
         // A direct child of the Node worker inherits the desktop's privacy identity.
         guard getppid() == 1 else { exit(2) }
+        if Bundle.main.infoDictionary?["SkyPilotAGHHostPolicy"] as? String == "device-owner-v1" {
+            // Stop before touching LocalAuthentication or the user's keychain.
+            guard !channel.canStart() else { exit(3) }
+            try Data().write(to: Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "pending-owner"))
+            channel.close()
+            exit(0)
+        }
         channel.start(onFocus: {
             if channel.afterRestart {
                 DispatchQueue.main.async {

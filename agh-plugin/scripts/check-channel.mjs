@@ -37,6 +37,7 @@ try {
   const compile = (...flags) => {
     execFileSync('/usr/bin/swiftc', [...flags,
       '-swift-version', '6', '-parse-as-library', join(mac, 'Sources/SkyPilotApp/CompanionChannel.swift'),
+      join(mac, 'Sources/SkyPilotApp/DeviceApproval.swift'),
       join(import.meta.dirname, 'ChannelProbe.swift'), '-o', join(contents, 'MacOS/SkyPilot'),
     ])
     execFileSync('/usr/bin/codesign', ['-f', '-s', '-', app])

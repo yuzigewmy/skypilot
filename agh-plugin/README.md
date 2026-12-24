@@ -6,11 +6,13 @@ Skypilot 面向运行 macOS 14 及以上版本的 Apple 芯片 Mac。用户在�
 
 ## 安装与更新
 
-需要 AGH 桌面版 0.1.0、扩展 API 5.33.0 和双方审核通过的发行记录。请先核对 [AGH 的伴生应用支持](https://github.com/AgnesAI-Labs/agnes-harness/pull/946)。仅有 5.32.0 API 的旧预览版无法启用此插件。
+请使用同时包含 [AGH 伴生接口](https://github.com/AgnesAI-Labs/agnes-harness/pull/946) 和 **Skypilot 发行签名验证**的桌面版。仅含原始 #946 的旧版固定了插件 0.1.0，安装新版插件前请先升级一次 AGH。官方发行版和按标准流程打包的自编译版均可使用，需保留桌面应用标识、内嵌 Node 和伴生接口。
 
-从市场安装、信任并启用 Skypilot，配置模型后点击侧栏图标。首次启动会从本仓库的 GitHub Release 下载预编译的 macOS 应用和当前 AGH 构建对应的授权文件。校验通过后可复用本地缓存。更新前请先从 Dock 退出 Skypilot，再在市场更新。更新保留同一 profile 的配置，用户无需安装编译工具、手动签名或安装其他运行环境。
+从市场安装、信任并启用 Skypilot，配置模型后点击侧栏图标。首次启动会从 GitHub Release 下载预编译的伴生应用。请在 macOS 提示中核对 AGH 路径并确认信任当前构建。更换 AGH 构建或本机授权记录不可用时，系统会再次请求确认。无需联系发布者签发授权。
 
-应用采用 Ad-hoc 签名，未经 Apple 公证。macOS 可能提示安全确认、要求重新授予权限或阻止打开。请遵守设备的安全策略。若 AGH 版本尚未获准或下载不完整，启动会停止。请使用双方已审核的版本。
+更新前请从 Dock 退出 Skypilot，再从市场更新插件。同一份 AGH 可直接使用后续兼容版本，同一 profile 的模型配置保留。用户无需安装编译工具、手动签名或安装运行环境。
+
+伴生应用采用 Ad-hoc 签名，未经 Apple 公证。macOS 可能提示安全确认、要求重新授予隐私权限或阻止打开。请遵守设备的安全策略。
 
 ## 运行方式
 
@@ -51,4 +53,4 @@ npm run package:local -- ../macos/build/plugin-local
 npm run release -- --inspect ../macos/build/plugin-local
 ```
 
-本地归档在 `../macos/build/companion-local`，含本机宿主签名摘要，仅供隔离演练。市场发行使用单独的 `--adhoc` 构建，插件清单中的原生归档摘要只对应公开发行文件。发布者需先完成[发行审核与宿主授权](https://github.com/yuzigewmy/skypilot/blob/main/agh-plugin/docs/market.md)。
+本地归档在 `../macos/build/companion-local`，含本机宿主签名摘要，仅供隔离演练。市场发行使用单独的 `--owner` 构建，插件清单中的原生归档摘要只对应公开发行文件。发布者需先完成[发行签名与市场审核](https://github.com/yuzigewmy/skypilot/blob/main/agh-plugin/docs/market.md)。

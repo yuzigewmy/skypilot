@@ -8,14 +8,18 @@ test('market proof binds the submitter to the package owner and repository', () 
   const repository = 'https://github.com/yuzigewmy/skypilot'
   const pkg = read('package.json')
   assert.equal(pkg.name, '@yuzigewmy/skypilot')
-  assert.equal(pkg.version, '0.1.0')
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
+  const release = read('native-release.json')
+  assert.equal(pkg.version, release.version)
+  assert.equal(release.signing, 'adhoc-owner')
+  assert.equal(release.hostPolicy, 'device-owner-v1')
   assert.equal(pkg.repository.url, repository)
   assert.deepEqual(read('agh.market.json'), { repository, submitters: [96230222] })
 })
 
 test('the reviewed backend row declares a host-rendered sidebar entry', () => {
   const pkg = read('package.json')
-  assert.deepEqual(pkg.engines, { node: '>=24.10', agh: '0.1.0' })
+  assert.deepEqual(pkg.engines, { node: '>=24.10', agh: '*' })
   assert.equal(pkg.exports['.'], './dist/index.mjs')
   assert.deepEqual(pkg.agnes.provides, ['service', 'ui'])
   assert.equal(pkg.agnes.clientDescriptors, undefined)
@@ -33,8 +37,8 @@ test('the reviewed backend row declares a host-rendered sidebar entry', () => {
   assert.deepEqual(entry.title, { en: 'Skypilot', 'zh-CN': 'Skypilot' })
   assert.equal(pkg.agnes.metadata.displayName, 'Skypilot')
   assert.equal(pkg.agnes.metadata.locales['zh-CN'].displayName, 'Skypilot')
-  assert.ok(entry.markdown.en.trim())
-  assert.ok(entry.markdown['zh-CN'].trim())
+  assert.match(entry.markdown.en, /update AGH Desktop/i)
+  assert.match(entry.markdown['zh-CN'], /更新 AGH 桌面版/)
 })
 
 test('the profile manager declares all six AGH services separately from companion actions', () => {

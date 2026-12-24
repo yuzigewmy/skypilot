@@ -1,13 +1,13 @@
 {
   "name": "@yuzigewmy/skypilot",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/yuzigewmy/skypilot"
   },
-  "engines": { "node": ">=24.10", "agh": "0.1.0" },
+  "engines": { "node": ">=24.10", "agh": "*" },
   "exports": { ".": "./dist/index.mjs" },
   "files": ["dist", "agh.market.json", "README.md"],
   "scripts": {
@@ -22,12 +22,12 @@
     "metadata": {
       "displayName": "Skypilot",
       "summary": "A voice and screen assistant for Apple silicon Macs running macOS 14 or later.",
-      "description": "Configure voice and action models in AGH, then launch Skypilot from the sidebar to ask about your screen and operate desktop apps.",
+      "description": "Requires AGH Desktop with support for signed Skypilot updates. Configure voice and action models in AGH, then launch Skypilot from the sidebar to ask about your screen and operate desktop apps.",
       "locales": {
         "zh-CN": {
           "displayName": "Skypilot",
           "summary": "语音和屏幕助手，适用于搭载 Apple 芯片、运行 macOS 14 或更高版本的 Mac。",
-          "description": "在 AGH 专项模型中配置语音和执行模型，从侧栏启动 Skypilot，即可就屏幕内容提问或操作桌面应用。"
+          "description": "需要支持 Skypilot 发行签名验证的 AGH 桌面版。在专项模型中配置语音和执行模型，从侧栏启动 Skypilot，即可就屏幕内容提问或操作桌面应用。"
         }
       }
     },
@@ -45,8 +45,8 @@
             "placement": "sidebar",
             "title": { "en": "Skypilot", "zh-CN": "Skypilot" },
             "markdown": {
-              "en": "Configure **Skypilot** in model settings, then launch the macOS companion from the sidebar.",
-              "zh-CN": "在专项模型中配置 **Skypilot**，然后从侧栏启动 macOS 伴生应用。"
+              "en": "If **Skypilot** is missing from model settings, update AGH Desktop to a build that supports signed Skypilot updates. Trust and enable the market plugin, configure the models and click the logo next to Settings.",
+              "zh-CN": "如果专项模型中没有 **Skypilot**，请更新 AGH 桌面版至支持 Skypilot 发行签名验证的构建。信任并启用市场插件，配置模型后点击设置旁的图标启动。"
             }
           }
         ],

@@ -25,9 +25,11 @@ export function validateRelease(release) {
   if (!release) throw new Error('No signed SkyPilot release is available')
   const { version, platform, arch, url, size, sha256, teamId, hostTeamId } = release
   const team = value => typeof value === 'string' && /^[A-Z0-9]{10}$/.test(value)
-  const identity = release.signing === 'adhoc'
+  const owner = release.signing === 'adhoc-owner'
+  const identity = release.signing === 'adhoc' || owner
     ? Object.keys(release).length === 9 && typeof release.cdHash === 'string' && /^[a-f0-9]{40}$/.test(release.cdHash) &&
-      typeof release.hostKey === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(release.hostKey)
+      (owner ? release.hostPolicy === 'device-owner-v1'
+        : typeof release.hostKey === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(release.hostKey))
     : Object.keys(release).length === 8 && team(teamId) && team(hostTeamId)
   if (!identity || version !== pkg.version || platform !== 'darwin' || arch !== 'arm64' ||
       url !== releaseUrl || !Number.isSafeInteger(size) || size <= 0 || size > 32 * 1024 * 1024 ||
@@ -115,9 +117,12 @@ export async function verifyApp(app, release, signal) {
     and info[CFBundleIdentifier] = "com.agnesai.skypilot.companion" and info[CFBundleExecutable] = "SkyPilot"
     and info[CFBundleShortVersionString] = "${version}" and ! (info[SkyPilotAGHHostCDHash] exists)`
   const options = { signal, env: {} }
-  if (release.signing === 'adhoc') {
+  if (release.signing === 'adhoc' || release.signing === 'adhoc-owner') {
+    const policy = release.signing === 'adhoc-owner'
+      ? 'info[SkyPilotAGHHostPolicy] = "device-owner-v1" and ! (info[SkyPilotAGHApprovalKey] exists)'
+      : `info[SkyPilotAGHApprovalKey] = "${release.hostKey}" and ! (info[SkyPilotAGHHostPolicy] exists)`
     const requirement = `${bundle} and cdhash H"${release.cdHash}"
-      and info[SkyPilotAGHApprovalKey] = "${release.hostKey}" and ! (info[SkyPilotAGHHostTeamID] exists)`
+      and ${policy} and ! (info[SkyPilotAGHHostTeamID] exists)`
     await run('/usr/bin/codesign', ['--verify', '--strict', '--deep', '-R=' + requirement, app], options)
     const { stderr } = await run('/usr/bin/codesign', ['-dvvv', app], options)
     if (!/^Signature=adhoc$/m.test(stderr) || !/^CodeDirectory .*flags=.*[(,]runtime[,)]/m.test(stderr))
@@ -127,7 +132,7 @@ export async function verifyApp(app, release, signal) {
   const requirement = `${bundle} and anchor apple generic
     and certificate 1[field.1.2.840.113635.100.6.2.6] exists
     and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "${teamId}"
-    and info[SkyPilotAGHHostTeamID] = "${hostTeamId}" and notarized`
+    and info[SkyPilotAGHHostTeamID] = "${hostTeamId}" and ! (info[SkyPilotAGHHostPolicy] exists) and notarized`
   await run('/usr/bin/codesign', ['--verify', '--strict', '-R=' + requirement, app], options)
   await run('/usr/bin/syspolicy_check', ['distribution', app], options)
 }

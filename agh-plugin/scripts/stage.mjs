@@ -10,6 +10,7 @@ import { bundle } from './build.mjs'
 const root = resolve(import.meta.dirname, '..')
 export const files = ['package.json', 'agh.market.json', 'README.md', 'native-release.json', 'dist/index.mjs',
   'THIRD-PARTY-NOTICES.txt', 'LICENSE']
+export const signaturePath = 'dist/companion.sig'
 
 function dependencyNotices(inputs) {
   const packages = new Map()
@@ -32,7 +33,7 @@ function dependencyNotices(inputs) {
 
 export function assertCandidate(directory, reference) {
   const actual = readdirSync(directory, {recursive:true}).sort()
-  const expected = [...files,'dist'].sort()
+  const expected = [...files,'dist', ...(actual.includes(signaturePath) ? [signaturePath] : [])].sort()
   if (actual.length !== expected.length || actual.some((file, i) => file !== expected[i] ||
     lstatSync(join(directory, file)).isSymbolicLink())) throw new Error('Unexpected release payload')
   for (const file of files) {

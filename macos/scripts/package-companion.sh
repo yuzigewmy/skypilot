@@ -15,9 +15,9 @@ if [[ $# == 1 && "$1" == --local ]]; then
     source_dir=build/companion
     output=build/companion-local
     identity='"teamId":null,"hostTeamId":null,"localOnly":true'
-elif [[ $# == 1 && "$1" == --adhoc ]]; then
-    ./scripts/bundle-companion.sh --adhoc
-    source_dir=build/companion-adhoc
+elif [[ $# == 1 && ( "$1" == --adhoc || "$1" == --owner ) ]]; then
+    ./scripts/bundle-companion.sh "$1"
+    source_dir=build/companion-${1#--}
     output="$source_dir"
 elif [[ $# == 2 && "$1" == --release && "$2" == --submit-notarization ]]; then
     : "${DEVELOPER_ID_CERT:?Set the Developer ID Application signing identity}"
@@ -30,7 +30,7 @@ elif [[ $# == 2 && "$1" == --release && "$2" == --submit-notarization ]]; then
     output="$source_dir"
     identity="\"teamId\":\"$SKYPILOT_TEAM_ID\",\"hostTeamId\":\"$AGH_TEAM_ID\""
 else
-    fail 'Usage: package-companion.sh --local | --adhoc | --release --submit-notarization'
+    fail 'Usage: package-companion.sh --local | --owner | --adhoc | --release --submit-notarization'
 fi
 
 app="$source_dir/SkyPilot.app"
@@ -61,16 +61,23 @@ if [[ "$1" == --release ]]; then
     grep -q '^Timestamp=' <<< "$signature" || fail 'Secure timestamp required.'
     [[ "$(plutil -extract SkyPilotAGHHostTeamID raw "$plist")" == "$AGH_TEAM_ID" ]] || fail 'Unexpected host team.'
     if plutil -type SkyPilotAGHHostCDHash "$plist" &>/dev/null; then fail 'Local host pin in release.'; fi
-elif [[ "$1" == --adhoc ]]; then
+elif [[ "$1" == --adhoc || "$1" == --owner ]]; then
     grep -Fxq 'Signature=adhoc' <<< "$signature" || fail 'Expected ad hoc signing.'
-    key="$(plutil -extract SkyPilotAGHApprovalKey raw "$plist")"
-    [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || fail 'Invalid host approval key.'
     for field in SkyPilotAGHHostCDHash SkyPilotAGHHostTeamID; do
         if plutil -type "$field" "$plist" &>/dev/null; then fail 'Mixed host identities.'; fi
     done
     hash="$(sed -n 's/^CDHash=//p' <<< "$signature")"
     [[ "$hash" =~ ^[a-f0-9]{40}$ ]] || fail 'Missing code directory hash.'
-    identity="\"signing\":\"adhoc\",\"cdHash\":\"$hash\",\"hostKey\":\"$key\""
+    if [[ "$1" == --owner ]]; then
+        [[ "$(plutil -extract SkyPilotAGHHostPolicy raw "$plist")" == device-owner-v1 ]] || fail 'Unexpected enrollment policy.'
+        if plutil -type SkyPilotAGHApprovalKey "$plist" &>/dev/null; then fail 'Mixed host identities.'; fi
+        identity="\"signing\":\"adhoc-owner\",\"cdHash\":\"$hash\",\"hostPolicy\":\"device-owner-v1\""
+    else
+        key="$(plutil -extract SkyPilotAGHApprovalKey raw "$plist")"
+        [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || fail 'Invalid host approval key.'
+        if plutil -type SkyPilotAGHHostPolicy "$plist" &>/dev/null; then fail 'Mixed host identities.'; fi
+        identity="\"signing\":\"adhoc\",\"cdHash\":\"$hash\",\"hostKey\":\"$key\""
+    fi
 else
     grep -Fxq 'Signature=adhoc' <<< "$signature" || fail 'Local rehearsal requires ad hoc signing.'
     [[ "$(plutil -extract SkyPilotAGHHostCDHash raw "$plist")" =~ ^[a-f0-9]{40}$ ]] || fail 'Missing local host pin.'

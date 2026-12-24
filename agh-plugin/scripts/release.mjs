@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto'
 import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -6,7 +7,7 @@ import pkg from '../package.json' with { type: 'json' }
 import release from '../native-release.json' with { type: 'json' }
 import { createInstaller, validateRelease } from '../src/installer.mjs'
 import { prepareMarketPatch } from './market.mjs'
-import { assertCandidate, files, stagePackage } from './stage.mjs'
+import { assertCandidate, files, signaturePath, stagePackage } from './stage.mjs'
 
 const git = (cwd, ...args) => execFileSync('git', args, {
   cwd, maxBuffer: 16 * 1024 * 1024,
@@ -17,7 +18,7 @@ const git = (cwd, ...args) => execFileSync('git', args, {
 export function readCandidate(repo, commit, directory) {
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('Expected a full commit ID')
   const entries = git(repo, 'ls-tree', '-rz', commit).toString().split('\0').filter(Boolean)
-  const expected = new Set(files)
+  const expected = new Set([...files, signaturePath])
   mkdirSync(directory, { mode: 0o700 })
   mkdirSync(join(directory, 'dist'))
   for (const entry of entries) {
@@ -25,6 +26,7 @@ export function readCandidate(repo, commit, directory) {
     if (!match || !expected.delete(match[2])) throw new Error('Unexpected Git release payload')
     writeFileSync(join(directory, match[2]), git(repo, 'cat-file', 'blob', match[1]))
   }
+  expected.delete(signaturePath) // The original pinned 0.1.0 predates signed updates.
   if (expected.size) throw new Error('Incomplete Git release payload')
 }
 
@@ -39,10 +41,24 @@ export function inspectRelease(directory, commit) {
   return JSON.parse(readFileSync(result, 'utf8'))
 }
 
+function checkMarketRelease(metadata) {
+  if (validateRelease(metadata).signing === 'adhoc')
+    throw new Error('This companion requires per-build host approval. Package the market companion with --owner.')
+}
+
+export function signCandidate(directory, privateKey, publisherKey) {
+  if (privateKey.asymmetricKeyType !== 'ed25519' || createPublicKey(privateKey).export({ format: 'jwk' }).x !== publisherKey)
+    throw new Error('Unexpected Skypilot publisher key')
+  checkMarketRelease(JSON.parse(readFileSync(join(directory, 'native-release.json'))))
+  const { version } = JSON.parse(readFileSync(join(directory, 'package.json')))
+  const { capabilityHash, treeIntegrity } = inspectRelease(directory)
+  const message = Buffer.from(`skypilot-agh-plugin-v1:${version}:${capabilityHash}:${treeIntegrity}`)
+  writeFileSync(join(directory, signaturePath), sign(null, message, privateKey), { flag: 'wx' })
+}
+
 export async function reviewRelease({ market, plugin, output }) {
   if (pkg.license === 'UNLICENSED') throw new Error('UNLICENSED cannot be released to the AGH market')
-  if (pkg.engines.agh === '>=0.1.0 <1.0.0') throw new Error('Set engines.agh to the supported AGH release range')
-  validateRelease(release)
+  checkMarketRelease(release)
   const tag = 'v' + pkg.version
   const commit = git(plugin, 'rev-parse', '--verify', `refs/tags/${tag}^{commit}`).toString().trim()
   using temp = mkdtempDisposableSync(join(tmpdir(), 'skypilot-review-'))
@@ -52,6 +68,7 @@ export async function reviewRelease({ market, plugin, output }) {
   readCandidate(plugin, commit, tree)
   assertCandidate(tree, reference)
   const report = inspectRelease(tree, commit)
+  if (!report.hostApproved) throw new Error('This AGH checkout does not accept the signed Skypilot release')
   await createInstaller(release)({ stateDirectory: temp.path, signal: AbortSignal.timeout(30000), assertCurrent() {} })
   const { patch, base } = await prepareMarketPatch({ market, plugin, tag, commit })
   mkdirSync(output, { mode: 0o700 })
@@ -61,7 +78,10 @@ export async function reviewRelease({ market, plugin, output }) {
 
 if (import.meta.main) {
   const [market, plugin, output] = process.argv.slice(2)
-  if (market === '--inspect' && plugin && !output) console.log(JSON.stringify(inspectRelease(plugin), null, 2))
+  if (market === '--stage' && plugin && output) {
+    await stagePackage(output)
+    signCandidate(output, createPrivateKey(readFileSync(plugin)), 'Hs-2rZxYUL4owaUV61Tx8hoqaaWE_Aqrh2zL2VlieUc')
+  } else if (market === '--inspect' && plugin && !output) console.log(JSON.stringify(inspectRelease(plugin), null, 2))
   else if (market && plugin && output) await reviewRelease({ market, plugin, output })
-  else throw new Error('Usage: node scripts/release.mjs --inspect STAGED_DIR | MARKET_GIT PLUGIN_GIT NEW_OUTPUT_DIR')
+  else throw new Error('Usage: node scripts/release.mjs --stage KEY_FILE NEW_DIR | --inspect STAGED_DIR | MARKET_GIT PLUGIN_GIT NEW_OUTPUT_DIR')
 }

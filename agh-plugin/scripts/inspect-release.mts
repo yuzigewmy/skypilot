@@ -25,8 +25,9 @@ const approval = commit && {
   commit, version: pkg.version, integrity, treeIntegrity, capabilityHash, rowId: row.id,
   exportName: row.export, companion: 'skypilot' as const,
 }
-if (approval) {
-  const candidate = { ...approval, directory: dir, source, contributions: preview.contributions }
-  assert.equal(approvedCompanionRelease(candidate, [approval]), approval)
-}
-writeFileSync(output, JSON.stringify({ apiVersion: API_VERSION, licenseAllowed, integrity, treeIntegrity, capabilityHash, approval }))
+const hostApproved = !!approval && !!approvedCompanionRelease({
+  ...approval, directory: dir, source, contributions: preview.contributions,
+})
+writeFileSync(output, JSON.stringify({
+  apiVersion: API_VERSION, licenseAllowed, integrity, treeIntegrity, capabilityHash, approval, hostApproved,
+}))

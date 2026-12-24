@@ -11,7 +11,9 @@ import test from 'node:test'
 import { gzipSync } from 'node:zlib'
 import { createInstaller, validateArchive, validateRelease, verifyApp, ensureHostProof } from '../src/installer.mjs'
 
-const url = 'https://github.com/yuzigewmy/skypilot/releases/download/v0.1.0/SkyPilot-companion-0.1.0-darwin-arm64.tar.gz'
+import pkg from '../package.json' with { type: 'json' }
+
+const url = `https://github.com/yuzigewmy/skypilot/releases/download/v${pkg.version}/SkyPilot-companion-${pkg.version}-darwin-arm64.tar.gz`
 const app = 'SkyPilot.app'
 const executable = 'Contents/MacOS/SkyPilot'
 const entries = [
@@ -37,7 +39,7 @@ function entry(path, data = 'synthetic', type = path.endsWith('/') ? '5' : '0') 
 
 function metadata(bytes) {
   return {
-    url, version: '0.1.0', platform: 'darwin', arch: 'arm64', teamId: 'ABCD123456', hostTeamId: 'XYZ0001234',
+    url, version: pkg.version, platform: 'darwin', arch: 'arm64', teamId: 'ABCD123456', hostTeamId: 'XYZ0001234',
     size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
   }
 }
@@ -217,12 +219,21 @@ test('macOS rejects a real ad hoc signature matching the expected companion iden
     <key>CFBundleIdentifier</key><string>com.agnesai.skypilot.companion</string>
     <key>CFBundleExecutable</key><string>SkyPilot</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleShortVersionString</key><string>${pkg.version}</string>
     <key>SkyPilotAGHHostTeamID</key><string>${release.hostTeamId}</string>
   </dict></plist>`)
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--options', 'runtime', path], options)
   execFileSync('/usr/bin/codesign', ['--verify', '--strict', path], options)
   await assert.rejects(verifyApp(path, release), /codesign/)
+})
+
+test('device enrollment is an explicit distribution policy and cannot mix with legacy approvals', () => {
+  const { teamId, hostTeamId, ...base } = release
+  const owner = { ...base, signing: 'adhoc-owner', cdHash: 'b'.repeat(40), hostPolicy: 'device-owner-v1' }
+  assert.equal(validateRelease(owner), owner)
+  for (const change of [{ hostKey: 'x' }, { teamId }, { hostTeamId }, { signing: 'adhoc' },
+    { hostPolicy: 'unknown' }, { cdHash: 'too-short' }])
+    assert.throws(() => validateRelease({ ...owner, ...change }), /Invalid/)
 })
 
 test('a market ad hoc release binds the exact binary and caches only signed approvals for this desktop', async t => {
