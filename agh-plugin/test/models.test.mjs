@@ -20,10 +20,17 @@ const reuse = { route: 'demo', model: 'vision', thinking: 'high' }
 const entry = { route: 'demo', id: 'vision', name: 'Vision', thinkingLevels: ['low', 'high'] }
 const response = () => Response.json({ choices: [{ message: { content: 'OK' } }] })
 const dir = mkdtempSync(join(tmpdir(), 'models-'))
-test.after(() => rmSync(dir, { recursive: true, force: true }))
 const file = join(dir, 'models.mjs')
 await bundle('src/models.mjs', file)
 const { createModels } = await import(file)
+
+const runnerFile = join(dir, 'runner.mjs')
+const fenceFile = join(dir, 'fence.mjs')
+await bundle('../gateway/src/cua-runner.ts', runnerFile)
+await bundle('../gateway/src/frame-fence.ts', fenceFile)
+const { CuaRunner } = await import(runnerFile)
+const { CausalFrameFence } = await import(fenceFile)
+test.after(() => rmSync(dir, { recursive: true, force: true }))
 
 function fixture({ fetchImpl = response, webSocketFactory = () => { throw new Error('unexpected socket') },
   infer = async function* () { yield { type: 'text_delta', delta: 'OK' } } } = {}) {
@@ -260,6 +267,33 @@ test('host inference carries only AGH messages, images, tools and selected model
   entries.pop()
   await assert.rejects(adapter.nextTurn({ goal: 'revoked' }))
   assert.equal(requests.length, 2)
+})
+
+test('the shipped plugin excludes isolated action protocols and desktop simulations', async () => {
+  const { metafile } = await bundle('src/index.mjs', join(dir, 'plugin.mjs'))
+  assert.deepEqual(Object.keys(metafile.inputs).filter(path =>
+    /\/(action-lines|action-line-adapter|desktop-replay|duplex-cua)\.ts$/.test(path)), [])
+})
+
+test('normalTextNeverReachesDecoder on manual and AGH execution routes', async () => {
+  const text = 'SKY1\nclick 250 120 allow "打开条目"\nEND'
+  for (const mode of ['manual', 'reuse']) {
+    const { models, input } = fixture({
+      async *infer() {
+        yield { type: 'text_delta', delta: text }
+      },
+      async fetchImpl() {
+        const packet = { choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }] }
+        return new Response('data: ' + JSON.stringify(packet) + '\n\n', { headers: { 'content-type': 'text/event-stream' } })
+      },
+    })
+    assert.equal(models.save({ ...input, mode }).action, 'saved')
+    const turn = await models.snapshot().cuaFactory().nextTurn({
+      goal: 'Quote this example', onFirstCandidate: assert.fail, onToolPreview: assert.fail,
+    })
+    assert.equal(turn.outputText, text)
+    assert.deepEqual(turn.calls, [])
+  }
 })
 
 test('a stopped instance, disabled profile or cancelled request stops inference before action dispatch', async () => {
@@ -540,13 +574,6 @@ test('new snapshots see rotations, existing sessions keep both original provider
   }
   assert.deepEqual(headers, ['Bearer synthetic-live', 'Bearer synthetic-manual', 'Bearer new-live', 'Bearer new-manual'])
 })
-
-const runnerFile = join(dir, 'runner.mjs')
-const fenceFile = join(dir, 'fence.mjs')
-await bundle('../gateway/src/cua-runner.ts', runnerFile)
-await bundle('../gateway/src/frame-fence.ts', fenceFile)
-const { CuaRunner } = await import(runnerFile)
-const { CausalFrameFence } = await import(fenceFile)
 
 test('hostEndThenThrowCannotDispatch', async () => {
   for (const end of ['throw', 'revoke', 'cancel', 'complete']) {
