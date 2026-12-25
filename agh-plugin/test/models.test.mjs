@@ -497,6 +497,9 @@ test('host inference carries only AGH messages, images, tools and selected model
   const { system, messages, tools, ...selected } = requests[0].request
   assert.deepEqual(selected, reuse)
   assert.ok(system.includes('macOS'))
+  assert.ok(Buffer.byteLength(system, 'utf8') <= 2100)
+  assert.equal(tools.length, 25)
+  assert.ok(Buffer.byteLength(JSON.stringify(tools), 'utf8') <= 20400)
   assert.deepEqual(messages, [{ role: 'user', content: [
     { type: 'text', text: 'input\n\nmap' }, { type: 'image', data: 'AAAA', mimeType: 'image/png' },
   ] }])

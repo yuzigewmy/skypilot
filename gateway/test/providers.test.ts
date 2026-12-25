@@ -852,7 +852,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
 
     type WireExpectation = {
       label: string;
-      options: ConstructorParameters<typeof Gpt62SolCuaAdapter>[0];
+      options: NonNullable<ConstructorParameters<typeof Gpt62SolCuaAdapter>[0]>;
       useSse: boolean;
       assertBody: (body: Record<string, unknown>) => void;
     };
@@ -1142,6 +1142,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
             dispatched += 1;
             return { type: "command.result", commandId: "c1", status: "ok" };
           },
+          dispatchConfirmAndAwaitDecision: async () => "approved",
         },
       });
       const outcome = await runner.run({ goal: `Failure ${failureKind}`, signal: controller.signal });
@@ -1149,5 +1150,206 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       expect(attempts).toBe(1);
       expect(dispatched).toBe(0);
     }
+  });
+
+  it("shrinks static CUA instructions without dropping tool capabilities", async () => {
+    const byteSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+    const turn = {
+      goal: "Synthetic verification",
+      screenshot: { dataBase64: "AA==", mimeType: "image/jpeg" as const },
+      abortSignal: new AbortController().signal,
+    };
+    const chatBodies: Array<Record<string, unknown>> = [];
+    const adapter = new Gpt62SolCuaAdapter({
+      apiKey: "stub",
+      baseUrl: "https://example.invalid",
+      modelName: "test",
+      requireCompleteResponse: true,
+      fetchImpl: (async (_url, opt) => {
+        chatBodies.push(JSON.parse(String(opt?.body)) as Record<string, unknown>);
+        if (chatBodies.length === 1) {
+          return Response.json({
+            id: "b_turn_1",
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  tool_calls: [
+                    {
+                      id: "call_b1",
+                      type: "function",
+                      function: { name: "click", arguments: JSON.stringify({ x: 400, y: 300, intent: "Select row" }) },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        }
+        return Response.json({
+          id: "b_turn_2",
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "OK" } }],
+        });
+      }) as typeof fetch,
+    });
+    const first = await adapter.nextTurn(turn);
+    await adapter.nextTurn({
+      previousInteractionId: first.interactionId,
+      promptMetadata: "[Desktop State Metadata]\nAI cursor position: (400, 300)",
+      functionResults: [
+        {
+          callId: "call_b1",
+          name: "click",
+          result: { status: "ok" },
+          screenshot: { dataBase64: "BB==", mimeType: "image/jpeg" },
+          reticle: { caption: "crop@(400,300)", dataBase64: "CC==" },
+        },
+      ],
+    });
+
+    let geminiBody: Record<string, unknown> | undefined;
+    await new Gemini4HydrogenCuaAdapter({
+      client: {
+        interactions: {
+          create: async (body: Record<string, unknown>) => {
+            geminiBody = body;
+            return { id: "test", status: "completed", output_text: "OK", steps: [] };
+          },
+        },
+      } as never,
+    }).nextTurn(turn);
+
+    const chat = chatBodies[0]!;
+    const manualTools = chat.tools as typeof OPENAI_CUA_TOOLS;
+    const reuseTools = OPENAI_CUA_TOOLS.map((item) => item.function);
+    const systemText = String((chat.messages as Array<{ content: string }>)[0]?.content ?? "");
+    const geminiTools = (geminiBody?.tools ?? []) as unknown[];
+    const geminiSystem = String(geminiBody?.system_instruction ?? "");
+
+    // Static byte budgets (Section 7.1: >=8% tool shrink, system <= 2100, Gemini non-increasing & system unchanged)
+    expect(manualTools).toHaveLength(25);
+    expect(reuseTools).toHaveLength(25);
+    expect(geminiTools).toHaveLength(13);
+    expect(byteSize(manualTools)).toBeLessThanOrEqual(21113);
+    expect(byteSize(reuseTools)).toBeLessThanOrEqual(20400);
+    expect(Buffer.byteLength(systemText, "utf8")).toBeLessThanOrEqual(2100);
+    expect(byteSize(geminiTools)).toBeLessThanOrEqual(11829);
+    expect(Buffer.byteLength(geminiSystem, "utf8")).toBe(666);
+
+    // Structural & semantic invariants across all 25 tools
+    expect(reuseTools.map((t) => t.name)).toEqual([
+      "click",
+      "double_click",
+      "triple_click",
+      "right_click",
+      "middle_click",
+      "move",
+      "drag",
+      "scroll",
+      "type",
+      "hotkey",
+      "wait",
+      "open_application_or_url",
+      "take_screenshot",
+      "vfs_memory",
+      "manage_task",
+      "draw_screen_annotation",
+      "show_glass_platter",
+      "show_screen_label",
+      "clear_screen_annotations",
+      "canvas",
+      "canvas_list",
+      "inspect_active_window",
+      "hold",
+      "release",
+      "angle",
+    ]);
+
+    for (const trimmedName of ["click", "double_click", "triple_click", "right_click", "middle_click", "move", "scroll"]) {
+      const fn = reuseTools.find((t) => t.name === trimmedName)!;
+      const props = fn.parameters.properties as Record<string, Record<string, unknown>>;
+      expect(props.x).toEqual({ type: "integer" });
+      expect(props.y).toEqual({ type: "integer" });
+    }
+
+    const dragProps = reuseTools.find((t) => t.name === "drag")!.parameters.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(dragProps.start_x?.description).toBe("Start X (0..1000).");
+    expect(dragProps.end_y?.description).toBe("Destination Y (0..1000).");
+
+    const inspectProps = reuseTools.find((t) => t.name === "inspect_active_window")!.parameters.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(inspectProps.x).toEqual({ type: "integer", minimum: 0, maximum: 1000 });
+    expect(inspectProps.y).toEqual({ type: "integer", minimum: 0, maximum: 1000 });
+
+    const typeFn = reuseTools.find((t) => t.name === "type")!;
+    const typeProps = typeFn.parameters.properties as Record<string, Record<string, unknown>>;
+    // Explicit key order check for streaming typing parser safety
+    expect(Object.keys(typeProps)).toEqual([
+      "x",
+      "y",
+      "clear_before_typing",
+      "press_enter",
+      "safety_decision",
+      "intent",
+      "text",
+      "done",
+    ]);
+    expect(typeProps.x?.description).toContain("Optional X coordinate");
+    expect(typeProps.y?.description).toContain("Optional Y coordinate");
+    expect(typeProps.safety_decision?.description).toBe(
+      "Use allow for safe typing. Specify safety and both boolean controls before text.",
+    );
+
+    const clickSafety = (reuseTools.find((t) => t.name === "click")!.parameters.properties as Record<
+      string,
+      Record<string, unknown>
+    >).safety_decision as { properties: { decision: { enum: string[] } }; required: string[] };
+    expect(clickSafety.properties.decision.enum).toEqual(["allow", "require_confirmation", "block"]);
+    expect(clickSafety.required).toEqual(["decision"]);
+
+    // Core semantic obligations in default system instruction
+    for (const obligation of [
+      "0..1000",
+      "cyan tail dot",
+      "[Desktop State Metadata]",
+      "open_application_or_url",
+      "inspect_active_window",
+      "hotkey",
+      "vfs_memory",
+      "manage_task",
+      "done=true",
+      "require_confirmation",
+      "clear_before_typing=false, press_enter=false, safety_decision={decision:'allow'}, intent, text",
+      "password managers",
+    ]) {
+      expect(systemText).toContain(obligation);
+    }
+
+    // Turn 2 preserves followUpHeader, promptMetadata, tool result, screenshot, and reticle crop
+    const turn2Messages = chatBodies[1]!.messages as Array<Record<string, unknown>>;
+    expect(turn2Messages.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool", "user"]);
+    expect(JSON.stringify(turn2Messages.at(-1))).toContain("Latest macOS desktop screenshot");
+    expect(JSON.stringify(turn2Messages.at(-1))).toContain("crop@(400,300)");
+
+    // Caller-supplied systemInstruction remains untouched
+    let customCaptured = "";
+    await new Gpt62SolCuaAdapter({
+      apiKey: "stub",
+      baseUrl: "https://example.invalid",
+      modelName: "test",
+      systemInstruction: "CUSTOM_CALLER_SYSTEM_PROMPT",
+      fetchImpl: (async (_url, opt) => {
+        const parsed = JSON.parse(String(opt?.body)) as { messages: Array<{ content: string }> };
+        customCaptured = parsed.messages[0]?.content ?? "";
+        return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "OK" } }] });
+      }) as typeof fetch,
+    }).nextTurn(turn);
+    expect(customCaptured).toBe("CUSTOM_CALLER_SYSTEM_PROMPT");
   });
 });

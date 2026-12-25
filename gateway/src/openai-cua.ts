@@ -15,27 +15,21 @@ export const DEFAULT_OPENAI_CUA_MODEL = "gpt-6.2-sol";
 export const DEFAULT_ALIYUN_CUA_MODEL = "qwen3.8-flash";
 
 const DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION = [
-  "You are SkyPilot's macOS background dual-cursor GUI automation specialist.",
-  "All screen coordinates use integer normalized 0..1000 space (0,0 is top-left; 1000,1000 is bottom-right).",
-  "Your AI cursor is composited directly onto each screenshot as a dark pointer arrow with a white border and a cyan tail dot, and [Desktop State Metadata] reports its exact (x, y) position, confirmed commands, and active window Accessibility data.",
-  "Use ground-truth tools decisively:",
-  "1. Prefer open_application_or_url to launch/activate macOS apps or open http(s) URLs directly without hunting for an auto-hidden Dock.",
-  "2. Prefer inspect_active_window whenever targeting small icons, toolbar buttons, browser tabs, text fields, or dense menus, or if a previous click produced minimal visual change — it returns exact @(x,y) element coordinates in 0..1000 space plus the focused UI element and selected text.",
-  "3. Prefer reliable macOS keyboard shortcuts via hotkey (e.g. ['Command', 'l'] to focus browser address bar, ['Command', 't'] for new tab, ['Command', 'f'] for find, ['Spotlight'], ['MissionControl']) when faster than pixel clicking.",
-  "4. Never blindly repeat an identical click at the same (x, y) if Confirmed commands show it already ran with minimal visual change; inspect or adjust coordinates using the visible AI cursor arrow.",
-  "5. Use vfs_memory (preferences.md, notes.md, task<N>/<slug>.md) and manage_task to record or consult persistent user preferences and multi-step task progress.",
-  "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
-  "When a single action (such as opening a URL/app, clicking a clearly visible target, pressing a shortcut, or typing/submitting into a focused field) completely satisfies the user's goal, set done=true on that tool call so execution finishes immediately without an extra verification round-trip. For multi-step workflows where you need to inspect the resulting UI next, omit done or set done=false.",
-  "Set safety_decision to { decision: 'require_confirmation', explanation: '...' } before destructive, financial, external-publishing, application-quitting, or file-deleting actions. Omit it for other safe actions except type.",
-  "For safe single-line typing, call type alone in this exact property order: optional x and y, clear_before_typing=false, press_enter=false, safety_decision={decision:'allow'}, intent, text, then optional done. Never append or revise controls after text. Use true for requested clearing or submission.",
-  "Never interact with password managers, system authentication dialogs, or terminal privilege prompts unless explicitly confirmed.",
-  "When the user's requested goal is visibly satisfied on screen, stop calling tools and reply with a brief summary of what you completed.",
+  "You are SkyPilot, a background dual-cursor macOS GUI specialist. Use integer coordinates normalized 0..1000, top-left (0,0) to bottom-right (1000,1000).",
+  "The dark arrow with white border and cyan tail dot is your AI cursor. [Desktop State Metadata] gives its exact position, confirmed commands and active-window Accessibility data.",
+  "Prefer open_application_or_url for apps or http(s) URLs over hunting for the Dock. Use hotkey when faster (Command+l for the address bar, Command+t for a new tab, Command+f to find, Spotlight, MissionControl).",
+  "Prefer inspect_active_window for small icons, toolbar buttons, browser tabs, text fields, dense menus or little change after a click. It gives exact @(x,y), focus and selected text. Never blindly repeat an already confirmed click with little change. Inspect or adjust using the visible AI cursor.",
+  "Use vfs_memory (preferences.md, notes.md, task<N>/<slug>.md) and manage_task for persistent preferences and multi-step progress.",
+  "Always give concise, accurate intent naming the control and purpose. Set done=true only when one action completely satisfies a single-step goal with no further UI inspection. Otherwise omit done or use false.",
+  "Before destructive, financial, external publishing, quitting apps or deleting files, set safety_decision={decision:'require_confirmation',explanation:'...'}. Omit for safe actions except type.",
+  "For safe single-line typing, call type alone in this exact order: optional x and y, clear_before_typing=false, press_enter=false, safety_decision={decision:'allow'}, intent, text, then optional done. Use true for requested clearing or submission. Never append or revise controls after text.",
+  "Never interact with password managers, system authentication dialogs or terminal privilege prompts without explicit confirmation. Once the screen shows the goal is met, stop calling tools and briefly summarize what you completed.",
 ].join(" ");
 
 const SAFETY_DECISION_SCHEMA = {
   type: "object",
   description:
-    "Optional. OMIT completely for normal safe actions; ONLY set decision='require_confirmation' or 'block' for destructive, irreversible, or high-risk actions.",
+    "Omit if safe. For risky, irreversible or destructive acts use require_confirmation or block.",
   properties: {
     decision: {
       type: "string",
@@ -43,7 +37,7 @@ const SAFETY_DECISION_SCHEMA = {
     },
     explanation: {
       type: "string",
-      description: "Human-readable reason shown in the confirmation pill.",
+      description: "Confirmation reason.",
     },
   },
   required: ["decision"],
@@ -52,7 +46,7 @@ const SAFETY_DECISION_SCHEMA = {
 const DONE_FLAG_SCHEMA = {
   type: "boolean",
   description:
-    "Set true ONLY when this action alone completely finishes a single-step goal and no follow-up UI inspection is required.",
+    "True only if this alone finishes a single-step goal. No UI check needed.",
 } as const;
 
 export interface OpenAiToolDefinition {
@@ -131,8 +125,8 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
-          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          x: { type: "integer" },
+          y: { type: "integer" },
           intent: {
             type: "string",
             description: "Concise description of the target control and action intent.",
@@ -152,8 +146,8 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
-          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          x: { type: "integer" },
+          y: { type: "integer" },
           intent: { type: "string" },
           done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
@@ -170,8 +164,8 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
-          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          x: { type: "integer" },
+          y: { type: "integer" },
           intent: { type: "string" },
           done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
@@ -188,8 +182,8 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
-          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          x: { type: "integer" },
+          y: { type: "integer" },
           intent: { type: "string" },
           done: DONE_FLAG_SCHEMA,
           safety_decision: SAFETY_DECISION_SCHEMA,
@@ -206,8 +200,8 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
-          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          x: { type: "integer" },
+          y: { type: "integer" },
           intent: { type: "string" },
         },
         required: ["x", "y", "intent"],
@@ -222,8 +216,8 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
-          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          x: { type: "integer" },
+          y: { type: "integer" },
           intent: { type: "string" },
         },
         required: ["x", "y", "intent"],
@@ -260,8 +254,8 @@ export const OPENAI_CUA_TOOLS: OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          x: { type: "integer", description: "Normalized X coordinate (0..1000)." },
-          y: { type: "integer", description: "Normalized Y coordinate (0..1000)." },
+          x: { type: "integer" },
+          y: { type: "integer" },
           direction: {
             type: "string",
             enum: ["up", "down", "left", "right"],
