@@ -541,13 +541,14 @@ test('new snapshots see rotations, existing sessions keep both original provider
   assert.deepEqual(headers, ['Bearer synthetic-live', 'Bearer synthetic-manual', 'Bearer new-live', 'Bearer new-manual'])
 })
 
+const runnerFile = join(dir, 'runner.mjs')
+const fenceFile = join(dir, 'fence.mjs')
+await bundle('../gateway/src/cua-runner.ts', runnerFile)
+await bundle('../gateway/src/frame-fence.ts', fenceFile)
+const { CuaRunner } = await import(runnerFile)
+const { CausalFrameFence } = await import(fenceFile)
+
 test('hostEndThenThrowCannotDispatch', async () => {
-  const runnerFile = join(dir, 'runner.mjs')
-  const fenceFile = join(dir, 'fence.mjs')
-  await bundle('../gateway/src/cua-runner.ts', runnerFile)
-  await bundle('../gateway/src/frame-fence.ts', fenceFile)
-  const { CuaRunner } = await import(runnerFile)
-  const { CausalFrameFence } = await import(fenceFile)
   for (const end of ['throw', 'revoke', 'cancel', 'complete']) {
     const events = [], sent = []
     const call = ordinal => ({ name: 'click', args: { x: 100 * ordinal, y: 100, done: ordinal === 1 },
@@ -587,3 +588,76 @@ test('hostEndThenThrowCannotDispatch', async () => {
     assert.ok(!JSON.stringify(events).includes('PRIVATE_'))
   }
 })
+
+for (const mode of ['aliyun', 'openai', 'revoked', 'same catalog']) {
+  test('pointer retry respects the model and profile boundary with ' + mode, async () => {
+    const started = Promise.withResolvers()
+    const requests = []
+    const writes = []
+    const { models, input, lifetime, entries, key } = fixture({
+      async *infer(_request, signal) {
+        requests.push('host')
+        yield { type: 'toolcall_end', call: { ordinal: 0, toolUseId: 'row', name: 'click', args: { x: 200, y: 300 } } }
+        started.resolve(signal)
+        if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      },
+      fetchImpl(_, { body, signal }) {
+        requests.push(body)
+        const headers = { 'content-type': 'text/event-stream' }
+        if (requests.length === 1) return new Response(new ReadableStream({
+          pull() { started.resolve(signal) },
+        }), { headers })
+        const tool = { index: 0, id: 'row', function: { name: 'click',
+          arguments: JSON.stringify({ x: 800, y: 300, intent: 'Select row', done: true }) } }
+        const packet = { choices: [{ delta: { tool_calls: [tool] }, finish_reason: 'tool_calls' }] }
+        return new Response('data: ' + JSON.stringify(packet) + '\n\n', { headers })
+      },
+    })
+    const endpoint = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+    const manual = mode === 'aliyun' ? { ...input.manual, provider: 'aliyun', baseUrl: endpoint,
+      keyRef: key('manual', 'aliyun|' + endpoint) } : input.manual
+    models.save({ ...input, manual, mode: mode === 'same catalog' ? 'reuse' : 'manual' })
+    const fence = new CausalFrameFence()
+    const frame = { frameId: 10, displayGeneration: 1, captureNtpMs: 100, sentAtNtpMs: 105,
+      frontmostBundleId: 'test.app', widthPx: 800, heightPx: 600, jpegBase64: 'OLD_FRAME' }
+    fence.recordFrame(frame)
+    const runner = new CuaRunner({
+      adapter: models.snapshot().cuaFactory(), fence, autoInspectOnStart: true,
+      execution: { recoverPointer: true }, freshFrameTimeoutMs: 2000,
+      callbacks: {
+        isActive: () => !lifetime.signal.aborted,
+        async dispatchAndAwaitResult({ basisFrame, action }) {
+          const result = { type: 'command.result', commandId: 'fixture', status: 'ok' }
+          if (action.kind === 'inspect') return { ...result, axControls: {
+            frameId: basisFrame.frameId, displayGeneration: 1, activeDisplayId: 1,
+            bundleId: 'test.app', lineageId: 'PRIVATE_LINEAGE', controls: [],
+          } }
+          writes.push(action.point.x)
+          return result
+        },
+      },
+    })
+    const task = runner.run({ goal: 'Select row', allowPointerRecovery: true, maxSteps: 2 })
+    const first = await started.promise
+    await new Promise(resolve => setImmediate(resolve))
+    if (mode === 'same catalog') entries[0] = { ...entry }
+    const nack = { type: 'input.nack', revision: 1, scope: 'pointer', latestValidFrameId: 11, observedAtNtpMs: 120 }
+    fence.recordNack(nack)
+    runner.notifyNack(nack)
+    if (mode === 'revoked') lifetime.abort()
+    const next = { ...frame, frameId: 11, captureNtpMs: 140, sentAtNtpMs: 150, jpegBase64: 'NEW_FRAME' }
+    fence.recordFrame(next)
+    runner.notifyFrameRecorded(next)
+    const outcome = await task
+    const retry = mode === 'aliyun' || mode === 'openai'
+    assert.equal(first.aborted, true)
+    assert.equal(outcome.status === 'ok', retry)
+    assert.equal(requests.length, retry ? 2 : 1)
+    assert.deepEqual(writes, retry ? [800] : [])
+    if (retry) {
+      assert.match(requests[1], /NEW_FRAME/)
+      assert.doesNotMatch(requests[1], /OLD_FRAME|PRIVATE_LINEAGE/)
+      if (mode === 'aliyun') assert.equal(JSON.parse(requests[1]).enable_thinking, false)
+    }
+  })
+}

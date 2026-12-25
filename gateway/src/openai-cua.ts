@@ -787,9 +787,25 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   }
 
   private buildNextHistory(request: CuaTurnRequest): ChatMessage[] {
-    const prior = request.previousInteractionId
+    let prior = request.previousInteractionId
       ? this.sessionHistories.get(request.previousInteractionId)
       : undefined;
+
+    if (request.regroundAfterPointer && request.functionResults?.length) {
+      const last = prior?.at(-1);
+      const results = request.functionResults;
+      if (!prior || last?.role !== "assistant" || last.tool_calls?.length !== results.length ||
+          last.tool_calls.some((call, i) => call.id !== results[i]!.callId || call.function.name !== results[i]!.name)) {
+        throw new Error("Cannot resume an incomplete tool batch.");
+      }
+      // Keep accepted calls and receipts. Old user messages also contain screenshots, AX and reticle crops.
+      prior = [prior[0]!, { role: "user", content: request.regroundAfterPointer.goal },
+        ...prior.slice(2).filter(message => message.role !== "user").map(message => {
+          if (message.role !== "tool") return message;
+          const { axSnapshot, ...result } = JSON.parse(message.content);
+          return { ...message, content: JSON.stringify(result) };
+        })];
+    }
 
     if (prior && request.functionResults && request.functionResults.length > 0) {
       const updated: ChatMessage[] = [...prior];
@@ -953,9 +969,14 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   }
 
   private async readStream(response: Response, request: CuaTurnRequest): Promise<Record<string, unknown>> {
-    const reader = response.body!.pipeThrough(
-      new TextDecoderStream("utf-8", { fatal: true }), { signal: request.abortSignal },
-    ).getReader();
+    const decoder = new TextDecoderStream("utf-8", { fatal: true });
+    const options = { signal: request.abortSignal };
+    // The decoded reader can reject before the underlying response has finished cancelling.
+    // Observe pipe termination for a recoverable request. Read errors still surface on reader.read().
+    const drain = request.awaitStreamDrain
+      ? response.body!.pipeTo(decoder.writable, options).catch(() => {})
+      : undefined;
+    const reader = (drain ? decoder.readable : response.body!.pipeThrough(decoder, options)).getReader();
     const calls = new Map<number, ChatToolCallWire>();
     let streamer: IncrementalToolArgStreamer | undefined;
     let id: string | undefined;
@@ -1030,6 +1051,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       return { id, choices: [{ finish_reason: finishReason, message: { content, refusal, tool_calls } }] };
     } finally {
       if (!request.abortSignal?.aborted) await reader.cancel();
+      else if (drain) await drain;
     }
   }
 }

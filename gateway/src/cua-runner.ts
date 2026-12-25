@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, type CommandTiming, type ModelStage, type RouteKind } from "./execution-timing.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
 import { browserForBundleId } from "./instant-router.js";
@@ -51,6 +52,8 @@ export interface CuaFunctionResult {
 
 export interface CuaTurnRequest {
   goal?: string;
+  regroundAfterPointer?: { goal: string };
+  awaitStreamDrain?: boolean;
   promptMetadata?: string;
   previousInteractionId?: string;
   screenshot?: CuaScreenshot;
@@ -1151,9 +1154,11 @@ export function formatSkydivePromptMetadata(params: {
 }
 
 export interface DispatchActionCallbacks {
+  isActive?: () => boolean;
   applicationOpened?: (event: ApplicationOpenedEnvelope) => void;
   updatePreview?: (commandId: string, op: "delta" | "ready", action: DesktopAction, userConfirmed?: boolean) => void;
   dispatchAndAwaitResult: (params: {
+    onUncertainEffect?: () => void;
     onTiming?: CommandTiming;
     preview?: { id: string; timeout: () => void };
     basisFrame: RecordedFrame;
@@ -1208,11 +1213,13 @@ export class CuaRunner {
   private readonly autoInspectOnStart: boolean;
 
   private activeAbortController: AbortController | null = null;
+  private pointerRecovery?: PointerRecovery;
   private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
   private partialTypedText?: string;
   private previewReceipt?: Promise<void>;
+  private holdCleanup?: Promise<void>;
   private readonly frameListeners = new Set<(frame: RecordedFrame) => void>();
 
   public constructor(options: CuaRunnerOptions) {
@@ -1242,6 +1249,7 @@ export class CuaRunner {
   }
 
   public notifyFrameRecorded(frame: RecordedFrame): void {
+    this.pointerRecovery?.observe(frame);
     if (this.routineTarget?.bundleId && (frame.frontmostBundleId !== this.routineTarget.bundleId ||
         frame.displayGeneration !== this.routineTarget.displayGeneration || frame.isPeekingDisplay)) {
       this.activeAbortController?.abort("application_changed");
@@ -1256,9 +1264,14 @@ export class CuaRunner {
 
   public notifyNack(nack: InputNackEnvelope): void {
     this.ax.invalidate();
+    if (this.pointerRecovery?.interrupt(nack)) return;
     if (nack.scope === "escape" || this.streamGeneration !== undefined || this.routineTarget) {
       this.activeAbortController?.abort(nack.scope);
     }
+  }
+
+  public stopPointerRecovery(): void {
+    if (this.pointerRecovery) this.activeAbortController?.abort("superseded");
   }
 
   public abortActive(reason: CuaAbortReason = "teardown"): void {
@@ -1269,6 +1282,7 @@ export class CuaRunner {
   public async openApplicationOrUrl(
     args: Record<string, unknown>, basisFrame: RecordedFrame, signal: AbortSignal = new AbortController().signal,
     onTiming?: CommandTiming,
+    recovery?: PointerRecovery,
   ): Promise<Pick<CommandResultEnvelope, "status" | "detail">> {
     const browser = browserForBundleId(basisFrame.activeBrowser ?? basisFrame.frontmostBundleId);
     const { appName, url } = resolveMacOpen(args, browser);
@@ -1277,9 +1291,12 @@ export class CuaRunner {
     if (!valid()) return { status: "skipped_stale" };
     this.ax.invalidate();
     if (supportsAuthorizeOpen(basisFrame)) {
-      const { status, detail } = await this.callbacks.dispatchAndAwaitResult({ action, basisFrame, signal, onTiming });
+      const { status, detail } = await this.callbacks.dispatchAndAwaitResult({
+        action, basisFrame, signal, onTiming, ...(recovery?.guardsWrites && { onUncertainEffect: recovery.uncertain }),
+      });
       if (status !== "ok") return { status, detail };
     }
+    recovery?.checkPermission();
     if (signal.aborted) return { status: "cancelled_by_user" };
     if (!valid()) return { status: "skipped_stale" };
     if (url) await launchMacUrl(url, appName);
@@ -1293,6 +1310,7 @@ export class CuaRunner {
 
   public run(params: {
     goal: string;
+    allowPointerRecovery?: boolean;
     routine?: RoutineCommand;
     afterFrameId?: number;
     maxSteps?: number;
@@ -1347,6 +1365,16 @@ export class CuaRunner {
     }
 
     const maxSteps = Math.max(1, Math.min(50, Math.round(params.maxSteps ?? 12)));
+    const visualChange = (before: RecordedFrame, after: RecordedFrame) =>
+      before.displayGeneration !== after.displayGeneration || before.frontmostBundleId !== after.frontmostBundleId ||
+      this.fence.changedSince(before.frameId) ||
+      (after.sentAtNtpMs === undefined && hasMeaningfulFrameChange(before.jpegBase64, after.jpegBase64));
+    const recovery = this.execution?.recoverPointer && params.allowPointerRecovery && !params.routine &&
+      params.afterFrameId === undefined && (this.adapter.routeKind ?? "manual") === "manual"
+      ? new PointerRecovery(abortController, maxSteps, this.freshFrameTimeoutMs, visualChange, this.callbacks.isActive)
+      : undefined;
+    this.pointerRecovery = recovery;
+    let finishHoldCleanup: (() => void) | undefined;
     let stepsExecuted = 0;
     let skippedStaleCount = 0;
     let heldFrame: RecordedFrame | undefined;
@@ -1369,6 +1397,10 @@ export class CuaRunner {
       if (this.previewReceipt) {
         // A superseding run must not build its first prompt before the prior prefix arrives.
         await this.previewReceipt;
+        signal.throwIfAborted();
+      }
+      if (this.holdCleanup) {
+        await this.holdCleanup;
         signal.throwIfAborted();
       }
       const initialFrame = params.afterFrameId === undefined
@@ -1434,11 +1466,6 @@ export class CuaRunner {
         observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
         signal.throwIfAborted();
       }
-      const visualChange = (before: RecordedFrame, after: RecordedFrame) =>
-        before.displayGeneration !== after.displayGeneration || before.frontmostBundleId !== after.frontmostBundleId ||
-        this.fence.changedSince(before.frameId) ||
-        (after.sentAtNtpMs === undefined && hasMeaningfulFrameChange(before.jpegBase64, after.jpegBase64));
-
       const unchangedRoutineFrame = () => {
         signal.throwIfAborted();
         const frame = this.getValidLatestFrame();
@@ -1451,7 +1478,16 @@ export class CuaRunner {
         : -1;
       const bootstrapMemory = !routine && this.taskStore?.buildBootstrapMemoryContext();
 
+      let context: Parameters<typeof formatSkydivePromptMetadata>[0];
+      const metadataForTurn = (state: typeof context) => {
+        if (recovery) {
+          context = state;
+          if (state.partialTypedText !== undefined) recovery.dispatchedWrite();
+        }
+        return formatSkydivePromptMetadata(state);
+      };
       let localRoutineStep: number | undefined;
+      let stepIdx = 0;
       const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
         if (routine) {
           signal.throwIfAborted();
@@ -1483,11 +1519,14 @@ export class CuaRunner {
           return turn;
         }
         const revision = this.fence.getLatestNackRevision();
-        const turn = await this.adapter.nextTurn({
+        const attempt = recovery?.begin(basisFrame, revision, this.ax.current(basisFrame));
+        const pending = this.adapter.nextTurn({
           ...request,
+          ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
           ...(timing && { onTiming: timing.beginAttempt() }),
           onStreamStart: () => {
-            if (signal.aborted) return;
+            if (signal.aborted || (attempt && !recovery!.current(attempt))) return;
+            if (attempt) attempt.streaming = true;
             this.streamGeneration = basisFrame.displayGeneration;
             if (revision !== this.fence.getLatestNackRevision() ||
                 basisFrame.displayGeneration !== this.fence.getCurrentDisplayGeneration()) {
@@ -1495,22 +1534,28 @@ export class CuaRunner {
             }
           },
           onToolPreview: ({ op, action, intent }) => {
-            if (signal.aborted || !this.callbacks.updatePreview) return;
+            if (signal.aborted || !this.callbacks.updatePreview || (attempt && !recovery!.current(attempt))) return;
             if (op === "begin") {
               if (preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
                   !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
               const id = `cmd_${crypto.randomUUID()}`;
+              recovery?.checkActive();
+              recovery?.dispatchedWrite();
               const result = this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(0, 0),
+                ...(recovery?.guardsWrites && { onUncertainEffect: recovery.uncertain }),
                 preview: { id, timeout: () => abortController.abort("preview_timeout") },
-                basisFrame, action, intent, signal,
+                basisFrame, action, intent, signal: attempt?.signal ?? signal,
               });
               preview = { id, result, action, intent, ready: false, text: "", sent: 0, deferred: false };
               this.previewReceipt = result.then(reply => {
                 this.previewReceipt = undefined;
                 recordOcclusion(reply);
                 if (reply.partialTypedText !== undefined) this.partialTypedText = reply.partialTypedText;
-                if (!preview?.ready || reply.status === "skipped_stale") abortController.abort("preview_rejected");
+                if (!preview?.ready || reply.status === "skipped_stale" ||
+                    (recovery?.guardsWrites && (reply.status !== "ok" || reply.partialTypedText !== undefined))) {
+                  abortController.abort("preview_rejected");
+                }
               });
             } else if (preview && !preview.deferred) {
               if (action.kind === "type") {
@@ -1527,13 +1572,55 @@ export class CuaRunner {
             }
           },
         });
+        let turn: CuaTurnResponse | undefined;
+        if (attempt && recovery) {
+          try {
+            turn = await recovery.wait(pending);
+          } catch (error) {
+            // A plugin can redact the provider error. Only our own pointer cancellation permits a retry.
+            if (!attempt.movement) throw error;
+          }
+          attempt.closed = true;
+          recovery.checkActive();
+          if (attempt.movement) {
+            basisFrame = await recovery.verify(
+              attempt, () => this.getValidLatestFrame(),
+              after => this.waitForNewerValidFrame(after, this.freshFrameTimeoutMs, signal),
+              frame => this.callbacks.dispatchAndAwaitResult({
+                basisFrame: frame, action: { kind: "inspect", localOnly: true }, signal, onTiming: timing?.command(),
+              }),
+            );
+            recovery.checkActive();
+            stepIdx += 1;
+            axTree = undefined;
+            observedAX = false;
+            timing?.mark("basisSelected");
+            const screenshot = { dataBase64: basisFrame.jpegBase64, mimeType: "image/jpeg" } as const;
+            return nextTurn({
+              ...request,
+              regroundAfterPointer: { goal: params.goal },
+              promptMetadata: formatSkydivePromptMetadata({
+                ...context, frame: basisFrame, initialAxSnapshot: undefined, sawStaleInterruption: true,
+                memoryContext: context.memoryContext ?? (bootstrapMemory || undefined),
+              }),
+              ...(request.screenshot && { screenshot }),
+              ...(request.functionResults && { functionResults: request.functionResults.map(({ reticle, result, ...fr }) => {
+                const { axSnapshot, ...record } = result;
+                if (fr.name === "take_screenshot") record.frameId = basisFrame.frameId;
+                return { ...fr, result: record, screenshot };
+              }) }),
+            });
+          }
+        } else {
+          turn = await pending;
+        }
         if (!preview && !signal.aborted) this.streamGeneration = undefined;
-        if (!signal.aborted) timing?.mark("turnAccepted", { count: turn.calls.length });
-        return turn;
+        if (!signal.aborted) timing?.mark("turnAccepted", { count: turn!.calls.length });
+        return turn!;
       };
       let turn = await nextTurn({
         goal: params.goal,
-        promptMetadata: formatSkydivePromptMetadata({
+        promptMetadata: metadataForTurn({
           frame: basisFrame,
           cursorPosition,
           recentCommands: recentConfirmedCommands,
@@ -1548,7 +1635,7 @@ export class CuaRunner {
         abortSignal: signal,
       });
 
-      for (let stepIdx = 0; stepIdx < maxSteps; stepIdx += 1) {
+      for (; stepIdx < maxSteps; stepIdx += 1) {
         if (signal.aborted) {
           return {
             status: "cancelled_by_user",
@@ -1650,6 +1737,11 @@ export class CuaRunner {
               continue;
             }
             try {
+              if (recovery && (call.name === "manage_task" ||
+                  !["list", "read", "search"].includes(String(call.args.action).trim().toLowerCase()))) {
+                recovery.checkActive();
+                recovery.dispatchedWrite();
+              }
               const out =
                 call.name === "vfs_memory"
                   ? executeVfsMemoryToolCall(this.taskStore, call.args)
@@ -1689,7 +1781,11 @@ export class CuaRunner {
             const intent =
               typeof call.args.intent === "string" ? call.args.intent.trim() : undefined;
             try {
-              const { status, detail } = await this.openApplicationOrUrl(call.args, turnBasis, signal, timing?.command(ordinal, 0));
+              recovery?.checkActive();
+              recovery?.dispatchedWrite();
+              const { status, detail } = await this.openApplicationOrUrl(
+                call.args, turnBasis, signal, timing?.command(ordinal, 0), recovery,
+              );
               if (status === "blocked_safety" || status === "cancelled_by_user") {
                 return { status, summary: detail ?? "Application open denied.", stepsExecuted, skippedStaleCount };
               }
@@ -1914,6 +2010,8 @@ export class CuaRunner {
                 break;
               }
 
+              recovery?.checkActive();
+              recovery?.dispatchedWrite();
               timing?.mark("confirmStart", { ordinal, actionIndex });
               const decision = await this.callbacks.dispatchConfirmAndAwaitDecision({
                 basisFrame,
@@ -1924,6 +2022,7 @@ export class CuaRunner {
                 signal,
               });
               timing?.mark("confirmEnd", { ordinal, actionIndex, status: decision });
+              if (recovery?.guardsWrites) signal.throwIfAborted();
 
               if (decision === "skipped_stale") {
                 skippedStaleCount += 1;
@@ -1978,6 +2077,9 @@ export class CuaRunner {
 
             // 3. Dispatch validated action to macOS client
             if (routine) unchangedRoutineFrame();
+            recovery?.checkActive();
+            const writing = action.kind !== "wait" && action.kind !== "canvas_list";
+            if (writing) recovery?.dispatchedWrite();
             if (isMutatingAction(action)) this.ax.invalidate();
             let execResult: CommandResultEnvelope;
             if (preview) {
@@ -1988,8 +2090,13 @@ export class CuaRunner {
               signal.throwIfAborted();
               this.streamGeneration = undefined;
             } else {
+              if (recovery?.guardsWrites && action.kind === "hold" && !finishHoldCleanup) {
+                // A new task cannot use the keyboard until this hold's receipt and release are settled.
+                this.holdCleanup = new Promise(resolve => { finishHoldCleanup = resolve; });
+              }
               execResult = await this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(ordinal, actionIndex),
+                ...(writing && recovery?.guardsWrites && { onUncertainEffect: recovery.uncertain }),
                 basisFrame: matched ? resolvedFrame! : basisFrame,
                 action,
                 intent: mapped.intent,
@@ -2083,6 +2190,7 @@ export class CuaRunner {
             }
           }
 
+          if (recovery?.guardsWrites) signal.throwIfAborted();
           if (routine) {
             if (callStatus !== "ok" || callNewDisplayGeneration !== undefined) {
               throw new Error(callDetail ?? "The routine click could not be completed.");
@@ -2118,6 +2226,7 @@ export class CuaRunner {
           });
         }
 
+        recovery?.finishBatch();
         if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) {
           await releaseHeldInputs();
         }
@@ -2157,6 +2266,9 @@ export class CuaRunner {
         }
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
+        if (recovery?.recovered && stepIdx + 1 >= maxSteps) {
+          return { status: "skipped_stale", summary: "Recovery exhausted the remaining automation steps.", stepsExecuted, skippedStaleCount };
+        }
         if (!sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
           break;
         }
@@ -2302,7 +2414,7 @@ export class CuaRunner {
         turn = await nextTurn({
           previousInteractionId: turn.interactionId,
           ...(refused ? { goal: params.goal, screenshot: screenshotPayload } : {}),
-          promptMetadata: formatSkydivePromptMetadata({
+          promptMetadata: metadataForTurn({
             frame: basisFrame,
             cursorPosition,
             heldModifiers,
@@ -2347,7 +2459,7 @@ export class CuaRunner {
     } catch (error) {
       if (signal.aborted) {
         const timedOut = signal.reason === "preview_timeout";
-        if (timing && timedOut) timing.timedOut = true;
+        if (timing && (timedOut || signal.reason === "pointer_timeout")) timing.timedOut = true;
         return {
           status: timedOut ? "error" : "cancelled_by_user",
           summary: timedOut ? "Command timed out waiting for preview result." : "Desktop automation aborted.",
@@ -2363,11 +2475,20 @@ export class CuaRunner {
       };
     } finally {
       params.signal?.removeEventListener("abort", onExternalAbort);
+      recovery?.dispose();
+      if (this.pointerRecovery === recovery) this.pointerRecovery = undefined;
       if (preview) {
         abortController.abort("unfinished_preview");
         await preview.result;
       }
-      await releaseHeldInputs();
+      try {
+        await releaseHeldInputs();
+      } finally {
+        if (finishHoldCleanup) {
+          this.holdCleanup = undefined;
+          finishHoldCleanup();
+        }
+      }
       if (this.activeAbortController === abortController) {
         this.routineTarget = undefined;
         this.streamGeneration = undefined;

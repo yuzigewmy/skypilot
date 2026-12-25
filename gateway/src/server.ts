@@ -356,6 +356,7 @@ export function safeParsePathname(rawUrl: string | undefined): string | null {
 }
 
 interface PendingCommandEntry {
+  onUncertainEffect?: () => void;
   onTiming?: CommandTiming;
   commandId: string;
   preview?: "begin" | "ready" | "cancelled";
@@ -480,6 +481,7 @@ class GatewaySessionConnection {
         commandTimeoutMs: this.commandTimeoutMs,
         autoInspectOnStart: this.requireGeminiApiKey || this.managed !== undefined,
         callbacks: {
+          isActive: () => this.isActive(true),
           applicationOpened: event => this.sendEnvelope(event),
           updatePreview: (commandId, op, action, userConfirmed) => {
             const pending = this.pendingCommands.get(commandId);
@@ -493,6 +495,7 @@ class GatewaySessionConnection {
           },
           dispatchAndAwaitResult: async ({
             onTiming,
+            onUncertainEffect,
             preview,
             basisFrame,
             action,
@@ -503,6 +506,7 @@ class GatewaySessionConnection {
           }) =>
             await this.dispatchActionAndAwaitResult({
               onTiming,
+              onUncertainEffect,
               preview,
               basisFrameId: basisFrame.frameId,
               basisCaptureNtpMs: basisFrame.captureNtpMs,
@@ -571,6 +575,7 @@ class GatewaySessionConnection {
     for (const [commandId, entry] of this.pendingCommands) {
       clearTimeout(entry.timer);
       entry.onTiming?.("effectUnknown", "cancelled_by_user");
+      entry.onUncertainEffect?.();
       entry.resolve({
         type: "command.result",
         commandId,
@@ -694,6 +699,7 @@ class GatewaySessionConnection {
   }
 
   private async handleText(text: string, timing?: ExecutionTiming): Promise<void> {
+    this.cuaRunner?.stopPointerRecovery();
     this.trackFieldRequest(text);
     const action = this.routeInstant(text);
     if (action) {
@@ -1151,6 +1157,7 @@ class GatewaySessionConnection {
           action: pending.action,
         });
         pending.onTiming?.("effectUnknown", "skipped_stale");
+        pending.onUncertainEffect?.();
         pending.resolve({
           type: "command.result",
           commandId,
@@ -1246,6 +1253,7 @@ class GatewaySessionConnection {
             }
           },
           onInterrupted: (replacementText) => {
+            this.cuaRunner?.stopPointerRecovery();
             this.trackFieldRequest(replacementText);
             this.liveTurn = undefined;
             this.sendEnvelope({
@@ -1390,6 +1398,7 @@ class GatewaySessionConnection {
           const outcome = await this.runDesktopTask(call.id, {
             goal,
             maxSteps,
+            allowPointerRecovery: this.execution?.recoverPointer,
             signal: toolEntry.controller.signal,
           }, toolEntry.timing);
 
@@ -1595,6 +1604,7 @@ class GatewaySessionConnection {
   }
 
   private async dispatchActionAndAwaitResult(params: {
+    onUncertainEffect?: () => void;
     onTiming?: CommandTiming;
     preview?: { id: string; timeout: () => void };
     basisFrameId: number;
@@ -1639,6 +1649,7 @@ class GatewaySessionConnection {
           const finish = () => {
             this.pendingCommands.delete(commandId);
             entry.onTiming?.("effectUnknown", params.signal?.reason === "preview_timeout" ? "timeout" : "cancelled_by_user");
+            entry.onUncertainEffect?.();
             resolve({ type: "command.result", commandId, status: "cancelled_by_user", detail: "Command aborted" });
           };
           if (entry.preview && entry.action.kind === "type") {
@@ -1663,6 +1674,7 @@ class GatewaySessionConnection {
         this.pendingCommands.delete(commandId);
         cleanupAbort();
         entry.onTiming?.("effectUnknown", "timeout");
+        entry.onUncertainEffect?.();
         this.sendEnvelope({
           type: "command.dispatch",
           commandId,
@@ -1685,6 +1697,7 @@ class GatewaySessionConnection {
 
       this.pendingCommands.set(commandId, {
         onTiming: params.onTiming,
+        onUncertainEffect: params.onUncertainEffect,
         commandId,
         preview: params.preview ? "begin" : undefined,
         basisFrameId: params.basisFrameId,

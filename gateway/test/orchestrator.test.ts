@@ -675,6 +675,108 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await expect(WsTestClient.connect(url, headers)).rejects.toThrow("403");
     });
 
+    it.each(["retry", "layout", "earlier text", "replacement", "interruption", "revocation", "unknown write"])(
+      "isolates a pointer interruption in a managed SSE task with %s", async mode => {
+        const replans = mode === "retry" || mode === "layout";
+        const live = new MockLiveAdapter();
+        const stages: string[] = [];
+        const bodies: string[] = [];
+        const frame = { type: "media.frame", frameId: 10, displayGeneration: 1, activeDisplayId: 1,
+          captureNtpMs: 100, sentAtNtpMs: 101, frontmostBundleId: "test.app",
+          widthPx: 1440, heightPx: 900, jpegBase64: "BEFORE" } as const;
+        const fresh = { ...frame, frameId: 11, captureNtpMs: 130, sentAtNtpMs: 131, jpegBase64: "AFTER" };
+        let revoked = false;
+        let cancelled = 0;
+        gateway = createGatewayServer({
+          ...options, dbPath: ":memory:", liveFrameMinIntervalMs: 0, cuaFreshFrameTimeoutMs: 2000,
+          execution: { recoverPointer: true, timing: sample => stages.push(sample.stage) },
+          managed: { token, assertCurrent() { if (revoked) throw new Error("revoked"); } },
+          liveFactory: () => live,
+          cuaFactory: () => new Gpt62SolCuaAdapter({
+            apiKey: "fixture", baseUrl: "https://test.invalid", modelName: "fixture", reasoningEffort: "low",
+            requireCompleteResponse: true,
+            async fetchImpl(_, init) {
+              bodies.push(String(init!.body));
+              if (mode === "layout" && bodies.length === 2) {
+                client.send({ ...fresh, frameId: 12, captureNtpMs: 150, sentAtNtpMs: 151, jpegBase64: "REORDERED",
+                  changedRect: { x1: 700, y1: 250, x2: 900, y2: 400 } });
+                await waitForCondition(() => live.videoFrames.length === 3);
+              }
+              const args = { x: bodies.length === 1 ? 200 : 800, y: 300, intent: "Select row", done: true };
+              const tool = { index: 0, id: "row", function: { name: "click", arguments: JSON.stringify(args) } };
+              const chunk = "data: " + JSON.stringify({ choices: [{ delta: { tool_calls: [tool] } }] }) + "\n\n";
+              const end = 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n';
+              const body = bodies.length === 1 && mode !== "unknown write"
+                ? new ReadableStream({ start(c) { c.enqueue(Buffer.from(chunk)); }, cancel() { cancelled++; } })
+                : chunk + end;
+              return new Response(body, { headers: { "content-type": "text/event-stream" } });
+            },
+          }),
+        });
+        const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+        const inspect = async (frameId: number) => {
+          const cmd = await client.waitFor("command.dispatch");
+          expect(cmd).toMatchObject({ op: "ready", basisFrameId: frameId, action: { kind: "inspect" } });
+          if (frameId === 11) expect(cmd.action).toMatchObject({ localOnly: true });
+          client.send({ type: "command.result", commandId: cmd.commandId, status: "ok",
+            axSnapshot: frameId === 10 ? "INITIAL_TREE" : "PRIVATE_TREE",
+            axControls: { frameId, displayGeneration: 1, activeDisplayId: 1,
+              bundleId: "test.app", lineageId: "PRIVATE_WINDOW", controls: [] } });
+        };
+        try {
+          client.send(start);
+          await client.waitFor("session.ready");
+          client.send(frame);
+          await waitForCondition(() => live.videoFrames.length === 1);
+          live.callbacks!.onToolCall!([{ id: "select", name: "run_desktop_automation",
+            args: { goal: "Select the row", maxSteps: 2 } }]);
+          await inspect(10);
+          await waitForCondition(() => stages.includes("firstDelta"));
+          const inFlight = mode === "unknown write" ? await client.waitFor("command.dispatch") : undefined;
+          if (inFlight) expect(inFlight.action).toMatchObject({ kind: "click", point: { x: 200 } });
+          if (mode === "earlier text") {
+            client.send({ type: "input.text", text: "Describe the weather" });
+            await waitForCondition(() => live.textInputs.length === 1);
+          }
+          client.send({ type: "input.nack", scope: "pointer", revision: 1, latestValidFrameId: 11, observedAtNtpMs: 120 });
+          client.send(fresh);
+          await waitForCondition(() => live.videoFrames.length === 2);
+          if (inFlight) {
+            client.send({ type: "command.result", commandId: inFlight.commandId, status: "ok" });
+            expect(stages).toContain("effectUnknown");
+          }
+          if (mode === "replacement") client.send({ type: "input.text", text: "Describe the weather" });
+          if (mode === "interruption") live.callbacks!.onInterrupted!("New goal");
+          if (mode === "revocation") revoked = true;
+          if (replans) {
+            await waitForCondition(() => stages.includes("runEnd") || stages.filter(s => s === "dispatch").length === 2);
+            expect(stages).not.toContain("runEnd");
+            await inspect(11);
+          }
+          if (mode === "retry") {
+            const cmd = await client.waitFor("command.dispatch");
+            expect(cmd).toMatchObject({ basisFrameId: 11, op: "ready", action: { kind: "click", point: { x: 800 } } });
+            client.send({ type: "command.result", commandId: cmd.commandId, status: "ok" });
+            expect(bodies[1]).toContain("AFTER");
+            expect(bodies[1]).not.toMatch(/BEFORE|INITIAL_TREE|PRIVATE_WINDOW|PRIVATE_TREE/);
+          }
+          await waitForCondition(() => stages.includes("runEnd") || bodies.length > 1 && !replans);
+          expect(stages.filter(stage => stage === "runEnd")).toHaveLength(1);
+          expect(bodies).toHaveLength(replans ? 2 : 1);
+          expect(cancelled).toBe(inFlight ? 0 : 1);
+          if (mode === "revocation") {
+            expect(live.toolResponses).toEqual([]);
+          } else {
+            expect(live.toolResponses.flat()).toHaveLength(1);
+            expect(live.toolResponses[0]![0]!.response.status === "ok").toBe(mode === "retry");
+          }
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch" && m.op !== "cancelled")).toEqual([]);
+        } finally {
+          await client.close();
+        }
+      },
+    );
+
     it("keeps the replacement field request when typing interrupts a pending OpenAI screenshot", async () => {
       const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
       const receive = (event: object) => socket.emit("message", Buffer.from(JSON.stringify(event)));
@@ -2010,6 +2112,74 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     });
 
     await client.close();
+  });
+
+  it("does not settle a recoverable stream while the provider is still cancelling its reader", async () => {
+    let begin!: () => void;
+    let drain!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const drained = new Promise<void>(resolve => { drain = resolve; });
+    const source = new ReadableStream({ cancel() { return drained; } });
+    const adapter = new Gpt62SolCuaAdapter({
+      apiKey: "fixture", baseUrl: "https://test.invalid", modelName: "fixture", reasoningEffort: "low",
+      async fetchImpl() { return new Response(source, { headers: { "content-type": "text/event-stream" } }); },
+    });
+    const controller = new AbortController();
+    let settled = false;
+    const pending = adapter.nextTurn({ goal: "Select row", abortSignal: controller.signal,
+      awaitStreamDrain: true, onStreamStart: begin }).finally(() => { settled = true; });
+    const cancelled = expect(pending).rejects.toBe("pointer");
+    await started;
+    controller.abort("pointer");
+    await new Promise(resolve => setImmediate(resolve));
+    const settledBeforeDrain = settled;
+    drain();
+    await cancelled;
+    expect(settledBeforeDrain).toBe(false);
+  });
+
+  it("rebuilds read-only history on pointer recovery without cached screenshots, AX or crops", async () => {
+    const bodies: string[] = [];
+    const adapter = new Gpt62SolCuaAdapter({
+      apiKey: "fixture", baseUrl: "https://test.invalid", modelName: "fixture", reasoningEffort: "low",
+      maxImagesInContext: 8, requireCompleteResponse: true,
+      async fetchImpl(_, init) {
+        bodies.push(String(init!.body));
+        const call = { id: "read" + bodies.length, type: "function",
+          function: { name: "inspect_active_window", arguments: "{}" } };
+        return Response.json({ choices: [{ message: { tool_calls: [call] }, finish_reason: "tool_calls" }] });
+      },
+    });
+    const screenshot = { dataBase64: "OLD_FRAME", mimeType: "image/jpeg" } as const;
+    const goal = "Inspect the list\n\nFind the first row";
+    const initial = await adapter.nextTurn({ goal, screenshot, promptMetadata: "OLD_PROMPT" });
+    const prior = await adapter.nextTurn({
+      previousInteractionId: initial.interactionId, promptMetadata: "OLD_FOLLOWUP",
+      functionResults: [{ callId: "read1", name: "inspect_active_window", screenshot,
+        reticle: { caption: "OLD_CAPTION", dataBase64: "OLD_CROP" }, result: { status: "ok", axSnapshot: "OLD_AX" } }],
+    });
+    const retry: CuaTurnRequest = {
+      previousInteractionId: prior.interactionId, regroundAfterPointer: { goal }, promptMetadata: "Frame: #11",
+      functionResults: [{ callId: "read2", name: "inspect_active_window", result: { status: "ok" },
+        screenshot: { ...screenshot, dataBase64: "NEW_FRAME" } }],
+    };
+    await adapter.nextTurn(retry);
+    expect(bodies[2]).not.toMatch(/OLD_|regroundAfterPointer/);
+    expect(JSON.parse(bodies[2]!).messages.slice(1)).toMatchObject([
+      { role: "user", content: goal },
+      { role: "assistant", tool_calls: [{ id: "read1" }] },
+      { role: "tool", tool_call_id: "read1", content: '{"status":"ok"}' },
+      { role: "assistant", tool_calls: [{ id: "read2" }] },
+      { role: "tool", tool_call_id: "read2", content: '{"status":"ok"}' },
+      { role: "user", content: [{ text: expect.stringContaining("Frame: #11") },
+        { image_url: { url: "data:image/jpeg;base64,NEW_FRAME" } }] },
+    ]);
+    await expect(adapter.nextTurn({ ...retry, previousInteractionId: "evicted" })).rejects.toThrow();
+    await expect(adapter.nextTurn({ ...retry, previousInteractionId: initial.interactionId })).rejects.toThrow();
+    expect(bodies).toHaveLength(3);
+    await adapter.nextTurn({ ...retry, regroundAfterPointer: undefined });
+    expect(bodies[3]).toContain("OLD_FRAME");
+    expect(bodies[3]).toContain("OLD_AX");
   });
 
   it("skips stale CUA action when input.nack arrives mid-flight and resumes cleanly on fresh post-NACK frame", async () => {
