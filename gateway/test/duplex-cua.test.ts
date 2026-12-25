@@ -1,0 +1,317 @@
+import { expect, it, vi } from "vitest";
+import { reply } from "./fixtures/desktop-replay.js";
+import { DuplexCua } from "./fixtures/duplex-cua.js";
+
+vi.mock("../src/macos-open.js", () => ({}));
+
+function call(ordinal = 1, task: "click" | "type" | "confirm" | "delete" = "click") {
+  const { name, args } = reply(task, task === "type" ? 2 : 1);
+  return { ordinal, id: "call-" + ordinal, name: name!, args: { ...args! } };
+}
+
+const hold = { ordinal: 1, id: "hold", name: "hold", args: { x: 100, y: 100, keys: ["shift"] } };
+
+function deliver(d: DuplexCua, frame = d.capture()) {
+  expect(d.offerFrame(frame, d.attempt)).toBe(true);
+  expect(d.receive(frame.frameId, d.attempt)).toBe(true);
+  return frame.frameId;
+}
+
+it("doesNotRunOnAnUnsentOrPreActionFrame", () => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const f1 = d.capture();
+  expect(d.offerFrame(f1, a)).toBe(true);
+  expect(a.onCandidate(call(), f1.frameId)).toBe(false);
+  expect(d.receive(f1.frameId, a)).toBe(true);
+  expect(a.onCandidate(call(), f1.frameId)).toBe(true);
+
+  const f2 = deliver(d, d.scroll()); // The same point now hits notes.
+  expect(a.onCommit(1, f2)).toBe(false);
+  expect(a.onCommit(1, f1.frameId)).toBe(false);
+  expect(d.desktop.effects).toEqual([]);
+  const current = { ...call(), args: { ...call().args, y: 300 } };
+  expect(a.onCandidate(current, f2)).toBe(true);
+  current.args.y = 150;
+  expect(d.writer).toBeUndefined();
+  expect(a.onCommit(1, f2)).toBe(true);
+  const f3 = deliver(d);
+  const result = d.writer!.execute()!;
+  expect(d.desktop.screen.focus).toBe("search");
+  expect(a.ack(1, result)).toBe(true);
+  expect(a.onCandidate(call(2, "type"), f3)).toBe(false);
+  expect(a.onCommit(2, f3)).toBe(false);
+  const f4 = deliver(d);
+  expect(a.onCandidate(call(2, "type"), f4)).toBe(true);
+  expect(a.onCommit(2, f4)).toBe(true);
+  expect(a.ack(2, d.writer!.execute()!)).toBe(true);
+  expect(d.desktop.screen).toMatchObject({ search: "上海", notes: "", deleted: 0, submits: 0 });
+});
+
+it("coalescesFramesUnderBackpressure", () => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const ids: number[] = [];
+  for (let i = 1; i <= 1000; i++) {
+    const frame = d.capture();
+    expect(d.offerFrame(frame, a)).toBe(true);
+    if (i === 1) ids.push(frame.frameId);
+    expect(d.sending).toBe(ids.at(-1));
+    expect(d.pending).toBe(i === 1 ? undefined : frame.frameId);
+    expect(d.receive(frame.frameId + 1, a)).toBe(false);
+    expect(a.onCandidate(call(), frame.frameId)).toBe(false);
+    if (i % 40 === 0) {
+      expect(d.receive(ids.at(-1)!, a)).toBe(true);
+      ids.push(frame.frameId);
+    }
+  }
+  expect(d.receive(ids.at(-1)!, a)).toBe(true);
+  expect(d.sending).toBeUndefined();
+  expect(d.pending).toBeUndefined();
+  expect(d.received).toEqual(ids.slice(-16).map(frameId =>
+    ({ frameId, captureNtpMs: frameId - 1, displayGeneration: 1 })));
+  expect(a.onCandidate(call(), ids[0]!)).toBe(false);
+  expect(a.onCandidate(call(), ids.at(-1)! - 1)).toBe(false);
+  expect(a.onCandidate(call(), ids.at(-1)!)).toBe(true);
+  expect(a.onCommit(1, ids.at(-1)!)).toBe(true);
+  expect(a.ack(1, d.writer!.execute()!)).toBe(true);
+  expect(d.desktop.effects.map(e => e.target)).toEqual(["search"]);
+});
+
+it("rejects incomplete, substituted and out-of-order images, including a switch back", () => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const old = d.capture();
+  expect(d.offerFrame({ ...old, jpegBase64: "" }, a)).toBe(false);
+  expect(d.offerFrame({ ...old, jpegBase64: "other" }, a)).toBe(false);
+  expect(d.offerFrame({ ...old, isPeekingDisplay: true }, a)).toBe(false);
+  expect(d.offerFrame(old, a)).toBe(true);
+  expect(d.receive(old.frameId, a, false)).toBe(false);
+  expect(a.onCandidate(call(), old.frameId)).toBe(false);
+  const first = deliver(d);
+  expect(d.offerFrame(old, a)).toBe(false);
+  expect(a.onCandidate(call(), first)).toBe(true);
+  const second = deliver(d, d.capture(2));
+  const third = deliver(d, d.capture(3));
+  expect(a.onCommit(1, first)).toBe(false);
+  expect(a.onCandidate(call(), second)).toBe(false);
+  expect(a.onCandidate(call(), third)).toBe(true);
+  expect(a.onCommit(1, third)).toBe(true);
+  expect(a.ack(1, d.writer!.execute()!)).toBe(true);
+  expect(d.desktop.effects).toHaveLength(1);
+});
+
+it("oneWriterAcrossCancellation", () => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const frame = deliver(d);
+  expect(a.onCandidate(call(2), frame)).toBe(false);
+  expect(a.onCandidate(call(), frame)).toBe(true);
+  expect(a.onCandidate(call(1, "delete"), frame)).toBe(false);
+  expect(a.onCommit(2, frame)).toBe(false);
+  expect(a.onCommit(1, frame)).toBe(true);
+  const writer = d.writer!;
+  expect(a.onCommit(1, frame)).toBe(false);
+  expect(a.onCandidate(call(2), deliver(d))).toBe(false);
+  const result = writer.execute()!;
+  expect(writer.execute()).toBeUndefined();
+  expect(a.ack(2, result)).toBe(false);
+  expect(a.ack(1, { ...result, commandId: "unrelated" })).toBe(false);
+  a.cancelAttempt("unsupported");
+  expect(d.fallback(d.capture())).toBeUndefined();
+  expect(d.writer).toBe(writer);
+  expect(a.ack(1, result)).toBe(true);
+  expect(a.ack(1, result)).toBe(false);
+  const fresh = d.capture();
+  const b = d.fallback(fresh)!;
+  expect(d.receive(fresh.frameId, b)).toBe(true);
+  expect(b.onCandidate(call(), fresh.frameId)).toBe(true);
+  expect(b.onCommit(1, fresh.frameId)).toBe(true);
+  expect(a.ack(1, result)).toBe(false);
+  expect(b.ack(1, result)).toBe(false);
+  expect(b.ack(1, d.writer!.execute()!)).toBe(true);
+  expect(d.desktop.effects.map(e => e.target)).toEqual(["search", "search"]);
+});
+
+it("fallsBackWithoutReplaying", () => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const frame = deliver(d);
+  expect(a.onCandidate(call(), frame)).toBe(true);
+  expect(a.onCommit(1, frame)).toBe(true);
+  expect(a.ack(1, d.writer!.execute()!)).toBe(true);
+  const stale = d.capture();
+  expect(d.offerFrame(stale, a)).toBe(true);
+  a.cancelAttempt("unsupported");
+  expect(d.fallback(stale)).toBeUndefined();
+  const fresh = d.capture();
+  const b = d.fallback(fresh)!;
+  expect(d.receive(stale.frameId, a)).toBe(false);
+  expect(d.receive(fresh.frameId, a)).toBe(false);
+  expect(a.onCandidate(call(2), fresh.frameId)).toBe(false);
+  expect(a.onCommit(2, fresh.frameId)).toBe(false);
+  a.cancelAttempt("escape");
+  expect(b.onCandidate(call(1, "type"), fresh.frameId)).toBe(false);
+  expect(d.receive(fresh.frameId, b)).toBe(true);
+  expect(b.onCandidate(call(1, "type"), frame)).toBe(false);
+  expect(d.desktop.effects).toHaveLength(1);
+  expect(b.onCandidate(call(1, "type"), fresh.frameId)).toBe(true);
+  expect(b.onCommit(1, fresh.frameId)).toBe(true);
+  expect(b.ack(1, d.writer!.execute()!)).toBe(true);
+  expect(d.offerFrame(d.capture(), b)).toBe(false);
+  b.cancelAttempt("unsupported");
+  expect(d.fallback(d.capture())).toBeUndefined();
+  expect(d.desktop.effects.map(e => e.kind)).toEqual(["click", "type"]);
+  expect(d.desktop.screen.search).toBe("上海");
+});
+
+it.each(["pointer", "click", "keyboard", "escape", "superseded", "tool_cancelled", "teardown",
+  "revoked", "disconnect", "closed", "profile", "scope"] as const)(
+  "drops pending work and releases held input once on %s", reason => {
+    for (const late of [true, false]) {
+      const d = new DuplexCua();
+      const a = d.attempt;
+      const first = deliver(d);
+      expect(a.onCandidate(hold, first)).toBe(true);
+      expect(a.onCommit(1, first)).toBe(true);
+      const result = d.writer!.execute()!;
+      if (!late) {
+        expect(a.ack(1, result)).toBe(true);
+        expect(a.onCandidate(call(2), deliver(d))).toBe(true);
+      }
+      const next = d.capture();
+      expect(d.offerFrame(next, a)).toBe(true);
+      expect(d.offerFrame(d.capture(), a)).toBe(true);
+      a.cancelAttempt(reason);
+      a.cancelAttempt("unsupported");
+      expect(d.sending).toBeUndefined();
+      expect(d.pending).toBeUndefined();
+      expect(d.received).toEqual([]);
+      expect(d.receive(next.frameId, a)).toBe(false);
+      expect(a.ack(1, result)).toBe(late);
+      expect(a.onCommit(2, next.frameId)).toBe(false);
+      expect(d.fallback(d.capture())).toBeUndefined();
+      expect(d.desktop.effects.map(e => e.kind)).toEqual(["hold", "release"]);
+      expect(d.writer).toBeUndefined();
+    }
+  },
+);
+
+it.each(["delete", "confirm"] as const)("reviews %s locally and binds approval to its candidate", task => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const frame = deliver(d);
+  expect(a.onCandidate(call(1, task), frame)).toBe(true);
+  expect(a.onCommit(1, frame)).toBe(true);
+  expect(d.writer).toBeUndefined();
+  const old = d.confirmation!;
+  expect(a.onCommit(1, frame)).toBe(false);
+  a.cancelAttempt("unsupported");
+  const fresh = d.capture();
+  const b = d.fallback(fresh)!;
+  expect(d.receive(fresh.frameId, b)).toBe(true);
+  expect(b.onCandidate(call(1, "confirm"), fresh.frameId)).toBe(true);
+  expect(b.onCommit(1, fresh.frameId)).toBe(true);
+  expect(old.decide(true)).toBe(false);
+  expect(d.writer).toBeUndefined();
+  expect(d.confirmation!.decide(true)).toBe(true);
+  expect(b.ack(1, d.writer!.execute()!)).toBe(true);
+  expect(d.desktop.effects.map(e => e.target)).toEqual(["search"]);
+});
+
+it.each(["scroll", "generation", "nack", "reject", "revoked"])("rechecks approval after %s", change => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const frame = deliver(d);
+  expect(a.onCandidate(call(1, "delete"), frame)).toBe(true);
+  expect(a.onCommit(1, frame)).toBe(true);
+  const prompt = d.confirmation!;
+  if (change === "scroll") d.scroll();
+  if (change === "generation") d.capture(2);
+  if (change === "nack") d.desktop.fence.recordNack({ revision: 1, scope: "pointer", latestValidFrameId: 1 });
+  if (change === "revoked") a.cancelAttempt("revoked");
+  expect(prompt.decide(change !== "reject")).toBe(false);
+  expect(prompt.decide(true)).toBe(false);
+  expect(d.writer).toBeUndefined();
+  expect(d.desktop.effects).toEqual([]);
+});
+
+it("preserves model blocks and local mapping checks", () => {
+  for (const invalid of [
+    { ...call(), args: { x: 500, y: 150, safety_decision: { decision: "block" } } },
+    { ...call(), name: "type", args: { text: "上海", press_enter: "yes" } },
+    { ...call(), name: "unsupported" },
+  ]) {
+    const d = new DuplexCua();
+    const frame = deliver(d);
+    expect(d.attempt.onCandidate(invalid, frame)).toBe(false);
+    expect(d.attempt.onCommit(1, frame)).toBe(false);
+    expect(d.writer).toBeUndefined();
+  }
+});
+
+it.each(["partial", "unknown", "missing"])("stops after a %s typing result", reason => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const first = deliver(d);
+  expect(a.onCandidate(call(), first)).toBe(true);
+  expect(a.onCommit(1, first)).toBe(true);
+  expect(a.ack(1, d.writer!.execute()!)).toBe(true);
+  const frame = deliver(d);
+  expect(a.onCandidate(call(2, "type"), frame)).toBe(true);
+  expect(a.onCommit(2, frame)).toBe(true);
+  const result = d.writer!.execute(reason === "partial" ? "上" : undefined)!;
+  a.cancelAttempt("unsupported");
+  if (reason !== "missing") expect(a.ack(2, reason === "unknown" ? "unknown" : result)).toBe(true);
+  expect(d.fallback(d.capture())).toBeUndefined();
+  if (reason === "missing") expect(a.ack(2, "unknown")).toBe(true);
+  expect(d.writer).toBeUndefined();
+  expect(a.ack(2, result)).toBe(false);
+  expect(a.onCommit(2, frame)).toBe(false);
+  expect(d.desktop.screen.search).toBe(reason === "partial" ? "上" : "上海");
+  expect(d.desktop.effects.map(e => e.kind)).toEqual(["click", "type"]);
+});
+
+it("isolates identical ordinals and timestamps across runs", () => {
+  const runs = [new DuplexCua(), new DuplexCua()];
+  const receipts = runs.map(d => {
+    const frame = deliver(d);
+    d.attempt.onCandidate(call(), frame);
+    d.attempt.onCommit(1, frame);
+    return d.writer!.execute()!;
+  });
+  for (const [index, d] of runs.entries()) {
+    expect(d.attempt.ack(1, receipts[1 - index]!)).toBe(false);
+    expect(d.attempt.ack(1, receipts[index]!)).toBe(true);
+  }
+});
+
+it.each(["nack", "revoked", "escape"] as const)("rechecks %s at the client before applying a write", reason => {
+  const d = new DuplexCua();
+  const a = d.attempt;
+  const frame = deliver(d);
+  a.onCandidate(call(), frame);
+  a.onCommit(1, frame);
+  if (reason === "nack") d.desktop.fence.recordNack({ revision: 1, scope: "pointer", latestValidFrameId: frame });
+  else a.cancelAttempt(reason);
+  const result = d.writer!.execute()!;
+  expect(result.status).toBe("skipped_stale");
+  expect(a.ack(1, result)).toBe(true);
+  expect(d.desktop.effects).toEqual([]);
+});
+
+it("releases a held key on disconnect before the missing receipt times out", () => {
+  const d = new DuplexCua();
+  const frame = deliver(d);
+  const a = d.attempt;
+  a.onCandidate(hold, frame);
+  a.onCommit(1, frame);
+  const writer = d.writer!;
+  writer.execute();
+  a.cancelAttempt("disconnect");
+  expect(d.desktop.effects.map(e => e.kind)).toEqual(["hold", "release"]);
+  expect(d.writer).toBe(writer);
+  expect(a.ack(1, "unknown")).toBe(true);
+  expect(d.writer).toBeUndefined();
+  expect(d.desktop.effects).toHaveLength(2);
+});
