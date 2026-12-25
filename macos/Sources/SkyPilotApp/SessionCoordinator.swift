@@ -328,6 +328,7 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var latestTranscript: String = ""
     @Published public private(set) var statusMessage: String = "Disconnected"
     @Published public private(set) var lastSessionErrorMessage: String?
+    @Published public private(set) var isScreenRecordingPermissionRequired: Bool = false
     @Published public private(set) var currentDisplayGeometry: DisplayGeometry
     @Published public private(set) var currentDisplayGeneration: Int = 0
     @Published public private(set) var currentMultiDisplayLayout: MultiDisplayLayout?
@@ -841,6 +842,7 @@ public final class SessionCoordinator: ObservableObject {
                 }
             )
             guard revision == scopeRevision else { throw CancellationError() }
+            self.isScreenRecordingPermissionRequired = false
             if !isSessionActive || (!isConnected && lastSessionErrorMessage != nil) {
                 await screenCapturer.stop()
             }
@@ -850,11 +852,13 @@ public final class SessionCoordinator: ObservableObject {
                 changeScope(to: .awaitingSelection)
                 throw ScreenStreamCaptureError.singleAppUnavailable
             }
+            self.isScreenRecordingPermissionRequired = true
             // Keep WebSocket session alive (voice & text prompts remain operational even before TCC Screen Recording is granted).
             if isSessionActive && lastSessionErrorMessage == nil {
                 self.statusMessage = "Screen Recording permission required"
                 self.launcherPanel.updateStatusText(statusMessage)
                 if installHardwareEventTap {
+                    permissionGuide.request()
                     startLivePermissionRecoveryLoop(continuation: continuation)
                 }
             }
@@ -887,8 +891,9 @@ public final class SessionCoordinator: ObservableObject {
                             continuation.yield(.capturedFrame(frame))
                         }
                     )
+                    self.isScreenRecordingPermissionRequired = false
                     if self.isSessionActive && self.lastSessionErrorMessage == nil {
-                        self.statusMessage = "Ready · ⌥Space to toggle"
+                        self.statusMessage = self.isMicrophoneActive ? "Listening…" : "Ready · ⌥Space to toggle"
                         self.launcherPanel.updateStatusText(self.statusMessage)
                     }
                     return
@@ -979,6 +984,7 @@ public final class SessionCoordinator: ObservableObject {
         closingSession = nil
 
         isConnected = false
+        isScreenRecordingPermissionRequired = false
         interactionStatus = .idle
         activeTaskDescription = nil
         lastExcludedSyncState = ExcludedWindowSyncState()
@@ -1156,7 +1162,9 @@ public final class SessionCoordinator: ObservableObject {
         }
 
         launcherPanel.updateMicrophoneState(isActive: true)
-        launcherPanel.updateStatusText("Listening…")
+        launcherPanel.updateStatusText(
+            isScreenRecordingPermissionRequired ? "Listening · Screen Recording required" : "Listening…"
+        )
     }
 
     public func stopMicrophoneCapture(sendAudioEnd: Bool = true) {
@@ -1499,6 +1507,14 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func ingestCapturedFrameNow(_ frame: CapturedScreenFrame, peekCommandId: String? = nil) async {
+        if isScreenRecordingPermissionRequired {
+            isScreenRecordingPermissionRequired = false
+            if lastSessionErrorMessage == nil {
+                let recoveredStatus = isMicrophoneActive ? "Listening…" : "Connected · Ready"
+                statusMessage = recoveredStatus
+                launcherPanel.updateStatusText(recoveredStatus)
+            }
+        }
         lastRecordedFrameId = frame.frameId
         if currentDisplayGeneration != frame.displayGeneration || currentDisplayGeometry != frame.geometry {
             interruptStream(.skippedStale, "Display changed during preview.")
@@ -1630,8 +1646,15 @@ public final class SessionCoordinator: ObservableObject {
             if !wasConnected && !isMicrophoneActive {
                 screenAudioMixer.flush()
             }
-            statusMessage = "Connected (\(modelLive)) · Ready"
-            launcherPanel.updateStatusText(statusMessage)
+            if isScreenRecordingPermissionRequired {
+                statusMessage = "Screen Recording permission required"
+                launcherPanel.updateStatusText(
+                    isMicrophoneActive ? "Listening · Screen Recording required" : statusMessage
+                )
+            } else {
+                statusMessage = "Connected (\(modelLive)) · Ready"
+                launcherPanel.updateStatusText(statusMessage)
+            }
             updateSystemOnlyAudioDrainLoopState()
 
         case let .voiceAudio(pcm24Base64, playbackId):

@@ -488,6 +488,36 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     adapter.cancelActiveToolCalls();
     expect(cancelled).toEqual(["call_cua_2"]);
 
+    // Retain frames received during responseInProgress, re-append on speech_started, and attach cached frame on sendText
+    ws.serverEmit({ type: "response.created" });
+    adapter.sendVideoFrame("frame_during_response_b64");
+    ws.serverEmit({ type: "response.done", response: { output: [] } });
+
+    const beforeStaticSpeech = ws.sentPayloads.length;
+    ws.serverEmit({ type: "input_audio_buffer.speech_started" });
+    expect(ws.sentPayloads.slice(beforeStaticSpeech)).toEqual([
+      expect.objectContaining({
+        type: "input_image_buffer.append",
+        image: "frame_during_response_b64",
+      }),
+    ]);
+    ws.serverEmit({ type: "input_audio_buffer.speech_stopped" });
+    ws.serverEmit({ type: "input_audio_buffer.committed" });
+    ws.serverEmit({ type: "response.created" });
+    ws.serverEmit({ type: "response.done", response: { output: [] } });
+
+    const beforeTypedWithFrame = ws.sentPayloads.length;
+    adapter.sendText("看看现在屏幕上有什么");
+    expect(ws.sentPayloads.slice(beforeTypedWithFrame).map((p) => p.type)).toEqual([
+      "session.update",
+      "input_audio_buffer.append",
+      "input_image_buffer.append",
+      "input_audio_buffer.commit",
+      "conversation.item.create",
+      "response.create",
+      "session.update",
+    ]);
+
     adapter.close();
   });
 

@@ -36,6 +36,7 @@ const MIN_COMMITTABLE_AUDIO_BYTES = 3_200;
  * if no `input_audio_buffer.append` has occurred yet on the session.
  */
 const SILENT_40MS_PCM16_BASE64 = Buffer.alloc(1_280).toString("base64");
+const SILENT_200MS_PCM16_BASE64 = Buffer.alloc(6_400).toString("base64");
 
 export interface RealtimeWebSocketLike {
   readonly readyState: number;
@@ -234,6 +235,11 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private hasAudioForNextImage = false;
   private uncommittedAudioBytes = 0;
   private userSpeaking = false;
+  private hasImageInActiveSpeech = false;
+  private lastSpeechImageBase64: string | null = null;
+  private latestJpegBase64: string | null = null;
+  private latestFrameGetter?: LiveConnectOptions["latestFrame"];
+  private manualImageCommitPending = false;
   private vadCommitPending = false;
   private responseInProgress = false;
   private responseCreated = false;
@@ -297,6 +303,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.closeCurrentSocketOnly();
     this.explicitlyClosed = false;
     this.activeCallbacks = options.callbacks;
+    this.latestFrameGetter = options.latestFrame;
 
     const epoch = ++this.connectionEpoch;
     const systemText = buildLiveSystemInstruction(
@@ -388,14 +395,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
                 input_audio_transcription: {
                   model: this.transcriptionModel,
                 },
-                turn_detection: {
-                  type: "server_vad",
-                  threshold: 0.5,
-                  prefix_padding_ms: 300,
-                  silence_duration_ms: this.vadSilenceDurationMs,
-                  create_response: true,
-                  interrupt_response: true,
-                },
+                turn_detection: this.buildServerVadConfig(),
                 tools: buildQwenRealtimeTools(),
               },
             });
@@ -493,17 +493,67 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     }
   }
 
+  private buildServerVadConfig(): Record<string, unknown> {
+    return {
+      type: "server_vad",
+      threshold: 0.5,
+      prefix_padding_ms: 300,
+      silence_duration_ms: this.vadSilenceDurationMs,
+      create_response: true,
+      interrupt_response: true,
+    };
+  }
+
+  private currentJpegBase64(): string | null {
+    const liveFrame = this.latestFrameGetter?.()?.jpegBase64 ?? null;
+    if (
+      liveFrame &&
+      liveFrame.length > 0 &&
+      Buffer.byteLength(liveFrame, "utf8") <= MAX_QWEN_IMAGE_BASE64_BYTES
+    ) {
+      this.latestJpegBase64 = liveFrame;
+      return liveFrame;
+    }
+    return this.latestJpegBase64;
+  }
+
+  private appendSpeechFrameIfNeeded(): void {
+    if (!this.isOpen() || !this.ws || !this.userSpeaking || this.responseInProgress || this.hasImageInActiveSpeech) {
+      return;
+    }
+    const cachedFrame = this.currentJpegBase64();
+    if (!cachedFrame) {
+      return;
+    }
+    this.hasImageInActiveSpeech = true;
+    this.lastSpeechImageBase64 = cachedFrame;
+    this.hasAudioForNextImage = false;
+    this.sendJsonOnSocket(this.ws, {
+      event_id: this.nextEventId("img_turn"),
+      type: "input_image_buffer.append",
+      image: cachedFrame,
+    });
+  }
+
   public sendVideoFrame(jpegBase64: string, _mimeType = "image/jpeg"): void {
+    if (jpegBase64.length === 0) {
+      return;
+    }
+    if (Buffer.byteLength(jpegBase64, "utf8") > MAX_QWEN_IMAGE_BASE64_BYTES) {
+      return;
+    }
+    // Always retain the latest valid frame even while a response is streaming,
+    // because DashScope server_vad evicts images older than speech_started - 300ms.
+    this.latestJpegBase64 = jpegBase64;
     if (
       !this.isOpen() ||
       !this.ws ||
-      jpegBase64.length === 0 ||
       this.responseInProgress ||
       this.vadCommitPending
     ) {
       return;
     }
-    if (Buffer.byteLength(jpegBase64, "utf8") > MAX_QWEN_IMAGE_BASE64_BYTES) {
+    if (this.userSpeaking && this.hasImageInActiveSpeech && this.lastSpeechImageBase64 === jpegBase64) {
       return;
     }
     // DashScope resets `input_audio_buffer` on every turn commit / `response.create` and
@@ -516,6 +566,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       });
     }
     this.hasAudioForNextImage = false;
+    if (this.userSpeaking) {
+      this.hasImageInActiveSpeech = true;
+      this.lastSpeechImageBase64 = jpegBase64;
+    }
     this.sendJsonOnSocket(this.ws, {
       event_id: this.nextEventId("img"),
       type: "input_image_buffer.append",
@@ -529,6 +583,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       return;
     }
     this.userSpeaking = false;
+    this.hasImageInActiveSpeech = false;
+    this.lastSpeechImageBase64 = null;
     this.cancelOutstandingToolCalls();
     if (this.responseCreated) {
       this.discardCurrentResponseTools = true;
@@ -543,6 +599,38 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       this.discardCurrentResponseTools = true;
       this.pendingResponseCancel = true;
     }
+
+    const cachedFrame =
+      !this.responseInProgress && !this.vadCommitPending
+        ? this.currentJpegBase64()
+        : null;
+    if (cachedFrame) {
+      // DashScope Qwen-Omni only binds `input_image_buffer` when `input_audio_buffer` commits;
+      // commit a 200ms silent audio+image pair under manual turn mode, then restore `server_vad`.
+      this.manualImageCommitPending = true;
+      this.uncommittedAudioBytes = 0;
+      this.hasAudioForNextImage = false;
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("td_off"),
+        type: "session.update",
+        session: { turn_detection: null },
+      });
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("aud_txt"),
+        type: "input_audio_buffer.append",
+        audio: SILENT_200MS_PCM16_BASE64,
+      });
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("img_txt"),
+        type: "input_image_buffer.append",
+        image: cachedFrame,
+      });
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("commit_txt"),
+        type: "input_audio_buffer.commit",
+      });
+    }
+
     this.awaitingUserResponse = true;
     this.sendJsonOnSocket(this.ws, {
       event_id: this.nextEventId("msg"),
@@ -559,6 +647,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       },
     });
     this.requestResponseCreate();
+    if (cachedFrame) {
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("td_on"),
+        type: "session.update",
+        session: { turn_detection: this.buildServerVadConfig() },
+      });
+    }
   }
 
   public sendToolResponse(responses: LiveToolResponseItem[]): void {
@@ -632,6 +727,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     switch (type) {
       case "input_audio_buffer.speech_started": {
         this.userSpeaking = true;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
         this.vadCommitPending = false;
         this.awaitingUserResponse = true;
         this.assistantTurnTranscriptBuffer = "";
@@ -639,12 +736,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         if (!this.deferToolCancelOnSpeechStart) {
           this.cancelOutstandingToolCalls();
         }
+        this.appendSpeechFrameIfNeeded();
         callbacks.onInterrupted?.();
         break;
       }
 
       case "input_audio_buffer.speech_stopped": {
         this.userSpeaking = false;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
         this.vadCommitPending = true;
         this.uncommittedAudioBytes = 0;
         this.hasAudioForNextImage = false;
@@ -652,7 +752,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       }
 
       case "input_audio_buffer.committed": {
+        if (this.manualImageCommitPending) {
+          this.manualImageCommitPending = false;
+          this.uncommittedAudioBytes = 0;
+          this.hasAudioForNextImage = false;
+          break;
+        }
         this.userSpeaking = false;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
         this.vadCommitPending = false;
         this.pendingResponseCreate = false;
         this.responseInProgress = true;
@@ -664,6 +772,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
       case "input_audio_buffer.cleared": {
         this.userSpeaking = false;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
         this.vadCommitPending = false;
         this.uncommittedAudioBytes = 0;
         this.hasAudioForNextImage = false;
@@ -883,6 +993,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         } else if (this.pendingResponseCreate) {
           this.requestResponseCreate();
         }
+        this.appendSpeechFrameIfNeeded();
         break;
       }
 
@@ -1009,6 +1120,9 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.hasAudioForNextImage = false;
     this.uncommittedAudioBytes = 0;
     this.userSpeaking = false;
+    this.hasImageInActiveSpeech = false;
+    this.lastSpeechImageBase64 = null;
+    this.manualImageCommitPending = false;
     this.vadCommitPending = false;
     this.responseInProgress = false;
     this.responseCreated = false;
@@ -1027,6 +1141,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     const current = this.ws;
     this.ws = null;
     this.open = false;
+    this.latestJpegBase64 = null;
+    this.latestFrameGetter = undefined;
     this.resetTurnState();
     if (current) {
       try {

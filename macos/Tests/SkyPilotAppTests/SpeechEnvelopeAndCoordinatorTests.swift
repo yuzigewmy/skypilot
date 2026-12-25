@@ -1320,7 +1320,16 @@ struct SessionCoordinatorClosedLoopTests {
         )
         for attempt in 1...2 {
             try await coordinator.startSession()
+            #expect(coordinator.isScreenRecordingPermissionRequired == true)
             #expect(coordinator.statusMessage == "Screen Recording permission required")
+            transport.simulateServerEnvelope(
+                .sessionReady(sessionId: "s_\(attempt)", modelLive: "qwen3.8-omni-flash-realtime", modelCua: "deepseek-flash")
+            )
+            try await Task.sleep(for: .milliseconds(20), clock: .continuous)
+            #expect(coordinator.statusMessage == "Screen Recording permission required")
+            try coordinator.startMicrophoneCapture()
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Listening · Screen Recording required")
+            coordinator.stopMicrophoneCapture(sendAudioEnd: false)
             #expect(await capturer.captureNow() == nil)
             coordinator.submitTextPrompt("Hello")
             let sent = await transport.waitForSentCount(attempt * 2)
