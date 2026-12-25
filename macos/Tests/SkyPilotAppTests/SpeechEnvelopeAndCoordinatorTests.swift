@@ -686,16 +686,60 @@ struct BlossomOrbAndLauncherTests {
             submittedPrompts.append(text)
         }
 
+        // Verify showLauncher() unpauses BlossomOrbView display link and hideLauncher() pauses it (no 120Hz leak).
+        launcher.showLauncher(focusPrompt: true)
+        #expect(!launcher.orbView.isDisplayLinkPaused)
+        #expect(launcher.firstResponder === launcher.promptTextView)
+
         launcher.promptTextField.stringValue = "   Circle the Export button   "
         launcher.submitCurrentPrompt()
 
         #expect(submittedPrompts == ["Circle the Export button"])
         #expect(launcher.promptTextField.stringValue.isEmpty)
         #expect(launcher.promptTextView.string.isEmpty)
+        #expect(launcher.firstResponder !== launcher.promptTextView)
 
-        // Verify showLauncher() unpauses BlossomOrbView display link and hideLauncher() pauses it (no 120Hz leak).
-        launcher.showLauncher(focusPrompt: false)
-        #expect(!launcher.orbView.isDisplayLinkPaused)
+        // Regression check: after submitting the first prompt on an on-screen launcher (which clears
+        // text, unhides "Ask SkyPilot…", clears firstResponder, and resigns key), clicking inside
+        // the prompt area must pass through the placeholder label to LauncherPromptTextView and
+        // restore key + firstResponder focus so subsequent prompts can be typed and submitted.
+        let editorBoundsCenter = NSPoint(
+            x: launcher.promptScrollView.bounds.midX,
+            y: launcher.promptScrollView.bounds.midY
+        )
+        let windowClickPoint = launcher.promptScrollView.convert(editorBoundsCenter, to: nil)
+        let contentClickPoint = launcher.contentView?.superview?.convert(windowClickPoint, from: nil) ?? windowClickPoint
+        #expect(launcher.contentView?.hitTest(contentClickPoint) === launcher.promptTextView)
+
+        if let downEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: windowClickPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: launcher.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ), let upEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: windowClickPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: launcher.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 0.0
+        ) {
+            NSApp.postEvent(upEvent, atStart: true)
+            launcher.sendEvent(downEvent)
+            #expect(launcher.isKeyWindow)
+            #expect(launcher.firstResponder === launcher.promptTextView)
+            launcher.promptTextView.insertText("Second prompt", replacementRange: launcher.promptTextView.selectedRange())
+            launcher.submitCurrentPrompt()
+            #expect(submittedPrompts == ["Circle the Export button", "Second prompt"])
+        }
 
         launcher.hideLauncher()
         #expect(launcher.orbView.isDisplayLinkPaused)

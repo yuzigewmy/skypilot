@@ -383,6 +383,93 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     adapter.close();
   });
 
+  it("serializes Qwen server_vad committed turns, cancels active responses on new text prompts, and suppresses active-response race errors", async () => {
+    const sockets: FakeRealtimeSocket[] = [];
+    const errors: Error[] = [];
+    const adapter = new QwenOmniLiveAdapter({
+      apiKey: "synthetic",
+      wsUrl: "wss://llm-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+      webSocketFactory: () => {
+        const socket = new FakeRealtimeSocket();
+        sockets.push(socket);
+        queueMicrotask(() => {
+          socket.emit("open");
+          socket.serverEmit({ type: "session.created" });
+          socket.serverEmit({ type: "session.updated" });
+        });
+        return socket;
+      },
+    });
+    await adapter.connect({
+      callbacks: {
+        onError: (err) => errors.push(err),
+      },
+    });
+    const sock = sockets[0]!;
+
+    // 1. server_vad input_audio_buffer.committed marks responseInProgress immediately (before response.created);
+    //    a follow-up sendText MUST defer response.cancel until response.created arrives (avoiding
+    //    DashScope's "Cannot cancel response before response.created"), then queue response.create.
+    sock.serverEmit({ type: "input_audio_buffer.committed", item_id: "vad_1" });
+    const beforeText = sock.sentPayloads.length;
+    adapter.sendText("打开系统设置");
+    expect(sock.sentPayloads.slice(beforeText).map((p) => p.type)).toEqual([
+      "conversation.item.create",
+    ]);
+
+    sock.serverEmit({ type: "response.created" });
+    expect(sock.sentPayloads.at(-1)?.type).toBe("response.cancel");
+
+    sock.serverEmit({
+      type: "response.done",
+      response: {
+        status: "cancelled",
+        output: [{ type: "function_call", call_id: "stale_vad", name: "run_desktop_automation", arguments: "{}" }],
+      },
+    });
+    expect(sock.sentPayloads.at(-1)?.type).toBe("response.create");
+
+    // Once response.created has arrived, interrupting again sends response.cancel immediately.
+    sock.serverEmit({ type: "response.created" });
+    const beforeInterrupt = sock.sentPayloads.length;
+    adapter.sendText("改成打开浏览器");
+    expect(sock.sentPayloads.slice(beforeInterrupt).map((p) => p.type)).toEqual([
+      "response.cancel",
+      "conversation.item.create",
+    ]);
+    sock.serverEmit({ type: "response.done", response: { status: "cancelled" } });
+    expect(sock.sentPayloads.at(-1)?.type).toBe("response.create");
+
+    // 2. If an upstream race still returns "Conversation already has an active response",
+    //    do NOT emit fatal onError; keep responseInProgress and flush response.create on response.done.
+    sock.serverEmit({
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        message: "Conversation already has an active response",
+      },
+    });
+    expect(errors).toHaveLength(0);
+    const beforeDone = sock.sentPayloads.length;
+    sock.serverEmit({ type: "response.done", response: { status: "completed" } });
+    expect(sock.sentPayloads.slice(beforeDone).map((p) => p.type)).toEqual([
+      "response.create",
+    ]);
+
+    // 3. Benign cancel/frame-append races ("Cannot cancel response before response.created",
+    //    "no active response", "Error append image before append audio.") stay non-fatal.
+    for (const errPayload of [
+      { message: "Cannot cancel response before response.created" },
+      { code: "response_cancel_not_active", message: "Cancellation failed: no active response found" },
+      { message: "Response request cancelled by new input" },
+      { message: "Error append image before append audio." },
+    ]) {
+      sock.serverEmit({ type: "error", error: errPayload });
+    }
+    expect(errors).toHaveLength(0);
+    adapter.close();
+  });
+
   it("drives multi-turn Gpt62SolCuaAdapter tool calls, prunes historical screenshots, and falls back if reasoning_effort is unsupported", async () => {
     expect(resolveOpenAiChatCompletionsUrl("https://www.yydsapi.uno")).toBe(
       "https://www.yydsapi.uno/v1/chat/completions",

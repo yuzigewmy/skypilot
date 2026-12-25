@@ -36,6 +36,13 @@ private final class PassthroughDecorationView: NSView {
 }
 
 @MainActor
+private final class PassthroughTextField: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+@MainActor
 private final class FirstMouseButton: NSButton {
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -112,6 +119,16 @@ public final class LauncherPromptTextView: NSTextView {
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        if let window, !window.isKeyWindow {
+            window.makeKey()
+        }
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        super.mouseDown(with: event)
     }
 
     public override func becomeFirstResponder() -> Bool {
@@ -459,7 +476,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
                 .foregroundColor: Self.placeholderTextColor
             ]
         )
-        let placeholder = NSTextField(labelWithAttributedString: placeholderAttr)
+        let placeholder = PassthroughTextField(labelWithAttributedString: placeholderAttr)
         placeholder.frame = NSRect(x: 51, y: 14, width: 340, height: 20)
         placeholder.lineBreakMode = .byTruncatingTail
 
