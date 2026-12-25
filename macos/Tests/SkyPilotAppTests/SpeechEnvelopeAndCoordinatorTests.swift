@@ -3267,4 +3267,191 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(panel.frame.size == LauncherPanel.defaultPanelSize)
         await h.coordinator.shutdown()
     }
+
+    @Test("VoiceAudioEngine extracts channel 0 from multi-channel VoiceProcessingIO buffers, SessionCoordinator streams full-duplex mic audio during TTS when hardware AEC is active, and non-fatal LIVE_UPSTREAM_ERROR preserves active CUA commands")
+    @MainActor
+    func hardwareAecFullDuplexBargeInAndNonFatalLiveErrorIsolation() async throws {
+        // 1. Verify 7-channel 48kHz deinterleaved Float32 VoiceProcessingIO buffer -> 1ch 48kHz mono -> 16kHz PCM16 conversion
+        let sevenChLayout = try #require(
+            AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 7)
+        )
+        let sevenChFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: sevenChLayout
+        )
+        let mono48kFormat = try #require(
+            AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)
+        )
+        let target16kFormat = try #require(
+            AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)
+        )
+        let converter = try #require(AVAudioConverter(from: mono48kFormat, to: target16kFormat))
+        let multiBuf = try #require(AVAudioPCMBuffer(pcmFormat: sevenChFormat, frameCapacity: 4_800))
+        multiBuf.frameLength = 4_800
+        if let ch0 = multiBuf.floatChannelData?[0], let ch1 = multiBuf.floatChannelData?[1] {
+            for i in 0..<4_800 {
+                ch0[i] = sin(2.0 * .pi * 440.0 * Float(i) / 48_000.0) * 0.5
+                ch1[i] = 0.0
+            }
+        }
+        let extractedMono = try #require(
+            VoiceAudioEngine.extractMonoFloatBuffer(multiBuf, monoFormat: mono48kFormat)
+        )
+        #expect(extractedMono.format.channelCount == 1)
+        #expect(extractedMono.frameLength == 4_800)
+        let pcm16Samples = VoiceAudioEngine.convertHardwareBufferToPCM16Samples(
+            extractedMono,
+            converter: converter,
+            targetFormat: target16kFormat
+        )
+        #expect(pcm16Samples.count >= 1_300 && pcm16Samples.count <= 1_632)
+
+        // 2. Verify SessionCoordinator streams pure near-end mic audio during TTS when hardware AEC is active
+        //    (while still flushing ScreenAudioMixer desktop audio!), and isolates CUA tasks from LIVE_UPSTREAM_ERROR.
+        final class HardwareAecVoiceMock: VoiceAudioControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _echoSuppressed = false
+            private var _hardwareAec = true
+            private var handler: (@Sendable (Data, Float) -> Void)?
+
+            var isEchoSuppressionActive: Bool {
+                get { lock.withLock { _echoSuppressed } }
+                set { lock.withLock { _echoSuppressed = newValue } }
+            }
+
+            var isHardwareEchoCancellationActive: Bool {
+                get { lock.withLock { _hardwareAec } }
+                set { lock.withLock { _hardwareAec = newValue } }
+            }
+
+            func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {
+                lock.withLock { handler = onPCM16Chunk }
+            }
+
+            func stopCapture() {
+                lock.withLock { handler = nil }
+            }
+
+            func enqueuePlaybackPCM24(_ pcm24Data: Data) {
+                lock.withLock { _echoSuppressed = true }
+            }
+
+            func flushPlaybackImmediately() {
+                lock.withLock { _echoSuppressed = false }
+            }
+
+            func shutdown() {}
+
+            func emitMicChunk(_ data: Data, level: Float) {
+                let cb = lock.withLock { handler }
+                cb?(data, level)
+            }
+        }
+
+        let suiteName = "dev.skypilot.tests.hwaec.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockWebSocketTransport()
+        let voice = HardwareAecVoiceMock()
+        let executor = MockDesktopActionExecutor()
+        executor.artificialDelayMs = 150
+        let capturer = MockScreenCapturer()
+        let mixer = ScreenAudioMixer()
+
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { transport },
+            voiceEngine: voice,
+            actionExecutor: executor,
+            screenCapturer: capturer,
+            screenAudioMixer: mixer,
+            userDefaults: isolatedDefaults,
+            safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            installHardwareEventTap: false
+        )
+        defer { Task { @MainActor in await coordinator.shutdown() } }
+
+        coordinator.isSystemAudioEnabled = true
+        try await coordinator.startSession()
+        _ = await transport.waitForSentCount(1)
+        transport.simulateServerEnvelope(
+            .sessionReady(sessionId: "sess_aec", modelLive: "qwen3.5-omni-plus-realtime", modelCua: "deepseek-flash")
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+
+        capturer.emitFrame(CapturedScreenFrame(
+            frameId: 1,
+            captureNtpMs: 1_000,
+            displayGeneration: 1,
+            geometry: Self.sampleDisplay,
+            widthPx: 1440,
+            heightPx: 900,
+            jpegData: Data([1])
+        ))
+        _ = await transport.waitForSentCount(2)
+
+        try coordinator.startMicrophoneCapture()
+
+        // Start TTS playback (`isEchoSuppressionActive == true`) AND queue system audio
+        let sysBuf = try Self.makePlanar48kAudioSampleBuffer(frameCount: 4_800, amplitude: 0.7)
+        #expect(mixer.ingestSystemAudioSampleBuffer(sysBuf) == noErr)
+        transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: Data(count: 4_800).base64EncodedString()))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(voice.isEchoSuppressionActive == true)
+
+        // Emit near-end user barge-in mic chunk during active TTS while hardware AEC is enabled:
+        // System audio MUST be flushed (`mixer.queuedSampleCount == 0`), AND pure mic audio MUST be sent upstream!
+        #expect(mixer.ingestSystemAudioSampleBuffer(sysBuf) == noErr)
+        let pureMic = Data(repeating: 0x2A, count: 3_200)
+        let beforeBargeInCount = transport.sentEnvelopes.count
+        voice.emitMicChunk(pureMic, level: 0.55)
+        let afterBargeInSent = await transport.waitForSentCount(beforeBargeInCount + 1, timeoutMs: 600)
+        let sentMicDuringTTS = afterBargeInSent.suffix(from: beforeBargeInCount).compactMap { env -> Data? in
+            if case let .mediaAudio(b64, rate) = env, rate == 16_000 {
+                return Data(base64Encoded: b64)
+            }
+            return nil
+        }
+        #expect(sentMicDuringTTS == [pureMic])
+        #expect(mixer.queuedSampleCount == 0)
+
+        // 3. Dispatch an in-flight CUA command, then emit non-fatal LIVE_UPSTREAM_ERROR while connected:
+        //    In-flight CUA command MUST NOT be cancelled!
+        let baselineBeforeClick = transport.sentEnvelopes.count
+        let clickPayload = CommandDispatchPayload(
+            commandId: "cmd_cua_live_warn",
+            basisFrameId: 1,
+            basisCaptureNtpMs: 1_000,
+            displayGeneration: 1,
+            op: .ready,
+            intent: "Click search result",
+            userConfirmed: false,
+            action: .click(point: NormalizedPoint(x: 500, y: 500), button: .left)
+        )
+        transport.simulateServerEnvelope(.commandDispatch(clickPayload))
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+
+        transport.simulateServerEnvelope(
+            .sessionError(code: "LIVE_UPSTREAM_ERROR", message: "SkyPilot model request failed.")
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage?.contains("LIVE_UPSTREAM_ERROR") == true)
+
+        let afterClickDone = await transport.waitForSentCount(baselineBeforeClick + 1, timeoutMs: 800)
+        let result = try #require(
+            afterClickDone.suffix(from: baselineBeforeClick)
+                .compactMap(\.commandResultValue)
+                .first { $0.commandId == "cmd_cua_live_warn" }
+        )
+        #expect(result.status == .ok)
+
+        // Subsequent final user speech clears the transient LIVE_UPSTREAM_ERROR status
+        transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "继续下一步", final: true))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage == nil)
+    }
 }

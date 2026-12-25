@@ -62,6 +62,7 @@ export interface QwenOmniLiveAdapterOptions {
   transcriptionModel?: string;
   vadSilenceDurationMs?: number;
   handshakeTimeoutMs?: number;
+  deferToolCancelOnSpeechStart?: boolean;
   webSocketFactory?: RealtimeWebSocketFactory;
 }
 
@@ -223,6 +224,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private readonly transcriptionModel: string;
   private readonly vadSilenceDurationMs: number;
   private readonly handshakeTimeoutMs: number;
+  private readonly deferToolCancelOnSpeechStart: boolean;
   private readonly webSocketFactory: RealtimeWebSocketFactory;
 
   private ws: RealtimeWebSocketLike | null = null;
@@ -231,6 +233,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private explicitlyClosed = false;
   private hasAudioForNextImage = false;
   private uncommittedAudioBytes = 0;
+  private userSpeaking = false;
   private vadCommitPending = false;
   private responseInProgress = false;
   private responseCreated = false;
@@ -280,6 +283,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         ? Math.round(rawVadMs)
         : DEFAULT_ALIYUN_VAD_SILENCE_MS;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000;
+    this.deferToolCancelOnSpeechStart = options.deferToolCancelOnSpeechStart ?? false;
     this.webSocketFactory =
       options.webSocketFactory ??
       ((url, wsOpts) => new WebSocket(url, wsOpts));
@@ -524,6 +528,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws || trimmed.length === 0) {
       return;
     }
+    this.userSpeaking = false;
     this.cancelOutstandingToolCalls();
     if (this.responseCreated) {
       this.discardCurrentResponseTools = true;
@@ -577,7 +582,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         },
       });
     }
-    this.requestResponseCreate();
+    if (this.activeServerToolCallIds.size === 0) {
+      this.requestResponseCreate();
+    }
+  }
+
+  public cancelActiveToolCalls(): void {
+    this.cancelOutstandingToolCalls();
   }
 
   public close(): void {
@@ -598,7 +609,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws) {
       return;
     }
-    if (this.responseInProgress || this.vadCommitPending) {
+    if (this.responseInProgress || this.vadCommitPending || this.userSpeaking) {
       this.pendingResponseCreate = true;
       return;
     }
@@ -620,16 +631,20 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        this.userSpeaking = true;
         this.vadCommitPending = false;
         this.awaitingUserResponse = true;
         this.assistantTurnTranscriptBuffer = "";
         this.pendingAssistantTranscriptOpen = false;
-        this.cancelOutstandingToolCalls();
+        if (!this.deferToolCancelOnSpeechStart) {
+          this.cancelOutstandingToolCalls();
+        }
         callbacks.onInterrupted?.();
         break;
       }
 
       case "input_audio_buffer.speech_stopped": {
+        this.userSpeaking = false;
         this.vadCommitPending = true;
         this.uncommittedAudioBytes = 0;
         this.hasAudioForNextImage = false;
@@ -637,7 +652,9 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       }
 
       case "input_audio_buffer.committed": {
+        this.userSpeaking = false;
         this.vadCommitPending = false;
+        this.pendingResponseCreate = false;
         this.responseInProgress = true;
         this.responseCreated = false;
         this.uncommittedAudioBytes = 0;
@@ -646,6 +663,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       }
 
       case "input_audio_buffer.cleared": {
+        this.userSpeaking = false;
         this.vadCommitPending = false;
         this.uncommittedAudioBytes = 0;
         this.hasAudioForNextImage = false;
@@ -666,6 +684,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
             role: "user",
             text: interim,
             final: false,
+            ...(prefix.length > 0 ? { stabilizedText: prefix } : {}),
           });
         }
         break;
@@ -989,6 +1008,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private resetTurnState(): void {
     this.hasAudioForNextImage = false;
     this.uncommittedAudioBytes = 0;
+    this.userSpeaking = false;
     this.vadCommitPending = false;
     this.responseInProgress = false;
     this.responseCreated = false;

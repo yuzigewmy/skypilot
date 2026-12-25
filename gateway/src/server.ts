@@ -13,10 +13,20 @@ import {
   type CuaAbortReason,
   type CuaModelAdapter,
 } from "./cua-runner.js";
+import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, type CommandTiming, type RouteKind } from "./execution-timing.js";
-import { InstantRouter, isFieldEntryRequest, type InstantAction } from "./instant-router.js";
+import {
+  InstantRouter,
+  extractCompletedLeadingClause,
+  extractTargetLabelHint,
+  isAbortOrCorrectionSpeech,
+  isContinuationSpeech,
+  isDesktopActionRequest,
+  isFieldEntryRequest,
+  type InstantAction,
+} from "./instant-router.js";
 import { parseRoutineCommand } from "./saved-routines.js";
 import { supportsAuthorizeOpen } from "./macos-open.js";
 import {
@@ -404,7 +414,14 @@ class GatewaySessionConnection {
   private readonly liveFrameChecks = new Set<() => void>();
   private readonly instantRouter = new InstantRouter();
   private liveTurn?: { key: string; toolFirst: boolean; result?: Promise<InstantResult>; controller?: AbortController };
+  private earlyClauseTurn?: { key: string; result: Promise<InstantResult>; controller?: AbortController };
   private fieldRequest?: FieldRequest;
+  private actionRequest?: FieldRequest;
+  private pendingContinuationSteering = false;
+  private activeAutomationPromise: Promise<unknown> | null = null;
+  private speculativeHoverController?: AbortController;
+  private axSpeculativeInspectFrameId?: number;
+  private lastSpeculativeHoverKey?: string;
   private firstFrameWait?: AbortController;
   private cuaRunner: CuaRunner | null = null;
   private readonly liveFrameMinIntervalMs: number;
@@ -560,6 +577,10 @@ class GatewaySessionConnection {
     this.closed = true;
     for (const check of this.liveFrameChecks) check();
     this.firstFrameWait?.abort();
+    this.speculativeHoverController?.abort();
+    this.earlyClauseTurn?.controller?.abort();
+    this.actionRequest?.check?.abort("teardown");
+    this.fieldRequest?.check?.abort("teardown");
 
     for (const [, toolEntry] of this.activeToolCalls) {
       toolEntry.controller.abort("teardown" satisfies CuaAbortReason);
@@ -670,6 +691,35 @@ class GatewaySessionConnection {
     this.fieldRequest = text && isFieldEntryRequest(text) ? { text } : undefined;
   }
 
+  private trackActionRequest(text?: string): void {
+    this.actionRequest?.check?.abort("superseded");
+    this.actionRequest =
+      text && !isFieldEntryRequest(text) && isDesktopActionRequest(text)
+        ? { text }
+        : undefined;
+  }
+
+  private async checkMissedActionRequest(request: FieldRequest): Promise<void> {
+    const check = new AbortController();
+    request.check = check;
+    const finish = this.beginAutomation(request.text);
+    try {
+      const taskPromise = this.runDesktopTask(crypto.randomUUID(), {
+        goal: request.text,
+        allowPointerRecovery: this.execution?.recoverPointer,
+        signal: check.signal,
+      });
+      this.activeAutomationPromise = taskPromise;
+      await taskPromise;
+    } finally {
+      if (this.activeAutomationPromise !== null) {
+        this.activeAutomationPromise = null;
+      }
+      if (this.actionRequest === request) this.actionRequest = undefined;
+      finish();
+    }
+  }
+
   private async checkMissedFieldRequest(request: FieldRequest): Promise<void> {
     const check = new AbortController();
     request.check = check;
@@ -700,13 +750,147 @@ class GatewaySessionConnection {
     return outcome;
   }
 
+  private abortActiveLiveAndCuaTasks(reason: CuaAbortReason = "tool_cancelled"): void {
+    this.pendingContinuationSteering = false;
+    this.earlyClauseTurn?.controller?.abort();
+    this.earlyClauseTurn = undefined;
+    this.speculativeHoverController?.abort();
+    this.speculativeHoverController = undefined;
+    this.trackFieldRequest();
+    this.trackActionRequest();
+    this.supervisor.cancelActiveToolCalls();
+    for (const [, active] of this.activeToolCalls) {
+      active.cancelledByServer = true;
+      active.controller.abort(reason);
+    }
+    this.cuaRunner?.abortActive(reason);
+  }
+
+  private handleInterimLiveTranscript(text: string, stabilizedText?: string): void {
+    if (!this.liveTurn?.toolFirst) this.liveTurn = undefined;
+
+    if (isAbortOrCorrectionSpeech(text)) {
+      if (this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+        this.pushTrace({ kind: "speech.abort", text });
+        this.abortActiveLiveAndCuaTasks("tool_cancelled");
+      }
+      return;
+    }
+
+    if (this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+      if (isContinuationSpeech(text)) {
+        this.pendingContinuationSteering = true;
+      }
+      return;
+    }
+
+    if (!stabilizedText) return;
+
+    if (!this.earlyClauseTurn) {
+      const split = extractCompletedLeadingClause(stabilizedText);
+      const action = split ? this.routeInstant(split.firstClause) : undefined;
+      if (action) {
+        const key = JSON.stringify(action);
+        const controller = action.kind === "authorize_open" ? new AbortController() : undefined;
+        this.pushTrace({ kind: "speech.early_clause", clause: split!.firstClause, actionKind: action.kind });
+        this.earlyClauseTurn = {
+          key,
+          controller,
+          result: this.startInstant(action, controller?.signal),
+        };
+        return;
+      }
+    }
+
+    const hint = extractTargetLabelHint(stabilizedText);
+    if (hint && this.pendingCommands.size === 0 && this.pendingConfirms.size === 0) {
+      void this.speculativelyPrePositionCursor(hint);
+    }
+  }
+
+  private async speculativelyPrePositionCursor(hint: string): Promise<void> {
+    const frame = this.latestLiveFrame();
+    if (!frame || this.closed || this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+      return;
+    }
+    const hoverKey = `${frame.frameId}:${hint.toLowerCase()}`;
+    if (this.lastSpeculativeHoverKey === hoverKey) return;
+
+    const { runner } = this.ensureCuaRunner();
+    let snapshot = runner.ax.current(frame);
+    if (!snapshot) {
+      if (this.axSpeculativeInspectFrameId === frame.frameId) return;
+      this.axSpeculativeInspectFrameId = frame.frameId;
+      const controller = new AbortController();
+      this.speculativeHoverController = controller;
+      try {
+        await runner.ax.inspect(this.dispatchActionAndAwaitResult({
+          discardLocal: true,
+          basisFrameId: frame.frameId,
+          basisCaptureNtpMs: frame.captureNtpMs,
+          displayGeneration: frame.displayGeneration,
+          action: { kind: "inspect", localOnly: true },
+          signal: controller.signal,
+        }));
+      } finally {
+        if (this.speculativeHoverController === controller) {
+          this.speculativeHoverController = undefined;
+        }
+      }
+      const currentFrame = this.latestLiveFrame();
+      if (!currentFrame || controller.signal.aborted || this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+        return;
+      }
+      snapshot = runner.ax.current(currentFrame);
+    }
+    const targetFrame = this.latestLiveFrame();
+    if (!snapshot || !targetFrame) return;
+
+    const control = SemanticResolver.resolve(hint, snapshot.controls);
+    if (!control) return;
+
+    const point: NormalizedPoint = {
+      x: Math.round((control.bounds.x1 + control.bounds.x2) / 2),
+      y: Math.round((control.bounds.y1 + control.bounds.y2) / 2),
+    };
+    const moveAction: DesktopAction = { kind: "move", point };
+    if (!this.fence.validateDispatch(targetFrame.frameId, targetFrame.displayGeneration, moveAction).allowed) {
+      return;
+    }
+
+    this.lastSpeculativeHoverKey = `${targetFrame.frameId}:${hint.toLowerCase()}`;
+    const controller = new AbortController();
+    this.speculativeHoverController = controller;
+    this.pushTrace({ kind: "speech.speculative_hover", hint, title: control.title, point });
+    try {
+      await this.dispatchActionAndAwaitResult({
+        basisFrameId: targetFrame.frameId,
+        basisCaptureNtpMs: targetFrame.captureNtpMs,
+        displayGeneration: targetFrame.displayGeneration,
+        action: moveAction,
+        intent: `Pre-position pointer on ${control.title}`,
+        signal: controller.signal,
+      });
+    } finally {
+      if (this.speculativeHoverController === controller) {
+        this.speculativeHoverController = undefined;
+      }
+    }
+  }
+
   private async handleText(text: string, timing?: ExecutionTiming): Promise<void> {
     this.cuaRunner?.stopPointerRecovery();
+    this.pendingContinuationSteering = false;
+    this.earlyClauseTurn?.controller?.abort();
+    this.earlyClauseTurn = undefined;
+    this.speculativeHoverController?.abort();
     this.trackFieldRequest(text);
     const action = this.routeInstant(text);
     if (action) {
+      this.trackActionRequest();
       void this.startInstant(action, undefined, timing);
     } else {
+      this.trackActionRequest(text);
       this.liveTurn = undefined;
       await this.supervisor.sendText(text);
     }
@@ -714,8 +898,21 @@ class GatewaySessionConnection {
 
   private handleLiveTranscript(text: string): void {
     const timing = this.startTiming("transcriptFinal");
+    this.lastSpeculativeHoverKey = undefined;
+    if (isAbortOrCorrectionSpeech(text)) {
+      if (this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+        this.abortActiveLiveAndCuaTasks("tool_cancelled");
+      }
+      this.trackFieldRequest();
+      this.trackActionRequest();
+      return;
+    }
+    if ((this.activeAutomationToken !== null || this.activeToolCalls.size > 0) && isContinuationSpeech(text)) {
+      this.pendingContinuationSteering = true;
+    }
     this.trackFieldRequest(text);
     const action = this.routeInstant(text);
+    this.trackActionRequest(action ? undefined : text);
     const key = JSON.stringify(action);
     if (this.liveTurn?.toolFirst && this.liveTurn.key === key) {
       this.liveTurn.toolFirst = false;
@@ -734,6 +931,12 @@ class GatewaySessionConnection {
     const action = this.routeInstant(text);
     if (!action) return;
     const key = JSON.stringify(action);
+    if (this.earlyClauseTurn?.key === key) {
+      const { controller, result } = this.earlyClauseTurn;
+      this.earlyClauseTurn = undefined;
+      if (controller) signal.addEventListener("abort", () => controller.abort(), { once: true });
+      return result;
+    }
     if (this.liveTurn?.key === key) {
       const { controller, result } = this.liveTurn;
       if (controller) signal.addEventListener("abort", () => controller.abort(), { once: true });
@@ -1004,6 +1207,7 @@ class GatewaySessionConnection {
         const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
         if (routine) {
           this.trackFieldRequest();
+          this.trackActionRequest();
           this.liveTurn = undefined;
           this.supervisor.touchActivity();
           const finish = this.beginAutomation(routine.goal ? "Save routine" : "Run routine");
@@ -1020,7 +1224,12 @@ class GatewaySessionConnection {
       }
 
       case "input.nack": {
+        this.pendingContinuationSteering = false;
+        this.earlyClauseTurn?.controller?.abort();
+        this.earlyClauseTurn = undefined;
+        this.speculativeHoverController?.abort();
         this.trackFieldRequest();
+        this.trackActionRequest();
         this.supervisor.touchActivity();
         this.firstFrameWait?.abort();
         this.firstFrameWait = undefined;
@@ -1242,7 +1451,7 @@ class GatewaySessionConnection {
               ...(playbackId ? { playbackId } : {}),
             });
           },
-          onTranscript: ({ role, text, final }) => {
+          onTranscript: ({ role, text, final, stabilizedText }) => {
             this.sendEnvelope({
               type: "voice.transcript",
               role,
@@ -1251,12 +1460,14 @@ class GatewaySessionConnection {
             });
             if (role === "user") {
               if (final) this.handleLiveTranscript(text);
-              else if (!this.liveTurn?.toolFirst) this.liveTurn = undefined;
+              else this.handleInterimLiveTranscript(text, stabilizedText);
             }
           },
           onInterrupted: (replacementText) => {
             this.cuaRunner?.stopPointerRecovery();
+            this.speculativeHoverController?.abort();
             this.trackFieldRequest(replacementText);
+            this.trackActionRequest(replacementText);
             this.liveTurn = undefined;
             this.sendEnvelope({
               type: "voice.interrupted",
@@ -1264,12 +1475,23 @@ class GatewaySessionConnection {
           },
           onInteractionStatus: (interactionStatus, completedWithoutTools) => {
             this.lastLiveStatus = interactionStatus;
-            if (interactionStatus === "IDLE" && this.fieldRequest && !this.fieldRequest.check) {
-              if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
-                void this.checkMissedFieldRequest(this.fieldRequest);
-                return;
+            if (interactionStatus === "IDLE") {
+              this.earlyClauseTurn = undefined;
+              if (this.fieldRequest && !this.fieldRequest.check) {
+                if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
+                  this.trackActionRequest();
+                  void this.checkMissedFieldRequest(this.fieldRequest);
+                  return;
+                }
+                this.trackFieldRequest();
               }
-              this.trackFieldRequest();
+              if (this.actionRequest && !this.actionRequest.check) {
+                if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
+                  void this.checkMissedActionRequest(this.actionRequest);
+                  return;
+                }
+                this.trackActionRequest();
+              }
             }
             this.sendEnvelope({
               type: "session.status",
@@ -1283,7 +1505,9 @@ class GatewaySessionConnection {
             });
           },
           onToolCall: (calls) => {
+            this.speculativeHoverController?.abort();
             this.trackFieldRequest();
+            this.trackActionRequest();
             let input: Promise<void> | undefined;
             let annotations: Promise<void> | undefined;
             for (const call of calls) {
@@ -1315,6 +1539,7 @@ class GatewaySessionConnection {
           },
           onError: (err) => {
             this.trackFieldRequest();
+            this.trackActionRequest();
             this.reportUpstreamError("LIVE_UPSTREAM_ERROR", err);
           },
         },
@@ -1395,14 +1620,34 @@ class GatewaySessionConnection {
             ? call.args.maxSteps
             : undefined;
 
+        if (this.pendingContinuationSteering && this.activeAutomationPromise) {
+          this.pendingContinuationSteering = false;
+          const prior = this.activeAutomationPromise;
+          await new Promise<void>((resolve) => {
+            const onAbort = () => resolve();
+            toolEntry.controller.signal.addEventListener("abort", onAbort, { once: true });
+            void prior.finally(() => {
+              toolEntry.controller.signal.removeEventListener("abort", onAbort);
+              resolve();
+            });
+          });
+          if (!this.isActive(true) || toolEntry.cancelledByServer || toolEntry.controller.signal.aborted) {
+            return;
+          }
+        } else {
+          this.pendingContinuationSteering = false;
+        }
+
         const finish = this.beginAutomation(goal);
+        const taskPromise = this.runDesktopTask(call.id, {
+          goal,
+          maxSteps,
+          allowPointerRecovery: this.execution?.recoverPointer,
+          signal: toolEntry.controller.signal,
+        }, toolEntry.timing);
+        this.activeAutomationPromise = taskPromise;
         try {
-          const outcome = await this.runDesktopTask(call.id, {
-            goal,
-            maxSteps,
-            allowPointerRecovery: this.execution?.recoverPointer,
-            signal: toolEntry.controller.signal,
-          }, toolEntry.timing);
+          const outcome = await taskPromise;
 
           if (canSendToolResponse()) {
             await this.supervisor.sendToolResponse([
@@ -1414,6 +1659,9 @@ class GatewaySessionConnection {
             ]);
           }
         } finally {
+          if (this.activeAutomationPromise === taskPromise) {
+            this.activeAutomationPromise = null;
+          }
           finish();
         }
         return;
@@ -1879,6 +2127,7 @@ export function createGatewayServer(
         return new QwenOmniLiveAdapter({
           apiKey: resolved.apiKey,
           modelName: resolved.modelName,
+          deferToolCancelOnSpeechStart: true,
         });
       }
       return new Gemini4LiveAdapter({

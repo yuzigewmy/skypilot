@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { InstantRouter, isFieldEntryRequest } from "../src/instant-router.js";
+import {
+  InstantRouter,
+  extractCompletedLeadingClause,
+  extractTargetLabelHint,
+  isAbortOrCorrectionSpeech,
+  isContinuationSpeech,
+  isDesktopActionRequest,
+  isFieldEntryRequest,
+} from "../src/instant-router.js";
 import { DesktopActionSchema, getActionFenceCategory } from "../src/protocol.js";
 
 describe("InstantRouter", () => {
@@ -96,4 +104,49 @@ describe("InstantRouter", () => {
     "open -a", "open ../Safari", "open https://example.com", "scroll down\nmore", "how do I zoom in?",
     "open " + "A".repeat(100), "open Safari" + "!".repeat(100),
   ])("passes through ambiguous or compound input %s", text => expect(router.route(text)).toBeUndefined());
+
+  it("classifies general desktop action imperatives, abort/continuation speech, leading clauses, and target hints", () => {
+    for (const actionText of [
+      "点击左边侧边栏的插件",
+      "帮我点一下右上角的设置按钮",
+      "打开浏览器去百度搜一下今天杭州天气",
+      "Click the Save button",
+      "Search for flight tickets to Tokyo",
+    ]) {
+      expect(isDesktopActionRequest(actionText), actionText).toBe(true);
+    }
+    for (const nonAction of [
+      "介绍这个页面",
+      "解释一下这段报错是什么意思",
+      "看看屏幕上有什么内容",
+      "帮我圈出右上角的设置按钮",
+      "怎么点击左边侧边栏的插件？",
+      "不要点击保存按钮",
+      "停一下",
+      "Highlight the settings icon",
+      "How do I open system settings?",
+    ]) {
+      expect(isDesktopActionRequest(nonAction), nonAction).toBe(false);
+    }
+
+    expect(isAbortOrCorrectionSpeech("停一下")).toBe(true);
+    expect(isAbortOrCorrectionSpeech("不对，别点那个")).toBe(true);
+    expect(isAbortOrCorrectionSpeech("stop")).toBe(true);
+    expect(isAbortOrCorrectionSpeech("然后再点一下搜索")).toBe(false);
+
+    expect(isContinuationSpeech("然后再点一下第一个结果")).toBe(true);
+    expect(isContinuationSpeech("，顺便把窗口最大化")).toBe(true);
+    expect(isContinuationSpeech("and then click search")).toBe(true);
+    expect(isContinuationSpeech("打开系统设置")).toBe(false);
+
+    expect(extractCompletedLeadingClause("先帮我打开 Safari，然后去搜")).toEqual({
+      firstClause: "打开 Safari",
+      remainder: "然后去搜",
+    });
+    expect(extractCompletedLeadingClause("打开 Google")).toBeUndefined();
+
+    expect(extractTargetLabelHint("帮我点一下右上角的设置按钮")).toBe("设置");
+    expect(extractTargetLabelHint("Click the Save button")).toBe("Save");
+    expect(extractTargetLabelHint("往下滚")).toBeUndefined();
+  });
 });

@@ -383,6 +383,114 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     adapter.close();
   });
 
+  it("waits for all parallel tool outputs before response.create, emits stabilizedText, and supports deferToolCancelOnSpeechStart", async () => {
+    const sockets: FakeRealtimeSocket[] = [];
+    const toolCalls: string[] = [];
+    const cancelled: string[] = [];
+    const transcripts: Array<{ text: string; final: boolean; stabilizedText?: string }> = [];
+    let interrupted = 0;
+
+    const adapter = new QwenOmniLiveAdapter({
+      apiKey: "synthetic",
+      wsUrl: "wss://llm-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+      deferToolCancelOnSpeechStart: true,
+      webSocketFactory: () => {
+        const socket = new FakeRealtimeSocket();
+        sockets.push(socket);
+        queueMicrotask(() => {
+          socket.emit("open");
+          socket.serverEmit({ type: "session.created" });
+          socket.serverEmit({ type: "session.updated" });
+        });
+        return socket;
+      },
+    });
+
+    await adapter.connect({
+      callbacks: {
+        onToolCall: (items) => toolCalls.push(...items.map((item) => item.id)),
+        onToolCallCancellation: (ids) => cancelled.push(...ids),
+        onInterrupted: () => { interrupted += 1; },
+        onTranscript: (ev) => {
+          if (ev.role === "user") {
+            transcripts.push({
+              text: ev.text,
+              final: ev.final,
+              ...(ev.stabilizedText ? { stabilizedText: ev.stabilizedText } : {}),
+            });
+          }
+        },
+      },
+    });
+
+    const ws = sockets[0]!;
+    const callManage = {
+      type: "function_call",
+      call_id: "call_manage_1",
+      name: "manage_task",
+      arguments: JSON.stringify({ action: "activate", title: "Search weather" }),
+    };
+    const callCua = {
+      type: "function_call",
+      call_id: "call_cua_1",
+      name: "run_desktop_automation",
+      arguments: JSON.stringify({ goal: "在浏览器搜索天气" }),
+    };
+
+    ws.serverEmit({ type: "response.created" });
+    ws.serverEmit({ type: "response.output_item.done", item: callManage });
+    ws.serverEmit({ type: "response.output_item.done", item: callCua });
+    ws.serverEmit({ type: "response.done", response: { output: [callManage, callCua] } });
+    expect(toolCalls).toEqual(["call_manage_1", "call_cua_1"]);
+
+    // Fast tool (`manage_task`) finishes first -> MUST NOT send premature response.create while `call_cua_1` is still running!
+    const baselineLen = ws.sentPayloads.length;
+    adapter.sendToolResponse([
+      { id: "call_manage_1", name: "manage_task", response: { status: "ok" } },
+    ]);
+    expect(ws.sentPayloads.slice(baselineLen).map((p) => p.type)).toEqual([
+      "conversation.item.create",
+    ]);
+
+    // User starts speaking continuation while `call_cua_1` is still running:
+    // TTS interrupts immediately, stabilizedText is emitted, and `call_cua_1` is NOT cancelled prematurely.
+    ws.serverEmit({ type: "input_audio_buffer.speech_started" });
+    expect(interrupted).toBe(1);
+    expect(cancelled).toEqual([]);
+
+    ws.serverEmit({
+      type: "conversation.item.input_audio_transcription.text",
+      text: "然后再点一下",
+      stash: "第一个结果",
+    });
+    expect(transcripts.at(-1)).toEqual({
+      text: "然后再点一下第一个结果",
+      final: false,
+      stabilizedText: "然后再点一下",
+    });
+
+    // If `call_cua_1` finishes while user is mid-speech (`userSpeaking`), `function_call_output` is recorded
+    // without colliding with an active user turn; server_vad `committed` then owns the next response!
+    const beforeCuaOut = ws.sentPayloads.length;
+    adapter.sendToolResponse([
+      { id: "call_cua_1", name: "run_desktop_automation", response: { status: "ok" } },
+    ]);
+    expect(ws.sentPayloads.slice(beforeCuaOut).map((p) => p.type)).toEqual([
+      "conversation.item.create",
+    ]);
+    ws.serverEmit({ type: "input_audio_buffer.speech_stopped" });
+    ws.serverEmit({ type: "input_audio_buffer.committed" });
+    ws.serverEmit({ type: "response.created" });
+    ws.serverEmit({ type: "response.output_item.done", item: { ...callCua, call_id: "call_cua_2" } });
+    ws.serverEmit({ type: "response.done", response: { output: [{ ...callCua, call_id: "call_cua_2" }] } });
+
+    // Explicit voice abort cancels active tool calls on demand
+    adapter.cancelActiveToolCalls();
+    expect(cancelled).toEqual(["call_cua_2"]);
+
+    adapter.close();
+  });
+
   it("serializes Qwen server_vad committed turns, cancels active responses on new text prompts, and suppresses active-response race errors", async () => {
     const sockets: FakeRealtimeSocket[] = [];
     const errors: Error[] = [];

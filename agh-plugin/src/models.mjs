@@ -104,6 +104,7 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
       case 'aliyun':
         return () => new QwenOmniLiveAdapter({
           ...options, wsUrl: live.wsUrl, transcriptionModel: DEFAULT_ALIYUN_TRANSCRIPTION_MODEL,
+          deferToolCancelOnSpeechStart: true,
         })
       case 'gemini':
         return () => new Gemini4LiveAdapter({ ...options, managed: true })

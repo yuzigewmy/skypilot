@@ -76,6 +76,7 @@ export interface LiveAdapterCallbacks {
     role: "user" | "assistant";
     text: string;
     final: boolean;
+    stabilizedText?: string;
   }) => void;
   onInterrupted?: (replacementText?: string) => void;
   onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean) => void;
@@ -106,6 +107,7 @@ export interface LiveModelAdapter {
   sendAudioEnd(): Promise<void> | void;
   readonly primeScreenOnConnect?: boolean;
   acknowledgePlayback?(playbackId: string): void;
+  cancelActiveToolCalls?(): void;
   sendVideoFrame(jpegBase64: string, mimeType?: string, basis?: LiveFrameBasis): Promise<void> | void;
   sendText(text: string): Promise<void> | void;
   sendToolResponse(responses: LiveToolResponseItem[]): Promise<void> | void;
@@ -844,6 +846,10 @@ export class LiveSessionSupervisor {
 
   public acknowledgePlayback(playbackId: string): void {
     this.adapter?.acknowledgePlayback?.(playbackId);
+  }
+
+  public cancelActiveToolCalls(): void {
+    this.adapter?.cancelActiveToolCalls?.();
   }
 
   public async sendVideoFrame(

@@ -1020,6 +1020,11 @@ public final class SessionCoordinator: ObservableObject {
         guard !clamped.isEmpty else { return }
 
         if isSessionActive {
+            if lastSessionErrorMessage?.contains("[LIVE_UPSTREAM_ERROR]") == true {
+                lastSessionErrorMessage = nil
+                statusMessage = isMicrophoneActive ? "Listening…" : "Connected · Ready"
+                launcherPanel.updateStatusText(statusMessage)
+            }
             launcherPanel.recordUserPrompt(clamped)
             sendOutboundAsync(.inputText(text: clamped))
             return
@@ -1106,7 +1111,19 @@ public final class SessionCoordinator: ObservableObject {
                     }
                     if self.voiceEngine.isEchoSuppressionActive {
                         self.screenAudioMixer.flush()
-                        self.launcherPanel.orbView.speechLevel = 0.0
+                        if !self.voiceEngine.isHardwareEchoCancellationActive {
+                            self.launcherPanel.orbView.speechLevel = 0.0
+                            return
+                        }
+                        self.launcherPanel.orbView.speechLevel = level
+                        if self.isSessionActive, !pcm16Data.isEmpty {
+                            self.sendOutboundAsync(
+                                .mediaAudio(
+                                    pcm16Base64: pcm16Data.base64EncodedString(),
+                                    sampleRate: 16_000
+                                )
+                            )
+                        }
                         return
                     }
 
@@ -1638,6 +1655,11 @@ public final class SessionCoordinator: ObservableObject {
                 }
                 break
             }
+            if role == .user, isFinal, lastSessionErrorMessage?.contains("[LIVE_UPSTREAM_ERROR]") == true {
+                lastSessionErrorMessage = nil
+                statusMessage = isMicrophoneActive ? "Listening…" : "Connected · Ready"
+                launcherPanel.updateStatusText(statusMessage)
+            }
             latestTranscript = trimmed
             launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
 
@@ -1669,8 +1691,11 @@ public final class SessionCoordinator: ObservableObject {
             }
 
         case let .sessionError(code, message):
-            actionExecutor.emergencyReleaseAllHeldInputs()
-            cancelAllInFlightCommandTasks()
+            let isNonFatalLiveWarning = isConnected && code == "LIVE_UPSTREAM_ERROR"
+            if !isNonFatalLiveWarning {
+                actionExecutor.emergencyReleaseAllHeldInputs()
+                cancelAllInFlightCommandTasks()
+            }
             let formatted = code == "MISSING_API_KEY" && localGateway?.ownsBundledSession(at: gatewayURL) == true
                 ? "Set API key in ~/Library/Application Support/SkyPilot/gateway.env"
                 : "Error [\(code)]: \(message)"

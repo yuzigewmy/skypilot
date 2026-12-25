@@ -4185,4 +4185,252 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     await client.close();
   });
+
+  it("falls back to CUA when Live replies verbally without tools on an action request, and supports act-while-speaking hover, early clause open, continuation steering, and voice abort", async () => {
+    const liveAdapter = new MockLiveAdapter();
+    const cuaGoals: string[] = [];
+    let unblockFirstCua: (() => void) | null = null;
+
+    const cuaAdapter: CuaModelAdapter = {
+      modelName: "scripted-duplex-cua",
+      async nextTurn(req) {
+        if (req.goal) cuaGoals.push(req.goal);
+        if (req.goal === "搜一下杭州天气" && !req.previousInteractionId) {
+          await new Promise<void>((resolve) => {
+            unblockFirstCua = resolve;
+            req.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          req.abortSignal?.throwIfAborted();
+        }
+        if (req.goal === "长时间任务" && !req.previousInteractionId) {
+          await new Promise<void>((_resolve, reject) => {
+            req.abortSignal?.addEventListener(
+              "abort",
+              () => reject(req.abortSignal?.reason ?? new Error("aborted")),
+              { once: true },
+            );
+          });
+        }
+        if (!req.previousInteractionId) {
+          return {
+            interactionId: `ix_${cuaGoals.length}`,
+            calls: [{ id: `c_${cuaGoals.length}`, name: "click", args: { x: 880, y: 80, intent: req.goal, done: true } }],
+          };
+        }
+        return {
+          interactionId: `ix_${cuaGoals.length}_done`,
+          calls: [],
+          outputText: "Done",
+        };
+      },
+    };
+
+    gateway = createGatewayServer({
+      port: 0,
+      liveFactory: () => liveAdapter,
+      cuaAdapter,
+      cuaPostActionFrameWaitMs: 10,
+    });
+    await gateway.ready;
+    const port = (gateway.server.address() as AddressInfo).port;
+
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
+    client.send({
+      type: "session.start",
+      sessionId: "sess_full_duplex_parity",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 },
+    });
+    await client.waitFor("session.ready");
+    client.send({
+      type: "media.frame",
+      frameId: 1,
+      captureNtpMs: 1000,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      frontmostBundleId: "com.apple.Safari",
+      supportsApplicationOpened: true,
+      jpegBase64: "FRAME_1",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 1. Missed-tool CUA fallback: Live replies verbally ("好的，已点开插件") without calling any tool -> CUA executes!
+    liveAdapter.callbacks?.onTranscript?.({ role: "user", text: "点击左边侧边栏的插件", final: true });
+    liveAdapter.callbacks?.onTranscript?.({ role: "assistant", text: "好的，已帮你点开插件。", final: true });
+    liveAdapter.callbacks?.onInteractionStatus?.("IDLE", true);
+
+    const fallbackClick = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+    client.send({ type: "command.result", commandId: fallbackClick.commandId, status: "ok", actionCompletedAtNtpMs: 1020 });
+    await client.waitFor("session.status", (s) => s.interactionStatus === "IDLE");
+    expect(cuaGoals).toEqual(["点击左边侧边栏的插件"]);
+
+    // 2. Speculative pointer hover (`move`) while user is still speaking (`final: false` + `stabilizedText`):
+    client.send({
+      type: "media.frame",
+      frameId: 2,
+      captureNtpMs: 1100,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      frontmostBundleId: "com.apple.Safari",
+      supportsApplicationOpened: true,
+      jpegBase64: "FRAME_2",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    liveAdapter.callbacks?.onTranscript?.({
+      role: "user",
+      text: "帮我点击右上角的设置按钮然后看看",
+      stabilizedText: "帮我点击右上角的设置",
+      final: false,
+    });
+    const speculativeInspect = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "inspect" && m.op === "ready",
+    );
+    client.send({
+      type: "command.result",
+      commandId: speculativeInspect.commandId,
+      status: "ok",
+      axControls: {
+        frameId: 2,
+        displayGeneration: 1,
+        activeDisplayId: 1,
+        lineageId: "lin_safari",
+        bundleId: "com.apple.Safari",
+        controls: [
+          { role: "AXButton", title: "设置", enabled: true, bounds: { x1: 860, y1: 60, x2: 900, y2: 100 } },
+        ],
+      },
+    });
+    const speculativeMove = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "move" && m.op === "ready",
+    );
+    expect(speculativeMove.action).toEqual({ kind: "move", point: { x: 880, y: 80 } });
+    client.send({ type: "command.result", commandId: speculativeMove.commandId, status: "ok", actionCompletedAtNtpMs: 1120 });
+
+    // 3. Early leading-clause execution while speaking ("先帮我往下滚，然后...")
+    client.send({
+      type: "media.frame",
+      frameId: 3,
+      captureNtpMs: 1200,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      frontmostBundleId: "com.apple.Safari",
+      supportsApplicationOpened: true,
+      jpegBase64: "FRAME_3",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    liveAdapter.callbacks?.onTranscript?.({
+      role: "user",
+      text: "先帮我往下滚，然后再看第一条",
+      stabilizedText: "先帮我往下滚，然后",
+      final: false,
+    });
+    const earlyScroll = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "scroll" && m.op === "ready",
+    );
+    client.send({ type: "command.result", commandId: earlyScroll.commandId, status: "ok", actionCompletedAtNtpMs: 1210 });
+    liveAdapter.callbacks?.onInteractionStatus?.("IDLE", false);
+
+    // 4. Additive continuation steering chains Task 2 behind Task 1 instead of superseding Task 1:
+    client.send({
+      type: "media.frame",
+      frameId: 4,
+      captureNtpMs: 1300,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      frontmostBundleId: "com.apple.Safari",
+      supportsApplicationOpened: true,
+      jpegBase64: "FRAME_4",
+    });
+    liveAdapter.callbacks?.onToolCall?.([
+      { id: "steer_1", name: "run_desktop_automation", args: { goal: "搜一下杭州天气" } },
+    ]);
+    await waitForCondition(() => unblockFirstCua !== null);
+
+    // User speaks an additive continuation while steer_1 is still executing:
+    liveAdapter.callbacks?.onTranscript?.({
+      role: "user",
+      text: "然后再点一下第一个结果",
+      stabilizedText: "然后再点一下",
+      final: false,
+    });
+    liveAdapter.callbacks?.onTranscript?.({
+      role: "user",
+      text: "然后再点一下第一个结果",
+      final: true,
+    });
+    liveAdapter.callbacks?.onToolCall?.([
+      { id: "steer_2", name: "run_desktop_automation", args: { goal: "点击第一个结果" } },
+    ]);
+
+    // steer_2 MUST wait for steer_1 rather than aborting steer_1!
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cuaGoals).toEqual(["点击左边侧边栏的插件", "搜一下杭州天气"]);
+
+    unblockFirstCua!();
+    const steer1Click = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+    client.send({ type: "command.result", commandId: steer1Click.commandId, status: "ok", actionCompletedAtNtpMs: 1320 });
+    client.send({
+      type: "media.frame",
+      frameId: 5,
+      captureNtpMs: 1330,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      frontmostBundleId: "com.apple.Safari",
+      supportsApplicationOpened: true,
+      jpegBase64: "FRAME_5_POST_STEER1",
+    });
+
+    const steer2Click = await client.waitFor(
+      "command.dispatch",
+      (m) => m.action.kind === "click" && m.op === "ready",
+    );
+    client.send({ type: "command.result", commandId: steer2Click.commandId, status: "ok", actionCompletedAtNtpMs: 1340 });
+
+    await waitForCondition(() => liveAdapter.toolResponses.length === 2);
+    expect(liveAdapter.toolResponses.flat().map((r) => [r.id, r.response.status])).toEqual([
+      ["steer_1", "ok"],
+      ["steer_2", "ok"],
+    ]);
+
+    // 5. Partial abort speech ("停一下") cancels an active CUA run immediately before sentence end!
+    client.send({
+      type: "media.frame",
+      frameId: 6,
+      captureNtpMs: 1350,
+      displayGeneration: 1,
+      widthPx: 1440,
+      heightPx: 900,
+      frontmostBundleId: "com.apple.Safari",
+      supportsApplicationOpened: true,
+      jpegBase64: "FRAME_6_POST_STEER2",
+    });
+    liveAdapter.callbacks?.onToolCall?.([
+      { id: "abort_me", name: "run_desktop_automation", args: { goal: "长时间任务" } },
+    ]);
+    await waitForCondition(() => cuaGoals.includes("长时间任务"));
+    liveAdapter.callbacks?.onTranscript?.({
+      role: "user",
+      text: "停一下",
+      stabilizedText: "停一下",
+      final: false,
+    });
+    await client.waitFor("session.status", (s) => s.interactionStatus === "IDLE");
+
+    await client.close();
+  });
 });
