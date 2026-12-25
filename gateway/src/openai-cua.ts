@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { FirstCallScanner, MODEL_REFUSAL } from "./first-call.js";
 import { hasRepeatedTypingKey, IncrementalToolArgStreamer } from "./tool-stream-parser.js";
 import { LIVE_DRAWING_TOOLS } from "./tools.js";
 import { convertGeminiSchemaToJsonSchema } from "./qwen-omni-live.js";
@@ -782,6 +783,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     return {
       interactionId,
       calls: parsedCalls,
+      ...(request.onFirstCandidate && responseJson.unverifiedFirst === true && { unverifiedFirst: true as const }),
       ...(outputText ? { outputText } : {}),
     };
   }
@@ -978,6 +980,8 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       : undefined;
     const reader = (drain ? decoder.readable : response.body!.pipeThrough(decoder, options)).getReader();
     const calls = new Map<number, ChatToolCallWire>();
+    let first = request.onFirstCandidate || request.onTiming ? new FirstCallScanner() : undefined;
+    let candidateSeen = false;
     let streamer: IncrementalToolArgStreamer | undefined;
     let id: string | undefined;
     let content = "";
@@ -1006,6 +1010,10 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           const packet = JSON.parse(data);
           if (packet.error) throw new Error(packet.error.message);
           id ??= packet.id;
+          if (request.onFirstCandidate && packet.choices?.length > 1 &&
+              packet.choices.some((entry: { index?: number }, i: number) => i > 0 && (entry.index ?? 0) === 0)) {
+            throw new Error("Ambiguous CUA stream choice");
+          }
           const choice = packet.choices?.[0];
           if (!choice || (choice.index ?? 0) !== 0) continue;
           if (choice.finish_reason) {
@@ -1032,6 +1040,21 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
             }
             call.function.arguments += args;
             calls.set(index, call);
+            if (first && index === 0) {
+              // Do not credit a later revision, even when trimming leaves the final id or name unchanged.
+              if ((candidateSeen && (part.id || part.function?.name || args)) || choice.index !== 0 || part.index !== 0 ||
+                  (part.type !== undefined && part.type !== "function") || typeof args !== "string" ||
+                  typeof (part.id ?? "") !== "string" || typeof (part.function?.name ?? "") !== "string") {
+                first = undefined;
+              } else if (!candidateSeen) {
+                const candidate = first.push(call.id, call.function.name, call.function.arguments, args);
+                if (candidate) {
+                  candidateSeen = true;
+                  request.onTiming?.("candidate", 0);
+                  request.onFirstCandidate?.(candidate);
+                }
+              }
+            }
             // Later calls must wait for all earlier tools and their safety checks.
             if (index === 0 && request.onToolPreview && args &&
                 ["type", "draw_screen_annotation"].includes(call.function.name)) {
@@ -1048,7 +1071,13 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       for (const call of tool_calls) {
         JSON.parse(call.function.arguments || "{}");
       }
-      return { id, choices: [{ finish_reason: finishReason, message: { content, refusal, tool_calls } }] };
+      if (request.onFirstCandidate && calls.size && (refusal.trim() || MODEL_REFUSAL.test(content))) {
+        throw new Error("Refused CUA stream");
+      }
+      return {
+        id, choices: [{ finish_reason: finishReason, message: { content, refusal, tool_calls } }],
+        ...(request.onFirstCandidate && candidateSeen && (!finishReason || !first) && { unverifiedFirst: true }),
+      };
     } finally {
       if (!request.abortSignal?.aborted) await reader.cancel();
       else if (drain) await drain;

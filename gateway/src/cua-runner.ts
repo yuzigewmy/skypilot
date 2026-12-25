@@ -3,6 +3,7 @@ import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
 import type { ExecutionPolicy } from "./execution-policy.js";
+import { matchesFirst, MODEL_REFUSAL, prepareFirst, type PreparedFirst } from "./first-call.js";
 import { ExecutionTiming, type CommandTiming, type ModelStage, type RouteKind } from "./execution-timing.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { PointerRecovery } from "./pointer-recovery.js";
@@ -60,6 +61,7 @@ export interface CuaTurnRequest {
   functionResults?: CuaFunctionResult[];
   abortSignal?: AbortSignal;
   onStreamStart?: () => void;
+  onFirstCandidate?: (call: CuaFunctionCall) => void;
   onTiming?: (stage: ModelStage, ordinal?: number) => void;
   onToolPreview?: (preview: ToolPreview) => void;
 }
@@ -67,6 +69,7 @@ export interface CuaTurnRequest {
 export interface CuaTurnResponse {
   interactionId: string;
   calls: CuaFunctionCall[];
+  unverifiedFirst?: true;
   outputText?: string;
 }
 
@@ -354,8 +357,6 @@ function holdTypingPreview(text: string): boolean {
   const tail = /(?:^|[ /;&|`()<>])([a-z]+|:)$/.exec(normalized)?.[1];
   return !!tail && COMMAND_NAMES.some(name => name.startsWith(tail));
 }
-
-const MODEL_REFUSAL = /^\s*(?:(?:i(?:['’]m| am) sorry[,!.\s]+)?i (?:cannot|can['’]t)\b|(?:很?抱歉|对不起)[，,！。\s]*我(?:无法|不能))/i;
 
 const HIGH_RISK_KEYWORD_PATTERN =
   /\b(delet(?:e|ing)|remov(?:e|ing)|trash(?:ing)?|eras(?:e|ing)|pay(?:ing|ment)?|purchas(?:e|ing)|checkout|transfer(?:ring)?|send(?:ing)?|submit(?:ting)?|publish(?:ing)?|format(?:ting)?|quit(?:ting)?)\b|rm\s+-rf/i;
@@ -1220,6 +1221,7 @@ export class CuaRunner {
   private partialTypedText?: string;
   private previewReceipt?: Promise<void>;
   private holdCleanup?: Promise<void>;
+  private unsettledRuns = 0;
   private readonly frameListeners = new Set<(frame: RecordedFrame) => void>();
 
   public constructor(options: CuaRunnerOptions) {
@@ -1283,6 +1285,7 @@ export class CuaRunner {
     args: Record<string, unknown>, basisFrame: RecordedFrame, signal: AbortSignal = new AbortController().signal,
     onTiming?: CommandTiming,
     recovery?: PointerRecovery,
+    checkStream?: () => void,
   ): Promise<Pick<CommandResultEnvelope, "status" | "detail">> {
     const browser = browserForBundleId(basisFrame.activeBrowser ?? basisFrame.frontmostBundleId);
     const { appName, url } = resolveMacOpen(args, browser);
@@ -1297,6 +1300,7 @@ export class CuaRunner {
       if (status !== "ok") return { status, detail };
     }
     recovery?.checkPermission();
+    checkStream?.();
     if (signal.aborted) return { status: "cancelled_by_user" };
     if (!valid()) return { status: "skipped_stale" };
     if (url) await launchMacUrl(url, appName);
@@ -1311,6 +1315,7 @@ export class CuaRunner {
   public run(params: {
     goal: string;
     allowPointerRecovery?: boolean;
+    allowRenderWaitCredit?: boolean;
     routine?: RoutineCommand;
     afterFrameId?: number;
     maxSteps?: number;
@@ -1373,6 +1378,12 @@ export class CuaRunner {
       params.afterFrameId === undefined && (this.adapter.routeKind ?? "manual") === "manual"
       ? new PointerRecovery(abortController, maxSteps, this.freshFrameTimeoutMs, visualChange, this.callbacks.isActive)
       : undefined;
+    const prepare = this.execution?.prepareFirst && !params.routine && params.afterFrameId === undefined &&
+      (this.adapter.routeKind ?? "manual") === "manual";
+    // A superseded task may still be waiting for a command, confirmation or held-input cleanup.
+    const trackWait = this.execution?.prepareFirst && this.execution.creditRenderWait;
+    if (trackWait) this.unsettledRuns++;
+    const creditWait = trackWait && params.allowRenderWaitCredit && this.unsettledRuns === 1;
     this.pointerRecovery = recovery;
     let finishHoldCleanup: (() => void) | undefined;
     let stepsExecuted = 0;
@@ -1488,6 +1499,8 @@ export class CuaRunner {
       };
       let localRoutineStep: number | undefined;
       let stepIdx = 0;
+      let first: PreparedFirst | undefined;
+      let checkStream: (() => void) | undefined;
       const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
         if (routine) {
           signal.throwIfAborted();
@@ -1520,12 +1533,32 @@ export class CuaRunner {
         }
         const revision = this.fence.getLatestNackRevision();
         const attempt = recovery?.begin(basisFrame, revision, this.ax.current(basisFrame));
+        let guard: (() => void) | undefined;
+        let candidate: PreparedFirst | null | undefined;
         const pending = this.adapter.nextTurn({
           ...request,
           ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
           ...(timing && { onTiming: timing.beginAttempt() }),
+          ...(prepare && { onFirstCandidate: (call: CuaFunctionCall) => {
+            if (!guard || signal.aborted || (attempt && !recovery!.current(attempt))) return;
+            guard();
+            candidate = candidate === undefined ? prepareFirst(call, {
+              frameId: basisFrame.frameId, displayGeneration: basisFrame.displayGeneration, revision,
+            }, performance.now()) ?? null : null;
+          } }),
           onStreamStart: () => {
             if (signal.aborted || (attempt && !recovery!.current(attempt))) return;
+            if (prepare) {
+              // The complete batch keeps its original authority even if the candidate is discarded.
+              const { frameId, displayGeneration } = basisFrame;
+              guard = () => {
+                if (this.callbacks.isActive?.() === false || revision !== this.fence.getLatestNackRevision() ||
+                    displayGeneration !== this.fence.getCurrentDisplayGeneration() || frameId < this.fence.getMinimumValidFrameId()) {
+                  abortController.abort("stale_stream");
+                }
+                signal.throwIfAborted();
+              };
+            }
             if (attempt) attempt.streaming = true;
             this.streamGeneration = basisFrame.displayGeneration;
             if (revision !== this.fence.getLatestNackRevision() ||
@@ -1535,6 +1568,7 @@ export class CuaRunner {
           },
           onToolPreview: ({ op, action, intent }) => {
             if (signal.aborted || !this.callbacks.updatePreview || (attempt && !recovery!.current(attempt))) return;
+            guard?.();
             if (op === "begin") {
               if (preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
                   !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
@@ -1614,6 +1648,15 @@ export class CuaRunner {
         } else {
           turn = await pending;
         }
+        if (prepare) {
+          checkStream = guard;
+          checkStream?.();
+          first = candidate ?? undefined;
+          if (guard && turn!.calls.length && MODEL_REFUSAL.test(turn!.outputText ?? "")) {
+            throw new Error("Refused CUA stream");
+          }
+          if (first && (turn!.unverifiedFirst || !matchesFirst(first, turn!.calls[0]))) first = undefined;
+        }
         if (!preview && !signal.aborted) this.streamGeneration = undefined;
         if (!signal.aborted) timing?.mark("turnAccepted", { count: turn!.calls.length });
         return turn!;
@@ -1692,6 +1735,7 @@ export class CuaRunner {
 
         for (const [callIndex, call] of turn.calls.entries()) {
           const ordinal = localRoutineStep === undefined ? callIndex : undefined;
+          checkStream?.();
           if (signal.aborted) {
             return {
               status: "cancelled_by_user",
@@ -1784,7 +1828,7 @@ export class CuaRunner {
               recovery?.checkActive();
               recovery?.dispatchedWrite();
               const { status, detail } = await this.openApplicationOrUrl(
-                call.args, turnBasis, signal, timing?.command(ordinal, 0), recovery,
+                call.args, turnBasis, signal, timing?.command(ordinal, 0), recovery, checkStream,
               );
               if (status === "blocked_safety" || status === "cancelled_by_user") {
                 return { status, summary: detail ?? "Application open denied.", stepsExecuted, skippedStaleCount };
@@ -1819,6 +1863,7 @@ export class CuaRunner {
                 result: { status: "ok" },
               });
             } catch (err) {
+              if (checkStream) signal.throwIfAborted();
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({
@@ -1838,6 +1883,7 @@ export class CuaRunner {
           if (needsNewFrame && this.afterAction && (target || call.name === "take_screenshot" ||
               call.name === "inspect" || call.name === "inspect_active_window")) {
             const stale = await observeAfterAction();
+            checkStream?.();
             if (stale) return stale;
           }
           const bounds = target ? await this.annotationBounds(target, signal, timing?.command()) : undefined;
@@ -1947,6 +1993,7 @@ export class CuaRunner {
               const last = clicks.at(-1)!;
               if (needsNewFrame && this.afterAction && nearby(last.point, action.point, basisFrame)) {
                 const stale = await observeAfterAction();
+                checkStream?.();
                 if (stale) return stale;
               }
               const current = this.getValidLatestFrame() ?? basisFrame;
@@ -2013,6 +2060,7 @@ export class CuaRunner {
               recovery?.checkActive();
               recovery?.dispatchedWrite();
               timing?.mark("confirmStart", { ordinal, actionIndex });
+              checkStream?.();
               const decision = await this.callbacks.dispatchConfirmAndAwaitDecision({
                 basisFrame,
                 confirmId,
@@ -2078,10 +2126,12 @@ export class CuaRunner {
             // 3. Dispatch validated action to macOS client
             if (routine) unchangedRoutineFrame();
             recovery?.checkActive();
+            checkStream?.();
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
             if (writing) recovery?.dispatchedWrite();
             if (isMutatingAction(action)) this.ax.invalidate();
             let execResult: CommandResultEnvelope;
+            let dispatchAction = action;
             if (preview) {
               preview.ready = true;
               this.callbacks.updatePreview!(preview.id, "ready", action, userConfirmedCall);
@@ -2094,11 +2144,16 @@ export class CuaRunner {
                 // A new task cannot use the keyboard until this hold's receipt and release are settled.
                 this.holdCleanup = new Promise(resolve => { finishHoldCleanup = resolve; });
               }
+              if (creditWait && first?.name === "wait" && callIndex === 0 && index === 0 &&
+                  action.kind === "wait" && !heldFrame && !userConfirmedCall && matchesFirst(first, call)) {
+                const elapsed = Math.floor(performance.now() - first.atMs);
+                if (elapsed > 0) dispatchAction = { ...action, milliseconds: Math.max(0, action.milliseconds - elapsed) };
+              }
               execResult = await this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(ordinal, actionIndex),
                 ...(writing && recovery?.guardsWrites && { onUncertainEffect: recovery.uncertain }),
                 basisFrame: matched ? resolvedFrame! : basisFrame,
-                action,
+                action: dispatchAction,
                 intent: mapped.intent,
                 requiredBundleId: routine?.bundleId,
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
@@ -2125,6 +2180,10 @@ export class CuaRunner {
               }
               if (execResult.actionCompletedAtNtpMs !== undefined) {
                 this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: execResult.actionCompletedAtNtpMs };
+              } else if (dispatchAction !== action) {
+                // No client completion clock. A credited wait still needs a frame newer than the receipt.
+                const latest = this.fence.latestFrame()!;
+                this.afterAction = { frameId: latest.frameId, completedAtNtpMs: latest.captureNtpMs };
               } else if (routine) {
                 throw new Error("Missing completion time for the routine click.");
               }
@@ -2484,6 +2543,7 @@ export class CuaRunner {
       try {
         await releaseHeldInputs();
       } finally {
+        if (trackWait) this.unsettledRuns--;
         if (finishHoldCleanup) {
           this.holdCleanup = undefined;
           finishHoldCleanup();
