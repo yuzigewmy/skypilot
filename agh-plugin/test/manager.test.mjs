@@ -180,6 +180,44 @@ test('the plugin exposes only the current profile settings and admitted effects'
   assert.deepEqual(gateways, [])
 })
 
+test('exposes supported manual targets only on config.get', async t => {
+  const file = join(directory(t), 'manager.mjs')
+  await bundle('src/manager.mjs', file)
+  const { createPlugin } = await import(file)
+  const { call, services } = await fixture(t, { models: undefined }, createPlugin)
+  assert.deepEqual([...services.keys()], row.services)
+  const config = await call('config.get')
+  assert.deepEqual(config.manualOffTargets, [
+    {
+      baseUrls: [
+        'https://api.deepseek.com',
+        'https://api.deepseek.com/v1',
+        'https://api.deepseek.com/chat/completions',
+        'https://api.deepseek.com/v1/chat/completions',
+      ],
+      models: ['deepseek-flash'],
+    },
+    {
+      baseUrls: [
+        'https://api.openai.com',
+        'https://api.openai.com/v1',
+        'https://api.openai.com/v1/chat/completions',
+      ],
+      models: ['gpt-5.1', 'gpt-5.2', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.5'],
+    },
+  ])
+  assert.ok(!JSON.stringify(config).includes('"wire"'))
+  assert.ok(!JSON.stringify(config).includes('keyRef'))
+  assert.deepEqual(Object.keys(await call('companion.status')), ['supported', 'configured', 'running'])
+  const { hasKey: _liveKey, ...live } = config.live
+  const { hasKey: _manualKey, ...manual } = config.manual
+  const input = { revision: config.revision, mode: config.mode, live, reuse: config.reuse, manual }
+  assert.deepEqual(
+    await call('config.save', {}, { ...input, manualOffTargets: config.manualOffTargets }),
+    { action: 'invalid' },
+  )
+})
+
 test('queries, unsupported platforms, missing models and unauthorized requests cannot start a companion', async t => {
   const host = await fixture(t)
   assert.deepEqual(await host.call('companion.status'), { supported: true, configured: true, running: false })

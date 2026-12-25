@@ -516,6 +516,7 @@ export interface Gpt62SolCuaAdapterOptions {
   baseUrl?: string;
   modelName?: string;
   reasoningEffort?: ReasoningEffortLevel;
+  thinkingOff?: "deepseek" | "openai";
   disableThinking?: boolean;
   systemInstruction?: string;
   maxCachedSessions?: number;
@@ -635,6 +636,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   private readonly apiKey: string;
   private readonly endpointUrl: string;
   private readonly reasoningEffort: ReasoningEffortLevel;
+  private readonly thinkingOff?: "deepseek" | "openai";
   private readonly systemInstruction: string;
   private readonly maxCachedSessions: number;
   private readonly maxImagesInContext: number;
@@ -676,6 +678,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       .toLowerCase();
     this.reasoningEffort =
       rawEffort === "high" || rawEffort === "medium" ? rawEffort : "low";
+    this.thinkingOff = options.thinkingOff;
     this.systemInstruction =
       options.systemInstruction ?? DEFAULT_OPENAI_CUA_SYSTEM_INSTRUCTION;
     this.maxCachedSessions = Math.max(4, options.maxCachedSessions ?? 32);
@@ -917,7 +920,11 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         tool_choice: "auto",
         stream: true,
       };
-      if (this.disableThinking) {
+      if (this.thinkingOff === "deepseek") {
+        payload.thinking = { type: "disabled" };
+      } else if (this.thinkingOff === "openai") {
+        payload.reasoning_effort = "none";
+      } else if (this.disableThinking) {
         payload.enable_thinking = false;
       } else if (includeReasoningEffort) {
         payload.reasoning_effort = this.reasoningEffort;
@@ -939,6 +946,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
 
     if (
       response.status === 400 &&
+      !this.thinkingOff &&
       this.supportsReasoningEffort &&
       bodyText.toLowerCase().includes("reasoning_effort")
     ) {

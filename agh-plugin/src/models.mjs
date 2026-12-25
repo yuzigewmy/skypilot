@@ -5,7 +5,7 @@ import { OpenAIRealtimeLiveAdapter } from '../../gateway/src/openai-realtime-liv
 import { SeedRealtimeLiveAdapter } from '../../gateway/src/seed-realtime-live.ts'
 import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from '../../gateway/src/openai-cua.ts'
 import { DEFAULT_ALIYUN_TRANSCRIPTION_MODEL, QwenOmniLiveAdapter } from '../../gateway/src/qwen-omni-live.ts'
-import { modelSettings } from './model-settings.mjs'
+import { manualOffWire, modelSettings } from './model-settings.mjs'
 
 // A solid white 64 × 64 JPEG. Probes never open the desktop, task store or microphone.
 const probeImage = '/9j/4AAQSkZJRgABAQAASABIAAD/wAARCABAAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9sAQwACAgICAgIEAgIEBgQEBAYIBgYGBggKCAgICAgKDAoKCgoKCgwMDAwMDAwMDg4ODg4OEBAQEBASEhISEhISEhIS/9sAQwEDAwMFBAUIBAQIEw0LDRMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMT/90ABAAE/9oADAMBAAIRAxEAPwD9/KKKKACiiigAooooAKKKKAP/0P38ooooAKKKKACiiigAooooA//R/fyiiigAooooAKKKKACiiigD/9L9/KKKKACiiigAooooAKKKKAP/2Q=='
@@ -56,7 +56,7 @@ function reuseAdapter(models, reuse, available) {
   })
 }
 
-function manualAdapter({ provider, model, baseUrl, reasoningEffort }, apiKey, fetchImpl) {
+function manualAdapter({ provider, model, baseUrl, reasoningEffort }, apiKey, fetchImpl, thinkingOff) {
   if (provider === 'gemini') {
     // The standalone SDK reads ambient Google credentials and endpoint overrides.
     const interactions = {
@@ -80,7 +80,9 @@ function manualAdapter({ provider, model, baseUrl, reasoningEffort }, apiKey, fe
     return new Gemini4HydrogenCuaAdapter({ modelName: model, client: { interactions } })
   }
   return new Gpt62SolCuaAdapter({
-    modelName: model, apiKey, baseUrl, reasoningEffort, disableThinking: provider === 'aliyun',
+    modelName: model, apiKey, baseUrl,
+    ...(thinkingOff ? { thinkingOff } : { reasoningEffort }),
+    disableThinking: provider === 'aliyun',
     requireCompleteResponse: true,
     fetchImpl: (url, options) => fetchImpl(url, { ...options, redirect: 'error' }),
   })
@@ -114,10 +116,11 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
 
   function executionModel({ mode, reuse, manual }, signal) {
     const apiKey = mode === 'manual' && credential('manual', manual)
-    if (mode === 'manual' ? !apiKey : !available(reuse)) return
+    const thinkingOff = mode === 'manual' && manual.reasoningEffort === 'off' ? manualOffWire(manual) : undefined
+    if (mode === 'manual' ? !apiKey || (manual.reasoningEffort === 'off' && !thinkingOff) : !available(reuse)) return
     return () => {
       const adapter = mode === 'manual'
-        ? manualAdapter(manual, apiKey, fetchImpl)
+        ? manualAdapter(manual, apiKey, fetchImpl, thinkingOff)
         : reuseAdapter(models, reuse, available)
       return {
         modelName: adapter.modelName,

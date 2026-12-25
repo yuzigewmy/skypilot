@@ -123,6 +123,257 @@ test('manual providers recover their own model and key on reopen without changin
   assert.equal(open().configured(), true)
 })
 
+test('accepts manual off only for verified official endpoints and models while preserving credentials and legacy profiles', () => {
+  const { open, input, key, path, stateDirectory } = fixture()
+  assert.equal(open().save(input).action, 'saved')
+  const { keyRef: initialManualRef } = input.manual
+  const { keyRef: _liveRef, ...live } = input.live
+  const settingsFile = join(stateDirectory, 'models.json')
+
+  const verified = [
+    ['https://api.deepseek.com', 'deepseek-flash'],
+    ['https://api.deepseek.com/v1/', '  deepseek-flash  '],
+    ['https://api.deepseek.com/chat/completions', 'deepseek-flash'],
+    ['https://api.deepseek.com/v1/chat/completions', 'deepseek-flash'],
+    ['https://api.openai.com', 'gpt-5.1'],
+    ['https://api.openai.com/v1/', 'gpt-5.2'],
+    ['https://api.openai.com/v1/chat/completions', 'gpt-5.4'],
+    ['https://api.openai.com/v1', 'gpt-5.4-mini'],
+    ['https://api.openai.com/v1', 'gpt-5.4-nano'],
+    ['https://api.openai.com/v1', 'gpt-5.5'],
+  ]
+  for (const [endpoint, model] of verified) {
+    const ref = key('manual', 'openai|' + endpoint, 'verified-off-key')
+    const revision = open().config().revision
+    assert.deepEqual(open().save({
+      revision, mode: 'manual', live, reuse,
+      manual: { provider: 'openai', baseUrl: endpoint, model, reasoningEffort: 'off', keyRef: ref },
+    }), { action: 'saved' }, `${endpoint} ${model}`)
+    const reopened = open().config()
+    assert.deepEqual(Object.keys(reopened).sort(), ['live', 'manual', 'mode', 'profiles', 'reuse', 'revision'])
+    assert.deepEqual(reopened.manual, {
+      provider: 'openai', baseUrl: endpoint, model: model.trim(), reasoningEffort: 'off', hasKey: true,
+    })
+  }
+  assert.equal(existsSync(path(initialManualRef)), false)
+
+  // Changing reasoningEffort only keeps the existing keyRef on disk without rotating credentials.
+  const activeBeforeEffortEdit = JSON.parse(readFileSync(settingsFile, 'utf8'))
+  const keptRef = activeBeforeEffortEdit.manual.keyRef
+  assert.ok(existsSync(path(keptRef)))
+  const { hasKey: _hasKey, ...activeManual } = open().config().manual
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse,
+    manual: { ...activeManual, reasoningEffort: 'low' },
+  }), { action: 'saved' })
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse,
+    manual: { ...activeManual, reasoningEffort: 'off' },
+  }), { action: 'saved' })
+  assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).manual.keyRef, keptRef)
+
+  // Changing baseUrl (even trailing slash) without a new keyRef is rejected.
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse,
+    manual: { ...activeManual, baseUrl: activeManual.baseUrl + '/' },
+  }), { action: 'invalid' })
+
+  // Invalid off combinations must reject without claiming pending files, changing revision, or corrupting disk.
+  const snapshotBeforeInvalid = readFileSync(settingsFile, 'utf8')
+  const revisionBeforeInvalid = open().config().revision
+  const rejected = [
+    ['openai', 'https://api.openai.com/v1', 'deepseek-flash'],
+    ['openai', 'https://api.deepseek.com/v1', 'gpt-5.4'],
+    ['openai', 'https://api.deepseek.com.example.org/v1', 'deepseek-flash'],
+    ['openai', 'https://proxy.example.org/deepseek', 'deepseek-flash'],
+    ['openai', 'https://api.openai.com:8443/v1', 'gpt-5.4'],
+    ['openai', 'https://api.openai.com/v2', 'gpt-5.4'],
+    ['openai', 'https://api.openai.com/v1', 'gpt-5.4-turbo'],
+    ['openai', 'https://api.openai.com/v1', 'gpt-5.4-2026-12-01'],
+    ['openai', 'https://api.openai.com/v1', 'GPT-5.4'],
+    ['openai', 'https://api.deepseek.com/v1', 'deepseek-v4-pro'],
+    ['openai', 'https://api.deepseek.com/v1', '   '],
+    ['aliyun', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-vl-max'],
+    ['gemini', 'https://generativelanguage.googleapis.com', 'gemini-2.5-flash'],
+  ]
+  for (const [provider, endpoint, model] of rejected) {
+    const pendingRef = key('manual', provider + '|' + endpoint, 'should-stay-pending')
+    assert.deepEqual(open().save({
+      revision: revisionBeforeInvalid, mode: 'manual', live, reuse,
+      manual: { provider, baseUrl: endpoint, model, reasoningEffort: 'off', keyRef: pendingRef },
+    }), { action: 'invalid' }, `${provider} ${endpoint} ${model}`)
+    assert.equal(existsSync(path(pendingRef, 'pending')), true)
+    assert.equal(existsSync(path(pendingRef)), false)
+  }
+  const conflictRef = key('manual', 'openai|https://api.deepseek.com', 'conflict-key')
+  assert.deepEqual(open().save({
+    revision: revisionBeforeInvalid + 1, mode: 'manual', live, reuse,
+    manual: { provider: 'openai', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', reasoningEffort: 'off', keyRef: conflictRef },
+  }), { action: 'conflict' })
+  assert.equal(existsSync(path(conflictRef, 'pending')), true)
+  assert.equal(readFileSync(settingsFile, 'utf8'), snapshotBeforeInvalid)
+  assert.ok(existsSync(path(keptRef)))
+
+  // Switching providers and back preserves manual off in profiles.manual; clearing key removes credential.
+  const geminiUrl = 'https://generativelanguage.googleapis.com'
+  const geminiRef = key('manual', 'gemini|' + geminiUrl, 'gemini-key')
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse,
+    manual: { provider: 'gemini', baseUrl: geminiUrl, model: 'gemini-2.5-flash', reasoningEffort: 'high', keyRef: geminiRef },
+  }), { action: 'saved' })
+  assert.deepEqual(open().config().profiles.manual, [{ ...activeManual, hasKey: true }])
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse, manual: activeManual,
+  }), { action: 'saved' })
+  assert.equal(open().config().manual.reasoningEffort, 'off')
+  assert.equal(open().config().manual.hasKey, true)
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse,
+    manual: { ...activeManual, baseUrl: '', model: '', reasoningEffort: 'low', keyRef: '' },
+  }), { action: 'saved' })
+  assert.equal(existsSync(path(keptRef)), false)
+  assert.equal(open().config().manual.hasKey, false)
+
+  // Legacy Qwen omitted live.provider + previously saved inactive manual off target removed from current allowlist.
+  const legacyLiveRef = key('live', wsUrl, 'legacy-qwen-live')
+  const legacyManualUrl = 'https://removed-target.example.com/v1'
+  const legacyManualRef = key('manual', 'openai|' + legacyManualUrl, 'legacy-off-key')
+  fs.renameSync(path(legacyLiveRef, 'pending'), path(legacyLiveRef))
+  fs.renameSync(path(legacyManualRef, 'pending'), path(legacyManualRef))
+  const legacyLive = { wsUrl, model: defaults.live.model, voice: 'Test', vadMs: 900 }
+  writeFileSync(settingsFile, JSON.stringify({
+    revision: 20, mode: 'manual',
+    live: { ...legacyLive, keyRef: legacyLiveRef },
+    reuse,
+    manual: { provider: 'openai', baseUrl: legacyManualUrl, model: 'retired-vision', reasoningEffort: 'off', keyRef: legacyManualRef },
+  }))
+  const legacyLoaded = open().config()
+  assert.equal(legacyLoaded.manual.reasoningEffort, 'off')
+  assert.equal(legacyLoaded.manual.hasKey, true)
+  const { hasKey: _legacyManualHasKey, ...inactiveLegacyManual } = legacyLoaded.manual
+  // Active manual save on retired off target is rejected, and editing or clearing key while keeping retired off in reuse is rejected.
+  assert.deepEqual(open().save({
+    revision: 20, mode: 'manual', live: legacyLive, reuse, manual: inactiveLegacyManual,
+  }), { action: 'invalid' })
+  assert.deepEqual(open().save({
+    revision: 20, mode: 'reuse', live: legacyLive, reuse,
+    manual: { ...inactiveLegacyManual, model: 'other-model' },
+  }), { action: 'invalid' })
+  assert.deepEqual(open().save({
+    revision: 20, mode: 'reuse', live: legacyLive, reuse,
+    manual: { ...inactiveLegacyManual, keyRef: '' },
+  }), { action: 'invalid' })
+  // Preserving unchanged retired manual off while saving in reuse mode succeeds and retains legacy Qwen omitted provider.
+  assert.deepEqual(open().save({
+    revision: 20, mode: 'reuse', live: legacyLive, reuse: { ...reuse, thinking: 'low' }, manual: inactiveLegacyManual,
+  }), { action: 'saved' })
+  const persistedLegacy = JSON.parse(readFileSync(settingsFile, 'utf8'))
+  assert.deepEqual(persistedLegacy.live, { ...legacyLive, keyRef: legacyLiveRef })
+  assert.equal(persistedLegacy.manual.keyRef, legacyManualRef)
+  assert.equal(persistedLegacy.manual.reasoningEffort, 'off')
+})
+
+test('uses the saved off setting for probe and task snapshots', async () => {
+  const requests = []
+  const { open, input, key, path, stateDirectory } = fixture({
+    async fetchImpl(url, opts) {
+      const body = JSON.parse(opts.body)
+      requests.push({ url, auth: opts.headers.Authorization, body })
+      if (body.messages.at(-1)?.role === 'user' && String(body.messages.at(-1)?.content?.[0]?.text ?? '').includes('Task turn 1')) {
+        return Response.json({
+          id: 'turn_1',
+          choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              tool_calls: [{ id: 't_off_1', type: 'function', function: { name: 'click', arguments: '{"x":200,"y":200,"intent":"Open"}' } }],
+            },
+          }],
+        })
+      }
+      return Response.json({
+        id: 'turn_ok',
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }],
+      })
+    },
+  })
+
+  const { keyRef: _liveRef, ...live } = input.live
+  assert.equal(open().save(input).action, 'saved')
+
+  // 1. DeepSeek manual off: probe + 2-turn snapshot session
+  const dsUrl = 'https://api.deepseek.com/v1'
+  const dsRef = key('manual', 'openai|' + dsUrl, 'ds-secret')
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse,
+    manual: { provider: 'openai', baseUrl: dsUrl, model: 'deepseek-flash', reasoningEffort: 'off', keyRef: dsRef },
+  }), { action: 'saved' })
+  assert.deepEqual(await open().test('cua', new AbortController().signal), { action: 'ok' })
+  const dsSnapshot = open().snapshot()
+  const dsAdapter = dsSnapshot.cuaFactory()
+  const dsFirst = await dsAdapter.nextTurn({
+    goal: 'Task turn 1',
+    screenshot: { dataBase64: 'FRAME1', mimeType: 'image/jpeg' },
+  })
+  await dsAdapter.nextTurn({
+    previousInteractionId: dsFirst.interactionId,
+    functionResults: [{ callId: 't_off_1', name: 'click', result: { status: 'ok' }, screenshot: { dataBase64: 'FRAME2', mimeType: 'image/jpeg' } }],
+  })
+  assert.equal(requests.length, 3)
+  for (const req of requests) {
+    assert.equal(req.url, dsUrl + '/chat/completions')
+    assert.equal(req.body.model, 'deepseek-flash')
+    assert.deepEqual(req.body.thinking, { type: 'disabled' })
+    assert.equal(Object.hasOwn(req.body, 'reasoning_effort'), false)
+    assert.equal(Object.hasOwn(req.body, 'enable_thinking'), false)
+  }
+
+  // 2. Save OpenAI manual off: old snapshot stays on DeepSeek, new snapshot & probe send reasoning_effort:"none"
+  const oaUrl = 'https://api.openai.com/v1'
+  const oaRef = key('manual', 'openai|' + oaUrl, 'oa-secret')
+  assert.deepEqual(open().save({
+    revision: open().config().revision, mode: 'manual', live, reuse,
+    manual: { provider: 'openai', baseUrl: oaUrl, model: 'gpt-5.4-mini', reasoningEffort: 'off', keyRef: oaRef },
+  }), { action: 'saved' })
+  await dsSnapshot.cuaFactory().nextTurn({ goal: 'Prior snapshot check', screenshot: { dataBase64: 'F0', mimeType: 'image/jpeg' } })
+  assert.deepEqual(requests[3].body.thinking, { type: 'disabled' })
+  assert.equal(Object.hasOwn(requests[3].body, 'reasoning_effort'), false)
+
+  assert.deepEqual(await open().test('cua', new AbortController().signal), { action: 'ok' })
+  const oaAdapter = open().snapshot().cuaFactory()
+  const oaFirst = await oaAdapter.nextTurn({
+    goal: 'Task turn 1',
+    screenshot: { dataBase64: 'OA1', mimeType: 'image/jpeg' },
+  })
+  await oaAdapter.nextTurn({
+    previousInteractionId: oaFirst.interactionId,
+    functionResults: [{ callId: 't_off_1', name: 'click', result: { status: 'ok' }, screenshot: { dataBase64: 'OA2', mimeType: 'image/jpeg' } }],
+  })
+  assert.equal(requests.length, 7)
+  for (const req of requests.slice(4)) {
+    assert.equal(req.url, oaUrl + '/chat/completions')
+    assert.equal(req.body.model, 'gpt-5.4-mini')
+    assert.equal(req.body.reasoning_effort, 'none')
+    assert.equal(Object.hasOwn(req.body, 'thinking'), false)
+    assert.equal(Object.hasOwn(req.body, 'enable_thinking'), false)
+  }
+
+  // 3. Retired/unverified manual off target on disk makes zero upstream calls and reports unconfigured
+  const retiredUrl = 'https://retired.example.com/v1'
+  const retiredRef = key('manual', 'openai|' + retiredUrl, 'retired-secret')
+  fs.renameSync(path(retiredRef, 'pending'), path(retiredRef))
+  const liveOnDisk = JSON.parse(readFileSync(join(stateDirectory, 'models.json'), 'utf8')).live
+  writeFileSync(join(stateDirectory, 'models.json'), JSON.stringify({
+    revision: 30, mode: 'manual', live: liveOnDisk, reuse,
+    manual: { provider: 'openai', baseUrl: retiredUrl, model: 'retired-model', reasoningEffort: 'off', keyRef: retiredRef },
+  }))
+  const countBeforeRetired = requests.length
+  assert.equal(open().configured(), false)
+  assert.equal(open().snapshot(), undefined)
+  assert.deepEqual(await open().test('cua', new AbortController().signal), { action: 'unconfigured' })
+  assert.equal(requests.length, countBeforeRetired)
+})
+
 test('validates retained keys after a model edit and lets unrelated changes through if a key was lost', () => {
   const { models, input, path } = fixture()
   assert.equal(models.save(input).action, 'saved')

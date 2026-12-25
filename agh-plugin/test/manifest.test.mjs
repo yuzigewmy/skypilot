@@ -88,3 +88,29 @@ test('the profile manager declares all six AGH services separately from companio
   assert.deepEqual(attest.required, ['digest'])
   assert.equal(attest.additionalProperties, false)
 })
+
+test('advertises manual off only in the reviewed configuration schemas', () => {
+  const [row] = read('package.json').agnes.plugins
+  const { services } = row.capabilities
+  const get = services.find(service => service.name === 'skypilot.config.get').outputSchema
+  const save = services.find(service => service.name === 'skypilot.config.save').inputSchema
+  const efforts = ['low', 'medium', 'high', 'off']
+  assert.deepEqual(get.properties.manual.properties.reasoningEffort.enum, efforts)
+  assert.deepEqual(get.properties.profiles.properties.manual.items.properties.reasoningEffort.enum, efforts)
+  assert.deepEqual(save.properties.manual.properties.reasoningEffort.enum, efforts)
+  assert.deepEqual(get.properties.manualOffTargets, {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        baseUrls: { type: 'array', items: { type: 'string', maxLength: 2048 } },
+        models: { type: 'array', items: { type: 'string', maxLength: 256 } },
+      },
+      required: ['baseUrls', 'models'],
+      additionalProperties: false,
+    },
+  })
+  assert.deepEqual(get.required, ['revision', 'mode', 'live', 'reuse', 'manual'])
+  assert.equal(save.properties.manualOffTargets, undefined)
+  assert.equal(save.additionalProperties, false)
+})

@@ -298,7 +298,7 @@
                             "provider": {"enum": ["openai", "aliyun", "gemini"]},
                             "baseUrl": {"type": "string", "maxLength": 2048},
                             "model": {"type": "string", "maxLength": 256},
-                            "reasoningEffort": {"enum": ["low", "medium", "high"]},
+                            "reasoningEffort": {"enum": ["low", "medium", "high", "off"]},
                             "hasKey": {"type": "boolean"}
                           },
                           "required": ["provider", "baseUrl", "model", "reasoningEffort", "hasKey"],
@@ -325,11 +325,23 @@
                       "provider": {"enum": ["openai", "aliyun", "gemini"]},
                       "baseUrl": {"type": "string", "maxLength": 2048},
                       "model": {"type": "string", "maxLength": 256},
-                      "reasoningEffort": {"enum": ["low", "medium", "high"]},
+                      "reasoningEffort": {"enum": ["low", "medium", "high", "off"]},
                       "hasKey": {"type": "boolean"}
                     },
                     "required": ["provider", "baseUrl", "model", "reasoningEffort", "hasKey"],
                     "additionalProperties": false
+                  },
+                  "manualOffTargets": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "baseUrls": {"type": "array", "items": {"type": "string", "maxLength": 2048}},
+                        "models": {"type": "array", "items": {"type": "string", "maxLength": 256}}
+                      },
+                      "required": ["baseUrls", "models"],
+                      "additionalProperties": false
+                    }
                   }
                 },
                 "required": ["revision", "mode", "live", "reuse", "manual"],
@@ -376,7 +388,7 @@
                       "provider": {"enum": ["openai", "aliyun", "gemini"]},
                       "baseUrl": {"type": "string", "maxLength": 2048},
                       "model": {"type": "string", "maxLength": 256},
-                      "reasoningEffort": {"enum": ["low", "medium", "high"]},
+                      "reasoningEffort": {"enum": ["low", "medium", "high", "off"]},
                       "keyRef": {"type": "string", "pattern": "^(?:[a-f0-9]{64})?$"}
                     },
                     "required": ["provider", "baseUrl", "model", "reasoningEffort"],

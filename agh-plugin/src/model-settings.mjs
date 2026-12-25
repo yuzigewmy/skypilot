@@ -18,6 +18,37 @@ const defaults = {
 
 const openAiVoices = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar']
 
+const manualOffCapabilities = [
+  {
+    wire: 'deepseek',
+    baseUrls: [
+      'https://api.deepseek.com',
+      'https://api.deepseek.com/v1',
+      'https://api.deepseek.com/chat/completions',
+      'https://api.deepseek.com/v1/chat/completions',
+    ],
+    models: ['deepseek-flash'],
+  },
+  {
+    wire: 'openai',
+    baseUrls: [
+      'https://api.openai.com',
+      'https://api.openai.com/v1',
+      'https://api.openai.com/v1/chat/completions',
+    ],
+    models: ['gpt-5.1', 'gpt-5.2', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.5'],
+  },
+]
+
+export const manualOffTargets = manualOffCapabilities.map(({ baseUrls, models }) => ({ baseUrls, models }))
+
+export function manualOffWire(manual) {
+  if (manual?.provider !== 'openai' || typeof manual.baseUrl !== 'string' || typeof manual.model !== 'string') return
+  const url = manual.baseUrl.replace(/\/+$/, '')
+  const model = manual.model.trim()
+  return manualOffCapabilities.find(item => item.baseUrls.includes(url) && item.models.includes(model))?.wire
+}
+
 function validLive({ provider, model, voice, wsUrl, keyRef }) {
   if (provider === 'gemini') return wsUrl === 'wss://generativelanguage.googleapis.com' && model === 'gemini-live-1'
   if (provider === 'volcengine') return wsUrl === SEED_LIVE_URL && model === SEED_LIVE_MODEL
@@ -42,8 +73,9 @@ const settings = z.object({
   reuse: z.object({ route: z.string().max(128), model: z.string().max(256), thinking: z.string().max(64) }).strict(),
   manual: z.object({
     provider: z.enum(['openai', 'aliyun', 'gemini']), baseUrl: z.string().max(2048), model: z.string().trim().max(256),
-    reasoningEffort: z.enum(['low', 'medium', 'high']), keyRef,
+    reasoningEffort: z.enum(['low', 'medium', 'high', 'off']), keyRef,
   }).strict().refine(manual => {
+    if (manual.reasoningEffort === 'off' && manual.provider !== 'openai') return false
     if (!manual.baseUrl) return !manual.keyRef
     if (!/^https:\/\/[^\s?#\\/@]+(?:\/[^\s?#\\]*)?$/.test(manual.baseUrl) || !URL.canParse(manual.baseUrl)) return false
     return (!manual.keyRef || !!manual.model) &&
@@ -123,6 +155,15 @@ export function modelSettings(directory) {
     const next = result.data
     const previous = read()
     if (next.revision !== previous.revision) return { action: 'conflict' }
+    if (next.manual.reasoningEffort === 'off' && !manualOffWire(next.manual)) {
+      const unchangedInactiveOff = next.mode === 'reuse' && previous.revision > 0 &&
+        next.manual.keyRef === undefined &&
+        previous.manual.provider === next.manual.provider &&
+        previous.manual.baseUrl === next.manual.baseUrl &&
+        previous.manual.model === next.manual.model &&
+        previous.manual.reasoningEffort === 'off'
+      if (!unchangedInactiveOff) return { action: 'invalid' }
+    }
     const pending = [], replaced = []
     const profiles = { live: [], manual: [] }
     for (const purpose of ['live', 'manual']) {

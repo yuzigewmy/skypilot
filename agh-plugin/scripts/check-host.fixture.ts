@@ -224,8 +224,18 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
     const state = pluginStateDirectory(join(dataDir, 'companions'), profile, id)
     expect(existsSync(join(state, 'tasks.sqlite'))).toBe(false)
 
-    const { profiles, ...empty } = await client.config()
+    const { profiles, manualOffTargets, ...empty } = await client.config()
     expect(profiles).toEqual({ live: [], manual: [] })
+    expect(manualOffTargets).toEqual([
+      {
+        baseUrls: expect.arrayContaining(['https://api.deepseek.com', 'https://api.deepseek.com/v1']),
+        models: ['deepseek-flash'],
+      },
+      {
+        baseUrls: expect.arrayContaining(['https://api.openai.com', 'https://api.openai.com/v1']),
+        models: expect.arrayContaining(['gpt-5.4', 'gpt-5.4-mini']),
+      },
+    ])
     expect(empty).toMatchObject({ revision: 0, live: { hasKey: false }, manual: { hasKey: false } })
     expect(Array.isArray(await client.catalog())).toBe(true)
     const { hasKey: liveKey, ...live } = empty.live

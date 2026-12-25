@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
   CuaRunner,
+  Gemini4HydrogenCuaAdapter,
   formatSkydivePromptMetadata,
   hasMeaningfulFrameChange,
 } from "../src/cua-runner.js";
@@ -791,5 +792,362 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(dispatchedKinds).toEqual(["inspect", "inspect", "type"]);
     expect(recordedPrompts[0]).toContain("@(480,58)");
     expect(recordedPrompts[1]).toContain("axSnapshot");
+  });
+
+  it("sends one vendor-specific non-thinking parameter on every turn", async () => {
+    const sseReply = (toolCall: boolean) => {
+      const choice = toolCall
+        ? {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_1",
+                  type: "function",
+                  function: {
+                    name: "click",
+                    arguments: JSON.stringify({ x: 320, y: 240, intent: "Open item" }),
+                  },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          }
+        : { index: 0, delta: { content: "Done." }, finish_reason: "stop" };
+      return new Response(`data: ${JSON.stringify({ id: "sse_1", choices: [choice] })}\n\ndata: [DONE]\n\n`, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    const jsonReply = (toolCall: boolean) =>
+      Response.json(
+        toolCall
+          ? {
+              id: "json_1",
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        id: "call_1",
+                        type: "function",
+                        function: {
+                          name: "click",
+                          arguments: JSON.stringify({ x: 320, y: 240, intent: "Open item" }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }
+          : {
+              id: "json_2",
+              choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Done." } }],
+            },
+      );
+
+    type WireExpectation = {
+      label: string;
+      options: ConstructorParameters<typeof Gpt62SolCuaAdapter>[0];
+      useSse: boolean;
+      assertBody: (body: Record<string, unknown>) => void;
+    };
+
+    const cases: WireExpectation[] = [
+      ...[
+        "https://api.deepseek.com",
+        "https://api.deepseek.com/v1",
+        "https://api.deepseek.com/chat/completions",
+        "https://api.deepseek.com/v1/chat/completions",
+      ].map((baseUrl, idx): WireExpectation => ({
+        label: `deepseek ${baseUrl}`,
+        options: {
+          apiKey: "synthetic-ds",
+          baseUrl,
+          modelName: "deepseek-flash",
+          thinkingOff: "deepseek",
+          requireCompleteResponse: true,
+        },
+        useSse: idx % 2 === 0,
+        assertBody(body) {
+          expect(body.thinking).toEqual({ type: "disabled" });
+          expect(Object.hasOwn(body, "reasoning_effort")).toBe(false);
+          expect(Object.hasOwn(body, "enable_thinking")).toBe(false);
+          expect(Object.hasOwn(body, "extra_body")).toBe(false);
+        },
+      })),
+      ...["gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5"].map(
+        (modelName, idx): WireExpectation => ({
+          label: `openai ${modelName}`,
+          options: {
+            apiKey: "synthetic-oa",
+            baseUrl: idx % 2 === 0 ? "https://api.openai.com/v1" : "https://api.openai.com",
+            modelName,
+            thinkingOff: "openai",
+            requireCompleteResponse: true,
+          },
+          useSse: idx % 2 === 0,
+          assertBody(body) {
+            expect(body.reasoning_effort).toBe("none");
+            expect(Object.hasOwn(body, "thinking")).toBe(false);
+            expect(Object.hasOwn(body, "enable_thinking")).toBe(false);
+            expect(Object.hasOwn(body, "reasoning")).toBe(false);
+            expect(Object.hasOwn(body, "extra_body")).toBe(false);
+          },
+        }),
+      ),
+      ...(["low", "medium", "high"] as const).map(
+        (reasoningEffort, idx): WireExpectation => ({
+          label: `compatible ${reasoningEffort}`,
+          options: {
+            apiKey: "synthetic-compat",
+            baseUrl: "https://www.yydsapi.uno/v1",
+            modelName: "gpt-6.2-sol",
+            reasoningEffort,
+            requireCompleteResponse: true,
+          },
+          useSse: idx % 2 === 0,
+          assertBody(body) {
+            expect(body.reasoning_effort).toBe(reasoningEffort);
+            expect(Object.hasOwn(body, "thinking")).toBe(false);
+            expect(Object.hasOwn(body, "enable_thinking")).toBe(false);
+          },
+        }),
+      ),
+      {
+        label: "bailian disableThinking",
+        options: {
+          apiKey: "synthetic-aliyun",
+          baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+          modelName: "qwen3.8-flash",
+          reasoningEffort: "high",
+          disableThinking: true,
+          requireCompleteResponse: true,
+        },
+        useSse: true,
+        assertBody(body) {
+          expect(body.enable_thinking).toBe(false);
+          expect(Object.hasOwn(body, "thinking")).toBe(false);
+          expect(Object.hasOwn(body, "reasoning_effort")).toBe(false);
+        },
+      },
+    ];
+
+    for (const row of cases) {
+      const bodies: Array<Record<string, unknown>> = [];
+      const adapter = new Gpt62SolCuaAdapter({
+        ...row.options,
+        fetchImpl: (async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          bodies.push(parsed);
+          const isFirstTurn = bodies.length === 1;
+          return row.useSse ? sseReply(isFirstTurn) : jsonReply(isFirstTurn);
+        }) as typeof fetch,
+      });
+
+      const first = await adapter.nextTurn({
+        goal: `Verify ${row.label}`,
+        screenshot: { dataBase64: "FRAME_A", mimeType: "image/jpeg" },
+      });
+      expect(first.calls).toHaveLength(1);
+      const second = await adapter.nextTurn({
+        previousInteractionId: first.interactionId,
+        functionResults: [
+          {
+            callId: "call_1",
+            name: "click",
+            result: { status: "ok" },
+            screenshot: { dataBase64: "FRAME_B", mimeType: "image/jpeg" },
+          },
+        ],
+      });
+      expect(second.outputText).toBe("Done.");
+      expect(bodies).toHaveLength(2);
+      for (const body of bodies) {
+        expect(body.model).toBe(row.options.modelName);
+        expect(body.tool_choice).toBe("auto");
+        expect(body.stream).toBe(true);
+        expect(Array.isArray(body.tools) && body.tools.length).toBe(OPENAI_CUA_TOOLS.length);
+        row.assertBody(body);
+      }
+    }
+
+    const geminiBodies: Array<Record<string, unknown>> = [];
+    const gemini = new Gemini4HydrogenCuaAdapter({
+      modelName: "gemini-2.5-flash",
+      client: {
+        interactions: {
+          async create(body: Record<string, unknown>) {
+            geminiBodies.push(body);
+            if (geminiBodies.length === 1) {
+              return {
+                id: "gem_1",
+                status: "requires_action",
+                steps: [{ type: "function_call", id: "g_call_1", name: "click_at", arguments: { x: 100, y: 200 } }],
+              };
+            }
+            return { id: "gem_2", status: "completed", output_text: "Done.", steps: [] };
+          },
+        },
+      } as never,
+    });
+    const gemTurn1 = await gemini.nextTurn({
+      goal: "Verify Gemini Interactions",
+      screenshot: { dataBase64: "FRAME_G1", mimeType: "image/jpeg" },
+    });
+    await gemini.nextTurn({
+      previousInteractionId: gemTurn1.interactionId,
+      functionResults: [{ callId: "g_call_1", name: "click_at", result: { status: "ok" } }],
+    });
+    expect(geminiBodies).toHaveLength(2);
+    for (const body of geminiBodies) {
+      expect(Object.hasOwn(body, "thinking")).toBe(false);
+      expect(Object.hasOwn(body, "reasoning_effort")).toBe(false);
+      expect(Object.hasOwn(body, "enable_thinking")).toBe(false);
+    }
+  });
+
+  it("does not retry explicit off as provider default", async () => {
+    for (const thinkingOff of ["openai", "deepseek"] as const) {
+      const explicitBodies: Array<Record<string, unknown>> = [];
+      let respondOk = false;
+      const explicitOff = new Gpt62SolCuaAdapter({
+        apiKey: "synthetic",
+        baseUrl: thinkingOff === "openai" ? "https://api.openai.com/v1" : "https://api.deepseek.com/v1",
+        modelName: thinkingOff === "openai" ? "gpt-5.4" : "deepseek-flash",
+        thinkingOff,
+        requireCompleteResponse: true,
+        fetchImpl: (async (_url, init) => {
+          explicitBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          if (!respondOk) {
+            return Response.json(
+              { error: { message: "Unsupported parameter: reasoning_effort" } },
+              { status: 400 },
+            );
+          }
+          return Response.json({
+            id: "ok_after_400",
+            choices: [{ finish_reason: "stop", message: { role: "assistant", content: "OK" } }],
+          });
+        }) as typeof fetch,
+      });
+
+      await expect(
+        explicitOff.nextTurn({
+          goal: "Should fail without stripping off",
+          screenshot: { dataBase64: "FRAME", mimeType: "image/jpeg" },
+        }),
+      ).rejects.toThrow(/400/);
+      expect(explicitBodies).toHaveLength(1);
+
+      // Next call on same instance still sends the explicit non-thinking parameter (supportsReasoningEffort not mutated).
+      respondOk = true;
+      const okTurn = await explicitOff.nextTurn({
+        goal: "Still sends explicit off",
+        screenshot: { dataBase64: "FRAME", mimeType: "image/jpeg" },
+      });
+      expect(okTurn.outputText).toBe("OK");
+      expect(explicitBodies).toHaveLength(2);
+      if (thinkingOff === "openai") {
+        expect(explicitBodies[0]?.reasoning_effort).toBe("none");
+        expect(explicitBodies[1]?.reasoning_effort).toBe("none");
+      } else {
+        expect(explicitBodies[0]?.thinking).toEqual({ type: "disabled" });
+        expect(explicitBodies[1]?.thinking).toEqual({ type: "disabled" });
+      }
+    }
+
+    // Legacy low path still performs its single fallback retry and caches supportsReasoningEffort=false on turn 2.
+    const legacyBodies: Array<Record<string, unknown>> = [];
+    const legacyLow = new Gpt62SolCuaAdapter({
+      apiKey: "synthetic",
+      baseUrl: "https://www.yydsapi.uno/v1",
+      modelName: "gpt-6.2-sol",
+      reasoningEffort: "low",
+      requireCompleteResponse: true,
+      fetchImpl: (async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        legacyBodies.push(parsed);
+        if (legacyBodies.length === 1) {
+          return Response.json(
+            { error: { message: "Unsupported parameter: reasoning_effort" } },
+            { status: 400 },
+          );
+        }
+        return Response.json({
+          id: `ok_${legacyBodies.length}`,
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "OK" } }],
+        });
+      }) as typeof fetch,
+    });
+    await legacyLow.nextTurn({ goal: "Turn 1", screenshot: { dataBase64: "F1", mimeType: "image/jpeg" } });
+    expect(legacyBodies).toHaveLength(2);
+    expect(legacyBodies[0]?.reasoning_effort).toBe("low");
+    expect(Object.hasOwn(legacyBodies[1]!, "reasoning_effort")).toBe(false);
+    await legacyLow.nextTurn({ goal: "Turn 2", screenshot: { dataBase64: "F2", mimeType: "image/jpeg" } });
+    expect(legacyBodies).toHaveLength(3);
+    expect(Object.hasOwn(legacyBodies[2]!, "reasoning_effort")).toBe(false);
+
+    // 401, 403, abort, timeout, and truncated SSE stream never issue a second request or dispatch actions.
+    for (const failureKind of ["401", "403", "abort", "timeout", "truncated"] as const) {
+      let attempts = 0;
+      let dispatched = 0;
+      const controller = new AbortController();
+      const adapter = new Gpt62SolCuaAdapter({
+        apiKey: "synthetic",
+        baseUrl: "https://api.openai.com/v1",
+        modelName: "gpt-5.4",
+        thinkingOff: "openai",
+        requireCompleteResponse: true,
+        fetchImpl: (async (_url, init) => {
+          attempts += 1;
+          if (failureKind === "401" || failureKind === "403") {
+            return Response.json(
+              { error: { message: "Auth error reasoning_effort" } },
+              { status: Number(failureKind) },
+            );
+          }
+          if (failureKind === "abort") {
+            controller.abort();
+            init?.signal?.throwIfAborted();
+          }
+          if (failureKind === "timeout") {
+            const timeoutErr = new DOMException("The operation timed out.", "TimeoutError");
+            throw timeoutErr;
+          }
+          return new Response(
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"click","arguments":"{\\"x\\":100"}}]}}]}\n\n',
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }) as typeof fetch,
+      });
+      const fence = new CausalFrameFence();
+      fence.recordFrame({
+        frameId: 1,
+        captureNtpMs: 100,
+        displayGeneration: 1,
+        widthPx: 800,
+        heightPx: 600,
+        jpegBase64: "FRAME",
+      });
+      const runner = new CuaRunner({
+        adapter,
+        fence,
+        callbacks: {
+          async dispatchAndAwaitResult() {
+            dispatched += 1;
+            return { type: "command.result", commandId: "c1", status: "ok" };
+          },
+        },
+      });
+      const outcome = await runner.run({ goal: `Failure ${failureKind}`, signal: controller.signal });
+      expect(outcome.status).not.toBe("ok");
+      expect(attempts).toBe(1);
+      expect(dispatched).toBe(0);
+    }
   });
 });
