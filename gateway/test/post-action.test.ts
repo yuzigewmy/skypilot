@@ -24,6 +24,7 @@ async function run(
   turns: CuaFunctionCall[][],
   reply: (action: DesktopAction, actionIndex: number, fence: CausalFrameFence) => Partial<CommandResultEnvelope> = () => ({}),
   initial: RecordedFrame = frame,
+  visualOverlap = false,
 ) {
   const fence = new CausalFrameFence();
   fence.recordFrame(initial);
@@ -32,6 +33,7 @@ async function run(
   let count = 0;
   const runner = new CuaRunner({
     fence, autoInspectOnStart: true, postActionFrameWaitMs: 5, freshFrameTimeoutMs: 25,
+    ...(visualOverlap && { execution: { visualOverlap } }),
     adapter: { modelName: "test", async nextTurn(request) {
       const calls = turns[requests.length] ?? [];
       requests.push(request);
@@ -82,6 +84,23 @@ describe("post-action observations", () => {
       });
       expect(requests[1]?.promptMetadata).toContain("Frame: #2");
       expect(actions.map(a => a.kind)).toEqual(["inspect", "hotkey"]);
+    }
+  });
+
+  it.each([190, 200])("usesFreshFrameAlreadyPresentWhenReceiptArrives after a late capture at %i", async captureNtpMs => {
+    for (const mode of ["timeout", "fresh", "legacy"]) {
+      const { requests, outcome } = await run([[call("hotkey", { keys: ["Return"] })]], (action, _, fence) => {
+        if (action.kind === "inspect") return {};
+        fence.recordFrame({ ...frame, frameId: 2, captureNtpMs, sentAtNtpMs: 280 });
+        if (mode === "fresh") fence.recordFrame({ ...frame, frameId: 3, captureNtpMs: 201, sentAtNtpMs: 380 });
+        return mode === "legacy" ? {} : { actionCompletedAtNtpMs: 200 };
+      }, frame, true);
+      if (mode === "timeout") {
+        expect(outcome).toMatchObject({ status: "skipped_stale", reason: "post_action_frame_timeout" });
+        expect(requests).toHaveLength(1);
+      } else {
+        expect(requests[1]?.promptMetadata).toContain(mode === "legacy" ? "Frame: #2" : "Frame: #3");
+      }
     }
   });
 
@@ -147,6 +166,18 @@ describe("post-action observations", () => {
         action.kind === "inspect" ? { axSnapshot: !i ? same : changed ? "DIFF:\n+ AXMenu" : "[unchanged]" } : {});
       expect(count).toBe(changed ? 3 : 2);
     }
+  });
+
+  it.each(["same", "changed"])("checks AX focus changes without treating identical footers as new (%s)", async mode => {
+    const { count, requests } = await run([[call("scroll"), call("inspect"), click()]], (action, n, fence) => {
+      if (action.kind === "inspect") return {
+        axSnapshot: same + "\nThe focused UI element is " + (n && mode === "changed" ? "Search" : "Document"),
+      };
+      fence.recordFrame({ ...frame, frameId: n + 1, captureNtpMs: 200 + n, sentAtNtpMs: 280 });
+      return { actionCompletedAtNtpMs: 199 + n };
+    }, frame, true);
+    expect(count).toBe(mode === "same" ? 2 : 1);
+    expect(requests[1]?.functionResults?.at(-1)?.result.status).toBe(mode === "same" ? "ok" : "skipped_stale");
   });
 
   it("waits for each post-click capture before a nearby retry in the same batch", async () => {

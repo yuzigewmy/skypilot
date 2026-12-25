@@ -36,6 +36,8 @@ export class SemanticResolver {
   private snapshot?: AXControls;
   private revision = 0;
 
+  public get currentRevision(): number { return this.revision; }
+
   public invalidate(): void {
     this.snapshot = undefined;
     this.revision++;

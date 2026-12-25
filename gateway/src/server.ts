@@ -496,6 +496,7 @@ class GatewaySessionConnection {
           dispatchAndAwaitResult: async ({
             onTiming,
             onUncertainEffect,
+            discardLocal,
             preview,
             basisFrame,
             action,
@@ -507,6 +508,7 @@ class GatewaySessionConnection {
             await this.dispatchActionAndAwaitResult({
               onTiming,
               onUncertainEffect,
+              discardLocal,
               preview,
               basisFrameId: basisFrame.frameId,
               basisCaptureNtpMs: basisFrame.captureNtpMs,
@@ -1605,6 +1607,7 @@ class GatewaySessionConnection {
 
   private async dispatchActionAndAwaitResult(params: {
     onUncertainEffect?: () => void;
+    discardLocal?: boolean;
     onTiming?: CommandTiming;
     preview?: { id: string; timeout: () => void };
     basisFrameId: number;
@@ -1626,6 +1629,8 @@ class GatewaySessionConnection {
     }
 
     if (isMutatingAction(params.action)) this.cuaRunner?.ax.invalidate();
+    // Native cancellation also releases held input. Drop only a speculative read's local waiter.
+    const discardLocal = params.discardLocal && params.action.kind === "inspect" && params.action.localOnly;
     return await new Promise<CommandResultEnvelope>((resolve) => {
       const cleanupAbort = (): void => {
         params.signal?.removeEventListener("abort", onAbort);
@@ -1635,7 +1640,7 @@ class GatewaySessionConnection {
         const entry = this.pendingCommands.get(commandId);
         if (entry) {
           clearTimeout(entry.timer);
-          this.sendEnvelope({
+          if (!discardLocal) this.sendEnvelope({
             type: "command.dispatch",
             commandId,
             basisFrameId: params.basisFrameId,
@@ -1675,7 +1680,7 @@ class GatewaySessionConnection {
         cleanupAbort();
         entry.onTiming?.("effectUnknown", "timeout");
         entry.onUncertainEffect?.();
-        this.sendEnvelope({
+        if (!discardLocal) this.sendEnvelope({
           type: "command.dispatch",
           commandId,
           basisFrameId: params.basisFrameId,

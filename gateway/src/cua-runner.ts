@@ -6,6 +6,7 @@ import type { ExecutionPolicy } from "./execution-policy.js";
 import { matchesFirst, MODEL_REFUSAL, prepareFirst, type PreparedFirst } from "./first-call.js";
 import { ExecutionTiming, type CommandTiming, type ModelStage, type RouteKind } from "./execution-timing.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import { observePostAction, type ObservationResult, type ObservationTarget } from "./post-action-observation.js";
 import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
@@ -1159,6 +1160,7 @@ export interface DispatchActionCallbacks {
   applicationOpened?: (event: ApplicationOpenedEnvelope) => void;
   updatePreview?: (commandId: string, op: "delta" | "ready", action: DesktopAction, userConfirmed?: boolean) => void;
   dispatchAndAwaitResult: (params: {
+    discardLocal?: boolean;
     onUncertainEffect?: () => void;
     onTiming?: CommandTiming;
     preview?: { id: string; timeout: () => void };
@@ -1215,6 +1217,7 @@ export class CuaRunner {
 
   private activeAbortController: AbortController | null = null;
   private pointerRecovery?: PointerRecovery;
+  private observation?: AbortController;
   private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
@@ -1266,6 +1269,7 @@ export class CuaRunner {
 
   public notifyNack(nack: InputNackEnvelope): void {
     this.ax.invalidate();
+    this.observation?.abort(nack.scope);
     if (this.pointerRecovery?.interrupt(nack)) return;
     if (nack.scope === "escape" || this.streamGeneration !== undefined || this.routineTarget) {
       this.activeAbortController?.abort(nack.scope);
@@ -1286,6 +1290,7 @@ export class CuaRunner {
     onTiming?: CommandTiming,
     recovery?: PointerRecovery,
     checkStream?: () => void,
+    onUncertainEffect?: () => void,
   ): Promise<Pick<CommandResultEnvelope, "status" | "detail">> {
     const browser = browserForBundleId(basisFrame.activeBrowser ?? basisFrame.frontmostBundleId);
     const { appName, url } = resolveMacOpen(args, browser);
@@ -1295,7 +1300,8 @@ export class CuaRunner {
     this.ax.invalidate();
     if (supportsAuthorizeOpen(basisFrame)) {
       const { status, detail } = await this.callbacks.dispatchAndAwaitResult({
-        action, basisFrame, signal, onTiming, ...(recovery?.guardsWrites && { onUncertainEffect: recovery.uncertain }),
+        action, basisFrame, signal, onTiming,
+        ...((onUncertainEffect || recovery?.guardsWrites) && { onUncertainEffect: onUncertainEffect ?? recovery!.uncertain }),
       });
       if (status !== "ok") return { status, detail };
     }
@@ -1378,6 +1384,15 @@ export class CuaRunner {
       params.afterFrameId === undefined && (this.adapter.routeKind ?? "manual") === "manual"
       ? new PointerRecovery(abortController, maxSteps, this.freshFrameTimeoutMs, visualChange, this.callbacks.isActive)
       : undefined;
+    const visual = this.execution?.visualOverlap && !params.routine && params.afterFrameId === undefined &&
+      this.adapter.routeKind !== "live";
+    const uncertain = visual ? () => abortController.abort("uncertain_effect") : undefined;
+    const checkVisual = visual ? () => {
+      if (this.activeAbortController !== abortController || this.callbacks.isActive?.() === false) {
+        abortController.abort("teardown");
+      }
+      signal.throwIfAborted();
+    } : undefined;
     const prepare = this.execution?.prepareFirst && !params.routine && params.afterFrameId === undefined &&
       (this.adapter.routeKind ?? "manual") === "manual";
     // A superseded task may still be waiting for a command, confirmation or held-input cleanup.
@@ -1455,17 +1470,20 @@ export class CuaRunner {
       let consecutiveMemoryOnlyTurns = 0;
       let consecutiveRefusals = 0;
 
+      checkVisual?.();
       let initialAxSnapshot: string | undefined;
       if (!routine && this.autoInspectOnStart && !signal.aborted) {
         initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing);
       }
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
+      let lastAXText: string | undefined;
       let observedAX = false;
       const observeAX = (text?: string) => {
         if (!text) return;
         observedAX = true;
         if (text === "[unchanged]") return;
+        if (visual) lastAXText = text;
         // The client's canonical baseline excludes focus and selection footers.
         const tree = text.split(/\n(?:The focused UI element is |Selected text: )/, 1)[0];
         if (text.startsWith("DIFF:") || (axTree && tree !== axTree)) clicks.length = 0;
@@ -1501,6 +1519,7 @@ export class CuaRunner {
       let stepIdx = 0;
       let first: PreparedFirst | undefined;
       let checkStream: (() => void) | undefined;
+      let turnLineage: string | undefined;
       const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
         if (routine) {
           signal.throwIfAborted();
@@ -1531,8 +1550,15 @@ export class CuaRunner {
           unchangedRoutineFrame();
           return turn;
         }
+        checkVisual?.();
+        if (visual && !request.regroundAfterPointer) {
+          turnLineage = this.fence.latestFrame()?.frameId === basisFrame.frameId
+            ? this.ax.current(basisFrame)?.lineageId : undefined;
+        }
         const revision = this.fence.getLatestNackRevision();
         const attempt = recovery?.begin(basisFrame, revision, this.ax.current(basisFrame));
+        let accepted = false;
+        const expired = () => visual && (accepted || this.activeAbortController !== abortController);
         let guard: (() => void) | undefined;
         let candidate: PreparedFirst | null | undefined;
         const pending = this.adapter.nextTurn({
@@ -1540,14 +1566,14 @@ export class CuaRunner {
           ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
           ...(timing && { onTiming: timing.beginAttempt() }),
           ...(prepare && { onFirstCandidate: (call: CuaFunctionCall) => {
-            if (!guard || signal.aborted || (attempt && !recovery!.current(attempt))) return;
+            if (!guard || signal.aborted || expired() || (attempt && !recovery!.current(attempt))) return;
             guard();
             candidate = candidate === undefined ? prepareFirst(call, {
               frameId: basisFrame.frameId, displayGeneration: basisFrame.displayGeneration, revision,
             }, performance.now()) ?? null : null;
           } }),
           onStreamStart: () => {
-            if (signal.aborted || (attempt && !recovery!.current(attempt))) return;
+            if (signal.aborted || expired() || (attempt && !recovery!.current(attempt))) return;
             if (prepare) {
               // The complete batch keeps its original authority even if the candidate is discarded.
               const { frameId, displayGeneration } = basisFrame;
@@ -1567,8 +1593,9 @@ export class CuaRunner {
             }
           },
           onToolPreview: ({ op, action, intent }) => {
-            if (signal.aborted || !this.callbacks.updatePreview || (attempt && !recovery!.current(attempt))) return;
+            if (signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             guard?.();
+            checkVisual?.();
             if (op === "begin") {
               if (preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
                   !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
@@ -1577,7 +1604,7 @@ export class CuaRunner {
               recovery?.dispatchedWrite();
               const result = this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(0, 0),
-                ...(recovery?.guardsWrites && { onUncertainEffect: recovery.uncertain }),
+                ...((visual || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
                 preview: { id, timeout: () => abortController.abort("preview_timeout") },
                 basisFrame, action, intent, signal: attempt?.signal ?? signal,
               });
@@ -1626,6 +1653,8 @@ export class CuaRunner {
             );
             recovery.checkActive();
             stepIdx += 1;
+            // verify matched the recovery frame's local window against this exact target.
+            if (visual) turnLineage = attempt.target?.lineageId;
             axTree = undefined;
             observedAX = false;
             timing?.mark("basisSelected");
@@ -1648,6 +1677,7 @@ export class CuaRunner {
         } else {
           turn = await pending;
         }
+        accepted = true;
         if (prepare) {
           checkStream = guard;
           checkStream?.();
@@ -1657,6 +1687,7 @@ export class CuaRunner {
           }
           if (first && (turn!.unverifiedFirst || !matchesFirst(first, turn!.calls[0]))) first = undefined;
         }
+        checkVisual?.();
         if (!preview && !signal.aborted) this.streamGeneration = undefined;
         if (!signal.aborted) timing?.mark("turnAccepted", { count: turn!.calls.length });
         return turn!;
@@ -1717,8 +1748,8 @@ export class CuaRunner {
         let terminalDoneRequested = false;
         let performedMutatingGuiAction = false;
         let needsNewFrame = false;
-        const observeAfterAction = async () => {
-          const fresh = await this.waitForValidFrame(Math.max(this.postActionFrameWaitMs, this.freshFrameTimeoutMs), signal);
+        const observeAfterAction = async (waitMs = Math.max(this.postActionFrameWaitMs, this.freshFrameTimeoutMs)) => {
+          const fresh = await this.waitForValidFrame(waitMs, signal);
           signal.throwIfAborted();
           if (!fresh) {
             return { status: "skipped_stale", reason: "post_action_frame_timeout", summary: "No frame captured after the action.", stepsExecuted, skippedStaleCount } as const;
@@ -1730,12 +1761,54 @@ export class CuaRunner {
         const feedback: string[] = [];
         let checkBrowser = false;
         let browserClick: NormalizedPoint | undefined;
+        let changedAX = false;
+        let checkLayout = false;
+        let visualAction: { completedAtNtpMs: number; target?: ObservationTarget; revision: number } | undefined;
+        const visualRevision = visual && this.fence.getLatestNackRevision();
+        const checkObservation = () => {
+          checkVisual!();
+          const current = this.fence.latestFrame();
+          if (visualRevision !== this.fence.getLatestNackRevision() ||
+              current?.displayGeneration !== turnBasis.displayGeneration ||
+              current.activeDisplayId !== turnBasis.activeDisplayId ||
+              !!current.isPeekingDisplay !== !!turnBasis.isPeekingDisplay) abortController.abort("stale_observation");
+          signal.throwIfAborted();
+          return true;
+        };
+        const changedLayout = (positioned = true) => {
+          const latest = this.getValidLatestFrame();
+          const lineage = latest && turnLineage && this.ax.current(latest)?.lineageId;
+          return changedAX || !!(lineage && lineage !== turnLineage) || !!latest && (
+            latest.frontmostBundleId !== turnBasis.frontmostBundleId ||
+            latest.activeDisplayId !== turnBasis.activeDisplayId || (positioned && visualChange(turnBasis, latest)));
+        };
+        const canInspect = (frame: RecordedFrame) => visualAction?.revision === this.ax.currentRevision &&
+          frame.frameId === this.getValidLatestFrame()?.frameId && !this.ax.current(frame);
+        const observeVisual = async (beforePosition: boolean) => {
+          const { completedAtNtpMs, target } = visualAction!;
+          const inspect = !beforePosition && checkBrowser && axTree && !observedAX && isBrowser(basisFrame, axTree);
+          this.observation = abortController;
+          const result = await observePostAction({
+            basis: beforePosition ? turnBasis : basisFrame, completedAtNtpMs, signal, waitMs: this.postActionFrameWaitMs,
+            stillCurrent: checkObservation, changed: visualChange, getLatest: () => this.getValidLatestFrame(),
+            waitNewer: (id, ms, child) => this.waitForNewerValidFrame(id, ms, child),
+            target,
+            inspectLocal: inspect ? (frame, child) => canInspect(frame) ? this.callbacks.dispatchAndAwaitResult({
+              basisFrame: frame, action: { kind: "inspect", localOnly: true }, signal: child,
+              discardLocal: true, onTiming: timing?.command(),
+            }) : Promise.resolve(undefined) : undefined,
+          });
+          checkObservation();
+          if (beforePosition) this.observation = undefined;
+          return result;
+        };
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
         let lastExecutedIntent: string | undefined;
 
         for (const [callIndex, call] of turn.calls.entries()) {
           const ordinal = localRoutineStep === undefined ? callIndex : undefined;
           checkStream?.();
+          checkVisual?.();
           if (signal.aborted) {
             return {
               status: "cancelled_by_user",
@@ -1828,7 +1901,8 @@ export class CuaRunner {
               recovery?.checkActive();
               recovery?.dispatchedWrite();
               const { status, detail } = await this.openApplicationOrUrl(
-                call.args, turnBasis, signal, timing?.command(ordinal, 0), recovery, checkStream,
+                call.args, turnBasis, signal, timing?.command(ordinal, 0), recovery,
+                visual ? () => { checkStream?.(); checkVisual!(); } : checkStream, uncertain,
               );
               if (status === "blocked_safety" || status === "cancelled_by_user") {
                 return { status, summary: detail ?? "Application open denied.", stepsExecuted, skippedStaleCount };
@@ -1840,6 +1914,7 @@ export class CuaRunner {
                 continue;
               }
               if (status === "error") throw new Error(detail ?? "Application open failed.");
+              visualAction = undefined;
               // Authorization precedes the launch. Use completion of the local launcher.
               if (basisFrame.sentAtNtpMs !== undefined) {
                 this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: Date.now() };
@@ -1976,6 +2051,9 @@ export class CuaRunner {
               callDetail = inspectResult.detail;
               callAxSnapshot = inspectResult.axSnapshot;
               if (inspectResult.status === "ok") {
+                if (checkLayout && callAxSnapshot && callAxSnapshot !== "[unchanged]" && lastAXText) {
+                  changedAX ||= callAxSnapshot !== lastAXText;
+                }
                 observeAX(callAxSnapshot);
                 if (action.point && inspectResult.reticleJpegBase64) {
                   reticle = {
@@ -2013,13 +2091,16 @@ export class CuaRunner {
               }
             }
 
+            const positioned = visual && isMutatingAction(action) &&
+              (action.kind === "drag" || ("point" in action && action.point));
+
             // The model saw the original turn basis, even if an in-batch observation advanced the frame.
             const fenceCheck = this.fence.validateDispatch(
               turnBasis.frameId,
               turnBasis.displayGeneration,
               action,
             );
-            if (!fenceCheck.allowed) {
+            if (!fenceCheck.allowed || (positioned && checkLayout && changedLayout())) {
               skippedStaleCount += 1;
               sawStaleThisTurn = true;
               callStatus = "skipped_stale";
@@ -2070,7 +2151,7 @@ export class CuaRunner {
                 signal,
               });
               timing?.mark("confirmEnd", { ordinal, actionIndex, status: decision });
-              if (recovery?.guardsWrites) signal.throwIfAborted();
+              if (recovery?.guardsWrites || visual) signal.throwIfAborted();
 
               if (decision === "skipped_stale") {
                 skippedStaleCount += 1;
@@ -2123,13 +2204,41 @@ export class CuaRunner {
               }
             }
 
+            // A screenshot can precede a delayed paint. A confirmation can outlive its target.
+            if ((positioned && checkLayout) || (visual && userConfirmedCall)) {
+              if (positioned && visualAction && !changedLayout()) {
+                const observation = await observeVisual(true);
+                if (!observation.frame) {
+                  const stale = await observeAfterAction(Math.max(0, this.freshFrameTimeoutMs - this.postActionFrameWaitMs));
+                  if (stale) return stale;
+                }
+              }
+              checkObservation();
+              if (changedLayout(!!positioned)) {
+                skippedStaleCount++;
+                sawStaleThisTurn = true;
+                callStatus = "skipped_stale";
+                callDetail = "Layout changed since the model's original frame.";
+                break;
+              }
+            }
+
             // 3. Dispatch validated action to macOS client
             if (routine) unchangedRoutineFrame();
             recovery?.checkActive();
             checkStream?.();
+            checkVisual?.();
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
             if (writing) recovery?.dispatchedWrite();
+            const observe = visual && isMutatingAction(action) && action.kind !== "hold" &&
+              !preview && !basisFrame.busyAnimation && !basisFrame.isPeekingDisplay;
+            const origin = observe && !heldFrame && this.fence.latestFrame()?.frameId === basisFrame.frameId &&
+              this.ax.current(basisFrame);
+            const target = origin && origin.bundleId && origin.bundleId === basisFrame.frontmostBundleId &&
+              (basisFrame.activeDisplayId !== undefined || (basisFrame.displays?.length ?? 0) < 2)
+              ? { activeDisplayId: origin.activeDisplayId, bundleId: origin.bundleId, lineageId: origin.lineageId } : undefined;
             if (isMutatingAction(action)) this.ax.invalidate();
+            let axRevision: number | undefined;
             let execResult: CommandResultEnvelope;
             let dispatchAction = action;
             if (preview) {
@@ -2140,7 +2249,7 @@ export class CuaRunner {
               signal.throwIfAborted();
               this.streamGeneration = undefined;
             } else {
-              if (recovery?.guardsWrites && action.kind === "hold" && !finishHoldCleanup) {
+              if ((visual || recovery?.guardsWrites) && action.kind === "hold" && !finishHoldCleanup) {
                 // A new task cannot use the keyboard until this hold's receipt and release are settled.
                 this.holdCleanup = new Promise(resolve => { finishHoldCleanup = resolve; });
               }
@@ -2149,18 +2258,25 @@ export class CuaRunner {
                 const elapsed = Math.floor(performance.now() - first.atMs);
                 if (elapsed > 0) dispatchAction = { ...action, milliseconds: Math.max(0, action.milliseconds - elapsed) };
               }
-              execResult = await this.callbacks.dispatchAndAwaitResult({
+              const pending = this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(ordinal, actionIndex),
-                ...(writing && recovery?.guardsWrites && { onUncertainEffect: recovery.uncertain }),
-                basisFrame: matched ? resolvedFrame! : basisFrame,
+                ...(writing && (visual || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
+                basisFrame: matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
                 intent: mapped.intent,
                 requiredBundleId: routine?.bundleId,
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
                 signal,
               });
+              // Dispatch invalidates the shared index synchronously. A later Live update owns its snapshot.
+              if (observe) axRevision = this.ax.currentRevision;
+              execResult = await pending;
             }
 
+            // A late receipt can still require cleanup, but cannot replace the new owner's frame fence.
+            if (execResult.status === "ok" && action.kind === "hold") heldFrame = basisFrame;
+            if (execResult.status === "ok" && action.kind === "release") heldFrame = undefined;
+            checkVisual?.();
             callStatus = execResult.status;
             callDetail = execResult.detail;
 
@@ -2178,6 +2294,14 @@ export class CuaRunner {
                   (action.kind === "hotkey" && action.keys.some(key => /^(?:enter|return|\[|\]|r|w|t)$/i.test(key)));
                 browserClick = action.kind === "click" ? action.point : undefined;
               }
+              if (visual && isMutatingAction(action)) {
+                checkLayout ||= action.kind !== "hold" || !action.button;
+                visualAction = axRevision !== undefined && execResult.actionCompletedAtNtpMs !== undefined && !execResult.newDisplayGeneration
+                  ? { completedAtNtpMs: execResult.actionCompletedAtNtpMs, target, revision: axRevision } : undefined;
+              } else if (visualAction) {
+                // A wait or release cannot make coordinates from the previous layout valid again.
+                visualAction.target = undefined;
+              }
               if (execResult.actionCompletedAtNtpMs !== undefined) {
                 this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: execResult.actionCompletedAtNtpMs };
               } else if (dispatchAction !== action) {
@@ -2188,13 +2312,11 @@ export class CuaRunner {
                 throw new Error("Missing completion time for the routine click.");
               }
               if (action.kind === "hold") {
-                heldFrame = basisFrame;
                 heldModifiers.push(...(action.keys ?? []).flatMap((key) => key.split("+"))
                   .map((key) => key.trim())
                   .filter((key) => /^(?:(?:left|right)?(?:meta|command|shift|control|option|alt)|[lr]?(?:cmd|shift)|super|ctrl|opt|[⌘⇧⌃⌥])$/i.test(key)));
               }
               if (action.kind === "release") {
-                heldFrame = undefined;
                 heldModifiers = [];
               }
               stepsExecuted += 1;
@@ -2249,7 +2371,7 @@ export class CuaRunner {
             }
           }
 
-          if (recovery?.guardsWrites) signal.throwIfAborted();
+          if (recovery?.guardsWrites || visual) signal.throwIfAborted();
           if (routine) {
             if (callStatus !== "ok" || callNewDisplayGeneration !== undefined) {
               throw new Error(callDetail ?? "The routine click could not be completed.");
@@ -2325,6 +2447,9 @@ export class CuaRunner {
         }
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
+        if (visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+          return { status: "skipped_stale", summary: "No steps remain to refresh a stale target.", stepsExecuted, skippedStaleCount };
+        }
         if (recovery?.recovered && stepIdx + 1 >= maxSteps) {
           return { status: "skipped_stale", summary: "Recovery exhausted the remaining automation steps.", stepsExecuted, skippedStaleCount };
         }
@@ -2336,6 +2461,7 @@ export class CuaRunner {
 
         // Obtain the freshest post-action or post-NACK valid frame for the next turn
         let nextFrame: RecordedFrame | null = null;
+        let observation: ObservationResult | undefined;
         if (sawStaleThisTurn) {
           if (signal.aborted) {
             return {
@@ -2394,26 +2520,31 @@ export class CuaRunner {
             (await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)) ??
             basisFrame;
         } else {
-          nextFrame =
-            (await this.waitForNewerValidFrame(
-              basisFrame.frameId,
-              this.postActionFrameWaitMs,
-              signal,
-            )) ?? this.getValidLatestFrame();
-          if (
-            nextFrame &&
-            performedMutatingGuiAction &&
-            this.postActionFrameWaitMs >= 200 &&
-            !visualChange(basisFrame, nextFrame)
-          ) {
-            // Give slow web/menu/dialog transitions one additional frame interval (~280ms) to paint.
-            const settledFrame = await this.waitForNewerValidFrame(
-              nextFrame.frameId,
-              Math.min(320, this.postActionFrameWaitMs),
-              signal,
-            );
-            if (settledFrame) {
-              nextFrame = settledFrame;
+          if (visualAction && !heldFrame && performedMutatingGuiAction) {
+            observation = await observeVisual(false);
+            nextFrame = observation.frame;
+          } else {
+            nextFrame =
+              (await this.waitForNewerValidFrame(
+                basisFrame.frameId,
+                this.postActionFrameWaitMs,
+                signal,
+              )) ?? this.getValidLatestFrame();
+            if (
+              nextFrame &&
+              performedMutatingGuiAction &&
+              this.postActionFrameWaitMs >= 200 &&
+              !visualChange(basisFrame, nextFrame)
+            ) {
+              // Give slow web/menu/dialog transitions one additional frame interval (~280ms) to paint.
+              const settledFrame = await this.waitForNewerValidFrame(
+                nextFrame.frameId,
+                Math.min(320, this.postActionFrameWaitMs),
+                signal,
+              );
+              if (settledFrame) {
+                nextFrame = settledFrame;
+              }
             }
           }
           if (!nextFrame) {
@@ -2442,12 +2573,27 @@ export class CuaRunner {
         }
 
         if (needsNewFrame && nextFrame.frameId > basisFrame.frameId) timing?.mark("postFrame");
-        if (checkBrowser && !sawStaleThisTurn && requiredNextDisplayGeneration === undefined &&
-            isBrowser(nextFrame, axTree) && axTree && !observedAX) {
+        if (observation) checkObservation();
+        else checkVisual?.();
+        const switchedApp = observation && nextFrame.frontmostBundleId !== turnBasis.frontmostBundleId;
+        if (checkBrowser && !switchedApp && !sawStaleThisTurn && requiredNextDisplayGeneration === undefined &&
+            isBrowser(nextFrame, axTree) && axTree && !observedAX && (!observation || canInspect(nextFrame))) {
           const previous = axTree;
-          observeAX(await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing));
+          if (!observation || observation.needsInspect) {
+            const text = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
+            if (observation) checkObservation();
+            if (!observation || this.getValidLatestFrame()?.frameId === nextFrame.frameId) observeAX(text);
+          } else if (observation.local && visualAction) {
+            const local = await this.ax.inspect(Promise.resolve(observation.local));
+            checkObservation();
+            if (visualAction.revision + 1 === this.ax.currentRevision) observeAX(local.axSnapshot);
+          }
           signal.throwIfAborted();
           if (observedAX && axTree) feedback.push(...browserChanges(previous, axTree, browserClick));
+        }
+        if (observation) {
+          this.observation = undefined;
+          nextFrame = this.getValidLatestFrame() ?? nextFrame;
         }
         basisFrame = nextFrame;
         const screenshotPayload: CuaScreenshot = {
@@ -2536,6 +2682,7 @@ export class CuaRunner {
       params.signal?.removeEventListener("abort", onExternalAbort);
       recovery?.dispose();
       if (this.pointerRecovery === recovery) this.pointerRecovery = undefined;
+      if (this.observation === abortController) this.observation = undefined;
       if (preview) {
         abortController.abort("unfinished_preview");
         await preview.result;

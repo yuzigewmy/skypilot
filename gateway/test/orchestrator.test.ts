@@ -777,6 +777,62 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       },
     );
 
+    it.each(["replacement", "timeout", "serial"])(
+      "isolates a speculative local read from a concurrent Live hold on %s", async mode => {
+        const live = new MockLiveAdapter();
+        const cua = new ScriptedCuaAdapter([() => ({
+          interactionId: "first", calls: [{ id: "click", name: "click", args: { x: 120, y: 250 } }],
+        })]);
+        gateway = createGatewayServer({
+          ...options, dbPath: ":memory:", liveFactory: () => live, cuaFactory: () => cua,
+          execution: { visualOverlap: mode !== "serial" }, cuaPostActionFrameWaitMs: 300,
+          commandTimeoutMs: mode === "timeout" ? 150 : 1000,
+        });
+        const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+        const frame = { type: "media.frame", frameId: 1, displayGeneration: 1, activeDisplayId: 1,
+          captureNtpMs: 100, sentAtNtpMs: 110, frontmostBundleId: "com.apple.Safari",
+          widthPx: 1440, heightPx: 900, jpegBase64: "PAGE" } as const;
+        try {
+          client.send(start);
+          await client.waitFor("session.ready");
+          client.send(frame);
+          await waitForCondition(() => live.videoFrames.length === 1);
+          live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation",
+            args: { goal: "Select row", maxSteps: 2 } }]);
+          const initial = await client.waitFor("command.dispatch");
+          expect(initial.action.kind).toBe("inspect");
+          client.send({ type: "command.result", commandId: initial.commandId, status: "ok",
+            axSnapshot: 'TREE:\nAXWindow "Safari"', axControls: { frameId: 1, displayGeneration: 1,
+              activeDisplayId: 1, bundleId: frame.frontmostBundleId, lineageId: "test-window", controls: [] } });
+          const click = await client.waitFor("command.dispatch");
+          expect(click.action.kind).toBe("click");
+          client.send({ ...frame, frameId: 2, captureNtpMs: 201, sentAtNtpMs: 210 });
+          client.send({ type: "command.result", commandId: click.commandId, status: "ok", actionCompletedAtNtpMs: 200 });
+          const local = await client.waitFor("command.dispatch");
+          expect(local).toMatchObject({ op: "ready", basisFrameId: 2, action: { kind: "inspect", localOnly: true } });
+          live.callbacks!.onToolCall!([{ id: "hold", name: "hold", args: { point: { x: 120, y: 300 }, keys: ["Shift"] } }]);
+          const hold = await client.waitFor("command.dispatch", m => m.action.kind === "hold");
+          client.send({ type: "command.result", commandId: hold.commandId, status: "ok" });
+          if (mode === "replacement") {
+            client.send({ ...frame, frameId: 3, captureNtpMs: 301, sentAtNtpMs: 310, jpegBase64: "NEW",
+              changedRect: { x1: 10, x2: 100, y1: 50, y2: 270 } });
+          }
+          await waitForCondition(() => live.toolResponses.flat().some(r => r.id === "run"));
+          client.send({ type: "command.result", commandId: local.commandId, status: "ok", axSnapshot: "LATE_LOCAL" });
+          live.callbacks!.onToolCall!([{ id: "release", name: "release", args: {} }]);
+          const release = await client.waitFor("command.dispatch", m => m.action.kind === "release");
+          client.send({ type: "command.result", commandId: release.commandId, status: "ok" });
+          await waitForCondition(() => live.toolResponses.flat().length === 3);
+          const cancelled = client.drainReceived().filter(m => m.type === "command.dispatch" && m.op === "cancelled");
+          expect(cancelled).toHaveLength(mode === "serial" ? 1 : 0);
+          expect(cua.requests).toHaveLength(2);
+          expect(JSON.stringify(cua.requests)).not.toContain("LATE_LOCAL");
+        } finally {
+          await client.close();
+        }
+      },
+    );
+
     it("keeps the replacement field request when typing interrupts a pending OpenAI screenshot", async () => {
       const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
       const receive = (event: object) => socket.emit("message", Buffer.from(JSON.stringify(event)));
