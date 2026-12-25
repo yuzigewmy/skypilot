@@ -658,27 +658,28 @@ struct BlossomOrbAndLauncherTests {
 
         // Verify responsive capsule resize layout (both horizontal stretch and vertical expansion):
         // controls must adapt proportionally, right buttons remain anchored to the right edge,
-        // and vertical expansion switches promptTextField into multi-line word-wrapping mode.
+        // and the prompt editor always supports word wrapping inside its NSScrollView.
         #expect(launcher.styleMask.contains(.resizable))
-        let initialFieldWidth = launcher.promptTextField.frame.width
-        let initialFieldHeight = launcher.promptTextField.frame.height
-        #expect(launcher.promptTextField.usesSingleLineMode == true)
+        #expect(launcher.glassForm == .collapsed)
+        #expect(launcher.statusLabel.isHidden)
+        #expect(launcher.replyScrollView.isHidden)
+
+        let initialFieldWidth = launcher.promptScrollView.frame.width
+        let initialFieldHeight = launcher.promptScrollView.frame.height
+        #expect(launcher.promptTextView.textContainer?.widthTracksTextView == true)
 
         launcher.setFrame(NSRect(x: 100, y: 200, width: 820, height: 148), display: false)
-        #expect(launcher.promptTextField.frame.width > initialFieldWidth + 220)
-        #expect(launcher.promptTextField.frame.height > initialFieldHeight + 55)
-        #expect(launcher.promptTextField.usesSingleLineMode == false)
-        #expect(launcher.promptTextField.cell?.wraps == true)
-        #expect(abs(launcher.stopButton.frame.maxX - (820 - 14)) <= 1.5)
+        #expect(launcher.promptScrollView.frame.width > initialFieldWidth + 220)
+        #expect(launcher.promptScrollView.frame.height > initialFieldHeight + 55)
+        #expect(abs(launcher.stopButton.frame.maxX - (820 - 11)) <= 1.5)
         #expect(launcher.microphoneButton.frame.maxX < launcher.stopButton.frame.minX)
-        #expect(launcher.promptTextField.frame.maxX < launcher.microphoneButton.frame.minX)
-        #expect(launcher.orbView.frame.maxX < launcher.promptTextField.frame.minX)
+        #expect(launcher.promptScrollView.frame.maxX < launcher.microphoneButton.frame.minX)
+        #expect(launcher.orbView.frame.maxX < launcher.promptScrollView.frame.minX)
 
-        // Shrinking back to compact height restores single-line capsule mode and respects minimumPanelSize.
+        // Shrinking back to compact height respects minimumPanelSize.
         launcher.setFrame(NSRect(x: 100, y: 200, width: 240, height: 32), display: false)
         #expect(launcher.frame.width == LauncherPanel.minimumPanelSize.width)
         #expect(launcher.frame.height == LauncherPanel.minimumPanelSize.height)
-        #expect(launcher.promptTextField.usesSingleLineMode == true)
 
         var submittedPrompts: [String] = []
         launcher.onSubmitPrompt = { text in
@@ -690,6 +691,7 @@ struct BlossomOrbAndLauncherTests {
 
         #expect(submittedPrompts == ["Circle the Export button"])
         #expect(launcher.promptTextField.stringValue.isEmpty)
+        #expect(launcher.promptTextView.string.isEmpty)
 
         // Verify showLauncher() unpauses BlossomOrbView display link and hideLauncher() pauses it (no 120Hz leak).
         launcher.showLauncher(focusPrompt: false)
@@ -700,6 +702,89 @@ struct BlossomOrbAndLauncherTests {
 
         launcher.showLauncher(focusPrompt: false)
         #expect(!launcher.orbView.isDisplayLinkPaused)
+    }
+
+    @Test("LauncherPanel supports Shift/Option+Return newlines, top-anchored auto-growth, vertical scroll, and IME marked-text protection")
+    @MainActor
+    func launcherMultilineAutoGrowScrollAndIMESafety() {
+        let launcher = LauncherPanel()
+        defer { launcher.close() }
+
+        launcher.setFrame(NSRect(x: 200, y: 700, width: 480, height: 48), display: false)
+        let anchoredTopY = launcher.frame.maxY
+
+        var submitted: [String] = []
+        launcher.onSubmitPrompt = { submitted.append($0) }
+
+        // 1. Shift+Return and Option+Return insert newlines instead of submitting, growing downward from anchored maxY.
+        launcher.setPromptText("Line 1: Inspect the Safari window")
+        #expect(launcher.frame.height == 48)
+        #expect(!launcher.sendButton.isHidden)
+
+        #expect(launcher.promptTextView.handleCommand(
+            selector: #selector(NSResponder.insertNewline(_:)),
+            modifierFlags: [.shift]
+        ))
+        launcher.promptTextView.insertText("Line 2: Highlight the Checkout button", replacementRange: launcher.promptTextView.selectedRange())
+        #expect(launcher.promptTextView.handleCommand(
+            selector: #selector(NSResponder.insertNewline(_:)),
+            modifierFlags: [.option]
+        ))
+        launcher.promptTextView.insertText("Line 3: Explain any error banner", replacementRange: launcher.promptTextView.selectedRange())
+
+        #expect(submitted.isEmpty)
+        #expect(launcher.promptText.contains("\n"))
+        #expect(launcher.frame.height > 76)
+        #expect(abs(launcher.frame.maxY - anchoredTopY) <= 1.0)
+
+        // 2. Long wrapping paragraphs and 14+ lines cap auto-growth cleanly and activate vertical scrolling.
+        let fourteenLines = (1...14).map {
+            "Step \($0): Verify responsive wrapping so long trailing prompt text never disappears off the right edge."
+        }.joined(separator: "\n")
+        launcher.setPromptText(fourteenLines)
+        launcher.promptTextView.setSelectedRange(NSRange(location: (fourteenLines as NSString).length, length: 0))
+        launcher.promptTextView.scrollRangeToVisible(launcher.promptTextView.selectedRange())
+
+        #expect(launcher.frame.height <= 150)
+        #expect(launcher.promptTextView.frame.height > launcher.promptScrollView.contentSize.height + 60)
+        #expect(launcher.promptScrollView.contentView.bounds.origin.y > 0)
+        #expect(abs(launcher.frame.maxY - anchoredTopY) <= 1.0)
+
+        // 3. CJK / Pinyin IME marked text must NOT prematurely submit when Return is pressed.
+        launcher.setPromptText("帮我总结")
+        launcher.promptTextView.setMarkedText(
+            "zhegechuangkou",
+            selectedRange: NSRange(location: 14, length: 0),
+            replacementRange: NSRange(location: 4, length: 0)
+        )
+        #expect(launcher.promptTextView.hasMarkedText())
+        #expect(!launcher.promptTextView.handleCommand(selector: #selector(NSResponder.insertNewline(_:))))
+        #expect(submitted.isEmpty)
+
+        launcher.promptTextView.unmarkText()
+        #expect(!launcher.promptTextView.hasMarkedText())
+
+        // 4. Unmodified Return submits the multi-line prompt and snaps the capsule back to single-line height (48pt).
+        launcher.setPromptText("第一行指令\n第二行补充说明")
+        #expect(launcher.frame.height > 60)
+        #expect(launcher.promptTextView.handleCommand(selector: #selector(NSResponder.insertNewline(_:))))
+        #expect(submitted == ["第一行指令\n第二行补充说明"])
+        #expect(launcher.promptText.isEmpty)
+        #expect(launcher.frame.height == LauncherPanel.defaultPanelSize.height)
+        #expect(abs(launcher.frame.maxY - anchoredTopY) <= 1.0)
+
+        // 5. Up / Down arrow recalls submitted prompt history and restores stashed draft.
+        launcher.setPromptText("unsent draft")
+        #expect(launcher.promptTextView.handleCommand(
+            selector: #selector(NSResponder.moveUp(_:)),
+            modifierFlags: [.option]
+        ))
+        #expect(launcher.promptText == "第一行指令\n第二行补充说明")
+        #expect(launcher.promptTextView.handleCommand(
+            selector: #selector(NSResponder.moveDown(_:)),
+            modifierFlags: [.option]
+        ))
+        #expect(launcher.promptText == "unsent draft")
     }
 
     @Test("GlobalHotKeyMonitor routes Option+Space and Cmd+Shift+. hotkey IDs and unregisters cleanly")
@@ -3055,5 +3140,87 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(gen2Rate == 16_000)
         #expect(gen2Data.count == 3_200)
         #expect(gen2Data != zeroMic)
+    }
+
+    @Test("LauncherPanel reply drawer renders complete multi-paragraph replies, survives IDLE transition, and folds into Mini Orb")
+    @MainActor
+    func launcherReplyDrawerAndMiniOrbLifecycle() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.transport.simulateServerEnvelope(
+            .sessionReady(sessionId: "sess_ui", modelLive: "gemini-4-live", modelCua: "gemini-4-hydrogen")
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+
+        let panel = h.coordinator.launcherPanel
+        panel.setFrame(NSRect(x: 320, y: 760, width: 480, height: 48), display: false)
+        #expect(panel.glassForm == .collapsed)
+        #expect(panel.replyScrollView.isHidden)
+
+        // 1. User submits prompt + model streams a long multi-paragraph reply -> complete reply shown in scrollable drawer.
+        h.coordinator.submitTextPrompt("请详细解释当前页面上的三处配置项含义")
+        let fullReply = (1...12).map {
+            "第 \($0) 段详细说明：该配置项用于控制实时桌面视觉采样率、焦点保护策略与跨窗口无障碍树增量同步，确保不会截断任何关键说明文字。"
+        }.joined(separator: "\n")
+
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "Analyzing window"))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "第 1 段详细说明：正在读取…", final: false))
+        try await Task.sleep(for: .milliseconds(20), clock: .continuous)
+        #expect(panel.glassForm == .expanded)
+        #expect(!panel.replyScrollView.isHidden)
+        #expect(panel.replyTextView.string.contains("正在读取…"))
+
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: fullReply, final: true))
+        // 2. Session transitions back to IDLE -> reply MUST remain completely intact and readable (never overwritten by "Ready")!
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+
+        #expect(panel.glassForm == .expanded)
+        #expect(!panel.replyScrollView.isHidden)
+        #expect(panel.latestAssistantReply == fullReply)
+        #expect(panel.replyTextView.string.contains("第 1 段详细说明"))
+        #expect(panel.replyTextView.string.contains("第 12 段详细说明"))
+        #expect(panel.replyTextView.frame.height > panel.replyScrollView.contentSize.height)
+
+        // 3. User can fold the reply drawer to reclaim desktop space (48pt) and re-expand it anytime without losing text.
+        panel.toggleReplyDrawer()
+        #expect(panel.glassForm == .collapsed)
+        #expect(panel.replyScrollView.isHidden)
+        #expect(panel.frame.height == LauncherPanel.defaultPanelSize.height)
+
+        panel.toggleReplyDrawer()
+        #expect(panel.glassForm == .expanded)
+        #expect(!panel.replyScrollView.isHidden)
+        #expect(panel.replyTextView.string.contains("第 12 段详细说明"))
+
+        // 4. Collapsing into `.orb` shrinks footprint to 46×46pt when idle, expands to 196×46pt micro pill when working,
+        //    marks unread replies arriving while minimized, and restores composer on click.
+        panel.toggleOrbCollapse()
+        #expect(panel.glassForm == .orb)
+        #expect(panel.frame.size == LauncherPanel.miniOrbSize)
+
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "Clicking Export"))
+        try await Task.sleep(for: .milliseconds(20), clock: .continuous)
+        #expect(panel.glassForm == .orb)
+        #expect(panel.frame.size == LauncherPanel.activeOrbPillSize)
+        #expect(!panel.stopButton.isHidden)
+
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "后台导出已完成。", final: true))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil))
+        try await Task.sleep(for: .milliseconds(20), clock: .continuous)
+        #expect(panel.glassForm == .orb)
+        #expect(panel.hasUnreadReplyInOrb)
+        #expect(panel.frame.size == LauncherPanel.miniOrbSize)
+
+        panel.toggleOrbCollapse()
+        #expect(panel.glassForm == .expanded)
+        #expect(!panel.hasUnreadReplyInOrb)
+        #expect(panel.replyTextView.string.contains("后台导出已完成。"))
+
+        panel.clearTranscript()
+        #expect(panel.glassForm == .collapsed)
+        #expect(panel.transcriptEntries.isEmpty)
+        #expect(panel.frame.size == LauncherPanel.defaultPanelSize)
+        await h.coordinator.shutdown()
     }
 }

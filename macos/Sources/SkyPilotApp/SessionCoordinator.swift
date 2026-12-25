@@ -593,6 +593,7 @@ public final class SessionCoordinator: ObservableObject {
         lastAXLineageID = nil
         recentApplications.removeAll()
         latestTranscript = ""
+        launcherPanel.clearTranscript()
         lastRecordedFrameId = 0
         observeTargetExit()
         if scope == .awaitingSelection { promptForSelection() }
@@ -1019,7 +1020,7 @@ public final class SessionCoordinator: ObservableObject {
         guard !clamped.isEmpty else { return }
 
         if isSessionActive {
-            launcherPanel.updateStatusText("You: \(clamped)")
+            launcherPanel.recordUserPrompt(clamped)
             sendOutboundAsync(.inputText(text: clamped))
             return
         }
@@ -1035,7 +1036,7 @@ public final class SessionCoordinator: ObservableObject {
                 guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
                     return
                 }
-                self.launcherPanel.updateStatusText("You: \(clamped)")
+                self.launcherPanel.recordUserPrompt(clamped)
                 self.sendOutboundAsync(.inputText(text: clamped))
             } catch {
                 guard revision == self.scopeRevision else { return }
@@ -1629,12 +1630,16 @@ public final class SessionCoordinator: ObservableObject {
                 screenAudioMixer.flush()
             }
 
-        case let .voiceTranscript(role, text, _):
+        case let .voiceTranscript(role, text, isFinal):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { break }
+            guard !trimmed.isEmpty else {
+                if isFinal {
+                    launcherPanel.finalizeStreamingTranscript(role: role)
+                }
+                break
+            }
             latestTranscript = trimmed
-            let prefix = (role == .user) ? "You: " : "SkyPilot: "
-            launcherPanel.updateStatusText(prefix + trimmed)
+            launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
 
         case .voiceInterrupted:
             voiceEngine.flushPlaybackImmediately()
@@ -1642,12 +1647,7 @@ public final class SessionCoordinator: ObservableObject {
         case let .sessionStatus(status, activeTask):
             interactionStatus = status
             activeTaskDescription = activeTask
-            launcherPanel.orbView.interactionStatus = status
-            if let activeTask, !activeTask.isEmpty {
-                launcherPanel.updateStatusText("Working: \(activeTask)")
-            } else if status == .idle, lastSessionErrorMessage == nil {
-                launcherPanel.updateStatusText("Ready · ⌥Space to toggle")
-            }
+            launcherPanel.updateActivityStatus(status: status, activeTask: activeTask)
 
         case let .commandDispatch(payload):
             await handleCommandDispatch(payload)

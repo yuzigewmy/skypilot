@@ -202,6 +202,10 @@ final class ComposerFlightController: NSObject {
     }
 
     func toggle() {
+        if flight == nil && launcher.isVisible && launcher.glassForm == .orb {
+            launcher.setGlassForm(launcher.preferredUnfoldedForm, focusEditor: true)
+            return
+        }
         setVisible(!(flight?.motion.show ?? launcher.isVisible))
     }
 
@@ -209,7 +213,10 @@ final class ComposerFlightController: NSObject {
         if flight != nil {
             flight?.motion.show = show
         } else if show != launcher.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            if show { launcher.positionAtTopCenter() }
+            if show {
+                launcher.prepareForSummon()
+                launcher.positionAtTopCenter()
+            }
             if let screen = launcher.screen ?? NSScreen.main, let image = renderer?.snapshot(launcher) {
                 let path = FlightPath(launcher: launcher.frame, screen: screen.frame, visible: screen.visibleFrame)
                 overlay.prepare(path: path, device: image.device, scale: screen.backingScaleFactor)
