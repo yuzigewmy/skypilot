@@ -6,7 +6,7 @@ Skypilot 面向运行 macOS 14 及以上版本的 Apple 芯片 Mac。用户在�
 
 ## 安装与更新
 
-请使用同时包含 [AGH 伴生接口](https://github.com/AgnesAI-Labs/agnes-harness/pull/946) 和 **Skypilot 发行签名验证**的桌面版。仅含原始 #946 的旧版固定了插件 0.1.0，安装新版插件前请先升级一次 AGH。官方发行版和按标准流程打包的自编译版均可使用，需保留桌面应用标识、内嵌 Node 和伴生接口。
+**升级到 Skypilot 0.1.1 前，请先确认 AGH 桌面版已包含 [#957](https://github.com/AgnesAI-Labs/agnes-harness/pull/957) 的发行签名验证和新版执行模型设置。** 仅含 [#946](https://github.com/AgnesAI-Labs/agnes-harness/pull/946) 的旧构建（包括 `60c09e60b`）请继续使用插件 0.1.0，否则可能看不到入口和专项模型配置。官方发行版和按标准流程打包的自编译版均可使用，需保留桌面应用标识、内嵌 Node 和伴生接口。
 
 从市场安装、信任并启用 Skypilot，配置模型后点击侧栏图标。首次启动会从 GitHub Release 下载预编译的伴生应用。请在 macOS 提示中核对 AGH 路径并确认信任当前构建。更换 AGH 构建或本机授权记录不可用时，系统会再次请求确认。无需联系发布者签发授权。
 
