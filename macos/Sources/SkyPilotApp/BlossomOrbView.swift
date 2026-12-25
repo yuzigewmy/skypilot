@@ -252,6 +252,10 @@ public final class BlossomOrbView: NSView {
 
     public var interactionStatus: InteractionStatus = .idle
 
+    /// Invoked on a stationary primary click (`<= 3.5pt` drag) so the orb can fold/unfold `LauncherPanel`
+    /// between `.orb` mini mode and the composer while dragging moves the floating window smoothly.
+    public var onOrbClicked: (@MainActor () -> Void)?
+
     public private(set) var isShaderCompiled: Bool = false
 
     public var isDisplayLinkPaused: Bool {
@@ -272,6 +276,9 @@ public final class BlossomOrbView: NSView {
     private var startTimestamp: CFTimeInterval?
     private var smoothedWorkingAmount: Float = 0.0
     private var lastStepTimestamp: CFTimeInterval?
+    private var dragInitialMouseScreen: NSPoint?
+    private var dragInitialWindowOrigin: NSPoint?
+    private var didDragWindowDuringPress: Bool = false
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -292,6 +299,51 @@ public final class BlossomOrbView: NSView {
 
     public override var isOpaque: Bool {
         false
+    }
+
+    public override var mouseDownCanMoveWindow: Bool {
+        false
+    }
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control), let contextMenu = self.menu {
+            NSMenu.popUpContextMenu(contextMenu, with: event, for: self)
+            return
+        }
+        dragInitialMouseScreen = NSEvent.mouseLocation
+        dragInitialWindowOrigin = window?.frame.origin
+        didDragWindowDuringPress = false
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard let startMouse = dragInitialMouseScreen,
+              let startOrigin = dragInitialWindowOrigin,
+              let window
+        else {
+            return
+        }
+        let currentMouse = NSEvent.mouseLocation
+        let dx = currentMouse.x - startMouse.x
+        let dy = currentMouse.y - startMouse.y
+        if !didDragWindowDuringPress && hypot(dx, dy) <= 3.5 {
+            return
+        }
+        didDragWindowDuringPress = true
+        window.setFrameOrigin(NSPoint(x: round(startOrigin.x + dx), y: round(startOrigin.y + dy)))
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let wasDrag = didDragWindowDuringPress
+        dragInitialMouseScreen = nil
+        dragInitialWindowOrigin = nil
+        didDragWindowDuringPress = false
+        if !wasDrag, bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onOrbClicked?()
+        }
     }
 
     public override func layout() {
