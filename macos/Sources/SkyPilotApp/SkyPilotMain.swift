@@ -21,6 +21,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var connectMenuItem: NSMenuItem?
     private var micMenuItem: NSMenuItem?
     private var systemAudioMenuItem: NSMenuItem?
+    private var showInRecordingMenuItem: NSMenuItem?
     private var startupConnectTask: Task<Void, Never>?
     private var isTerminating = false
 
@@ -49,25 +50,44 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         DesktopTextLayout.startObservingOnMain()
         _ = AXWindowInspector.refreshFrontmostAppSnapshotOnMain()
 
+        let isWarmRestart = (companion?.afterRestart == true) || CommandLine.arguments.contains("--after-tcc-restart")
+        if !isWarmRestart {
+            // Keep screen-recording visibility strictly temporary across fresh app launches.
+            UserDefaults.standard.removeObject(forKey: SessionCoordinator.showInScreenRecordingsDefaultsKey)
+        }
+
         let sessionCoordinator: SessionCoordinator
         if let companion {
             sessionCoordinator = SessionCoordinator(companion: (companion.endpoint, companion.token))
-            sessionCoordinator.permissionGuide.onRestart = {
+            let restartCompanion: @MainActor () -> Void = {
                 companion.requestRestart()
                 NSApp.terminate(nil)
             }
+            sessionCoordinator.permissionGuide.onRestart = restartCompanion
+            sessionCoordinator.onRelaunchForWindowSharingRequired = restartCompanion
         } else {
             let localGateway = try? LocalGateway()
             sessionCoordinator = SessionCoordinator(
                 gatewayURL: SessionCoordinator.resolveConfiguredGatewayURL(localURL: localGateway?.sessionURL)
             )
             sessionCoordinator.localGateway = localGateway
+            sessionCoordinator.onRelaunchForWindowSharingRequired = {
+                let app = Bundle.main.bundleURL
+                guard app.pathExtension == "app" else { return }
+                _ = try? Process.run(
+                    URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", PermissionGuideController.restartScript, "SkyPilot", String(getpid()), app.path]
+                )
+                NSApp.terminate(nil)
+            }
         }
         self.coordinator = sessionCoordinator
 
         setupStatusBarMenu()
 
-        let showLauncher = companion.map { !$0.afterRestart } ?? Self.showsLauncherOnStartup(arguments: CommandLine.arguments)
+        let visibleInRecordings = sessionCoordinator.isVisibleInScreenRecordings
+        let showLauncher = visibleInRecordings
+            || (companion.map { !$0.afterRestart } ?? Self.showsLauncherOnStartup(arguments: CommandLine.arguments))
         shortcut.start(coordinator: sessionCoordinator, launcherShownOnStartup: showLauncher)
         companion?.start(
             onFocus: { [weak sessionCoordinator] in
@@ -263,6 +283,16 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(systemAudioItem)
         self.systemAudioMenuItem = systemAudioItem
 
+        let showInRecordingItem = NSMenuItem(
+            title: "Show in Screen Recordings",
+            action: #selector(handleToggleScreenRecordingVisibility),
+            keyEquivalent: ""
+        )
+        showInRecordingItem.target = self
+        showInRecordingItem.state = (coordinator?.isVisibleInScreenRecordings == true) ? .on : .off
+        menu.addItem(showInRecordingItem)
+        self.showInRecordingMenuItem = showInRecordingItem
+
         menu.addItem(.separator())
 
         let clearItem = NSMenuItem(
@@ -326,6 +356,7 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         connectMenuItem?.title = activeOrConnected ? "Disconnect Gateway" : "Connect to Gateway"
         micMenuItem?.title = coordinator.isMicrophoneActive ? "Mute Microphone" : "Start Microphone"
         systemAudioMenuItem?.state = coordinator.isSystemAudioEnabled ? .on : .off
+        showInRecordingMenuItem?.state = coordinator.isVisibleInScreenRecordings ? .on : .off
     }
 
     private func connectWithStartupBackoff(coordinator: SessionCoordinator) async {
@@ -401,6 +432,15 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func performToggleSystemAudioForTesting() {
         handleToggleSystemAudio()
+    }
+
+    @objc private func handleToggleScreenRecordingVisibility() {
+        coordinator?.toggleScreenRecordingVisibility()
+        refreshMenuTitles()
+    }
+
+    func performToggleScreenRecordingVisibilityForTesting() {
+        handleToggleScreenRecordingVisibility()
     }
 
     @objc private func handleClearAnnotations() {

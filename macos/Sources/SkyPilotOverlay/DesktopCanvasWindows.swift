@@ -35,6 +35,12 @@ public final class DesktopCanvasWindows: NSObject, NSWindowDelegate {
         for panel in canvases.values { panel.close() }
     }
 
+    public func setSharingType(_ sharingType: NSWindow.SharingType) {
+        for panel in canvases.values {
+            panel.sharingType = sharingType
+        }
+    }
+
     public func cancelDrawing(_ action: DesktopAction) {
         let target = action.canvasId.map { canvases[$0] } ?? desktop
         target?.cancelDrawing(action)
@@ -104,7 +110,7 @@ public final class DesktopCanvasWindows: NSObject, NSWindowDelegate {
             panel = existing
         } else {
             guard canvases.count < Self.maxCanvases else { throw DrawingError("too_many_canvases") }
-            panel = DesktopAnnotationOverlay(isCanvas: true)
+            panel = DesktopAnnotationOverlay(isCanvas: true, allowScreenRecording: desktop.sharingType != .none)
             try validateID(id, target: panel, displayID: display.id)
             panel.delegate = self
             panel.onDismissHitRectsChanged = { [weak self] in self?.onWindowsChanged?() }

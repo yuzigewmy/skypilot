@@ -81,7 +81,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
 
-    public init(isCanvas: Bool = false) {
+    public init(isCanvas: Bool = false, allowScreenRecording: Bool = false) {
         _ = NSApplication.shared
         let initialRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
         let canvas = AnnotationOverlayCanvasView(frame: initialRect)
@@ -99,7 +99,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         self.hasShadow = isCanvas
         self.ignoresMouseEvents = true
         self.level = .floating
-        self.sharingType = .none
+        self.sharingType = allowScreenRecording ? .readOnly : .none
         self.collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,

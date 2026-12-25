@@ -62,7 +62,7 @@ struct FlightSpring {
 final class FlightBlurOverlayPanel: NSPanel {
     let metalLayer = CAMetalLayer()
 
-    init() {
+    init(allowScreenRecording: Bool = false) {
         super.init(contentRect: CGRect(x: 0, y: 0, width: 1, height: 1),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         ignoresMouseEvents = true
@@ -71,7 +71,7 @@ final class FlightBlurOverlayPanel: NSPanel {
         backgroundColor = .clear
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        sharingType = .none
+        sharingType = allowScreenRecording ? .readOnly : .none
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         metalLayer.isOpaque = false
@@ -191,14 +191,15 @@ final class ComposerFlightController: NSObject {
         var lastTime: CFTimeInterval
     }
 
-    let overlay = FlightBlurOverlayPanel()
+    let overlay: FlightBlurOverlayPanel
     private let launcher: LauncherPanel
     private lazy var renderer = MTLCreateSystemDefaultDevice().flatMap { try? DockFlightRenderer(device: $0) }
     private var flight: Flight?
     private var link: CADisplayLink?
 
-    init(launcher: LauncherPanel) {
+    init(launcher: LauncherPanel, allowScreenRecording: Bool = false) {
         self.launcher = launcher
+        self.overlay = FlightBlurOverlayPanel(allowScreenRecording: allowScreenRecording)
     }
 
     func toggle() {

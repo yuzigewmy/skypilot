@@ -279,6 +279,7 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
 public final class SessionCoordinator: ObservableObject {
     public static let defaultGatewayURL = URL(string: "ws://127.0.0.1:8787/v1/session")!
     public static let sendSystemAudioDefaultsKey = "skypilot.sendSystemAudio"
+    public static let showInScreenRecordingsDefaultsKey = "skypilot.showInScreenRecordings"
     private static let singleAppDefaultsKey = "skypilot.singleAppMode"
     private static let reselectMessage = "采集已停止，请右键胶囊重新指定窗口"
     public static let systemAudioVolumeDefaultsKey = "skypilot.systemAudioVolume"
@@ -329,6 +330,18 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var statusMessage: String = "Disconnected"
     @Published public private(set) var lastSessionErrorMessage: String?
     @Published public private(set) var isScreenRecordingPermissionRequired: Bool = false
+    /// Temporary toggle allowing external screen recorders (QuickTime / macOS Screenshot / OBS)
+    /// to capture SkyPilot's floating orb, launcher, AI cursor, and overlays while still self-excluding by
+    /// `CGWindowID` from SkyPilot's own AI model screen stream.
+    /// macOS WindowServer enforces a one-way `.readOnly -> .none` ratchet per CGSWindow, so enabling triggers
+    /// a seamless 200ms companion relaunch with windows born `.readOnly`; disabling downgrades in-place immediately.
+    @Published public var isVisibleInScreenRecordings: Bool = false {
+        didSet {
+            guard isVisibleInScreenRecordings != oldValue else { return }
+            handleScreenRecordingVisibilityChanged()
+        }
+    }
+    var onRelaunchForWindowSharingRequired: (@MainActor () -> Void)?
     @Published public private(set) var currentDisplayGeometry: DisplayGeometry
     @Published public private(set) var currentDisplayGeneration: Int = 0
     @Published public private(set) var currentMultiDisplayLayout: MultiDisplayLayout?
@@ -479,17 +492,23 @@ public final class SessionCoordinator: ObservableObject {
         resolvedMixer.isEnabled = initialSystemAudioEnabled
         resolvedMixer.systemAudioVolume = initialSystemAudioVolume
 
+        let initialVisibleInRecordings = userDefaults.bool(forKey: Self.showInScreenRecordingsDefaultsKey)
+
         self.isCompanion = companion != nil
         self.gatewayURL = resolvedURL
         self.isSystemAudioEnabled = initialSystemAudioEnabled
         self.systemAudioVolume = initialSystemAudioVolume
+        self.isVisibleInScreenRecordings = initialVisibleInRecordings
         self.desktopGeometry = resolvedGeometry
         self.currentDisplayGeometry = resolvedGeometry
-        self.launcherPanel = launcherPanel ?? LauncherPanel()
+        self.launcherPanel = launcherPanel ?? LauncherPanel(allowScreenRecording: initialVisibleInRecordings)
         self.permissionGuide = PermissionGuideController()
-        self.composerFlight = ComposerFlightController(launcher: self.launcherPanel)
-        self.cursorPanel = cursorPanel ?? AgentCursorPanel()
-        self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay()
+        self.composerFlight = ComposerFlightController(
+            launcher: self.launcherPanel,
+            allowScreenRecording: initialVisibleInRecordings
+        )
+        self.cursorPanel = cursorPanel ?? AgentCursorPanel(allowScreenRecording: initialVisibleInRecordings)
+        self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay(allowScreenRecording: initialVisibleInRecordings)
         self.canvasWindows = DesktopCanvasWindows(desktop: self.annotationOverlay)
         self.frameFence = frameFence
         self.screenAudioMixer = resolvedMixer
@@ -1185,6 +1204,27 @@ public final class SessionCoordinator: ObservableObject {
 
     public func toggleSystemAudio() {
         isSystemAudioEnabled.toggle()
+    }
+
+    public func toggleScreenRecordingVisibility() {
+        isVisibleInScreenRecordings.toggle()
+    }
+
+    private func handleScreenRecordingVisibilityChanged() {
+        launcherPanel.updateScreenRecordingVisibilityState(isVisibleInScreenRecordings)
+        if isVisibleInScreenRecordings {
+            userDefaults.set(true, forKey: Self.showInScreenRecordingsDefaultsKey)
+            if launcherPanel.sharingType == .none {
+                onRelaunchForWindowSharingRequired?()
+            }
+        } else {
+            userDefaults.removeObject(forKey: Self.showInScreenRecordingsDefaultsKey)
+            launcherPanel.sharingType = .none
+            composerFlight.overlay.sharingType = .none
+            cursorPanel.sharingType = .none
+            annotationOverlay.sharingType = .none
+            canvasWindows.setSharingType(.none)
+        }
     }
 
     public func setSystemAudioVolume(_ volume: Float) {
@@ -2949,6 +2989,7 @@ public final class SessionCoordinator: ObservableObject {
     private func wireLauncherCallbacks() {
         permissionGuide.onWindowsChanged = { [weak self] in self?.refreshExcludedWindowsIfNeeded() }
         launcherPanel.onSetSingleAppMode = { [weak self] enabled in self?.setSingleAppMode(enabled) }
+        launcherPanel.onToggleScreenRecordingVisibility = { [weak self] in self?.toggleScreenRecordingVisibility() }
         launcherPanel.onSubmitPrompt = { [weak self] text in
             self?.submitTextPrompt(text)
         }

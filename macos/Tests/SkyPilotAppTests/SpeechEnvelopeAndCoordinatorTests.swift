@@ -2932,6 +2932,59 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(includeAudioItem.state == .on)
         #expect(isolatedDefaults.bool(forKey: "skypilot.sendSystemAudio") == true)
 
+        let showInRecordingItem = try #require(menu.items.first { $0.title == "Show in Screen Recordings" })
+        #expect(showInRecordingItem.state == .off)
+        #expect(coordinator.isVisibleInScreenRecordings == false)
+        #expect(coordinator.launcherPanel.sharingType == .none)
+        #expect(coordinator.cursorPanel.sharingType == .none)
+        #expect(coordinator.annotationOverlay.sharingType == .none)
+
+        var relaunchRequestedCount = 0
+        coordinator.onRelaunchForWindowSharingRequired = { relaunchRequestedCount += 1 }
+        appDelegate.performToggleScreenRecordingVisibilityForTesting()
+        #expect(coordinator.isVisibleInScreenRecordings == true)
+        #expect(showInRecordingItem.state == .on)
+        #expect(relaunchRequestedCount == 1)
+        #expect(isolatedDefaults.bool(forKey: SessionCoordinator.showInScreenRecordingsDefaultsKey) == true)
+
+        // Simulate warm relaunch reading `skypilot.showInScreenRecordings == true`:
+        // panels are born `.readOnly` (capturable by external recorders) while still self-excluding from AI frames!
+        let recordingCoordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { MockWebSocketTransport() },
+            voiceEngine: MockVoiceAudioController(),
+            actionExecutor: MockDesktopActionExecutor(),
+            screenCapturer: MockScreenCapturer(),
+            userDefaults: isolatedDefaults,
+            safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            installHardwareEventTap: false
+        )
+        let recordingDelegate = SkyPilotAppDelegate()
+        let recordingMenu = recordingDelegate.buildStatusMenu(for: recordingCoordinator)
+        let recordingMenuItem = try #require(recordingMenu.items.first { $0.title == "Show in Screen Recordings" })
+        #expect(recordingCoordinator.isVisibleInScreenRecordings == true)
+        #expect(recordingMenuItem.state == .on)
+        #expect(recordingCoordinator.launcherPanel.sharingType == .readOnly)
+        #expect(recordingCoordinator.composerFlight.overlay.sharingType == .readOnly)
+        #expect(recordingCoordinator.cursorPanel.sharingType == .readOnly)
+        #expect(recordingCoordinator.annotationOverlay.sharingType == .readOnly)
+        #expect(recordingCoordinator.currentExcludedWindowIDs().contains(CGWindowID(recordingCoordinator.launcherPanel.windowNumber)))
+
+        // Toggling OFF downgrades all panels back to `.none` in-place immediately without another relaunch!
+        var secondRelaunchCount = 0
+        recordingCoordinator.onRelaunchForWindowSharingRequired = { secondRelaunchCount += 1 }
+        recordingDelegate.performToggleScreenRecordingVisibilityForTesting()
+        #expect(secondRelaunchCount == 0)
+        #expect(recordingCoordinator.isVisibleInScreenRecordings == false)
+        #expect(recordingMenuItem.state == .off)
+        #expect(isolatedDefaults.bool(forKey: SessionCoordinator.showInScreenRecordingsDefaultsKey) == false)
+        #expect(recordingCoordinator.launcherPanel.sharingType == .none)
+        #expect(recordingCoordinator.composerFlight.overlay.sharingType == .none)
+        #expect(recordingCoordinator.cursorPanel.sharingType == .none)
+        #expect(recordingCoordinator.annotationOverlay.sharingType == .none)
+        await recordingCoordinator.shutdown()
+
         coordinator.systemAudioVolume = 1.0
         #expect(abs(isolatedDefaults.float(forKey: "skypilot.systemAudioVolume") - 1.0) < 1e-6)
 

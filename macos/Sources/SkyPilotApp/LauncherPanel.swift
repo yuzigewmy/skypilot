@@ -382,9 +382,11 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     private let singleAppItem = NSMenuItem(title: "限定当前应用", action: #selector(toggleSingleApp), keyEquivalent: "")
     private let reselectItem = NSMenuItem(title: "重新指定窗口", action: #selector(reselectWindow), keyEquivalent: "")
+    private let showInRecordingItem = NSMenuItem(title: "录屏可见（演示录制）", action: #selector(handleToggleScreenRecordingVisibilityMenu), keyEquivalent: "")
     private let foldOrbMenuItem = NSMenuItem(title: "折叠为迷你悬浮球", action: #selector(handleToggleOrbModeMenu), keyEquivalent: "m")
     private let clearReplyMenuItem = NSMenuItem(title: "清空回复内容", action: #selector(handleDismissReplyClicked), keyEquivalent: "")
     var onSetSingleAppMode: (@MainActor (Bool) -> Void)?
+    var onToggleScreenRecordingVisibility: (@MainActor () -> Void)?
 
     public var onSubmitPrompt: (@MainActor (String) -> Void)?
     public var onToggleMicrophone: (@MainActor () -> Void)?
@@ -396,7 +398,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         set { setPromptText(newValue) }
     }
 
-    public init() {
+    public init(allowScreenRecording: Bool = false) {
         _ = NSApplication.shared
         let initialRect = NSRect(origin: .zero, size: Self.defaultPanelSize)
 
@@ -626,7 +628,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         self.backgroundColor = .clear
         self.hasShadow = true
         self.level = .statusBar
-        self.sharingType = .none
+        self.sharingType = allowScreenRecording ? .readOnly : .none
         self.collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
@@ -671,6 +673,9 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             menu.addItem(item)
         }
         reselectItem.isHidden = true
+        showInRecordingItem.target = self
+        showInRecordingItem.state = allowScreenRecording ? .on : .off
+        menu.addItem(showInRecordingItem)
         menu.addItem(.separator())
         foldOrbMenuItem.target = self
         menu.addItem(foldOrbMenuItem)
@@ -1147,6 +1152,14 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     @objc private func handleToggleOrbModeMenu() {
         toggleOrbCollapse()
+    }
+
+    @objc private func handleToggleScreenRecordingVisibilityMenu() {
+        onToggleScreenRecordingVisibility?()
+    }
+
+    func updateScreenRecordingVisibilityState(_ isVisible: Bool) {
+        showInRecordingItem.state = isVisible ? .on : .off
     }
 
     @objc private func handleSendButtonClicked() {

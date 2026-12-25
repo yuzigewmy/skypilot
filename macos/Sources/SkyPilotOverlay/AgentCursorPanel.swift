@@ -51,7 +51,7 @@ public final class AgentCursorPanel: NSPanel {
     private var localKeyMonitor: Any?
     private var globalKeyMonitor: Any?
 
-    public init() {
+    public init(allowScreenRecording: Bool = false) {
         _ = NSApplication.shared
         let initialSize = NSSize(
             width: Self.cursorPaddingRadius * 2,
@@ -77,7 +77,7 @@ public final class AgentCursorPanel: NSPanel {
         self.hasShadow = false
         self.ignoresMouseEvents = true
         self.level = .screenSaver
-        self.sharingType = .none
+        self.sharingType = allowScreenRecording ? .readOnly : .none
         self.collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
