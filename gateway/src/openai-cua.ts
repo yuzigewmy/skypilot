@@ -964,6 +964,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     let buffer = "";
     let finished = false;
     let finishReason: string | undefined;
+    let firstDelta = request.onTiming;
     request.onStreamStart?.();
     try {
       while (true) {
@@ -992,6 +993,10 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
             finished = true;
           }
           const delta = choice.delta;
+          if (firstDelta && (delta?.content || delta?.refusal)) {
+            firstDelta("firstDelta");
+            firstDelta = undefined;
+          }
           content += delta?.content ?? "";
           refusal += delta?.refusal ?? "";
           for (const part of delta?.tool_calls ?? []) {
@@ -1000,6 +1005,10 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
             call.id += part.id ?? "";
             call.function.name += part.function?.name ?? "";
             const args = part.function?.arguments ?? "";
+            if (firstDelta && (part.id || part.function?.name || args)) {
+              firstDelta("firstDelta");
+              firstDelta = undefined;
+            }
             call.function.arguments += args;
             calls.set(index, call);
             // Later calls must wait for all earlier tools and their safety checks.
@@ -1013,6 +1022,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         if (done || finished) break;
       }
       if (!finished) throw new Error("Interrupted CUA stream");
+      request.onTiming?.("streamEnd");
       const tool_calls = [...calls.keys()].sort((a, b) => a - b).map(index => calls.get(index)!);
       for (const call of tool_calls) {
         JSON.parse(call.function.arguments || "{}");

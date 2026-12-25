@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
+import type { ExecutionPolicy } from "./execution-policy.js";
+import { ExecutionTiming, type CommandTiming, type ModelStage, type RouteKind } from "./execution-timing.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
@@ -55,6 +57,7 @@ export interface CuaTurnRequest {
   functionResults?: CuaFunctionResult[];
   abortSignal?: AbortSignal;
   onStreamStart?: () => void;
+  onTiming?: (stage: ModelStage, ordinal?: number) => void;
   onToolPreview?: (preview: ToolPreview) => void;
 }
 
@@ -66,6 +69,7 @@ export interface CuaTurnResponse {
 
 export interface CuaModelAdapter {
   readonly modelName: string;
+  readonly routeKind?: RouteKind;
   nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse>;
 }
 
@@ -151,6 +155,7 @@ function excludedFunctionsForEnvironment(env: "desktop" | "browser"): string[] {
 }
 
 export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
+  public readonly routeKind = "gemini";
   public readonly modelName: string;
   private readonly ai: Pick<GoogleGenAI, "interactions">;
   private environment: "desktop" | "browser";
@@ -1149,6 +1154,7 @@ export interface DispatchActionCallbacks {
   applicationOpened?: (event: ApplicationOpenedEnvelope) => void;
   updatePreview?: (commandId: string, op: "delta" | "ready", action: DesktopAction, userConfirmed?: boolean) => void;
   dispatchAndAwaitResult: (params: {
+    onTiming?: CommandTiming;
     preview?: { id: string; timeout: () => void };
     basisFrame: RecordedFrame;
     action: DesktopAction;
@@ -1168,6 +1174,7 @@ export interface DispatchActionCallbacks {
 }
 
 export interface CuaRunnerOptions {
+  readonly execution?: ExecutionPolicy;
   adapter: CuaModelAdapter;
   fence: CausalFrameFence;
   callbacks: DispatchActionCallbacks;
@@ -1189,6 +1196,7 @@ export interface CuaRunOutcome extends Record<string, unknown> {
 
 export class CuaRunner {
   public readonly ax = new SemanticResolver();
+  private readonly execution?: ExecutionPolicy;
   private readonly adapter: CuaModelAdapter;
   private readonly fence: CausalFrameFence;
   private readonly callbacks: DispatchActionCallbacks;
@@ -1208,6 +1216,7 @@ export class CuaRunner {
   private readonly frameListeners = new Set<(frame: RecordedFrame) => void>();
 
   public constructor(options: CuaRunnerOptions) {
+    this.execution = options.execution && { ...options.execution };
     this.adapter = options.adapter;
     this.fence = options.fence;
     this.callbacks = options.callbacks;
@@ -1220,12 +1229,12 @@ export class CuaRunner {
     this.autoInspectOnStart = options.autoInspectOnStart ?? false;
   }
 
-  public async annotationBounds(description: string, signal: AbortSignal): Promise<NormalizedRect | undefined> {
+  public async annotationBounds(description: string, signal: AbortSignal, onTiming?: CommandTiming): Promise<NormalizedRect | undefined> {
     const frame = this.getValidLatestFrame();
     if (!frame) return;
     if (!this.ax.current(frame)) {
       await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
-        basisFrame: frame, action: { kind: "inspect", localOnly: true }, signal,
+        basisFrame: frame, action: { kind: "inspect", localOnly: true }, signal, onTiming,
       }));
     }
     const current = this.ax.current(this.getValidLatestFrame());
@@ -1259,6 +1268,7 @@ export class CuaRunner {
 
   public async openApplicationOrUrl(
     args: Record<string, unknown>, basisFrame: RecordedFrame, signal: AbortSignal = new AbortController().signal,
+    onTiming?: CommandTiming,
   ): Promise<Pick<CommandResultEnvelope, "status" | "detail">> {
     const browser = browserForBundleId(basisFrame.activeBrowser ?? basisFrame.frontmostBundleId);
     const { appName, url } = resolveMacOpen(args, browser);
@@ -1267,7 +1277,7 @@ export class CuaRunner {
     if (!valid()) return { status: "skipped_stale" };
     this.ax.invalidate();
     if (supportsAuthorizeOpen(basisFrame)) {
-      const { status, detail } = await this.callbacks.dispatchAndAwaitResult({ action, basisFrame, signal });
+      const { status, detail } = await this.callbacks.dispatchAndAwaitResult({ action, basisFrame, signal, onTiming });
       if (status !== "ok") return { status, detail };
     }
     if (signal.aborted) return { status: "cancelled_by_user" };
@@ -1281,13 +1291,28 @@ export class CuaRunner {
     return { status: "ok" };
   }
 
-  public async run(params: {
+  public run(params: {
     goal: string;
     routine?: RoutineCommand;
     afterFrameId?: number;
     maxSteps?: number;
     signal?: AbortSignal;
-  }): Promise<CuaRunOutcome> {
+  }, timing = this.execution?.timing && new ExecutionTiming(this.execution.timing, this.adapter.routeKind ?? "manual")): Promise<CuaRunOutcome> {
+    if (!timing) return this.runTask(params);
+    timing.mark("runStart");
+    return this.runTask(params, timing).then(outcome => {
+      timing.mark("runEnd", {
+        status: timing.timedOut || outcome.reason === "post_action_frame_timeout" ? "timeout" : outcome.status,
+        count: outcome.stepsExecuted,
+      });
+      return outcome;
+    }, error => {
+      timing.mark("runEnd", { status: "error" });
+      throw error;
+    });
+  }
+
+  private async runTask(params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming): Promise<CuaRunOutcome> {
     if (this.activeAbortController) {
       this.activeAbortController.abort("superseded" satisfies CuaAbortReason);
     }
@@ -1329,6 +1354,7 @@ export class CuaRunner {
     const releaseHeldInputs = async (): Promise<void> => {
       if (!heldFrame) return;
       const result = await this.callbacks.dispatchAndAwaitResult({
+        onTiming: timing?.command(),
         basisFrame: heldFrame,
         action: { kind: "release" },
         signal: new AbortController().signal,
@@ -1349,6 +1375,7 @@ export class CuaRunner {
         ? await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)
         : await this.waitForNewerValidFrame(params.afterFrameId, this.freshFrameTimeoutMs, signal);
       if (!initialFrame) {
+        if (timing && !signal.aborted) timing.timedOut = true;
         if (signal.aborted) {
           return {
             status: "cancelled_by_user",
@@ -1366,6 +1393,7 @@ export class CuaRunner {
       }
       let basisFrame: RecordedFrame = initialFrame;
       signal.throwIfAborted();
+      timing?.mark("basisSelected");
       const routine = params.routine && new SavedRoutine(params.routine, this.taskStore!, initialFrame);
       if (routine) {
         this.routineTarget = { bundleId: routine.bundleId, displayGeneration: initialFrame.displayGeneration };
@@ -1386,7 +1414,7 @@ export class CuaRunner {
 
       let initialAxSnapshot: string | undefined;
       if (!routine && this.autoInspectOnStart && !signal.aborted) {
-        initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550);
+        initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing);
       }
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
@@ -1403,7 +1431,7 @@ export class CuaRunner {
       observeAX(initialAxSnapshot);
       if (!axTree && isBrowser(basisFrame, initialAxSnapshot) && initialAxSnapshot &&
           (initialAxSnapshot === "[unchanged]" || initialAxSnapshot.startsWith("DIFF:"))) {
-        observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true));
+        observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
         signal.throwIfAborted();
       }
       const visualChange = (before: RecordedFrame, after: RecordedFrame) =>
@@ -1423,12 +1451,24 @@ export class CuaRunner {
         : -1;
       const bootstrapMemory = !routine && this.taskStore?.buildBootstrapMemoryContext();
 
+      let localRoutineStep: number | undefined;
       const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
         if (routine) {
           signal.throwIfAborted();
-          const turn = await routine.nextTurn(stepsExecuted, request, basisFrame, this.adapter, async () => {
+          // A local replay can resolve controls without making a model request.
+          if (timing) localRoutineStep = stepsExecuted;
+          const adapter: CuaModelAdapter = timing ? {
+            modelName: this.adapter.modelName,
+            nextTurn: async input => {
+              localRoutineStep = undefined;
+              const reply = await this.adapter.nextTurn({ ...input, onTiming: timing.beginAttempt() });
+              if (!signal.aborted) timing.mark("turnAccepted", { count: reply.calls.length });
+              return reply;
+            },
+          } : this.adapter;
+          const turn = await routine.nextTurn(stepsExecuted, request, basisFrame, adapter, async () => {
             const result = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
-              basisFrame, action: { kind: "inspect", localOnly: true }, signal,
+              basisFrame, action: { kind: "inspect", localOnly: true }, signal, onTiming: timing?.command(),
             }));
             // Check the model's original frame before advancing to the inspected frame.
             const frame = unchangedRoutineFrame();
@@ -1445,6 +1485,7 @@ export class CuaRunner {
         const revision = this.fence.getLatestNackRevision();
         const turn = await this.adapter.nextTurn({
           ...request,
+          ...(timing && { onTiming: timing.beginAttempt() }),
           onStreamStart: () => {
             if (signal.aborted) return;
             this.streamGeneration = basisFrame.displayGeneration;
@@ -1460,6 +1501,7 @@ export class CuaRunner {
                   !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
               const id = `cmd_${crypto.randomUUID()}`;
               const result = this.callbacks.dispatchAndAwaitResult({
+                onTiming: timing?.command(0, 0),
                 preview: { id, timeout: () => abortController.abort("preview_timeout") },
                 basisFrame, action, intent, signal,
               });
@@ -1486,6 +1528,7 @@ export class CuaRunner {
           },
         });
         if (!preview && !signal.aborted) this.streamGeneration = undefined;
+        if (!signal.aborted) timing?.mark("turnAccepted", { count: turn.calls.length });
         return turn;
       };
       let turn = await nextTurn({
@@ -1550,6 +1593,7 @@ export class CuaRunner {
           if (!fresh) {
             return { status: "skipped_stale", reason: "post_action_frame_timeout", summary: "No frame captured after the action.", stepsExecuted, skippedStaleCount } as const;
           }
+          if (fresh.frameId > basisFrame.frameId) timing?.mark("postFrame");
           basisFrame = fresh;
           needsNewFrame = false;
         };
@@ -1559,7 +1603,8 @@ export class CuaRunner {
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
         let lastExecutedIntent: string | undefined;
 
-        for (const call of turn.calls) {
+        for (const [callIndex, call] of turn.calls.entries()) {
+          const ordinal = localRoutineStep === undefined ? callIndex : undefined;
           if (signal.aborted) {
             return {
               status: "cancelled_by_user",
@@ -1644,7 +1689,7 @@ export class CuaRunner {
             const intent =
               typeof call.args.intent === "string" ? call.args.intent.trim() : undefined;
             try {
-              const { status, detail } = await this.openApplicationOrUrl(call.args, turnBasis, signal);
+              const { status, detail } = await this.openApplicationOrUrl(call.args, turnBasis, signal, timing?.command(ordinal, 0));
               if (status === "blocked_safety" || status === "cancelled_by_user") {
                 return { status, summary: detail ?? "Application open denied.", stepsExecuted, skippedStaleCount };
               }
@@ -1699,7 +1744,7 @@ export class CuaRunner {
             const stale = await observeAfterAction();
             if (stale) return stale;
           }
-          const bounds = target ? await this.annotationBounds(target, signal) : undefined;
+          const bounds = target ? await this.annotationBounds(target, signal, timing?.command()) : undefined;
           const resolvedFrame = bounds ? this.getValidLatestFrame() : null;
           const matched = resolvedFrame && this.ax.current(resolvedFrame);
           const mapped = mapCuaCallToDesktopActions(call.name, call.args, {
@@ -1775,9 +1820,11 @@ export class CuaRunner {
           let reticle: CuaFunctionResult["reticle"];
           let callNewDisplayGeneration: number | undefined;
 
-          for (const action of mapped.actions) {
+          for (const [index, action] of mapped.actions.entries()) {
+            const actionIndex = localRoutineStep ?? index;
             if (action.kind === "inspect") {
               const inspectResult = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+                onTiming: timing?.command(ordinal, actionIndex),
                 basisFrame,
                 action,
                 intent: mapped.intent,
@@ -1811,7 +1858,7 @@ export class CuaRunner {
                   last.revision !== this.fence.getLatestNackRevision() || visualChange(last.frame, current)) {
                 clicks.length = 0;
               } else if (!observedAX && (this.autoInspectOnStart || axTree || current.sentAtNtpMs !== undefined)) {
-                observeAX(await this.tryFastInspectSnapshot(current, signal, this.postActionFrameWaitMs, true));
+                observeAX(await this.tryFastInspectSnapshot(current, signal, this.postActionFrameWaitMs, true, timing));
                 signal.throwIfAborted();
               }
               if (clicks.length === 2 && clicks.every(c => nearby(c.point, action.point, current)) &&
@@ -1867,6 +1914,7 @@ export class CuaRunner {
                 break;
               }
 
+              timing?.mark("confirmStart", { ordinal, actionIndex });
               const decision = await this.callbacks.dispatchConfirmAndAwaitDecision({
                 basisFrame,
                 confirmId,
@@ -1875,6 +1923,7 @@ export class CuaRunner {
                 timeoutMs: this.confirmTimeoutMs,
                 signal,
               });
+              timing?.mark("confirmEnd", { ordinal, actionIndex, status: decision });
 
               if (decision === "skipped_stale") {
                 skippedStaleCount += 1;
@@ -1895,6 +1944,7 @@ export class CuaRunner {
               }
 
               if (decision !== "approved") {
+                if (timing && decision === "timeout") timing.timedOut = true;
                 return {
                   status: "cancelled_by_user",
                   summary:
@@ -1939,6 +1989,7 @@ export class CuaRunner {
               this.streamGeneration = undefined;
             } else {
               execResult = await this.callbacks.dispatchAndAwaitResult({
+                onTiming: timing?.command(ordinal, actionIndex),
                 basisFrame: matched ? resolvedFrame! : basisFrame,
                 action,
                 intent: mapped.intent,
@@ -2133,6 +2184,7 @@ export class CuaRunner {
                 skippedStaleCount,
               };
             }
+            if (timing) timing.timedOut = true;
             return {
               status: "skipped_stale",
               summary:
@@ -2156,6 +2208,7 @@ export class CuaRunner {
                 skippedStaleCount,
               };
             }
+            if (timing) timing.timedOut = true;
             return {
               status: "error",
               summary: `Timed out waiting for peeked display frame (displayGeneration >= ${requiredNextDisplayGeneration}).`,
@@ -2217,10 +2270,11 @@ export class CuaRunner {
           }
         }
 
+        if (needsNewFrame && nextFrame.frameId > basisFrame.frameId) timing?.mark("postFrame");
         if (checkBrowser && !sawStaleThisTurn && requiredNextDisplayGeneration === undefined &&
             isBrowser(nextFrame, axTree) && axTree && !observedAX) {
           const previous = axTree;
-          observeAX(await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true));
+          observeAX(await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing));
           signal.throwIfAborted();
           if (observedAX && axTree) feedback.push(...browserChanges(previous, axTree, browserClick));
         }
@@ -2293,6 +2347,7 @@ export class CuaRunner {
     } catch (error) {
       if (signal.aborted) {
         const timedOut = signal.reason === "preview_timeout";
+        if (timing && timedOut) timing.timedOut = true;
         return {
           status: timedOut ? "error" : "cancelled_by_user",
           summary: timedOut ? "Command timed out waiting for preview result." : "Desktop automation aborted.",
@@ -2332,6 +2387,7 @@ export class CuaRunner {
     outerSignal: AbortSignal,
     timeoutMs: number,
     localOnly = false,
+    timing?: ExecutionTiming,
   ): Promise<string | undefined> {
     const inspectController = new AbortController();
     const onOuterAbort = (): void => inspectController.abort();
@@ -2340,7 +2396,10 @@ export class CuaRunner {
     timer.unref?.();
 
     try {
+      const record = timing?.command();
       const res = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+        onTiming: record && ((stage, status) => record(stage,
+          stage === "effectUnknown" && inspectController.signal.aborted && !outerSignal.aborted ? "timeout" : status)),
         basisFrame,
         action: { kind: "inspect", ...(localOnly ? { localOnly: true } : {}) },
         signal: inspectController.signal,

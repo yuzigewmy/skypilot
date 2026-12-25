@@ -14,6 +14,8 @@ import {
   type CuaModelAdapter,
 } from "./cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import type { ExecutionPolicy } from "./execution-policy.js";
+import { ExecutionTiming, type CommandTiming, type RouteKind } from "./execution-timing.js";
 import { InstantRouter, isFieldEntryRequest, type InstantAction } from "./instant-router.js";
 import { parseRoutineCommand } from "./saved-routines.js";
 import { supportsAuthorizeOpen } from "./macos-open.js";
@@ -63,6 +65,7 @@ interface GatewaySessionModels {
 }
 
 export interface GatewayServerOptions {
+  readonly execution?: ExecutionPolicy;
   port: number;
   host?: string;
   managed?: {
@@ -353,6 +356,7 @@ export function safeParsePathname(rawUrl: string | undefined): string | null {
 }
 
 interface PendingCommandEntry {
+  onTiming?: CommandTiming;
   commandId: string;
   preview?: "begin" | "ready" | "cancelled";
   basisFrameId: number;
@@ -378,6 +382,7 @@ interface PendingConfirmEntry {
 }
 
 interface ActiveToolCallEntry {
+  timing?: ExecutionTiming;
   controller: AbortController;
   cancelledByServer: boolean;
 }
@@ -386,6 +391,7 @@ type InstantResult = Pick<CommandResultEnvelope, "status" | "detail">;
 type FieldRequest = { text: string; check?: AbortController };
 
 class GatewaySessionConnection {
+  private readonly execution?: ExecutionPolicy;
   private readonly ws: WebSocket;
   private readonly managed?: GatewayServerOptions["managed"];
   private readonly supervisor: LiveSessionSupervisor;
@@ -422,6 +428,7 @@ class GatewaySessionConnection {
   private readonly recentTrace: Array<Record<string, unknown>> = [];
 
   public constructor(params: {
+    readonly execution?: ExecutionPolicy;
     ws: WebSocket;
     managed?: GatewayServerOptions["managed"];
     taskStore: TaskCheckpointStore;
@@ -436,6 +443,7 @@ class GatewaySessionConnection {
     confirmTimeoutMs?: number;
     commandTimeoutMs: number;
   }) {
+    this.execution = params.execution && { ...params.execution };
     this.ws = params.ws;
     this.managed = params.managed;
     this.taskStore = params.taskStore;
@@ -462,6 +470,7 @@ class GatewaySessionConnection {
     }
     if (!this.cuaRunner) {
       this.cuaRunner = new CuaRunner({
+        execution: this.execution,
         adapter: this.cuaAdapter,
         fence: this.fence,
         taskStore: this.taskStore,
@@ -483,6 +492,7 @@ class GatewaySessionConnection {
             });
           },
           dispatchAndAwaitResult: async ({
+            onTiming,
             preview,
             basisFrame,
             action,
@@ -492,6 +502,7 @@ class GatewaySessionConnection {
             signal,
           }) =>
             await this.dispatchActionAndAwaitResult({
+              onTiming,
               preview,
               basisFrameId: basisFrame.frameId,
               basisCaptureNtpMs: basisFrame.captureNtpMs,
@@ -559,6 +570,7 @@ class GatewaySessionConnection {
 
     for (const [commandId, entry] of this.pendingCommands) {
       clearTimeout(entry.timer);
+      entry.onTiming?.("effectUnknown", "cancelled_by_user");
       entry.resolve({
         type: "command.result",
         commandId,
@@ -569,6 +581,13 @@ class GatewaySessionConnection {
     this.pendingCommands.clear();
 
     await this.supervisor.close();
+  }
+
+  private startTiming(stage: "textAccepted" | "transcriptFinal" | "liveTool", route: RouteKind = "live") {
+    if (!this.execution?.timing) return;
+    const timing = new ExecutionTiming(this.execution.timing, route);
+    timing.mark(stage);
+    return timing;
   }
 
   private pushTrace(entry: Record<string, unknown>): void {
@@ -616,7 +635,7 @@ class GatewaySessionConnection {
       text: trimmed,
       final: true,
     });
-    await this.handleText(trimmed);
+    await this.handleText(trimmed, this.startTiming("textAccepted"));
   }
 
   private routeInstant(text: string): InstantAction | undefined {
@@ -663,9 +682,9 @@ class GatewaySessionConnection {
     }
   }
 
-  private async runDesktopTask(callId: string, params: Parameters<CuaRunner["run"]>[0]) {
+  private async runDesktopTask(callId: string, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming) {
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
-    const outcome = await this.ensureCuaRunner().runner.run(params);
+    const outcome = await this.ensureCuaRunner().runner.run(params, timing);
     this.pushTrace({
       kind: "automation.result", callId, status: outcome.status,
       stepsExecuted: outcome.stepsExecuted, skippedStaleCount: outcome.skippedStaleCount,
@@ -674,11 +693,11 @@ class GatewaySessionConnection {
     return outcome;
   }
 
-  private async handleText(text: string): Promise<void> {
+  private async handleText(text: string, timing?: ExecutionTiming): Promise<void> {
     this.trackFieldRequest(text);
     const action = this.routeInstant(text);
     if (action) {
-      void this.startInstant(action);
+      void this.startInstant(action, undefined, timing);
     } else {
       this.liveTurn = undefined;
       await this.supervisor.sendText(text);
@@ -686,6 +705,7 @@ class GatewaySessionConnection {
   }
 
   private handleLiveTranscript(text: string): void {
+    const timing = this.startTiming("transcriptFinal");
     this.trackFieldRequest(text);
     const action = this.routeInstant(text);
     const key = JSON.stringify(action);
@@ -694,11 +714,11 @@ class GatewaySessionConnection {
       return;
     }
     const controller = action?.kind === "authorize_open" ? new AbortController() : undefined;
-    this.liveTurn = action && { key, toolFirst: false, controller, result: this.startInstant(action, controller?.signal) };
+    this.liveTurn = action && { key, toolFirst: false, controller, result: this.startInstant(action, controller?.signal, timing) };
   }
 
   // A Live tool and its input transcription can arrive in either order.
-  private matchLiveTool(call: LiveToolCall, signal: AbortSignal): Promise<InstantResult> | undefined {
+  private matchLiveTool(call: LiveToolCall, signal: AbortSignal, timing?: ExecutionTiming): Promise<InstantResult> | undefined {
     const text = call.name === "run_desktop_automation" ? call.args.goal
       : call.name === "open_application_or_url" && !call.args.url && typeof call.args.appName === "string"
         ? `open ${call.args.appName}` : undefined;
@@ -711,15 +731,15 @@ class GatewaySessionConnection {
       if (controller) signal.addEventListener("abort", () => controller.abort(), { once: true });
       return result;
     }
-    const result = action.kind === "authorize_open" ? this.startInstant(action, signal) : undefined;
+    const result = action.kind === "authorize_open" ? this.startInstant(action, signal, timing) : undefined;
     this.liveTurn = { key, toolFirst: true, result };
     return result;
   }
 
-  private startInstant(action: InstantAction, signal?: AbortSignal): Promise<InstantResult> {
+  private startInstant(action: InstantAction, signal?: AbortSignal, timing?: ExecutionTiming): Promise<InstantResult> {
     this.supervisor.touchActivity();
     if (this.activeAutomationToken) this.cuaRunner?.abortActive("superseded");
-    return this.executeInstant(action, signal).then(result => {
+    return this.executeInstant(action, signal, timing).then(result => {
       if (result.status === "ok") {
         this.instantRouter.recordSuccess(action);
       } else {
@@ -735,6 +755,7 @@ class GatewaySessionConnection {
   private async executeInstant(
     action: InstantAction | { kind: "open_application_or_url"; args: LiveToolCall["args"] },
     signal?: AbortSignal,
+    timing?: ExecutionTiming,
   ): Promise<InstantResult> {
     let frame = this.fence.latestFrame();
     if (!frame) {
@@ -750,7 +771,7 @@ class GatewaySessionConnection {
     if (action.kind === "authorize_open" || action.kind === "open_application_or_url") {
       try {
         const args = action.kind === "authorize_open" ? action : action.args;
-        return await this.ensureCuaRunner().runner.openApplicationOrUrl(args, frame, signal);
+        return await this.ensureCuaRunner().runner.openApplicationOrUrl(args, frame, signal, timing?.command(0, 0));
       } catch (error) {
         return { status: "error", detail: error instanceof Error ? error.message : String(error) };
       }
@@ -759,6 +780,7 @@ class GatewaySessionConnection {
       return { status: "skipped_stale", detail: "No current screen frame available." };
     }
     const { status, detail } = await this.dispatchActionAndAwaitResult({
+      onTiming: timing?.command(0, 0),
       action, signal, basisFrameId: frame.frameId, basisCaptureNtpMs: frame.captureNtpMs,
       displayGeneration: frame.displayGeneration,
     });
@@ -803,6 +825,11 @@ class GatewaySessionConnection {
     }
     try {
       this.ws.send(JSON.stringify(envelope));
+      if (this.execution?.timing && envelope.type === "command.dispatch" && envelope.op !== "cancelled") {
+        const pending = this.pendingCommands.get(envelope.commandId);
+        pending?.onTiming?.(!pending.preview ? "dispatch" : envelope.op === "begin" ? "previewBegin"
+          : envelope.op === "delta" ? "previewDelta" : "previewReady");
+      }
     } catch {
       // Ignore send races on closing socket.
     }
@@ -966,17 +993,18 @@ class GatewaySessionConnection {
 
       case "input.text": {
         const routine = parseRoutineCommand(msg.text);
+        const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
         if (routine) {
           this.trackFieldRequest();
           this.liveTurn = undefined;
           this.supervisor.touchActivity();
           const finish = this.beginAutomation(routine.goal ? "Save routine" : "Run routine");
-          const outcome = await this.ensureCuaRunner().runner.run({ goal: routine.goal ?? "", routine }).finally(finish);
+          const outcome = await this.ensureCuaRunner().runner.run({ goal: routine.goal ?? "", routine }, timing).finally(finish);
           this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
           break;
         }
         try {
-          await this.handleText(msg.text);
+          await this.handleText(msg.text, timing);
         } catch (error) {
           this.reportUpstreamError("LIVE_TEXT_SEND_FAILED", error);
         }
@@ -1013,6 +1041,7 @@ class GatewaySessionConnection {
         });
         const pending = this.pendingCommands.get(msg.commandId);
         if (pending) {
+          pending.onTiming?.("result", msg.status);
           if (msg.actionCompletedAtNtpMs !== undefined &&
               msg.actionCompletedAtNtpMs > (this.lastAction?.completedAtNtpMs ?? 0)) {
             this.lastAction = { frameId: pending.basisFrameId, completedAtNtpMs: msg.actionCompletedAtNtpMs };
@@ -1121,6 +1150,7 @@ class GatewaySessionConnection {
           ...(pending.userConfirmed ? { userConfirmed: true } : {}),
           action: pending.action,
         });
+        pending.onTiming?.("effectUnknown", "skipped_stale");
         pending.resolve({
           type: "command.result",
           commandId,
@@ -1248,6 +1278,8 @@ class GatewaySessionConnection {
             let annotations: Promise<void> | undefined;
             for (const call of calls) {
               const entry: ActiveToolCallEntry = {
+                timing: this.startTiming("liveTool", call.name === "run_desktop_automation"
+                  ? this.cuaAdapter?.routeKind ?? "manual" : "live"),
                 controller: new AbortController(),
                 cancelledByServer: false,
               };
@@ -1314,7 +1346,7 @@ class GatewaySessionConnection {
       !this.closed && !toolEntry.cancelledByServer;
 
     try {
-      const instant = this.matchLiveTool(call, toolEntry.controller.signal);
+      const instant = this.matchLiveTool(call, toolEntry.controller.signal, toolEntry.timing);
       if (instant) {
         const response = await instant;
         if (canSendToolResponse()) {
@@ -1333,7 +1365,7 @@ class GatewaySessionConnection {
           ...(url ? { hasUrl: true } : {}),
         });
         const result = await this.executeInstant(
-          { kind: call.name, args: call.args }, toolEntry.controller.signal,
+          { kind: call.name, args: call.args }, toolEntry.controller.signal, toolEntry.timing,
         );
         if (result.status === "ok") await new Promise((r) => setTimeout(r, 450));
         if (canSendToolResponse()) {
@@ -1359,7 +1391,7 @@ class GatewaySessionConnection {
             goal,
             maxSteps,
             signal: toolEntry.controller.signal,
-          });
+          }, toolEntry.timing);
 
           if (canSendToolResponse()) {
             await this.supervisor.sendToolResponse([
@@ -1416,6 +1448,7 @@ class GatewaySessionConnection {
       if (call.name === "inspect_active_window") {
         const frame = this.fence.latestFrame();
         const result = await this.ensureCuaRunner().runner.ax.inspect(this.dispatchActionAndAwaitResult({
+          onTiming: toolEntry.timing?.command(0, 0),
           basisFrameId: frame?.frameId ?? 0,
           basisCaptureNtpMs: frame?.captureNtpMs ?? 0,
           displayGeneration: frame?.displayGeneration ?? 0,
@@ -1441,7 +1474,7 @@ class GatewaySessionConnection {
       }
 
       const target = annotationTargetDescription(call.name, call.args);
-      const bounds = target ? await this.ensureCuaRunner().runner.annotationBounds(target, toolEntry.controller.signal) : undefined;
+      const bounds = target ? await this.ensureCuaRunner().runner.annotationBounds(target, toolEntry.controller.signal, toolEntry.timing?.command()) : undefined;
       const actions = mapLiveToolCallToDesktopActions(call.name, call.args, bounds);
       if (actions.length === 0) {
         if (canSendToolResponse()) {
@@ -1472,7 +1505,7 @@ class GatewaySessionConnection {
       let finalStatus: CommandResultEnvelope["status"] = "ok";
       let finalDetail: string | undefined;
 
-      for (const action of actions) {
+      for (const [actionIndex, action] of actions.entries()) {
         if (toolEntry.cancelledByServer) {
           return;
         }
@@ -1489,6 +1522,7 @@ class GatewaySessionConnection {
         if (action.kind === "hold" && frame) {
           const risk = isHighRiskIntent(action, typeof call.args.intent === "string" ? call.args.intent : undefined);
           if (risk.highRisk) {
+            toolEntry.timing?.mark("confirmStart", { ordinal: 0, actionIndex });
             const decision = await this.dispatchConfirmAndAwaitDecision({
               basisFrame: frame,
               confirmId: "cfm_" + crypto.randomUUID(),
@@ -1497,6 +1531,7 @@ class GatewaySessionConnection {
               timeoutMs: this.confirmTimeoutMs ?? 10000,
               signal: toolEntry.controller.signal,
             });
+            toolEntry.timing?.mark("confirmEnd", { ordinal: 0, actionIndex, status: decision });
             if (decision !== "approved") {
               finalStatus = decision === "blocked_safety" || decision === "skipped_stale"
                 ? decision : "cancelled_by_user";
@@ -1510,6 +1545,7 @@ class GatewaySessionConnection {
           }
         }
         const res = await this.dispatchActionAndAwaitResult({
+          onTiming: toolEntry.timing?.command(0, actionIndex),
           basisFrameId,
           basisCaptureNtpMs,
           displayGeneration,
@@ -1559,6 +1595,7 @@ class GatewaySessionConnection {
   }
 
   private async dispatchActionAndAwaitResult(params: {
+    onTiming?: CommandTiming;
     preview?: { id: string; timeout: () => void };
     basisFrameId: number;
     basisCaptureNtpMs: number;
@@ -1601,6 +1638,7 @@ class GatewaySessionConnection {
           });
           const finish = () => {
             this.pendingCommands.delete(commandId);
+            entry.onTiming?.("effectUnknown", params.signal?.reason === "preview_timeout" ? "timeout" : "cancelled_by_user");
             resolve({ type: "command.result", commandId, status: "cancelled_by_user", detail: "Command aborted" });
           };
           if (entry.preview && entry.action.kind === "type") {
@@ -1624,6 +1662,7 @@ class GatewaySessionConnection {
         }
         this.pendingCommands.delete(commandId);
         cleanupAbort();
+        entry.onTiming?.("effectUnknown", "timeout");
         this.sendEnvelope({
           type: "command.dispatch",
           commandId,
@@ -1645,6 +1684,7 @@ class GatewaySessionConnection {
       timer.unref?.();
 
       this.pendingCommands.set(commandId, {
+        onTiming: params.onTiming,
         commandId,
         preview: params.preview ? "begin" : undefined,
         basisFrameId: params.basisFrameId,
@@ -2052,6 +2092,7 @@ export function createGatewayServer(
   wss.on("connection", (ws, _req, models?: GatewaySessionModels) => {
     rawSockets.add(ws);
     const sessionConn = new GatewaySessionConnection({
+      execution: opts.execution,
       ws,
       managed,
       taskStore,

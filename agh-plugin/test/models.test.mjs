@@ -540,3 +540,50 @@ test('new snapshots see rotations, existing sessions keep both original provider
   }
   assert.deepEqual(headers, ['Bearer synthetic-live', 'Bearer synthetic-manual', 'Bearer new-live', 'Bearer new-manual'])
 })
+
+test('hostEndThenThrowCannotDispatch', async () => {
+  const runnerFile = join(dir, 'runner.mjs')
+  const fenceFile = join(dir, 'fence.mjs')
+  await bundle('../gateway/src/cua-runner.ts', runnerFile)
+  await bundle('../gateway/src/frame-fence.ts', fenceFile)
+  const { CuaRunner } = await import(runnerFile)
+  const { CausalFrameFence } = await import(fenceFile)
+  for (const end of ['throw', 'revoke', 'cancel', 'complete']) {
+    const events = [], sent = []
+    const call = ordinal => ({ name: 'click', args: { x: 100 * ordinal, y: 100, done: ordinal === 1 },
+      toolUseId: 'PRIVATE_CALL_' + ordinal, ordinal })
+    const run = new AbortController()
+    const { models, input, lifetime } = fixture({ async *infer() {
+      yield { type: 'text_delta', delta: '' }
+      yield { type: 'text_delta', delta: 'PRIVATE_TEXT' }
+      yield { type: 'toolcall_end', call: call(1) }
+      yield { type: 'toolcall_end', call: call(0) }
+      assert.deepEqual(sent, [])
+      if (end === 'throw') throw new Error('PRIVATE_TRUNCATED')
+      if (end === 'revoke') lifetime.abort()
+      if (end === 'cancel') run.abort()
+    } })
+    models.save(input)
+    const fence = new CausalFrameFence()
+    fence.recordFrame({ frameId: 1, captureNtpMs: 100, displayGeneration: 1,
+      widthPx: 800, heightPx: 600, jpegBase64: 'PRIVATE_FRAME' })
+    const runner = new CuaRunner({
+      adapter: models.snapshot().cuaFactory(), fence, execution: { timing: sample => events.push(sample) },
+      callbacks: {
+        async dispatchAndAwaitResult({ action }) {
+          sent.push(action.point.x)
+          return { type: 'command.result', commandId: 'PRIVATE_COMMAND', status: 'ok' }
+        },
+      },
+    })
+    const outcome = await runner.run({ goal: 'PRIVATE_GOAL', signal: run.signal })
+    assert.deepEqual(sent, end === 'complete' ? [0, 100] : [])
+    assert.equal(outcome.status, end === 'complete' ? 'ok' : end === 'cancel' ? 'cancelled_by_user' : 'error')
+    assert.deepEqual(events.filter(e => e.stage === 'candidate').map(e => e.ordinal), [0])
+    assert.equal(events.filter(e => e.stage === 'firstDelta').length, 1)
+    assert.equal(events.some(e => e.stage === 'turnAccepted'), end === 'complete')
+    assert.equal(events.some(e => e.stage === 'streamEnd'), end === 'complete')
+    assert.ok(events.every(e => e.routeKind === 'reuse'))
+    assert.ok(!JSON.stringify(events).includes('PRIVATE_'))
+  }
+})

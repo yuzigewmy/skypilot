@@ -26,7 +26,7 @@ function hostMessage({ role, content, tool_call_id, hostCalls, isError }) {
 function reuseAdapter(models, reuse, available) {
   return new Gpt62SolCuaAdapter({
     modelName: reuse.model, requireCompleteResponse: true,
-    async infer([system, ...history], { abortSignal, onStreamStart }) {
+    async infer([system, ...history], { abortSignal, onStreamStart, onTiming }) {
       if (!available(reuse)) throw new Error('SkyPilot model unavailable')
       const request = {
         ...reuse, system: system.content, messages: history.map(hostMessage),
@@ -38,9 +38,16 @@ function reuseAdapter(models, reuse, available) {
       abortSignal.throwIfAborted()
       for await (const event of models.infer(request, abortSignal)) {
         abortSignal.throwIfAborted()
-        if (event.type === 'text_delta') content += event.delta
-        if (event.type === 'toolcall_end') calls.push(event.call)
+        if (event.type === 'text_delta') {
+          if (!content && event.delta) onTiming?.('firstDelta')
+          content += event.delta
+        }
+        if (event.type === 'toolcall_end') {
+          calls.push(event.call)
+          if (event.call.ordinal === 0) onTiming?.('candidate', 0)
+        }
       }
+      if (!abortSignal.aborted) onTiming?.('streamEnd')
       const tool_calls = calls.sort((a, b) => a.ordinal - b.ordinal).map(({ toolUseId, name, args }) => ({
         id: toolUseId, function: { name, arguments: JSON.stringify(args) },
       }))
@@ -114,6 +121,7 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
         : reuseAdapter(models, reuse, available)
       return {
         modelName: adapter.modelName,
+        routeKind: mode === 'reuse' ? 'reuse' : manual.provider === 'gemini' ? 'gemini' : 'manual',
         async nextTurn(request) {
           const abortSignal = request.abortSignal ? AbortSignal.any([signal, request.abortSignal]) : signal
           try {
