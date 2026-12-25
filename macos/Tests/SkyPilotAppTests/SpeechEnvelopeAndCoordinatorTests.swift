@@ -3511,8 +3511,19 @@ struct SessionCoordinatorClosedLoopTests {
         )
         #expect(result.status == .ok)
 
-        // Subsequent final user speech clears the transient LIVE_UPSTREAM_ERROR status
-        transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "继续下一步", final: true))
+        // Subsequent user speech, assistant transcript, or incoming voice audio clears transient LIVE_UPSTREAM_ERROR
+        transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "已找到新科大厦", final: false))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage == nil)
+
+        transport.simulateServerEnvelope(
+            .sessionError(code: "LIVE_UPSTREAM_ERROR", message: "SkyPilot model request failed.")
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage?.contains("LIVE_UPSTREAM_ERROR") == true)
+
+        let tinyPcm24 = Data([0, 0, 0, 0]).base64EncodedString()
+        transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: tinyPcm24))
         try await Task.sleep(for: .milliseconds(25), clock: .continuous)
         #expect(coordinator.lastSessionErrorMessage == nil)
     }

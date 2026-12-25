@@ -582,6 +582,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws || trimmed.length === 0) {
       return;
     }
+    const wasUserSpeaking = this.userSpeaking;
+    const hadImageInActiveSpeech = this.hasImageInActiveSpeech;
     this.userSpeaking = false;
     this.hasImageInActiveSpeech = false;
     this.lastSpeechImageBase64 = null;
@@ -604,7 +606,30 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       !this.responseInProgress && !this.vadCommitPending
         ? this.currentJpegBase64()
         : null;
-    if (cachedFrame) {
+    if (cachedFrame && wasUserSpeaking) {
+      // An active `server_vad` speech buffer is already open upstream; toggling `turn_detection: null`
+      // triggers DashScope 1011 ("active input belongs to a different input origin"). Commit directly
+      // under `server_vad` so the active speech+image buffer closes cleanly before `input_text`.
+      this.manualImageCommitPending = true;
+      this.uncommittedAudioBytes = 0;
+      this.hasAudioForNextImage = false;
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("aud_txt"),
+        type: "input_audio_buffer.append",
+        audio: SILENT_200MS_PCM16_BASE64,
+      });
+      if (!hadImageInActiveSpeech) {
+        this.sendJsonOnSocket(this.ws, {
+          event_id: this.nextEventId("img_txt"),
+          type: "input_image_buffer.append",
+          image: cachedFrame,
+        });
+      }
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("commit_txt"),
+        type: "input_audio_buffer.commit",
+      });
+    } else if (cachedFrame) {
       // DashScope Qwen-Omni only binds `input_image_buffer` when `input_audio_buffer` commits;
       // commit a 200ms silent audio+image pair under manual turn mode, then restore `server_vad`.
       this.manualImageCommitPending = true;
@@ -647,7 +672,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       },
     });
     this.requestResponseCreate();
-    if (cachedFrame) {
+    if (cachedFrame && !wasUserSpeaking) {
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("td_on"),
         type: "session.update",
@@ -758,6 +783,9 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           this.hasAudioForNextImage = false;
           break;
         }
+        // Committing a new user audio turn invalidates earlier unanswered function_call IDs
+        // on DashScope; drop upstream ID tracking without cancelling in-flight local CUA work.
+        this.activeServerToolCallIds.clear();
         this.userSpeaking = false;
         this.hasImageInActiveSpeech = false;
         this.lastSpeechImageBase64 = null;
@@ -1045,9 +1073,18 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           break;
         }
         if (
+          lowerErr.includes("unknown function call id") ||
+          lowerErr.includes("cannot create response after rejected function_call_output")
+        ) {
+          this.pendingResponseCreate = false;
+          if (!this.responseCreated) {
+            this.responseInProgress = false;
+          }
+          break;
+        }
+        if (
           lowerErr.includes("buffer too small, or have no audio") ||
-          lowerErr.includes("append image before append audio") ||
-          lowerErr.includes("unknown function call id")
+          lowerErr.includes("append image before append audio")
         ) {
           // Benign server_vad / frame-append / barge-in turn transition races on DashScope Realtime;
           // do NOT clobber an active response or surface as a fatal UI error.

@@ -517,6 +517,21 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       "response.create",
       "session.update",
     ]);
+    ws.serverEmit({ type: "input_audio_buffer.committed" });
+    ws.serverEmit({ type: "response.created" });
+    ws.serverEmit({ type: "response.done", response: { output: [] } });
+
+    // Typing text while `speech_started` is active MUST commit under `server_vad` without
+    // toggling `turn_detection: null` (which crashes DashScope with 1011 input-origin mismatch).
+    ws.serverEmit({ type: "input_audio_buffer.speech_started" });
+    const beforeTypedMidSpeech = ws.sentPayloads.length;
+    adapter.sendText("换成打开B站搜影视飓风");
+    expect(ws.sentPayloads.slice(beforeTypedMidSpeech).map((p) => p.type)).toEqual([
+      "input_audio_buffer.append",
+      "input_audio_buffer.commit",
+      "conversation.item.create",
+      "response.create",
+    ]);
 
     adapter.close();
   });
@@ -524,9 +539,11 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
   it("serializes Qwen server_vad committed turns, cancels active responses on new text prompts, and suppresses active-response race errors", async () => {
     const sockets: FakeRealtimeSocket[] = [];
     const errors: Error[] = [];
+    const cancelledToolIds: string[] = [];
     const adapter = new QwenOmniLiveAdapter({
       apiKey: "synthetic",
       wsUrl: "wss://llm-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+      deferToolCancelOnSpeechStart: true,
       webSocketFactory: () => {
         const socket = new FakeRealtimeSocket();
         sockets.push(socket);
@@ -541,6 +558,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     await adapter.connect({
       callbacks: {
         onError: (err) => errors.push(err),
+        onToolCallCancellation: (ids) => cancelledToolIds.push(...ids),
       },
     });
     const sock = sockets[0]!;
@@ -594,16 +612,54 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       "response.create",
     ]);
 
-    // 3. Benign cancel/frame-append races ("Cannot cancel response before response.created",
-    //    "no active response", "Error append image before append audio.") stay non-fatal.
+    // 3. Benign cancel/frame-append/stale-tool races stay non-fatal and never re-issue
+    //    a doomed `response.create` after a rejected `function_call_output`.
     for (const errPayload of [
       { message: "Cannot cancel response before response.created" },
       { code: "response_cancel_not_active", message: "Cancellation failed: no active response found" },
       { message: "Response request cancelled by new input" },
       { message: "Error append image before append audio." },
+      { message: "Unknown function call id: call_expired" },
+      {
+        message:
+          "Cannot create response after rejected function_call_output; submit valid input or retry for the current input",
+      },
     ]) {
       sock.serverEmit({ type: "error", error: errPayload });
     }
+    expect(errors).toHaveLength(0);
+
+    // 4. When background speech commits a new turn while an earlier tool call is still executing
+    //    (`deferToolCancelOnSpeechStart: true`), local execution is NOT cancelled, AND delayed
+    //    `sendToolResponse` drops the Upstream-invalidated call_id instead of emitting a rejected
+    //    `function_call_output` + `response.create`.
+    sock.serverEmit({ type: "response.created" });
+    sock.serverEmit({
+      type: "response.done",
+      response: {
+        status: "completed",
+        output: [
+          {
+            type: "function_call",
+            call_id: "call_cua_1",
+            name: "run_desktop_automation",
+            arguments: JSON.stringify({ goal: "搜新科大厦" }),
+          },
+        ],
+      },
+    });
+    sock.serverEmit({ type: "input_audio_buffer.speech_started" });
+    sock.serverEmit({ type: "input_audio_buffer.speech_stopped" });
+    sock.serverEmit({ type: "input_audio_buffer.committed" });
+    expect(cancelledToolIds).toHaveLength(0);
+    sock.serverEmit({ type: "response.created" });
+    sock.serverEmit({ type: "response.done", response: { status: "completed", output: [] } });
+
+    const beforeLateToolResp = sock.sentPayloads.length;
+    adapter.sendToolResponse([
+      { id: "call_cua_1", name: "run_desktop_automation", response: { status: "ok" } },
+    ]);
+    expect(sock.sentPayloads.slice(beforeLateToolResp)).toHaveLength(0);
     expect(errors).toHaveLength(0);
     adapter.close();
   });

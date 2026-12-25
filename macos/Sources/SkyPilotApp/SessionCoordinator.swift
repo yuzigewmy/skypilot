@@ -1699,6 +1699,7 @@ public final class SessionCoordinator: ObservableObject {
 
         case let .voiceAudio(pcm24Base64, playbackId):
             if let pcmData = Data(base64Encoded: pcm24Base64), !pcmData.isEmpty {
+                clearTransientLiveUpstreamErrorIfNeeded()
                 if let playbackId, let continuation = eventContinuation {
                     // A late completion belongs to this session's stream, never its successor.
                     voiceEngine.enqueuePlaybackPCM24(pcmData) {
@@ -1718,11 +1719,7 @@ public final class SessionCoordinator: ObservableObject {
                 }
                 break
             }
-            if role == .user, isFinal, lastSessionErrorMessage?.contains("[LIVE_UPSTREAM_ERROR]") == true {
-                lastSessionErrorMessage = nil
-                statusMessage = isMicrophoneActive ? "Listening…" : "Connected · Ready"
-                launcherPanel.updateStatusText(statusMessage)
-            }
+            clearTransientLiveUpstreamErrorIfNeeded()
             latestTranscript = trimmed
             launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
 
@@ -1772,6 +1769,17 @@ public final class SessionCoordinator: ObservableObject {
                 await screenCapturer.stop()
             }
         }
+    }
+
+    private func clearTransientLiveUpstreamErrorIfNeeded() {
+        guard lastSessionErrorMessage?.contains("[LIVE_UPSTREAM_ERROR]") == true else { return }
+        lastSessionErrorMessage = nil
+        if let task = activeTaskDescription, !task.isEmpty {
+            statusMessage = "Working: \(task)"
+        } else {
+            statusMessage = isMicrophoneActive ? "Listening…" : "Connected · Ready"
+        }
+        launcherPanel.updateStatusText(statusMessage)
     }
 
     private func handleCommandDispatch(_ payload: CommandDispatchPayload) async {
