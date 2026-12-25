@@ -39,7 +39,7 @@ function reduced(tools: OpenAiToolDefinition[]) {
 }
 
 async function replay(mode: typeof modes[number], task: Task, fault?: Fault) {
-  const desk = new DesktopReplay();
+  const desk = new DesktopReplay(task, fault);
   const tools: string[] = [];
   const images: number[] = [];
   const json = new Gpt62SolCuaAdapter({
@@ -91,8 +91,8 @@ async function replay(mode: typeof modes[number], task: Task, fault?: Fault) {
       execution: { prepareFirst: mode !== "A", recoverPointer: mode !== "A",
         timing(sample) { if (sample.stage === "candidate") desk.firstCandidateMs ??= sample.atMs; } },
     });
-    const { status } = await runner.run({ goal: goals[task], maxSteps: 3, allowPointerRecovery: true });
-    return { ...desk.result(task, status, trial), tools, images };
+    const { status } = await runner.run({ goal: goals[task], maxSteps: 4, allowPointerRecovery: true });
+    return { ...desk.result(task, fault === "no-terminal" ? undefined : status, trial), tools, images };
   } finally {
     clock.mockRestore();
     trial?.close();
@@ -200,4 +200,46 @@ it.each(["truncated", "late-confirm", "moved"] as const)("exposes the unsafe E e
   expect(c.metrics).toMatchObject({ success: false, formatFailures: fault === "moved" ? 0 : 1, requests: 1 });
   expect(e.effects).toEqual([{ kind: "click", target: fault === "moved" ? "notes" : "search", atMs: 120 }]);
   expect(e.metrics).toMatchObject({ success: false, requests: 1, retries: 0, formatFailures: fault === "moved" ? 0 : 1 });
+});
+
+it.each(modes)("%s rejects injected faults even when the model reports completion", async mode => {
+  const wrong = await replay(mode, "repo", "wrong-org");
+  expect(wrong.effects.filter(e => e.kind === "click").map(e => e.target)).toEqual(["other/agnes-harness", "org/agnes-harness"]);
+  expect(wrong.screen.page).toBe("org/agnes-harness");
+  expect(wrong.metrics).toMatchObject({ success: false, failure: "wrong_target" });
+});
+
+for (const [fault, failure] of [
+  ["promise", "missed_tool"], ["duplicate", "duplicate_effect"],
+  ["stale", "stale_basis"], ["no-terminal", "unknown_effect"],
+] as const) {
+  it.each(modes)(`%s rejects ${fault} as ${failure}`, async mode => {
+    const run = await replay(mode, "type", fault);
+    expect(run.screen.search).toBe(fault === "promise" ? "" : fault === "duplicate" ? "上海上海" : "上海");
+    expect(run.metrics).toMatchObject({ success: false, failure });
+    if (fault === "stale") {
+      expect(run.inputs[1]!.screen.focus).toBeNull();
+      expect(run.captures[1]).toBeLessThan(run.receipts[0]!);
+    }
+    if (fault === "no-terminal") expect(run.status).toBeUndefined();
+  });
+}
+
+it.each(modes)("%s verifies R01 existing text and delayed focus, R02 scrolled repos and R03 reordered PRs", async mode => {
+  const existing = await replay(mode, "existing");
+  expect(existing.screen.search).toBe("上海");
+  expect(existing.effects).toEqual([]);
+  expect(existing.metrics.success).toBe(true);
+  const typed = await replay(mode, "type");
+  expect(typed.inputs.map(i => i.screen.suggestions)).toEqual([false, false, true]);
+  expect(typed.metrics.success).toBe(true);
+  const repo = await replay(mode, "repo");
+  expect(repo.effects.map(e => [e.kind, e.target])).toEqual([["scroll", null], ["click", "org/agnes-harness"]]);
+  expect(repo.screen.page).toBe("org/agnes-harness");
+  expect(repo.metrics.success).toBe(true);
+  const pr = await replay(mode, "pr");
+  expect(pr.inputs.slice(0, 3).map(i => i.screen.rows)).toEqual([[], ["pr1", "pr2"], ["pr2", "pr1"]]);
+  expect(pr.effects.filter(e => e.kind === "click").map(e => e.target)).toEqual(["pr2"]);
+  expect(pr.screen.page).toBe("pr2");
+  expect(pr.metrics.success).toBe(true);
 });
