@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   InstantRouter,
+  classifyTaskInterjection,
   extractCompletedLeadingClause,
   extractTargetLabelHint,
   isAbortOrCorrectionSpeech,
@@ -13,6 +14,27 @@ import { resolveMacOpen } from "../src/macos-open.js";
 
 describe("InstantRouter", () => {
   const router = new InstantRouter(() => false);
+
+  it("recognizes brief acknowledgments and app context during a task", () => {
+    for (const text of ["可以的呀。", "对对对", "嗯，嗯。", "好的", "可以继续", "好，继续吧"]) {
+      expect(classifyTaskInterjection(text), text).toBe("ack");
+    }
+    for (const text of [
+      "在谷歌里，对对对。", "用谷歌浏览器", "在计算器中", "在 Chrome 里面", "用 Google Chrome", "在 WPS 里",
+    ]) {
+      expect(classifyTaskInterjection(text), text).toBe("steer");
+    }
+  });
+
+  it("leaves stops, corrections, new instructions, questions and continuations on their existing paths", () => {
+    for (const text of [
+      "好，先停一下", "对对对，等等", "别用谷歌浏览器", "不用了", "可以了", "不对，改成 Safari",
+      "在计算器中计算。", "用 WPS 新建文档", "在谷歌里面点第一个", "嗯嗯，切换到地图", "打开 Chrome",
+      "可以吗", "对？", "在谷歌里吗", "用 Chrome？", "继续", "继续吧", "继续把它复制下来", "然后打开地图",
+    ]) {
+      expect(classifyTaskInterjection(text), text).toBeUndefined();
+    }
+  });
 
   it("recognizes only direct single-field requests for the missing-tool check", () => {
     for (const text of ["在地图输入框中输入上海", "请帮我在搜索栏里键入杭州。", "Type Seattle into the Maps search box."]) {

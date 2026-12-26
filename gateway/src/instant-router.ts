@@ -51,6 +51,17 @@ export function isBareContinuation(raw: string): boolean {
   return /^(?:继续|继续吧|接着|继续做|continue|resume)$/i.test(raw.trim().replace(/^[，。！？,.!\s]+|[，。！？,.!\s]+$/g, ""));
 }
 
+export function classifyTaskInterjection(raw: string): "ack" | "steer" | undefined {
+  const text = raw.trim().replace(/\s*[，,。！!]\s*/gu, "");
+  const context = text.replace(/(?:对{1,4}|嗯{1,4}|好|可以|行|是的|没问题|ok)的?[呀啊]?(?:继续吧?)?$/iu, "").trim();
+  if (text && !context) return "ack";
+  // An application qualifier must stand alone. A following command starts its own task.
+  const app = /^(?:在|用)\s*(.+?)(?:里面|里|中|内|上)?$/u.exec(context)?.[1]?.trim();
+  if (app && (isKnownApplication(app) || /^(?:谷歌(?:浏览器)?|浏览器|桌面|Google|GitHub|WPS(?: Office)?)$/iu.test(app))) {
+    return "steer";
+  }
+}
+
 export function isContinuationSpeech(raw: string): boolean {
   const text = raw.trim().replace(/^[，。！？,.!?\s]+/u, "");
   if (!text || isAbortOrCorrectionSpeech(text) || isBareContinuation(text)) return false;

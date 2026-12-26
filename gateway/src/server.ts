@@ -25,6 +25,7 @@ import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, type CommandTiming, type RouteKind } from "./execution-timing.js";
 import {
   InstantRouter,
+  classifyTaskInterjection,
   extractCompletedLeadingClause,
   extractTargetLabelHint,
   isAbortOrCorrectionSpeech,
@@ -419,6 +420,7 @@ type LiveTurn = {
   goal: string;
   reference?: TurnReference;
   toolFirst: boolean;
+  joinedInput?: number;
   ended?: boolean;
   browser?: string;
   leadingKey?: string;
@@ -1142,6 +1144,12 @@ class GatewaySessionConnection {
     this.interimReference = undefined;
     this.interimText = undefined;
     const turn = this.liveTurn;
+    if (turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused) &&
+        classifyTaskInterjection(text) === "ack") {
+      turn.joinedInput = this.inputTurn;
+      this.onOperation?.({ stage: "task.input", turn: this.inputTurn, status: "ack" });
+      return true;
+    }
     if (turn && (!turn.toolFirst || turn.key !== key || turn.reference !== incoming)) turn.reference = undefined;
     if (isBareContinuation(text) || this.uncertainRepeat(text, key)) {
       this.supervisor.touchActivity();
@@ -1193,6 +1201,8 @@ class GatewaySessionConnection {
     const action = url ? undefined : this.routeInstant(text);
     const key = this.turnKey(text, action);
     const turn = this.liveTurn;
+    // A Live echo of this input must share the original task, even with a paraphrased goal.
+    if (turn?.joinedInput === this.inputTurn) return turn.result;
     if (this.uncertainRepeat(text, key)) return Promise.resolve({ status: "skipped_stale", detail: "请先确认上一步是否已提交" });
     // A rejected, interrupted or stale tool-only attempt may be retried even before IDLE.
     if (turn?.key === key && turn.result && (!url || turn.browser === (call.args.appName ?? "")) &&

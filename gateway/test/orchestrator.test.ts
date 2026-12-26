@@ -2613,6 +2613,50 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await waitForCondition(() => live.toolResponses.length === 2);
     });
 
+    it.each(["可以的呀。", "对对对", "嗯嗯", "text", "tool echo"])(
+      "keeps the running desktop task for a brief acknowledgement (%s)", async mode => {
+        const calls = vi.spyOn(cua, "nextTurn").mockResolvedValue(hit(100));
+        run("task", "在计算器中输入 1986 加 35962");
+        const click = await client.waitFor("command.dispatch");
+        if (mode === "text") client.send({ type: "input.text", text: "好的" });
+        else {
+          live.callbacks!.onInterrupted!();
+          say(mode === "tool echo" ? "可以的呀。" : mode);
+          live.callbacks!.onInteractionStatus!("IDLE", mode !== "tool echo");
+          if (mode === "tool echo") run("echo", "帮我算一下这道加法");
+        }
+        await flush();
+        expect(live.textInputs).toEqual([]);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+        await waitForCondition(() => live.toolResponses.length === (mode === "tool echo" ? 2 : 1));
+        expect(live.toolResponses.flat().map(t => t.response.status)).toEqual(mode === "tool echo" ? ["ok", "ok"] : ["ok"]);
+        expect(calls).toHaveBeenCalledTimes(1);
+      });
+
+    it.each(["停一下", "不对，改成点击第二项", "点击第二项", "escape"])(
+      "does not shield a task from stop, correction or replacement after acknowledgement (%s)", async mode => {
+        const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+        run("original", "点击第一项");
+        const first = await client.waitFor("command.dispatch");
+        say("对对对");
+        await flush();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        if (mode === "escape") client.send({ type: "input.nack", scope: "escape", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: 1 });
+        else {
+          say(mode);
+          if (mode.includes("第二项")) run("replacement", "点击第二项");
+        }
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId);
+        if (mode.includes("第二项")) {
+          const second = await client.waitFor("command.dispatch", m => m.op === "ready");
+          expect(second.action).toMatchObject({ point: { x: 200 } });
+          client.send({ type: "command.result", commandId: second.commandId, status: "ok" });
+        }
+        await flush();
+        expect(calls).toHaveBeenCalledTimes(mode.includes("第二项") ? 2 : 1);
+      });
+
     it.each(["text", "speech"])("maintains the current action on bare continue via %s", async source => {
       const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
       const goal = "点击第一行";
