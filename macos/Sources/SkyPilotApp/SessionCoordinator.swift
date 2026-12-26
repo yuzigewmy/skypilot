@@ -508,6 +508,7 @@ public final class SessionCoordinator: ObservableObject {
     private var lastAXLineageID: String?
     private var receiptAction: ReceiptTarget.Operation?
     private var receiptTarget: ReceiptTarget?
+    private var awaitingTaskReceipt = false
     private var receiptWindow: (owner: String, lineage: String)?
     private var receiptInspectionID: String?
     private var lastModelCursorCGPoint: CGPoint?
@@ -1098,6 +1099,7 @@ public final class SessionCoordinator: ObservableObject {
         interactionStatus = .idle
         documentWrite = nil
         activeTaskDescription = nil
+        awaitingTaskReceipt = false
         lastExcludedSyncState = ExcludedWindowSyncState()
         launcherPanel.clearTaskReceipt()
         launcherPanel.updateActivityStatus(status: .idle, activeTask: nil)
@@ -1519,6 +1521,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func emergencyStop() {
+        awaitingTaskReceipt = false
         launcherPanel.clearTaskReceipt()
         lastInterruptionScopeLock.withLock { $0 = .escape }
         actionExecutor.emergencyReleaseAllHeldInputs()
@@ -1609,7 +1612,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     func applicationActivated(pid: pid_t?) {
-        clearReceiptTarget()
+        clearReceiptTarget(keepLauncherReceipt: true)
         clearUserReference(endSpeech: false)
         if let pid, pid != getpid() { launcherPanel.relinquishPromptFocus() }
         guard isSessionActive, let expected = captureScope.target?.pid ?? activeRoutinePID, expected != pid else { return }
@@ -1761,8 +1764,8 @@ public final class SessionCoordinator: ObservableObject {
         }
         let foreground = captureScope == .desktop ? frontmostBundleId() : captureScope.target?.bundleIdentifier
         if captureScope == .desktop, let previous = recentApplications.first, foreground != previous {
-            clearReceiptTarget()
-        } else if let change = frame.changedRect, annotationOverlay.taskReceiptAnchor != nil || receiptTarget != nil {
+            clearReceiptTarget(keepLauncherReceipt: true)
+        } else if let change = frame.changedRect, receiptWindow != nil {
             let rect = frame.multiDisplayLayout?.projectCompositeRectToActiveDisplayLocal(change) ?? change
             let changed = CoordinateMapper.toScreenRect(rect, in: frame.geometry)
             if receiptTarget?.anchor.intersects(changed) == true ||
@@ -1810,6 +1813,7 @@ public final class SessionCoordinator: ObservableObject {
         cancelAllInFlightCommandTasks(keepVisibleReceipt: scope == .pointer)
 
         if scope == .escape {
+            awaitingTaskReceipt = false
             clearUserReference()
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if nowUptime - lastEscapeInterruptionUptime <= 0.5 {
@@ -1916,6 +1920,7 @@ public final class SessionCoordinator: ObservableObject {
 
         case let .sessionStatus(status, activeTask, receipt):
             if let activeTask, activeTask != activeTaskDescription {
+                awaitingTaskReceipt = true
                 clearReceiptTarget()
                 cursorPanel.cancelReturn()
             }
@@ -1923,7 +1928,10 @@ public final class SessionCoordinator: ObservableObject {
             if let receipt, receipt.kind != .paused { documentWrite = nil }
             activeTaskDescription = activeTask
             launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt)
-            if activeTask == nil, let receipt { presentReceipt(receipt) }
+            if activeTask == nil {
+                if awaitingTaskReceipt, let receipt, receipt.text != "已停止" { presentReceipt(receipt) }
+                awaitingTaskReceipt = false
+            }
 
         case let .commandDispatch(payload):
             await handleCommandDispatch(payload)
@@ -2759,12 +2767,12 @@ public final class SessionCoordinator: ObservableObject {
 
     // MARK: - Control Action Execution & Local Confirmation Helpers
 
-    private func clearReceiptTarget() {
+    private func clearReceiptTarget(keepLauncherReceipt: Bool = false) {
         receiptInspectionID = nil
         receiptAction = nil
         receiptTarget = nil
+        if !keepLauncherReceipt || receiptWindow != nil { annotationOverlay.dismissTaskReceipt() }
         receiptWindow = nil
-        annotationOverlay.dismissTaskReceipt()
     }
 
     private func recordReceiptAction(_ id: String, _ action: DesktopAction, verifiedFieldID: Int? = nil) {
@@ -2793,18 +2801,26 @@ public final class SessionCoordinator: ObservableObject {
             receiptTarget = nil
             if annotationOverlay.taskReceiptAnchor == nil { receiptWindow = nil }
         }
-        guard receipt.kind == .success || receipt.kind == .info, let target = receiptTarget, let window = receiptWindow,
-              case let .confirmed(id, summary, label) = target.evidence,
-              id == receipt.commandId, summary == receipt.text else { return }
-        if let scoped = captureScope.target {
-            guard scoped.bundleIdentifier == window.owner, scoped.pid == foregroundPID() else { return }
-        } else if frontmostBundleId() != window.owner { return }
         let display = currentDisplayGeometry
-        annotationOverlay.showTaskReceipt(
-            TaskReceipt(kind: receipt.kind, text: label, commandId: id),
-            anchor: OverlayCoordinateSpace.cgRectToOverlayLocal(target.anchor, in: display),
-            avoiding: launcherAndConfirmationRects.map { OverlayCoordinateSpace.cgRectToOverlayLocal($0, in: display) }
-        )
+        let avoiding = launcherAndConfirmationRects.map { OverlayCoordinateSpace.cgRectToOverlayLocal($0, in: display) }
+        if receipt.kind == .success || receipt.kind == .info, let target = receiptTarget, let window = receiptWindow,
+           case let .confirmed(id, summary, label) = target.evidence,
+           id == receipt.commandId, summary == receipt.text {
+            if let scoped = captureScope.target {
+                guard scoped.bundleIdentifier == window.owner, scoped.pid == foregroundPID() else { return }
+            } else if frontmostBundleId() != window.owner { return }
+            annotationOverlay.showTaskReceipt(
+                TaskReceipt(kind: receipt.kind, text: label, commandId: id),
+                anchor: OverlayCoordinateSpace.cgRectToOverlayLocal(target.anchor, in: display),
+                avoiding: avoiding
+            )
+        }
+        if annotationOverlay.taskReceiptAnchor == nil, launcherPanel.isVisible, !launcherPanel.ignoresMouseEvents,
+           let launcher = avoiding.first {
+            // A task-level result belongs to the launcher, not the changing pixels underneath it.
+            receiptWindow = nil
+            annotationOverlay.showTaskReceipt(receipt, anchor: launcher, avoiding: avoiding)
+        }
         if annotationOverlay.taskReceiptAnchor != nil && !annotationOverlay.isVisible {
             annotationOverlay.orderFrontRegardless()
             refreshExcludedWindowsIfNeeded()

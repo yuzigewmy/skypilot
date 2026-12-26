@@ -468,6 +468,19 @@ struct OverlayGeometryAndLabelTests {
     // MARK: - 6. DesktopAnnotationOverlay
 
     @MainActor
+    @Test("A long result keeps its qualification visible on the second line")
+    func longTaskReceipt() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let text = "已将 12 项写入新文档，未保存"
+        let view = try #require(TaskReceiptView(receipt: TaskReceipt(kind: .success, text: text),
+            anchor: CGRect(x: 340, y: 100, width: 50, height: 50), bounds: bounds, visible: bounds, avoiding: []))
+        let label = try #require(view.card.contentView.subviews.compactMap { $0 as? NSTextField }.first)
+        #expect(label.stringValue == text)
+        #expect(label.maximumNumberOfLines == 2)
+        #expect(label.frame.height >= 36)
+    }
+
+    @MainActor
     private func showReceipt(_ overlay: DesktopAnnotationOverlay) throws -> TaskReceiptView {
         overlay.attachToDisplay(sampleDisplay, primaryScreenHeight: 900)
         overlay.showTaskReceipt(TaskReceipt(kind: .info, text: "已填入「上海」\n未提交", commandId: "field"),

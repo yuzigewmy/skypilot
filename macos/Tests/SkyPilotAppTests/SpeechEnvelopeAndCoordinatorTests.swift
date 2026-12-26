@@ -3637,6 +3637,69 @@ struct SessionCoordinatorClosedLoopTests {
         try await verifyReceipt("manual")
     }
 
+    @Test("A settled desktop task without a verified target shows its actual receipt beside the launcher",
+          arguments: [
+            TaskReceipt(kind: .success, text: "已新建文档，未保存"),
+            TaskReceipt(kind: .info, text: "已处理 2 项，剩余 1 项"),
+            TaskReceipt(kind: .paused, text: "已暂停，等待确认"),
+            TaskReceipt(kind: .error, text: "操作未完成"),
+            TaskReceipt(kind: .info, text: "已停止")
+          ])
+    @MainActor
+    func generalTaskReceipt(_ receipt: TaskReceipt) async throws {
+        let h = makeHarness()
+        let c = h.coordinator
+        try await c.startSession()
+        _ = await h.transport.waitForSentCount(1)
+        let initial = h.transport.sentEnvelopes.count
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 1, captureNtpMs: 1, displayGeneration: 1, geometry: Self.sampleDisplay,
+            widthPx: 1440, heightPx: 900, jpegData: Data([42])
+        ))
+        _ = await h.transport.waitForSentCount(initial + 1)
+        c.launcherPanel.showLauncher(focusPrompt: false)
+        let top = try #require(NSScreen.screens.first?.frame.maxY)
+        c.launcherPanel.setFrameOrigin(CGPoint(x: 180, y: top - 360))
+        func status(_ task: String?, result: TaskReceipt? = nil) async {
+            let state: InteractionStatus = task == nil ? .idle : .inProgress
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: state, activeTask: task, receipt: result))
+            let deadline = ContinuousClock.now + .seconds(1)
+            while c.interactionStatus != state && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(c.interactionStatus == state)
+        }
+        await status("整理材料")
+        c.submitTextPrompt("按日期排列")
+        await status(nil, result: receipt)
+        let overlay = c.annotationOverlay
+        if receipt.text == "已停止" {
+            #expect(overlay.taskReceiptAnchor == nil)
+        } else {
+            #expect(overlay.taskReceiptAnchor != nil)
+            #expect(overlay.dismissHitRectsInOverlay.count == 2)
+            func labels(_ view: NSView) -> [String] {
+                if let field = view as? NSTextField { return [field.stringValue] }
+                return view.subviews.flatMap(labels)
+            }
+            #expect(labels(try #require(overlay.contentView)).contains(receipt.text))
+            c.applicationActivated(pid: 42)
+            #expect(overlay.taskReceiptAnchor != nil)
+            let count = h.transport.sentEnvelopes.count
+            h.capturer.emitFrame(CapturedScreenFrame(
+                frameId: 2, captureNtpMs: 2, displayGeneration: 1, geometry: Self.sampleDisplay,
+                widthPx: 1440, heightPx: 900, jpegData: Data([42]),
+                changedRect: NormalizedRect(x1: 0, y1: 0, x2: 1000, y2: 1000)
+            ))
+            _ = await h.transport.waitForSentCount(count + 1)
+            #expect(overlay.taskReceiptAnchor != nil)
+        }
+        await status("下一项任务")
+        #expect(overlay.taskReceiptAnchor == nil)
+        c.emergencyStop()
+        await status(nil, result: receipt)
+        #expect(overlay.taskReceiptAnchor == nil)
+        await c.shutdown()
+    }
+
     @Test("An outstanding receipt cannot restore a card after switching scope")
     @MainActor
     func lateTaskReceiptAfterScopeChange() async throws {

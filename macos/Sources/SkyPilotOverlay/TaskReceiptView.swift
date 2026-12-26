@@ -88,7 +88,8 @@ final class TaskReceiptView: NSView {
         func place(_ width: CGFloat, _ height: CGFloat) -> CGRect? {
             TaskReceiptLayout.place(target: anchor, size: CGSize(width: width, height: height), visible: visible, avoiding: avoiding)
         }
-        let large = lines.count == 2 && width <= 268 ? place(max(156, width), 56) : nil
+        let wrap = lines.count == 1 && width > 220
+        let large = wrap ? place(268, 56) : (lines.count == 2 && width <= 268 ? place(max(156, width), 56) : nil)
         guard let frame = large ?? place(min(220, width), 32) else { return nil }
         self.anchor = anchor
         self.safe = visible.insetBy(dx: 12, dy: 12)
@@ -103,9 +104,15 @@ final class TaskReceiptView: NSView {
             content.wantsLayer = true
             content.layer?.backgroundColor = NSColor(white: 0.09, alpha: 1).cgColor
         }
-        title.frame = CGRect(x: 34, y: large == nil ? 7 : 29, width: frame.width - 68, height: 18)
+        if wrap && large != nil {
+            title.lineBreakMode = .byWordWrapping
+            title.maximumNumberOfLines = 2
+            title.frame = CGRect(x: 34, y: 9, width: frame.width - 68, height: 38)
+        } else {
+            title.frame = CGRect(x: 34, y: large == nil ? 7 : 29, width: frame.width - 68, height: 18)
+        }
         content.addSubview(title)
-        if large != nil {
+        if large != nil && !wrap {
             let detail = NSTextField(labelWithString: String(lines[1]))
             detail.font = .systemFont(ofSize: 12)
             detail.textColor = .white.withAlphaComponent(0.85)
