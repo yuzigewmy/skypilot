@@ -412,6 +412,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     private let foldOrbMenuItem = NSMenuItem(title: "折叠为迷你悬浮球", action: #selector(handleToggleOrbModeMenu), keyEquivalent: "m")
     private let clearReplyMenuItem = NSMenuItem(title: "清空回复内容", action: #selector(handleDismissReplyClicked), keyEquivalent: "")
     var onSetSingleAppMode: (@MainActor (Bool) -> Void)?
+    var onPromptFocus: (@MainActor () -> Void)?
     var onToggleScreenRecordingVisibility: (@MainActor () -> Void)?
 
     public var onSubmitPrompt: (@MainActor (String) -> Void)?
@@ -746,6 +747,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             self?.toggleOrbCollapse()
         }
         promptEditor.onFocusStateChanged = { [weak self] focused in
+            if focused { self?.onPromptFocus?() }
             self?.updateGlassFocusTint(isFocused: focused)
         }
 

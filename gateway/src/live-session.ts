@@ -27,6 +27,7 @@ export const SKYPILOT_LIVE_SYSTEM_INSTRUCTION = [
   "   - Call clear_screen_annotations once old callouts are no longer relevant.",
   "2. ACCESSIBILITY INSPECTION (when small text, dense menus, or URLs need exact inspection):",
   "   - Call inspect_active_window to read the pruned macOS Accessibility tree of the frontmost window.",
+  "   - For questions about the user's pointer or selected text, call inspect_active_window. Use only this turn's userPoint or selected text. Never infer the user's pointer from the AI cursor. Respect named controls first. Ask to reselect missing text, clarify conflicting references, and never guess a drag endpoint.",
   "3. BACKGROUND DUAL-CURSOR AUTOMATION (when the user asks you to click, type, navigate, or execute a multi-step GUI workflow for them):",
   "   - For purely launching an app or opening a known http(s) URL, call open_application_or_url directly.",
   "   - When asked to click, type, search or perform a GUI workflow, call run_desktop_automation in the same turn, even for one action. Preserve exact app names, URLs, queries, button titles and text to type verbatim in goal.",

@@ -1399,6 +1399,127 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     });
   });
 
+  it.each([
+    ["我鼠标指的这个是什么", false], ["点击这里", false],
+    ["我鼠标指的这个是什么", true], ["解释我选中的这段", true],
+  ] as const)("binds the CUA reference before waiting for its first frame (%s, interrupted %s)", async (next, interrupt) => {
+    const live = new MockLiveAdapter();
+    const cua = new ScriptedCuaAdapter([]);
+    gateway = createGatewayServer({ port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: cua });
+    const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`);
+    client.send({ type: "session.start", sessionId: "ref",
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+    await client.waitFor("session.ready");
+    const goal = "解释我选中的这段";
+    live.callbacks!.onTranscript!({ role: "user", text: goal, final: false });
+    live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation", args: { goal } }]);
+    await client.waitFor("session.status", msg => msg.activeTask === goal);
+    if (interrupt) live.callbacks!.onInterrupted!();
+    live.callbacks!.onTranscript!({ role: "user", text: next, final: false });
+    client.send({ type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+      activeDisplayId: 1, widthPx: 1440, heightPx: 900, jpegBase64: "image", frontmostBundleId: "test.editor" });
+    await waitForCondition(() => live.toolResponses.length === 1);
+    expect(client.drainReceived().filter(msg => msg.type === "command.dispatch")).toEqual([]);
+    expect(live.toolResponses[0]![0]!.response.status).toBe("skipped_stale");
+    expect(cua.requests).toEqual([]);
+    await client.close();
+  });
+
+  it.each(["next request", "different display", "different application", "same scope", "interim to final",
+    "after interruption", "typed replacement", "interrupted Live", "interrupted CUA", "new interim during CUA",
+    "same interim CUA", "interim to final CUA", "named final CUA", "pointer final CUA", "rephrased final CUA"])(
+    "lateReferenceAfterScopeChangeIsDropped (%s)", async change => {
+      const live = new MockLiveAdapter();
+      const cua = new ScriptedCuaAdapter([]);
+      gateway = createGatewayServer({
+        port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: cua,
+        liveFrameMinIntervalMs: 0,
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`);
+      client.send({ type: "session.start", sessionId: "ref",
+        display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } });
+      await client.waitFor("session.ready");
+      const frame = { type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+        activeDisplayId: 1, widthPx: 1440, heightPx: 900, jpegBase64: "image", frontmostBundleId: "test.editor" } as const;
+      client.send(frame);
+      await waitForCondition(() => live.videoFrames.length === 1);
+      const inspect = (id: string) => live.callbacks!.onToolCall!([{ name: "inspect_active_window", id, args: {} }]);
+      const request = (text: string) => live.callbacks!.onTranscript!({ role: "user", text, final: true });
+      const goal = "我鼠标指的这个是什么";
+      const selection = "解释我选中的这段";
+      const sameSelection = ["same interim CUA", "interim to final CUA", "rephrased final CUA"].includes(change);
+      const toolGoal = change === "named final CUA" ? "点击保存" : change === "pointer final CUA" ? goal
+        : change === "rephrased final CUA" ? "解释我选中的这段话" : selection;
+      const interrupt = () => {
+        live.callbacks!.onInterrupted!();
+        live.callbacks!.onInteractionStatus!("IDLE");
+      };
+      if (change === "after interruption") {
+        live.callbacks!.onTranscript!({ role: "user", text: "我鼠标指的", final: false });
+        interrupt();
+        await Promise.resolve();
+        request(goal);
+      } else if (change === "typed replacement") {
+        client.send({ type: "input.text", text: goal });
+        await waitForCondition(() => live.textInputs.length === 1);
+        live.callbacks!.onInteractionStatus!("IDLE");
+        live.callbacks!.onInterrupted!(goal);
+        await Promise.resolve();
+      } else if (change.startsWith("interrupted") || change.endsWith("CUA")) {
+        live.callbacks!.onTranscript!({ role: "user", text: selection, final: false });
+      } else if (change === "interim to final") {
+        live.callbacks!.onTranscript!({ role: "user", text: "我鼠标指的这个", final: false });
+      } else {
+        request(goal);
+        live.callbacks!.onInteractionStatus!("IDLE"); // Qwen can emit IDLE immediately before its tools.
+      }
+      if (change.endsWith("CUA")) {
+        live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation", args: { goal: toolGoal } }]);
+      } else {
+        inspect("pointer");
+      }
+      const first = await client.waitFor("command.dispatch");
+      expect(first.action).toEqual({ kind: "inspect", includeUserReference: true });
+      if (change.startsWith("interrupted")) interrupt();
+      if (change === "new interim during CUA") live.callbacks!.onTranscript!({ role: "user", text: "点击保存", final: false });
+      if (sameSelection) live.callbacks!.onTranscript!({ role: "user", text: selection, final: false });
+      if (change.endsWith("final CUA")) request(toolGoal);
+      if (change === "next request") request("点击保存");
+      if (change === "interim to final") request(goal);
+      if (change === "different display" || change === "different application") {
+        client.send({ ...frame, frameId: 2, captureNtpMs: 3000, ...(change === "different display"
+          ? { displayGeneration: 2, activeDisplayId: 2 } : { frontmostBundleId: "other.app" }) });
+      }
+      const userPoint = { x: 120, y: 233 };
+      const controls = { frameId: 1, displayGeneration: 1, activeDisplayId: 1, bundleId: "test.editor", lineageId: "local",
+        controls: [{ role: "AXButton", title: "查看", bounds: { x1: 105, y1: 195, x2: 192, y2: 251 }, enabled: true }] };
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok", userPoint, axControls: controls,
+        axSnapshot: "[unchanged]\nSelected text: ```\nprivate\n```" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      const response = live.toolResponses[0]![0]!.response;
+      expect(JSON.stringify(response)).not.toMatch(/private|local|axControls/);
+      if (["same scope", "interim to final", "after interruption", "typed replacement"].includes(change)) {
+        expect(response.userPoint).toEqual(userPoint);
+        expect(response.axSnapshot).toContain("查看");
+      } else if (sameSelection) {
+        expect(response.status).toBe("ok");
+        expect(cua.requests[0]?.promptMetadata).toContain("private");
+      } else {
+        expect(response).toMatchObject({ status: "skipped_stale" });
+        expect(response.userPoint).toBeUndefined();
+      }
+      request("点击保存");
+      inspect("name");
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toEqual({ kind: "inspect" });
+      client.send({ type: "command.result", commandId: next.commandId, status: "ok", userPoint,
+        axSnapshot: "[unchanged]\nSelected text: ```\nold client\n```" });
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(live.toolResponses[1]![0]!.response).toEqual({ status: "ok", axSnapshot: "[unchanged]" });
+      expect(cua.requests).toHaveLength(sameSelection ? 1 : 0);
+      await client.close();
+    });
+
   it("resolves Live and CUA annotations from fresh local AX bounds without sending controls to providers", async () => {
     const live = new MockLiveAdapter();
     const name = "draw_screen_annotation";

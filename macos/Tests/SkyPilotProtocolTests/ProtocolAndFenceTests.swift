@@ -57,6 +57,7 @@ struct ProtocolAndFenceTests {
     func reticleWire() throws {
         for json in [
             #"{"kind":"inspect"}"#,
+            #"{"includeUserReference":true,"kind":"inspect"}"#,
             #"{"kind":"inspect","localOnly":true}"#,
             #"{"kind":"inspect","point":{"x":62,"y":800}}"#
         ] {
@@ -66,6 +67,7 @@ struct ProtocolAndFenceTests {
         for json in [
             #"{"type":"media.frame","frameId":7,"captureNtpMs":45,"displayGeneration":3,"widthPx":2,"heightPx":2,"jpegBase64":"YQ==","sentAtNtpMs":91}"#,
             #"{"type":"command.result","commandId":"cmd","status":"ok","actionCompletedAtNtpMs":72}"#,
+            #"{"type":"command.result","commandId":"inspect","status":"ok","userPoint":{"x":123,"y":456}}"#,
             #"{"type":"command.result","commandId":"inspect","status":"ok","reticleJpegBase64":"YQ=="}"#
         ] {
             let data = Data(json.utf8)

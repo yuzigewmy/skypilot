@@ -1680,6 +1680,127 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(try await run(.inspect).reticleJpegBase64 == nil)
     }
 
+    @Test("An inspect cannot disclose a selection from another app or a private window")
+    @MainActor
+    func secureSelectionNeverReturned() async throws {
+        let h = makeHarness()
+        h.coordinator.frontmostBundleId = { "dev.test.Editor" }
+        h.coordinator.referenceWindow = { (42, 77, CGRect(x: 0, y: 0, width: 1440, height: 900)) }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 42, captureNtpMs: 42, displayGeneration: 3, geometry: Self.sampleDisplay,
+            widthPx: 1440, heightPx: 900, jpegData: Data([1])
+        ))
+        _ = await h.transport.waitForSentCount(2)
+        let action = try JSONDecoder().decode(
+            DesktopAction.self, from: Data(#"{"kind":"inspect","includeUserReference":true}"#.utf8)
+        )
+        for (owner, name, selected) in [
+            ("other.app", "Report", "private"), ("dev.test.Editor", "Incognito", "private"),
+            ("dev.test.Editor", "Report", "first"), ("dev.test.Editor", "Report", "second")
+        ] {
+            h.coordinator.axInspectorWithBaseline = { _, _, _, _ in
+                #expect(AXWindowInspector.userReference?.kind == "selection")
+                return ("[unchanged]\nSelected text: ```\n\(selected)\n```", "TREE:\nAXWindow", name, owner, [])
+            }
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "解释我选中的这段", final: true))
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "ref-\(count)", basisFrameId: 42, basisCaptureNtpMs: 42, displayGeneration: 3,
+                op: .ready, intent: "selection", action: action
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            let result = try #require(sent.last?.commandResultValue)
+            if selected == "private" {
+                #expect(result.axSnapshot == nil && result.axControls == nil)
+            } else {
+                #expect(result.axSnapshot == "[unchanged]\nSelected text: ```\n\(selected)\n```")
+            }
+            #expect(result.userPoint == nil)
+        }
+    }
+
+    @Test("The first voice sample and pre-editor point are distinct from the AI cursor and launcher")
+    @MainActor
+    func ignorePointerOverLauncher() async throws {
+        let h = makeHarness()
+        let display = DisplayGeometry(id: 2, originX: -1000, originY: 0, widthPoints: 1000, heightPoints: 800, scaleFactor: 1)
+        let layout = MultiDisplayLayout(displays: [Self.sampleDisplay, display], activeDisplayID: 2, mouseDisplayID: 2)
+        let desktop = CGPoint(x: -715, y: 400)
+        let expected = layout.activeDisplayCGPointToCompositeNormalized(desktop)
+        let window = CGRect(x: -1000, y: 0, width: 1000, height: 800)
+        var samples = 0
+        h.coordinator.frontmostBundleId = { "dev.test.Editor" }
+        h.coordinator.referenceWindow = { (42, 77, window) }
+        h.coordinator.isTopmost = { pid, point, id in pid == 42 && point == desktop && id == 77 }
+        h.coordinator.userPointer = { samples += 1; return desktop }
+        h.coordinator.axInspectorWithBaseline = { _, _, _, _ in
+            ("[unchanged]", "TREE:\nAXWindow", "report", "dev.test.Editor", [])
+        }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 42, captureNtpMs: 42, displayGeneration: 3, geometry: display,
+            widthPx: 1000, heightPx: 932, jpegData: Data([1]), multiDisplayLayout: layout
+        ))
+        _ = await h.transport.waitForSentCount(2)
+        func inspect(_ include: Bool = true) async throws -> CommandResultPayload {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "pointer-\(count)", basisFrameId: 42, basisCaptureNtpMs: 42, displayGeneration: 3,
+                op: .ready, intent: include ? "pointer" : nil, action: .inspect(includeUserReference: include)
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            return try #require(sent.last?.commandResultValue)
+        }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.coordinator.userPointer = { samples += 1; return .zero }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == expected)
+        #expect(samples == 1)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == nil)
+        #expect(samples == 2)
+        h.coordinator.userPointer = { desktop }
+        h.coordinator.launcherPanel.onPromptFocus?()
+        h.coordinator.userPointer = { .zero }
+        h.coordinator.submitTextPrompt("我鼠标指的这个是什么")
+        _ = await h.transport.waitForSentCount(6)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle))
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        #expect(try await inspect().userPoint == expected)
+        h.coordinator.referenceWindow = { (42, 78, window) }
+        #expect(try await inspect().userPoint == nil)
+        h.coordinator.referenceWindow = { (42, 77, window) }
+        h.coordinator.userPointer = { desktop }
+        h.coordinator.isTopmost = { _, _, _ in false }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.coordinator.isTopmost = { _, _, _ in true }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == nil)
+        h.coordinator.userPointer = { CGPoint(x: -200, y: 400) }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle))
+        #expect(try await inspect().userPoint == nil)
+        h.coordinator.userPointer = { desktop }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == expected)
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        #expect(try await inspect().userPoint == nil)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.coordinator.applicationActivated(pid: 43)
+        h.coordinator.referenceWindow = { (43, 78, window) }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == nil)
+        #expect(h.executor.executedActions.isEmpty)
+    }
+
     @Test("Every inspect carries a fresh local AX control list independent of the incremental text")
     @MainActor
     func inspectAXControlsWire() async throws {

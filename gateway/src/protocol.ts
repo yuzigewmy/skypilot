@@ -180,6 +180,7 @@ export const WaitActionSchema = z.object({
 export const InspectActionSchema = z.object({
   kind: z.literal("inspect"),
   localOnly: z.literal(true).optional(),
+  includeUserReference: z.literal(true).optional(),
   point: NormalizedPointSchema.optional(),
 });
 
@@ -449,6 +450,7 @@ export const CommandResultEnvelopeSchema = z.object({
   reticleJpegBase64: z.string().min(1).optional(),
   axSnapshot: z.string().optional(),
   axControls: AXControlsSchema.optional(),
+  userPoint: NormalizedPointSchema.optional(),
   partialTypedText: z.string().optional(),
   newDisplayGeneration: z.number().int().safe().positive().optional(),
 });

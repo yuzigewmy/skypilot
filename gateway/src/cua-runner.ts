@@ -1046,9 +1046,33 @@ function browserChanges(before: string, after: string, point?: NormalizedPoint):
   return hints;
 }
 
+export type UserReference = "pointer" | "selection" | "here" | "destination";
+
+// Classify the user's words, never an inspect tool argument or text they want typed.
+export function requestedReference(request: string): UserReference | undefined {
+  const text = request.trim().replace(/[“「"『][^”」"』]*[”」"』]/gu, "").replace(/[。！？.!?]+$/u, "");
+  if (/^(?:请)?(?:帮我)?(?:输入|键入|填入|搜索|清除|删除|复制|剪切|(?:please )?(?:type|enter|search|select|clear|delete|copy|cut)\b)/iu.test(text)) return;
+  const pointing = /(?:鼠标|光标|指针)(?:当前|现在|正|所)?(?:指[向着的]|停|悬|下|处|位置|所在)|我(?:正|所|在)?指(?:的|向|着)|\b(?:(?:under|near|at) (?:my|the) (?:mouse|pointer|cursor)|I(?:'m| am)? pointing (?:at|to)|am I pointing at)\b/iu;
+  const target = /(?:点击|点一下|双击|按下|(?:^|[，,]\s*)(?:请)?(?:帮我)?点|\bclick )\s*([^，,。.!?（(]+)/iu.exec(request)?.[1];
+  if (target && !/^(?:这|here\b|this\b)/iu.test(target) && !pointing.test(target)) return;
+  if (/拖[动拽]?(?:到(?:那[里儿边]|那一?个)去?|过去)吧?$|\bdrag .+ (?:to )?there$/iu.test(text)) return "destination";
+  if (/^(?:请)?(?:告诉我)?我选中?了什么$|^what did I select$/iu.test(text)) return "selection";
+  const selection = /我?(?:现在|当前|刚才|这段)?(?:选[中取]|我选|所选|划选|选区中?)(?:了?的)?[这那]?(?:段[落话]?|句[子话]?|行|文字|文本|内容)|\b(?:(?:the |my )?selected (?:text|passage|paragraph|content|line|sentence)|(?:my|the) selection|(?:what|text) I (?:have )?selected)\b/iu.exec(text);
+  if (selection) {
+    const before = text.slice(0, selection.index).trim();
+    const after = text.slice(selection.index + selection[0].length).trim();
+    const action = /^(?:请|帮我|把|将)*$/u.test(before) ? after : (before + " " + after).trim();
+    if (/^(?:请|帮我|麻烦|能否|请问)*(?:解释|总结|概括|描述|朗?读|是?什么(?:意思)?|翻译(?:\s*[成为].+)?)(?:一下)?$/u.test(action) ||
+        /^(?:please )?(?:explain|summarize|read|describe|what (?:does mean|is)|translate(?: in(?:to)? .+)?)$/iu.test(action)) return "selection";
+  }
+  if (pointing.test(text)) return "pointer";
+  if (/(?:^|点击|点一下|解释|看[看下]|帮我看)(?:这里|这儿|这个)(?:是什么|是啥|什么意思|怎么用|按钮|图标)?$|\b(?:click here|what(?:'s| is) (?:this|here))$/iu.test(text)) return "here";
+}
+
 export function formatSkydivePromptMetadata(params: {
   frame: RecordedFrame;
   cursorPosition: NormalizedPoint | null;
+  userPoint?: NormalizedPoint;
   heldModifiers?: string[];
   recentCommands: string[];
   visualChanged?: boolean;
@@ -1067,6 +1091,9 @@ export function formatSkydivePromptMetadata(params: {
       : "AI cursor position: not yet positioned on screen",
   ];
 
+  if (params.userPoint) {
+    lines.push(`User pointer position: (${params.userPoint.x}, ${params.userPoint.y}). Use this for the user's pointing gesture. Named controls take priority. Never infer the user's position from the AI cursor.`);
+  }
   lines.push("Held modifiers: " + (params.heldModifiers?.join("+") || "none"));
   if (isBrowser(params.frame, params.initialAxSnapshot)) {
     lines.push("In a multi-tab browser, use ⌘W to close one page. ⌘Q quits the entire browser.");
@@ -1460,6 +1487,8 @@ export class CuaRunner {
 
   public run(params: {
     goal: string;
+    userReference?: UserReference | null;
+    referenceIsCurrent?: () => boolean;
     progress?: DesktopTaskProgress;
     allowPointerRecovery?: boolean;
     allowRenderWaitCredit?: boolean;
@@ -1661,6 +1690,14 @@ export class CuaRunner {
 
       checkVisual?.();
       let initialInspect: CommandResultEnvelope | undefined;
+      const reference = routine || resuming ? undefined : params.userReference === undefined
+        ? requestedReference(userGoal) : params.userReference ?? undefined;
+      const clarify = (summary: string): CuaRunOutcome => ({
+        status: "skipped_stale", summary, receipt: { kind: "info", text: summary }, stepsExecuted, skippedStaleCount,
+      });
+      if (reference === "destination" || params.userReference === null && requestedReference(params.goal) === "destination") {
+        return clarify("请说明要拖到哪里");
+      }
       const prefix = resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText.text : undefined;
       let edit: { requested: string; remaining: string; commandId: string } | undefined;
       if (prefix) {
@@ -1676,8 +1713,14 @@ export class CuaRunner {
           return pause("请确认原输入框和已有内容后继续");
         }
         edit = { requested, remaining: requested.slice(value.length), commandId: inspection.commandId };
-      } else if (!routine && this.autoInspectOnStart && !signal.aborted) {
-        initialInspect = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing);
+      } else if (!routine && (reference || this.autoInspectOnStart) && !signal.aborted) {
+        if (!reference || params.referenceIsCurrent?.() !== false) {
+          initialInspect = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing, reference);
+        }
+        if (reference && initialInspect?.status !== "ok") {
+          signal.throwIfAborted();
+          return clarify(initialInspect?.detail ?? (reference === "selection" ? "请重新选择要解释的内容" : "请指出具体的对象"));
+        }
       }
       const initialAxSnapshot = initialInspect?.axSnapshot;
       if (original?.lineageId && this.ax.current(basisFrame)?.lineageId !== original.lineageId) {
@@ -1712,7 +1755,7 @@ export class CuaRunner {
         axTree = text.startsWith("TREE:") ? tree : undefined;
       };
       observeAX(initialInspect);
-      if (!axTree && isBrowser(basisFrame, initialAxSnapshot) && initialAxSnapshot &&
+      if (!reference && !axTree && isBrowser(basisFrame, initialAxSnapshot) && initialAxSnapshot &&
           (initialAxSnapshot === "[unchanged]" || initialAxSnapshot.startsWith("DIFF:"))) {
         observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
         signal.throwIfAborted();
@@ -1891,7 +1934,7 @@ export class CuaRunner {
               ...request,
               regroundAfterPointer: { goal: params.goal },
               promptMetadata: formatSkydivePromptMetadata({
-                ...context, frame: basisFrame, initialAxSnapshot: undefined, sawStaleInterruption: true,
+                ...context, frame: basisFrame, initialAxSnapshot: undefined, userPoint: undefined, sawStaleInterruption: true,
                 memoryContext: context.memoryContext ?? (bootstrapMemory || undefined),
               }),
               ...(request.screenshot && { screenshot }),
@@ -1925,6 +1968,7 @@ export class CuaRunner {
         promptMetadata: metadataForTurn({
           frame: basisFrame,
           cursorPosition,
+          userPoint: reference ? initialInspect?.userPoint : undefined,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
           partialTypedText: routine ? undefined : prefix ?? this.takePartialTypedText(task?.goal),
@@ -2994,12 +3038,40 @@ export class CuaRunner {
     if (!goal || prefix?.goal === goal) return prefix?.text;
   }
 
+  public async inspectReference(frame: RecordedFrame, reference: UserReference, request: Promise<CommandResultEnvelope>): Promise<CommandResultEnvelope> {
+    // The reference read only covers the pointed control. Never cache it as the whole AX window.
+    const local = new SemanticResolver();
+    const result = await local.inspect(request);
+    const { commandId, axSnapshot, userPoint } = result;
+    const base = { type: "command.result", commandId } as const;
+    const latest = this.getValidLatestFrame();
+    const controls = latest && local.current(latest);
+    if (result.status !== "ok" || latest?.frameId !== frame.frameId || !controls) {
+      return { ...base, status: "skipped_stale" };
+    }
+    const selection = axSnapshot?.match(/(?:^|\n)(Selected text: ```\n[\s\S]+?\n```)$/u)?.[1];
+    if (reference === "selection") {
+      return selection ? { ...base, status: "ok", axSnapshot: selection }
+        : { ...base, status: "skipped_stale", detail: "请重新选择要解释的内容" };
+    }
+    if (reference === "here" && (selection || axSnapshot === "[selection_present]")) {
+      return { ...base, status: "skipped_stale", detail: "请说明是指选中的内容还是鼠标所指的位置" };
+    }
+    if (!userPoint) return { ...base, status: "skipped_stale", detail: "请指出具体的对象" };
+    const hits = controls.controls.filter(({ bounds }) => bounds.x1 <= userPoint.x && userPoint.x <= bounds.x2 &&
+      bounds.y1 <= userPoint.y && userPoint.y <= bounds.y2);
+    const hit = hits.length === 1 && hits[0];
+    return { ...base, status: "ok", userPoint,
+      ...(hit && { axSnapshot: `${hit.role} ${JSON.stringify(hit.title)} @(${userPoint.x},${userPoint.y})` }) };
+  }
+
   private async tryFastInspectSnapshot(
     basisFrame: RecordedFrame,
     outerSignal: AbortSignal,
     timeoutMs: number,
     localOnly = false,
     timing?: ExecutionTiming,
+    reference?: UserReference,
   ): Promise<CommandResultEnvelope | undefined> {
     const inspectController = new AbortController();
     const onOuterAbort = (): void => inspectController.abort();
@@ -3009,13 +3081,16 @@ export class CuaRunner {
 
     try {
       const record = timing?.command();
-      const res = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+      const pending = this.callbacks.dispatchAndAwaitResult({
         onTiming: record && ((stage, status) => record(stage,
           stage === "effectUnknown" && inspectController.signal.aborted && !outerSignal.aborted ? "timeout" : status)),
         basisFrame,
-        action: { kind: "inspect", ...(localOnly ? { localOnly: true } : {}) },
+        action: { kind: "inspect", ...(localOnly ? { localOnly: true } : {}), ...(reference && { includeUserReference: true }) },
+        ...(reference && { intent: reference }),
         signal: inspectController.signal,
-      }));
+      });
+      if (reference) return await this.inspectReference(basisFrame, reference, pending);
+      const res = await this.ax.inspect(pending);
       if (res.status === "ok" && typeof res.axSnapshot === "string" && res.axSnapshot.length > 0) {
         return res;
       }

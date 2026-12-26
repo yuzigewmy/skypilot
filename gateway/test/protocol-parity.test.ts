@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mapCuaCallToDesktopActions } from "../src/cua-runner.js";
 import { OPENAI_CUA_TOOLS, CUA_INPUT_TOOLS } from "../src/openai-cua.js";
-import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema, ServerEnvelopeSchema } from "../src/protocol.js";
+import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema, CommandResultEnvelopeSchema, ServerEnvelopeSchema } from "../src/protocol.js";
 import { LIVE_COPILOT_TOOLS, mapLiveToolCallToDesktopActions } from "../src/tools.js";
 
 const point = { x: 200, y: 200 };
@@ -10,6 +10,18 @@ const rect = { x1: 100, y1: 200, x2: 700, y2: 800 };
 const arc = { center: point, radius: 100, startAngleDeg: 12.5, endAngleDeg: 180 };
 const selection = { kind: "ink", tool: "selection", points: [] };
 const canvas = { kind: "canvas", canvasId: "board", action: "open", title: "Plans", rect };
+
+it("keeps user references optional and independent of inspect reticles", () => {
+  const result = { type: "command.result", commandId: "inspect", status: "ok" };
+  for (const action of [{ kind: "inspect" }, { kind: "inspect", point }, { kind: "inspect", includeUserReference: true }]) {
+    expect(DesktopActionSchema.parse(action)).toEqual(action);
+  }
+  for (const message of [result, { ...result, userPoint: point }]) {
+    expect(CommandResultEnvelopeSchema.parse(message)).toEqual(message);
+  }
+  expect(CommandResultEnvelopeSchema.safeParse({ ...result, userPoint: { x: 1234, y: 5 } }).success).toBe(false);
+  expect(mapCuaCallToDesktopActions("inspect", { includeUserReference: true }).actions).toEqual([{ kind: "inspect" }]);
+});
 
 it("keeps task receipts optional on session.status and independent of Live activity", () => {
   const idle = { type: "session.status", interactionStatus: "IDLE" };

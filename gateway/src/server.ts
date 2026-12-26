@@ -9,12 +9,14 @@ import {
   CuaRunner,
   Gemini4HydrogenCuaAdapter,
   isHighRiskIntent,
+  requestedReference,
   type ConfirmDecisionOutcome,
   type CuaAbortReason,
   type CuaModelAdapter,
   type CuaRunOutcome,
   type DesktopTaskProgress,
   type TaskReceipt,
+  type UserReference,
 } from "./cua-runner.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
@@ -405,9 +407,11 @@ interface ActiveToolCallEntry {
 type InstantResult = Awaited<ReturnType<CuaRunner["openApplicationOrUrl"]>>;
 const correction = /^(?:不对|不是这个|改成|换一?个|wrong one)\s*[，,。！!\s]+\S/iu;
 type FieldRequest = { text: string; check?: AbortController };
+type TurnReference = { kind: UserReference; ended?: boolean };
 type LiveTurn = {
   key: string;
   goal: string;
+  reference?: TurnReference;
   toolFirst: boolean;
   ended?: boolean;
   browser?: string;
@@ -451,6 +455,7 @@ class GatewaySessionConnection {
   private liveTurn?: LiveTurn;
   private earlyClauseTurn?: LiveTurn;
   private interimText?: string;
+  private interimReference?: TurnReference;
   private interimAborted = false;
   private interruptedTurn?: Pick<LiveTurn, "key" | "goal" | "toolFirst">;
   private liveInputHeld = false;
@@ -734,6 +739,7 @@ class GatewaySessionConnection {
       this.interruptedTurn = interrupted ? { key, goal, toolFirst } : undefined;
     }
     this.interimText = undefined;
+    this.interimReference = undefined;
     this.liveTurn?.controller?.abort();
     this.liveTurn = undefined;
     this.earlyClauseTurn = undefined;
@@ -881,7 +887,10 @@ class GatewaySessionConnection {
     const finish = this.beginAutomation(turn.goal);
     let receipt: TaskReceipt | undefined;
     const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
-    const taskPromise = this.ensureCuaRunner().runner.run({ ...params, progress }, timing);
+    const reference = this.currentReference();
+    const taskPromise = this.ensureCuaRunner().runner.run({
+      ...params, progress, referenceIsCurrent: () => this.currentReference() === reference,
+    }, timing);
     turn.result = this.activeAutomationPromise = taskPromise;
     try {
       const outcome = await taskPromise;
@@ -942,6 +951,8 @@ class GatewaySessionConnection {
     }
     this.interimAborted = false;
     this.interimText = text;
+    const kind = requestedReference(text);
+    if (kind !== this.interimReference?.kind) this.interimReference = kind && { kind };
     if (this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
       if (isContinuationSpeech(text)) this.pendingContinuationSteering = this.liveTurn;
       return;
@@ -1056,8 +1067,12 @@ class GatewaySessionConnection {
       if (!alreadyAborted) this.abortActiveLiveAndCuaTasks(text);
       return !correction.test(text);
     }
+    const kind = requestedReference(text);
+    const incoming = speech && this.interimReference?.kind === kind ? this.interimReference : undefined;
+    this.interimReference = undefined;
     this.interimText = undefined;
     const turn = this.liveTurn;
+    if (turn && (!turn.toolFirst || turn.key !== key || turn.reference !== incoming)) turn.reference = undefined;
     if (isBareContinuation(text) || this.uncertainRepeat(text, key)) {
       this.supervisor.touchActivity();
       if (turn?.progress?.paused === "uncertain") {
@@ -1088,6 +1103,7 @@ class GatewaySessionConnection {
     }
 
     const next = this.newTurn(text, key);
+    next.reference = incoming ?? (kind && { kind });
     this.trackFieldRequest(text);
     this.trackActionRequest(action ? undefined : text);
     if (!action) return false;
@@ -1487,6 +1503,11 @@ class GatewaySessionConnection {
           }
           this.pendingCommands.delete(msg.commandId);
           clearTimeout(pending.timer);
+          if (pending.action.kind === "inspect" && !pending.action.includeUserReference) {
+            // Older clients appended selected text to every changed tree.
+            if (msg.axSnapshot) msg.axSnapshot = msg.axSnapshot.split("\nSelected text: ```\n", 1)[0];
+            delete msg.userPoint;
+          }
           pending.resolve(msg);
         }
         for (const [confirmId, confirmEntry] of this.pendingConfirms) {
@@ -1680,6 +1701,12 @@ class GatewaySessionConnection {
           },
           onInterrupted: (replacementText) => {
             this.speculativeHoverController?.abort();
+            this.interimReference = undefined;
+            const turn = this.liveTurn;
+            if (turn?.reference) {
+              // A typed replacement can arrive after IDLE was queued for the interrupted audio.
+              turn.reference = replacementText === turn.goal ? { kind: turn.reference.kind } : undefined;
+            }
             if (replacementText) {
               this.cuaRunner?.stopPointerRecovery();
               this.trackFieldRequest(replacementText);
@@ -1696,6 +1723,9 @@ class GatewaySessionConnection {
             this.lastLiveStatus = interactionStatus;
             if (interactionStatus === "IDLE") {
               if (this.liveTurn?.toolFirst) this.liveTurn.ended = true;
+              // Qwen delivers this turn's tools immediately after IDLE.
+              const reference = this.currentReference();
+              if (reference) queueMicrotask(() => { reference.ended = true; });
               if (this.fieldRequest && !this.fieldRequest.check) {
                 if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
                   this.trackActionRequest();
@@ -1797,6 +1827,10 @@ class GatewaySessionConnection {
     }
   }
 
+  private currentReference(): TurnReference | undefined {
+    return this.interimText === undefined ? this.liveTurn?.reference : this.interimReference;
+  }
+
   private async handleLiveToolCall(
     call: LiveToolCall,
     toolEntry: ActiveToolCallEntry,
@@ -1866,6 +1900,8 @@ class GatewaySessionConnection {
         return;
       }
 
+      const token = this.currentReference();
+      const reference = token?.ended ? undefined : token?.kind;
       if (call.name === "run_desktop_automation") {
         const goal =
           typeof call.args.goal === "string" && call.args.goal.trim().length > 0
@@ -1877,9 +1913,15 @@ class GatewaySessionConnection {
             : undefined;
 
         const key = this.turnKey(goal);
-        if (prior || this.liveTurn?.key !== key || this.liveTurn.result) this.newTurn(goal, key, true, prior);
+        if (prior || this.liveTurn?.key !== key || this.liveTurn.result) {
+          // A tool can start before the last interim and final transcript of this same utterance.
+          const interim = this.interimReference;
+          this.newTurn(goal, key, true, prior).reference = token;
+          this.interimReference = interim;
+        }
         const { receipt: _receipt, ...outcome } = await this.runDesktopTask(call.id, {
           goal,
+          userReference: reference ?? null,
           maxSteps,
           allowPointerRecovery: this.execution?.recoverPointer,
           signal: toolEntry.controller.signal,
@@ -1936,14 +1978,18 @@ class GatewaySessionConnection {
 
       if (call.name === "inspect_active_window") {
         const frame = this.fence.latestFrame();
-        const result = await this.ensureCuaRunner().runner.ax.inspect(this.dispatchActionAndAwaitResult({
+        const runner = this.ensureCuaRunner().runner;
+        const include = frame && reference && reference !== "destination" ? reference : undefined;
+        const pending = this.dispatchActionAndAwaitResult({
           onTiming: toolEntry.timing?.command(0, 0),
           basisFrameId: frame?.frameId ?? 0,
           basisCaptureNtpMs: frame?.captureNtpMs ?? 0,
           displayGeneration: frame?.displayGeneration ?? 0,
-          action: { kind: "inspect" },
+          action: { kind: "inspect", ...(include && { includeUserReference: true }) },
+          ...(include && { intent: include }),
           signal: toolEntry.controller.signal,
-        }));
+        });
+        const result = include && frame ? await runner.inspectReference(frame, include, pending) : await runner.ax.inspect(pending);
         if (canSendToolResponse()) {
           await this.supervisor.sendToolResponse([
             {
@@ -1954,6 +2000,7 @@ class GatewaySessionConnection {
                 ...(result.axSnapshot !== undefined
                   ? { axSnapshot: result.axSnapshot }
                   : {}),
+                ...(include && result.userPoint && { userPoint: result.userPoint }),
                 ...(result.detail ? { detail: result.detail } : {}),
               },
             },
@@ -2107,10 +2154,13 @@ class GatewaySessionConnection {
       };
     }
 
+    const include = params.action.kind === "inspect" && params.action.includeUserReference;
+    const reference = include && this.currentReference();
+    if (include && !reference) return { type: "command.result", commandId, status: "skipped_stale" };
     if (isMutatingAction(params.action)) this.cuaRunner?.ax.invalidate();
     // Native cancellation also releases held input. Drop only a speculative read's local waiter.
     const discardLocal = params.discardLocal && params.action.kind === "inspect" && params.action.localOnly;
-    return await new Promise<CommandResultEnvelope>((resolve) => {
+    const result = await new Promise<CommandResultEnvelope>((resolve) => {
       const cleanupAbort = (): void => {
         params.signal?.removeEventListener("abort", onAbort);
       };
@@ -2212,6 +2262,8 @@ class GatewaySessionConnection {
         action: params.action,
       });
     });
+    if (reference && this.currentReference() !== reference) return { type: "command.result", commandId, status: "skipped_stale" };
+    return result;
   }
 
   private async dispatchConfirmAndAwaitDecision(params: {

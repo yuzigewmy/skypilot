@@ -455,7 +455,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
     case release
     case angle(degrees: Double)
     case wait(milliseconds: Int)
-    case inspect(localOnly: Bool = false, point: NormalizedPoint? = nil)
+    case inspect(localOnly: Bool = false, point: NormalizedPoint? = nil, includeUserReference: Bool = false)
     case confirm(
         confirmId: String,
         point: NormalizedPoint,
@@ -581,6 +581,7 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case degrees
         case milliseconds
         case localOnly
+        case includeUserReference
         case confirmId
         case title
         case timeoutMs
@@ -712,7 +713,8 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case .inspect:
             self = .inspect(
                 localOnly: try container.decodeIfPresent(Bool.self, forKey: .localOnly) ?? false,
-                point: try container.decodeIfPresent(NormalizedPoint.self, forKey: .point)
+                point: try container.decodeIfPresent(NormalizedPoint.self, forKey: .point),
+                includeUserReference: try container.decodeIfPresent(Bool.self, forKey: .includeUserReference) ?? false
             )
 
         case .confirm:
@@ -881,8 +883,9 @@ public enum DesktopAction: Codable, Sendable, Equatable {
         case let .wait(milliseconds):
             try container.encode(milliseconds, forKey: .milliseconds)
 
-        case let .inspect(localOnly, point):
+        case let .inspect(localOnly, point, includeUserReference):
             if localOnly { try container.encode(true, forKey: .localOnly) }
+            if includeUserReference { try container.encode(true, forKey: .includeUserReference) }
             try container.encodeIfPresent(point, forKey: .point)
 
         case let .confirm(confirmId, point, title, timeoutMs):
@@ -1034,6 +1037,7 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
     public let detail: String?
     public let axSnapshot: String?
     public let axControls: AXControlSnapshot?
+    public let userPoint: NormalizedPoint?
     public let newDisplayGeneration: Int?
     public let partialTypedText: String?
     public let actionCompletedAtNtpMs: Int64?
@@ -1045,6 +1049,7 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
         detail: String? = nil,
         axSnapshot: String? = nil,
         axControls: AXControlSnapshot? = nil,
+        userPoint: NormalizedPoint? = nil,
         newDisplayGeneration: Int? = nil,
         partialTypedText: String? = nil,
         actionCompletedAtNtpMs: Int64? = nil,
@@ -1055,6 +1060,7 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
         self.detail = detail
         self.axSnapshot = axSnapshot
         self.axControls = axControls
+        self.userPoint = userPoint
         self.newDisplayGeneration = newDisplayGeneration
         self.partialTypedText = partialTypedText
         self.actionCompletedAtNtpMs = actionCompletedAtNtpMs
@@ -1127,7 +1133,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
 
     public static func commandResult(_ payload: CommandResultPayload) -> ClientEnvelope {
         if payload.newDisplayGeneration != nil || payload.partialTypedText != nil || payload.axControls != nil
-            || payload.actionCompletedAtNtpMs != nil || payload.reticleJpegBase64 != nil {
+            || payload.actionCompletedAtNtpMs != nil || payload.reticleJpegBase64 != nil || payload.userPoint != nil {
             return .commandResultPayload(payload)
         }
         return .commandResult(
@@ -1243,6 +1249,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case detail
         case axSnapshot
         case axControls
+        case userPoint
         case newDisplayGeneration
         case partialTypedText
         case actionCompletedAtNtpMs
@@ -1411,6 +1418,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     detail: try container.decodeIfPresent(String.self, forKey: .detail),
                     axSnapshot: try container.decodeIfPresent(String.self, forKey: .axSnapshot),
                     axControls: try container.decodeIfPresent(AXControlSnapshot.self, forKey: .axControls),
+                    userPoint: try container.decodeIfPresent(NormalizedPoint.self, forKey: .userPoint),
                     newDisplayGeneration: newDisplayGeneration,
                     partialTypedText: try container.decodeIfPresent(String.self, forKey: .partialTypedText),
                     actionCompletedAtNtpMs: try container.decodeIfPresent(Int64.self, forKey: .actionCompletedAtNtpMs),
@@ -1510,6 +1518,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.detail, forKey: .detail)
             try container.encodeIfPresent(payload.axSnapshot, forKey: .axSnapshot)
             try container.encodeIfPresent(payload.axControls, forKey: .axControls)
+            try container.encodeIfPresent(payload.userPoint, forKey: .userPoint)
             try container.encodeIfPresent(payload.newDisplayGeneration, forKey: .newDisplayGeneration)
             try container.encodeIfPresent(payload.partialTypedText, forKey: .partialTypedText)
             try container.encodeIfPresent(payload.actionCompletedAtNtpMs, forKey: .actionCompletedAtNtpMs)

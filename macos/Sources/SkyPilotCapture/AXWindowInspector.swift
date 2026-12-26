@@ -8,6 +8,7 @@ import SkyPilotProtocol
 public enum AXWindowInspector {
     // Observe only elements already read by the current inspection. Never put values in AXControl.
     @TaskLocal package static var onReceiptElement: (@Sendable (RawAXNode, CGRect, Int) -> Void)?
+    @TaskLocal package static var userReference: (pid: pid_t, window: CGRect, point: CGPoint?, kind: String, privateTitles: [String])?
     private static let listRoles: Set<String> = ["AXList", "AXRow", "AXTable", "AXGrid", "AXOutline", "AXLink"]
 
     struct ManualAXCacheKey: Hashable, Sendable {
@@ -134,6 +135,23 @@ public enum AXWindowInspector {
     }
 
     // MARK: - Public API
+
+    // WindowServer identity at the start of the request. Sampling never walks the AX tree.
+    @MainActor
+    package static func referenceWindow() -> (pid: pid_t, id: CGWindowID, bounds: CGRect)? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, isValidTargetProcess(pid: pid),
+              let windows = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+              ) as? [[String: Any]],
+              let window = windows.first(where: {
+                ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+                    $0[kCGWindowLayer as String] as? Int == 0 && isVisibleApplicationWindow($0)
+              }),
+              let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+              let raw = window[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: raw) else { return nil }
+        return (pid, id, bounds)
+    }
 
     package enum ClickIssue: Error, Equatable {
         case disabled
@@ -275,6 +293,7 @@ public enum AXWindowInspector {
         }
 
         let pid = frontApp.pid
+        if let userReference, userReference.pid != pid { return unavailable("[no_window_on_display]") }
         guard isValidTargetProcess(pid: pid) else {
             return unavailable("[frontmost_is_skypilot]")
         }
@@ -298,11 +317,51 @@ public enum AXWindowInspector {
         guard let targetRootElement = resolveTargetWindowOrApplicationRoot(
             appElement: appElement,
             targetDisplay: scopedDisplay,
-            lockedWindow: lockedCrop?.window
+            lockedWindow: lockedCrop?.window ?? userReference?.window
         ) else {
             return unavailable("[no_window_on_display]")
         }
         _ = AXUIElementSetMessagingTimeout(targetRootElement, messagingTimeoutSeconds)
+
+        // A reference is a single read against the original focused window. Keep its text out of
+        // the canonical TREE/DIFF baseline and avoid reading values in unrelated controls.
+        if let reference = userReference {
+            var aborted = false
+            guard let window = copyAXElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString, aborted: &aborted),
+                  CFEqual(window, targetRootElement) else { return unavailable("[no_window_on_display]") }
+            let title = copyStringAttribute(window, attribute: kAXTitleAttribute as CFString, aborted: &aborted) ?? ""
+            guard !aborted, !reference.privateTitles.contains(where: title.localizedCaseInsensitiveContains) else {
+                return unavailable("[no_window_on_display]")
+            }
+            let lineage = "\(pid):\(frontApp.launchTime ?? 0):\(CFHash(window)):\(title)"
+            var controls: [AXControl] = []
+            var lines: [String] = []
+            if reference.kind != "pointer" {
+                lines = extractFocusedElementAndSelectedTextLines(
+                    appElement: appElement, targetWindow: window, displayGeometry: displayGeometry,
+                    multiDisplayLayout: multiDisplayLayout, targetPID: pid
+                )
+            }
+            if let point = reference.point {
+                var hit: AXUIElement?
+                guard AXUIElementCopyElementAtPosition(appElement, Float(point.x), Float(point.y), &hit) == .success,
+                      let hit, belongsToTarget(hit, pid: pid),
+                      let owner = copyAXElementAttribute(hit, attribute: kAXWindowAttribute as CFString, aborted: &aborted),
+                      CFEqual(owner, window),
+                      let role = copyStringAttribute(hit, attribute: kAXRoleAttribute as CFString, aborted: &aborted),
+                      !isSecureTextField(hit, role: role, aborted: &aborted) else { return unavailable("[no_window_on_display]") }
+                let label = copyStringAttribute(hit, attribute: kAXTitleAttribute as CFString, aborted: &aborted)
+                guard !sensitiveReference(referenceLabel(hit, title: label, aborted: &aborted)), !aborted else {
+                    return unavailable("[no_window_on_display]")
+                }
+                if let bounds = copyElementBounds(hit, aborted: &aborted) {
+                    _ = projectElement(bounds, role: role, title: label.map { String($0.prefix(80)) },
+                                       enabled: copyBoolAttribute(hit, attribute: kAXEnabledAttribute as CFString, aborted: &aborted) ?? true,
+                                       in: displayGeometry, multiDisplayLayout: multiDisplayLayout, controls: &controls)
+                }
+            }
+            return (lines.joined(separator: "\n"), previousSnapshot ?? "", lineage, frontApp.bundleIdentifier, controls)
+        }
 
         let clampedMaxDepth = max(0, maxDepth)
         let clampedMaxNodes = max(1, maxNodes)
@@ -1159,6 +1218,25 @@ public enum AXWindowInspector {
         return CGRect(origin: origin, size: size)
     }
 
+    private static func referenceLabel(_ element: AXUIElement, title: String?, aborted: inout Bool) -> String {
+        let labels = [title, copyStringAttribute(element, attribute: kAXIdentifierAttribute as CFString, aborted: &aborted),
+                      copyStringAttribute(element, attribute: kAXDescriptionAttribute as CFString, aborted: &aborted),
+                      copyStringAttribute(element, attribute: kAXPlaceholderValueAttribute as CFString, aborted: &aborted)]
+        return labels.compactMap { $0 }.joined(separator: " ")
+    }
+
+    private static func sensitiveReference(_ text: String) -> Bool {
+        text.range(of: #"密码|口令|验证码|校验码|安全(?:代)?码|动态码|一次性代码|密钥|令牌|私钥|银行卡|信用卡|身份证|password|passcode|otp|pin\b|secret|token|api.?key|(?:verification|security|one.time).?code|credit.?card|[•●]|^\d{4,8}$"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func selectionFooter(role: String, subrole: String?, label: String, selectedText: @autoclosure () -> String?) -> String? {
+        guard !isSecureTextField(role: role, subrole: subrole), !sensitiveReference(label),
+              let text = selectedText()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, !sensitiveReference(text) else { return nil }
+        return "Selected text: ```\n\(text.prefix(400))\n```"
+    }
+
     /// Formats Skydive `ComputerUseCore.AccessibilityTreePresentation` footer lines:
     /// - `The focused UI element is <Role> "<Title>" @(x,y)`
     /// - `Selected text: ```...````
@@ -1200,7 +1278,26 @@ public enum AXWindowInspector {
             attribute: kAXRoleAttribute as CFString,
             aborted: &aborted
         ) ?? "AXElement"
-        if isSecureTextField(focusedElem, role: role, aborted: &aborted) { return [] }
+        let subrole = copyStringAttribute(focusedElem, attribute: kAXSubroleAttribute as CFString, aborted: &aborted)
+        if isSecureTextField(role: role, subrole: subrole) { return [] }
+        if let reference = userReference {
+            if reference.kind == "here" {
+                var range = CFRange()
+                guard let raw = copyRawAttribute(focusedElem, attribute: kAXSelectedTextRangeAttribute as CFString, aborted: &aborted),
+                      CFGetTypeID(raw) == AXValueGetTypeID(),
+                      AXValueGetValue(unsafeDowncast(raw, to: AXValue.self), .cfRange, &range), range.length > 0,
+                      let point = reference.point,
+                      copyElementBounds(focusedElem, aborted: &aborted)?.contains(point) == false else { return [] }
+                return ["[selection_present]"]
+            }
+            let label = copyStringAttribute(focusedElem, attribute: kAXTitleAttribute as CFString, aborted: &aborted)
+            let field = referenceLabel(focusedElem, title: label, aborted: &aborted)
+            guard reference.kind == "selection", !aborted,
+                  let footer = selectionFooter(role: role, subrole: subrole, label: field, selectedText:
+                    copyStringAttribute(focusedElem, attribute: kAXSelectedTextAttribute as CFString, aborted: &aborted)
+                  ) else { return [] }
+            return ["The focused UI element is \(role)", footer]
+        }
         let title = copyStringAttribute(
             focusedElem,
             attribute: kAXTitleAttribute as CFString,
@@ -1225,18 +1322,6 @@ public enum AXWindowInspector {
             focusDesc += " @(\(center.x),\(center.y))"
         }
         lines.append(focusDesc)
-
-        if let selectedText = copyStringAttribute(
-            focusedElem,
-            attribute: kAXSelectedTextAttribute as CFString,
-            aborted: &aborted
-        ) {
-            let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                let bounded = String(trimmed.prefix(400))
-                lines.append("Selected text: ```\n\(bounded)\n```")
-            }
-        }
 
         return lines
     }
