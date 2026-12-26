@@ -3116,6 +3116,74 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(calls).toHaveBeenCalledTimes(mode === "new request" ? 2 : 1);
     });
 
+    it.each(["spoken only", "real action", "stopped", "question", "failed", "mixed tools"])(
+      "distinguishes inspecting the active window from taking the requested action (%s)", async mode => {
+        say(mode === "question" ? "怎么点击第一个结果？" : "点击第一个结果");
+        live.callbacks!.onInteractionStatus!("IDLE", false, undefined, mode !== "mixed tools");
+        live.callbacks!.onToolCall!([{ id: "look", name: "inspect_active_window", args: {} }]);
+        const inspect = await client.waitFor("command.dispatch");
+        expect(inspect.action.kind).toBe("inspect");
+        client.send({ type: "command.result", commandId: inspect.commandId, status: mode === "failed" ? "blocked_safety" : "ok",
+          axSnapshot: 'TREE:\nAXWindow "Demo"' });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(cua.requests).toHaveLength(0);
+        if (mode === "stopped") say("停一下");
+        live.callbacks!.onInteractionStatus!("IN_PROGRESS");
+        live.callbacks!.onInteractionStatus!("IDLE", mode !== "real action");
+        if (mode === "real action") run("do", "点击第一个结果");
+        await flush();
+        if (mode === "spoken only" || mode === "real action") {
+          await waitForCondition(() => cua.requests.length === 1, 300);
+          await oneReceipt();
+          live.callbacks!.onInteractionStatus!("IDLE", true);
+          await flush();
+          expect(cua.requests).toHaveLength(1);
+        } else expect(cua.requests).toHaveLength(0);
+      });
+
+    it("does not report a zero-action desktop request as successful to Live", async () => {
+      say("点击第一个结果");
+      run("empty", "点击第一个结果");
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(live.toolResponses[0]![0]!.response).toMatchObject({ status: "not_executed", stepsExecuted: 0 });
+      expect((await oneReceipt()).receipt?.text).toBe("未执行桌面操作");
+      run("repeat", "点击第一个结果");
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(live.toolResponses[1]![0]!.response.status).toBe("not_executed");
+      expect(cua.requests).toHaveLength(1);
+    });
+
+    it("does not retry a blocked inspection when the transcript arrives after the reply", async () => {
+      live.callbacks!.onInterrupted!();
+      live.callbacks!.onInteractionStatus!("IDLE", false, undefined, true);
+      live.callbacks!.onToolCall!([{ id: "look", name: "inspect_active_window", args: {} }]);
+      const inspect = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: inspect.commandId, status: "blocked_safety" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      live.callbacks!.onInteractionStatus!("IDLE", false);
+      live.callbacks!.onTranscript!({ role: "user", text: "点击第一个结果", final: true, completedWithoutTools: true });
+      await flush();
+      expect(cua.requests).toHaveLength(0);
+    });
+
+    it.each(["blocked", "escape", "pointer", "ok"])(
+      "handles a transcript between inspection and a spoken follow-up (%s)", async mode => {
+        live.callbacks!.onInterrupted!();
+        live.callbacks!.onInteractionStatus!("IDLE", false, undefined, true);
+        live.callbacks!.onToolCall!([{ id: "look", name: "inspect_active_window", args: {} }]);
+        const inspect = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: inspect.commandId, status: mode === "blocked" ? "blocked_safety" : "ok" });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        if (mode === "escape" || mode === "pointer") {
+          client.send({ type: "input.nack", scope: mode, revision: 1, latestValidFrameId: 1, observedAtNtpMs: 2010 });
+          await flush();
+        }
+        say("点击第一个结果");
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        await flush();
+        expect(cua.requests).toHaveLength(mode === "ok" ? 1 : 0);
+      });
+
     it.each(["text", "speech"])("checks a missed explicit field request once on a new frame (%s)", async source => {
       const goal = "在地图输入框中输入上海";
       if (source === "text") {

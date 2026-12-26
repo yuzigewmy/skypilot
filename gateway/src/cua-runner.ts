@@ -1708,7 +1708,7 @@ export class CuaRunner {
           if (receipt.kind === "success") return { status: "ok", summary: receipt.text, receipt, ...counts };
           // A completed model turn can be a no-op, including an already populated field.
           const summary = "未执行桌面操作";
-          return { status: "ok", summary, receipt: { kind: "info", text: summary }, ...counts };
+          return { status: "ok", executed: false, summary, receipt: { kind: "info", text: summary }, ...counts };
         }
         const summary = progress && reportActionOnly ? progress.text : reply ?? progress?.text ??
           (guiActionsExecuted ? "桌面操作已结束" : "未执行桌面操作");

@@ -427,6 +427,10 @@ type LiveTurn = {
   toolQuestionId?: string;
 };
 
+function desktopToolResponse({ receipt, searchStopped, executed, ...response }: InstantResult & { executed?: boolean }) {
+  return executed === false ? { ...response, status: "not_executed" } : response;
+}
+
 function openReceipt(result: InstantResult): TaskReceipt {
   return result.receipt ?? (result.status === "ok"
     ? { kind: "info", text: "已请求打开页面" }
@@ -461,6 +465,8 @@ class GatewaySessionConnection {
   private interimText?: string;
   private interimReference?: TurnReference;
   private interimAborted = false;
+  private inputTurn = 0;
+  private inspectedTurn?: number;
   private speechInvalidated = false;
   private interruptedTurn?: Pick<LiveTurn, "key" | "goal" | "toolFirst">;
   private liveInputHeld = false;
@@ -1473,6 +1479,7 @@ class GatewaySessionConnection {
       }
 
       case "input.text": {
+        this.inputTurn++;
         this.speechInvalidated = true;
         const routine = parseRoutineCommand(msg.text);
         const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
@@ -1744,13 +1751,14 @@ class GatewaySessionConnection {
             });
             if (role === "user") {
               if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
-              else if (!completedWithoutTools || !this.speechInvalidated) {
+              else if (!this.speechInvalidated || (!completedWithoutTools && this.inspectedTurn !== this.inputTurn) || isAbortOrCorrectionSpeech(text)) {
                 this.handleLiveTranscript(text, afterDesktopTool);
                 if (completedWithoutTools) this.checkMissedRequest(true);
               }
             }
           },
           onInterrupted: (replacementText) => {
+            if (replacementText === undefined) this.inputTurn++;
             this.speechInvalidated = replacementText !== undefined;
             this.speculativeHoverController?.abort();
             if (this.earlyClauseTurn?.finishOpen) this.clearTurn();
@@ -1772,7 +1780,7 @@ class GatewaySessionConnection {
               type: "voice.interrupted",
             });
           },
-          onInteractionStatus: (interactionStatus, completedWithoutTools, toolQuestionId) => {
+          onInteractionStatus: (interactionStatus, completedWithoutTools, toolQuestionId, inspectOnly) => {
             this.lastLiveStatus = interactionStatus;
             const early = this.earlyClauseTurn;
             if (interactionStatus === "IN_PROGRESS" && early?.toolQuestionId && early.toolQuestionId !== toolQuestionId) {
@@ -1783,7 +1791,8 @@ class GatewaySessionConnection {
               // Qwen delivers this turn's tools immediately after IDLE.
               const reference = this.currentReference();
               if (reference) queueMicrotask(() => { reference.ended = true; });
-              if (this.checkMissedRequest(completedWithoutTools)) return;
+              if (inspectOnly) this.inspectedTurn = this.inputTurn;
+              else if (this.checkMissedRequest(completedWithoutTools)) return;
               if (early && this.pendingContinuationSteering === early) {
                 if (toolQuestionId) early.toolQuestionId = toolQuestionId;
                 // Qwen emits IDLE immediately before dispatching this response's tool calls.
@@ -1889,15 +1898,17 @@ class GatewaySessionConnection {
     try {
       const instant = this.matchLiveTool(call, toolEntry.controller.signal, toolEntry.timing);
       if (instant) {
-        const { receipt: _receipt, searchStopped: _searchStopped, ...response } = await instant;
+        const response = desktopToolResponse(await instant);
         if (canSendToolResponse()) {
           await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
         }
         return;
       }
 
-      if (!this.fieldRequest?.check) this.trackFieldRequest();
-      if (!this.actionRequest?.check) this.trackActionRequest();
+      if (call.name !== "inspect_active_window") {
+        if (!this.fieldRequest?.check) this.trackFieldRequest();
+        if (!this.actionRequest?.check) this.trackActionRequest();
+      }
       const prior = this.pendingContinuationSteering;
       if (prior && (call.name === "run_desktop_automation" || call.name === "open_application_or_url")) {
         const ready = await this.canContinue(prior, toolEntry.controller.signal);
@@ -1968,7 +1979,7 @@ class GatewaySessionConnection {
           if (request && isFillWithoutEnter(request)) turn.progress = { ...turn.progress, goal: request };
           this.interimReference = interim;
         }
-        const { receipt: _receipt, ...outcome } = await this.runDesktopTask(call.id, {
+        const outcome = await this.runDesktopTask(call.id, {
           goal,
           userReference: reference ?? null,
           maxSteps,
@@ -1981,7 +1992,7 @@ class GatewaySessionConnection {
             {
               id: call.id,
               name: call.name,
-              response: outcome,
+              response: desktopToolResponse(outcome),
             },
           ]);
         }
@@ -2026,6 +2037,7 @@ class GatewaySessionConnection {
       }
 
       if (call.name === "inspect_active_window") {
+        const inputTurn = this.inputTurn;
         const frame = this.fence.latestFrame();
         const runner = this.ensureCuaRunner().runner;
         const include = frame && reference && reference !== "destination" ? reference : undefined;
@@ -2039,6 +2051,11 @@ class GatewaySessionConnection {
           signal: toolEntry.controller.signal,
         });
         const result = include && frame ? await runner.inspectReference(frame, include, pending) : await runner.ax.inspect(pending);
+        if (this.inputTurn === inputTurn && result.status !== "ok") {
+          this.speechInvalidated = true;
+          if (!this.fieldRequest?.check) this.trackFieldRequest();
+          if (!this.actionRequest?.check) this.trackActionRequest();
+        }
         if (canSendToolResponse()) {
           await this.supervisor.sendToolResponse([
             {

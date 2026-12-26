@@ -336,10 +336,15 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
         return ws;
       },
     });
-    const idle: boolean[] = [], transcripts: object[] = [], calls: string[] = [];
+    const idle: boolean[] = [], inspections: boolean[] = [], transcripts: object[] = [], calls: string[] = [];
     await adapter.connect({ callbacks: {
       onTranscript: ev => { if (ev.role === "user") transcripts.push(ev); },
-      onInteractionStatus: (status, noTools) => { if (status === "IDLE") idle.push(noTools === true); },
+      onInteractionStatus: (status, noTools, _id, inspectOnly) => {
+        if (status === "IDLE") {
+          idle.push(noTools === true);
+          inspections.push(inspectOnly === true);
+        }
+      },
       onToolCall: items => calls.push(...items.map(item => item.id)),
     } });
     const start = (item_id?: string) => ws.serverEmit({ type: "input_audio_buffer.speech_started", item_id });
@@ -353,7 +358,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     const create = (id?: string) => ws.serverEmit({ type: "response.created", response: { id } });
     const done = (id?: string, status = "completed", output: object[] = []) =>
       ws.serverEmit({ type: "response.done", response: { id, status, output } });
-    return { adapter, ws, start, commit, final, create, done, transcripts, calls, idle };
+    return { adapter, ws, start, commit, final, create, done, transcripts, calls, idle, inspections };
   }
 
   it("retains ordinary Qwen transcripts and manual audio commits without speech_started", async () => {
@@ -523,6 +528,31 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(q.idle).toEqual([false, false]);
     q.adapter.close();
   });
+
+  it.each(["spoken", "desktop", "cancelled", "late ASR"])(
+    "only recovers after the final Qwen follow-up to a read-only inspection (%s)", async next => {
+      const q = await qwenTurn();
+      q.start();
+      q.commit();
+      if (next !== "late ASR") q.final();
+      q.create();
+      q.done(undefined, "completed", [{ type: "function_call", call_id: "read", name: "inspect_active_window" }]);
+      expect(q.idle).toEqual([false]);
+      expect(q.inspections).toEqual([true]);
+      q.adapter.sendToolResponse([{ id: "read", name: "inspect_active_window", response: { status: "ok" } }]);
+      q.create();
+      if (next === "cancelled") q.adapter.cancelActiveToolCalls();
+      q.done(undefined, "completed", next === "desktop" ?
+        [{ type: "function_call", call_id: "go", name: "run_desktop_automation" }] : []);
+      if (next === "late ASR") {
+        q.final();
+        expect(q.transcripts.at(-1)).toMatchObject({ completedWithoutTools: true });
+      }
+      expect(q.idle).toEqual([false, next === "spoken"]);
+      expect(q.calls).toEqual(next === "desktop" ? ["read", "go"] : ["read"]);
+      q.adapter.close();
+    },
+  );
 
   it("delivers a Qwen desktop request once and ignores its late result after barge-in and reconnect", async () => {
     const sockets: FakeRealtimeSocket[] = [];

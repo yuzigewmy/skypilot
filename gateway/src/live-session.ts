@@ -83,7 +83,7 @@ export interface LiveAdapterCallbacks {
   }) => void;
   onInterrupted?: (replacementText?: string) => void;
   // A provider can correlate a tool-bearing response's IDLE with the next response's start.
-  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean, toolQuestionId?: string) => void;
+  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean, toolQuestionId?: string, inspectOnly?: boolean) => void;
   onToolCall?: (calls: LiveToolCall[]) => void;
   onToolCallCancellation?: (ids: string[]) => void;
   onSessionResumptionUpdate?: (handle: string | undefined) => void;
@@ -978,7 +978,7 @@ export class LiveSessionSupervisor {
         this.modelInProgress = false;
         baseOptions.callbacks.onInterrupted?.(replacementText);
       },
-      onInteractionStatus: (status, completedWithoutTools, toolQuestionId) => {
+      onInteractionStatus: (status, completedWithoutTools, toolQuestionId, inspectOnly) => {
         if (!isCurrentEpoch()) {
           return;
         }
@@ -986,7 +986,7 @@ export class LiveSessionSupervisor {
         if (this.modelInProgress) {
           this.resetIdleWatchdog();
         }
-        baseOptions.callbacks.onInteractionStatus?.(status, completedWithoutTools, toolQuestionId);
+        baseOptions.callbacks.onInteractionStatus?.(status, completedWithoutTools, toolQuestionId, inspectOnly);
       },
       onToolCall: (calls) => {
         if (!isCurrentEpoch()) {

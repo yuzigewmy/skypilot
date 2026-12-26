@@ -1039,15 +1039,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           : [];
         this.pendingFunctionCalls.clear();
 
-        // The spoken follow-up to a tool result must not trigger another action, even with late ASR.
-        const completedWithoutTools =
-          this.awaitingUserResponse &&
-          isCompletedResponse &&
-          !this.pendingResponseCreate &&
-          calls.length === 0;
-        if (!this.pendingResponseCreate) this.awaitingUserResponse = false;
-        // A late transcript must trigger the missing-tool check exactly once, without a second IDLE.
-        if (completedWithoutTools && this.speech && !this.speech.final) {
+        // A read-only inspection leaves the action pending until the model's next response.
+        const userResponse = this.awaitingUserResponse && isCompletedResponse && !this.pendingResponseCreate;
+        const inspectOnly = userResponse && calls.length > 0 && calls.every(call => call.name === "inspect_active_window");
+        const completedWithoutTools = userResponse && calls.length === 0;
+        if (!this.pendingResponseCreate) this.awaitingUserResponse = inspectOnly;
+        if (inspectOnly) {
+          callbacks.onInteractionStatus?.("IDLE", false, undefined, true);
+        } else if (completedWithoutTools && this.speech && !this.speech.final) {
+          // Deliver the missing-tool check on the late transcript, without a second IDLE.
           this.speech.lateTranscript = { completedWithoutTools: true };
           callbacks.onInteractionStatus?.("IDLE", false);
         } else {
