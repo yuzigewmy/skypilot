@@ -2160,6 +2160,106 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
     });
 
+    it.each([
+      { goal: "打开文稿", args: {} },
+      { goal: "打开文稿", args: { deliverable: { source: "会议纪要" } } },
+      { goal: "整理纪要", args: { deliverable: '{"source":"会议纪要"}' } },
+    ])("keeps the complete document task when Live omits or damages its description: %o", ({ goal, args }) => {
+      const called = observeRun();
+      say(original);
+      live.callbacks!.onToolCall!([{ id: "job", name: "run_desktop_automation", args: { goal, ...args } }]);
+      const request = called.mock.calls[0]![0];
+      expect(request.goal).toBe(original);
+      expect(request.progress?.work).toBeDefined();
+      expect(request.progress?.work?.awaitingInput).toBeFalsy();
+      run("echo", "重复的改述");
+      expect(called).toHaveBeenCalledTimes(1);
+    });
+
+    it("uses a complete automation goal alongside a short user instruction", () => {
+      const called = observeRun();
+      say("只要第三项，不要保存");
+      run("job", original);
+      const progress = called.mock.calls[0]![0].progress!;
+      expect(progress.goal).toBe("只要第三项，不要保存");
+      expect(progress.work?.source.description).toContain(original);
+      expect(progress.work?.awaitingInput).toBeFalsy();
+    });
+
+    it("recovers a source-to-document request without a Live tool", () => {
+      const called = observeRun();
+      const request = "总结这份访谈记录，写进一份新的文档";
+      say(request);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      expect(called.mock.calls[0]![0].progress?.work).toBeDefined();
+      expect(called.mock.calls[0]![0].goal).toBe(request);
+      run("late", "写总结");
+      expect(called).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for the final instruction on inferred tool-first document work", () => {
+      const called = observeRun();
+      live.callbacks!.onInterrupted!();
+      run("job", original);
+      const progress = called.mock.calls[0]![0].progress!;
+      expect(progress.work?.awaitingInput).toBe(true);
+      say(original + "，只写结论");
+      expect(progress.goal).toBe(original + "，只写结论");
+      expect(progress.work?.awaitingInput).toBeFalsy();
+    });
+
+    it("does not inherit the previous interim document request across a speech interruption", () => {
+      const called = observeRun();
+      say(original, false);
+      live.callbacks!.onInterrupted!();
+      run("next", "点击第一项");
+      expect(called.mock.calls[0]![0].progress?.work).toBeUndefined();
+    });
+
+    it("retains the full inferred goal when a short transcription arrives last", () => {
+      const called = observeRun();
+      live.callbacks!.onInterrupted!();
+      run("job", original);
+      say("只要第三项");
+      const progress = called.mock.calls[0]![0].progress!;
+      expect(progress.goal).toBe("只要第三项");
+      expect(progress.work?.source.description).toContain(original);
+    });
+
+    it.each(["摘录第一项", "打开备忘录"])("keeps the source request across a separate application launch (%s)", async goal => {
+      const called = observeRun();
+      say("把会议纪要的第 1 项写入新文档");
+      live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args: { appName: "Notes" } }]);
+      const open = await client.waitFor("command.dispatch");
+      run("job", goal);
+      expect(called).not.toHaveBeenCalled();
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      client.send({ ...frame, frameId: 2, frontmostBundleId: "com.apple.Notes" });
+      await waitForCondition(() => called.mock.calls.length > 0);
+      expect(called.mock.calls[0]![0].progress?.work).toBeDefined();
+      expect(called.mock.calls[0]![0].goal).toBe("把会议纪要的第 1 项写入新文档");
+      expect(macOpen.launchMacApplication).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["before", "batch"])("keeps inferred document tasks out of memory (%s)", async order => {
+      const called = observeRun();
+      const tools = live.callbacks!.onToolCall!;
+      const write = { id: "memory", name: "vfs_memory", args: { action: "write", path: "notes.md", contents: "PrivateDoc" } };
+      const job = { id: "job", name: "run_desktop_automation", args: { goal: original } };
+      if (order === "before") {
+        say(original);
+        tools([write]);
+        tools([job]);
+      } else {
+        say("只要第三项");
+        tools([write, job]);
+      }
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(live.toolResponses.flat().find(r => r.id === "memory")?.response.status).toBe("error");
+      expect(live.connectCalls[0]!.getMemoryContext!()).not.toContain("PrivateDoc");
+      expect(called.mock.calls[0]![0].progress?.work).toBeDefined();
+    });
+
     it.each(["before", "after", "separate"])("isolates Live memory calls from document work (%s)", async order => {
       observeRun();
       const tools = live.callbacks!.onToolCall!;
@@ -2368,14 +2468,15 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(called.mock.calls[1]![0].progress?.work).toBeUndefined();
     });
 
-    it.each(["before", "during"])("shares the early launch when the final document request arrives %s the tool", async order => {
+    it.each(["before", "during", "inferred"])("shares the early launch when the final document request arrives %s the tool", async order => {
       const called = observeRun();
       const goal = "打开备忘录，然后" + original;
-      say("打开备忘录，然后整理纪要", false);
+      say(order === "inferred" ? goal : "打开备忘录，然后整理纪要", false);
       const open = await client.waitFor("command.dispatch");
       if (order === "before") say(goal);
-      deliver();
-      if (order === "during") live.callbacks!.onTranscript!({ role: "user", text: goal, final: true, afterDesktopTool: true });
+      if (order === "inferred") run("job", "摘录第一项");
+      else deliver();
+      if (order !== "before") live.callbacks!.onTranscript!({ role: "user", text: goal, final: true, afterDesktopTool: true });
       expect(called).not.toHaveBeenCalled();
       client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
       client.send({ ...frame, frameId: 2, frontmostBundleId: "com.apple.Notes" });

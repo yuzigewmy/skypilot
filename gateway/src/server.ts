@@ -34,6 +34,7 @@ import {
   isBareContinuation,
   isContinuationSpeech,
   isDesktopActionRequest,
+  isDocumentRequest,
   isFieldEntryRequest,
   isFillWithoutEnter,
   type InstantAction,
@@ -436,6 +437,20 @@ type LiveTurn = {
   finishOpen?: (receipt?: TaskReceipt) => void;
   toolQuestionId?: string;
 };
+
+function documentRoute(request?: string, call?: LiveToolCall) {
+  const delivery = call && documentDeliverable(call);
+  if (delivery) return { delivery, basis: "deliverable" };
+  const goal = call?.args.goal;
+  const basis = request && isDocumentRequest(request) ? "request"
+    : typeof goal === "string" && isDocumentRequest(goal) ? "goal" : undefined;
+  if (!basis) return;
+  // These are instructions only. Document identity still comes from inspecting the actual windows.
+  return { basis, delivery: {
+    source: basis === "goal" ? String(goal) : "Source material specified in the request",
+    destination: "New document specified in the request",
+  } };
+}
 
 function desktopToolResponse({ receipt, searchStopped, executed, ...response }: InstantResult & { executed?: boolean }) {
   if (receipt?.kind === "paused" && response.status === "ok") return { ...response, status: "paused" };
@@ -888,7 +903,7 @@ class GatewaySessionConnection {
   private trackActionRequest(text?: string): void {
     this.actionRequest?.check?.abort("superseded");
     this.actionRequest =
-      text && !isFieldEntryRequest(text) && isDesktopActionRequest(text)
+      text && !isFieldEntryRequest(text) && (isDesktopActionRequest(text) || isDocumentRequest(text))
         ? { text }
         : undefined;
   }
@@ -954,7 +969,10 @@ class GatewaySessionConnection {
     }
   }
 
-  private async runDesktopTask(callId: string, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming) {
+  private async runDesktopTask(
+    callId: string, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming,
+    route?: ReturnType<typeof documentRoute>,
+  ) {
     const inputTurn = this.automationTurn = this.inputTurn;
     const source = params.afterFrameId !== undefined ? "field_check" : this.activeToolCalls.has(callId) ? "live" : "action_check";
     this.onOperation?.({ stage: "automation.start", turn: inputTurn, source });
@@ -963,6 +981,13 @@ class GatewaySessionConnection {
     const finish = this.beginAutomation(turn.goal);
     let receipt: TaskReceipt | undefined;
     const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
+    if (source === "action_check" && !turn.result) route = documentRoute(params.goal);
+    if (route) {
+      progress.work = createDocumentWork(route.delivery);
+      if (turn.toolFirst) progress.work.awaitingInput = true;
+      progress.goal = params.goal;
+      turn.joinedInput = inputTurn;
+    }
     const reference = this.currentReference();
     const execution = this.ensureCuaRunner().runner.run({
       onModelRequest: () => this.onOperation?.({ stage: "model.request", turn: inputTurn }),
@@ -1244,6 +1269,12 @@ class GatewaySessionConnection {
     return true;
   }
 
+  private currentInstruction(): string | undefined {
+    if (this.speechPending) return this.interimText ?? this.earlyClauseTurn?.goal;
+    const turn = this.liveTurn;
+    return turn && !turn.toolFirst && (!turn.result || turn === this.earlyClauseTurn) ? turn.goal : undefined;
+  }
+
   // A Live tool and its input transcription can arrive in either order.
   private matchLiveTool(call: LiveToolCall, signal: AbortSignal, document: boolean, timing?: ExecutionTiming): Promise<InstantResult> | undefined {
     const url = call.name === "open_application_or_url" && typeof call.args.url === "string" && call.args.url.trim();
@@ -1261,7 +1292,7 @@ class GatewaySessionConnection {
     }
     if (joined) return turn.result;
     // A rejected, interrupted or stale tool-only attempt may be retried even before IDLE.
-    if (turn?.key === key && turn.result && (!url || turn.browser === (call.args.appName ?? "")) &&
+    if (turn?.key === key && turn.result && !(document && turn === this.earlyClauseTurn) && (!url || turn.browser === (call.args.appName ?? "")) &&
         (!turn.toolFirst || turn.controller || this.activeAutomationPromise === turn.result ||
           !turn.ended && (!turn.progress || turn.progress.completed))) {
       const { controller } = turn;
@@ -1297,7 +1328,9 @@ class GatewaySessionConnection {
     // Live can split one complete request into an open and a dependent automation.
     const goal = this.interimText ?? (!turn?.result ? turn?.goal : undefined);
     const first = goal && extractCompletedLeadingClause(goal)?.firstClause;
-    if (!first || this.turnKey(first) !== key) return this.newTurn(text, key, true, prior);
+    if ((!first || this.turnKey(first) !== key) && !(goal && isDocumentRequest(goal))) {
+      return this.newTurn(text, key, true, prior);
+    }
     const next = this.interimText ? this.newTurn(this.interimText, key, true) : turn!;
     next.key = key;
     return this.earlyClauseTurn = this.pendingContinuationSteering = next;
@@ -1887,6 +1920,7 @@ class GatewaySessionConnection {
             this.speechInvalidated = replacementText !== undefined;
             this.speculativeHoverController?.abort();
             if (this.earlyClauseTurn?.finishOpen) this.clearTurn();
+            this.interimText = undefined;
             this.interimReference = undefined;
             const turn = this.liveTurn;
             if (turn?.reference) {
@@ -2037,8 +2071,8 @@ class GatewaySessionConnection {
 
     try {
       const inputTurn = this.inputTurn;
-      const delivery = documentDeliverable(call);
-      const instant = this.matchLiveTool(call, toolEntry.controller.signal, !!delivery, toolEntry.timing);
+      const route = call.name === "run_desktop_automation" ? documentRoute(this.currentInstruction(), call) : undefined;
+      const instant = this.matchLiveTool(call, toolEntry.controller.signal, !!route, toolEntry.timing);
       if (instant) {
         const turn = this.liveTurn;
         // The uncertain-submission guard returns a fresh promise for the same pending decision.
@@ -2118,8 +2152,9 @@ class GatewaySessionConnection {
             : undefined;
 
         let turn = this.liveTurn;
-        const original = delivery && !this.speechPending && turn && !turn.toolFirst &&
-          (!turn.result || turn === this.earlyClauseTurn) ? turn.goal : undefined;
+        const instruction = this.currentInstruction();
+        const document = prior ? documentRoute(instruction, call) : route;
+        const original = document && !this.speechPending ? instruction : undefined;
         const key = this.turnKey(goal);
         if (prior || turn?.key !== key || turn.result) {
           // A tool can start before the last interim and final transcript of this same utterance.
@@ -2131,19 +2166,13 @@ class GatewaySessionConnection {
           if (request && isFillWithoutEnter(request)) turn.progress = { ...turn.progress, goal: request };
           this.interimReference = interim;
         }
-        if (delivery) {
-          const work = createDocumentWork(delivery);
-          if (!original) work.awaitingInput = true;
-          turn.joinedInput = this.inputTurn;
-          turn.progress = { ...turn.progress, goal: original ?? goal, work };
-        }
         const outcome = await this.runDesktopTask(call.id, {
           goal: original ?? goal,
           userReference: reference ?? null,
           maxSteps,
           allowPointerRecovery: this.execution?.recoverPointer,
           signal: toolEntry.controller.signal,
-        }, toolEntry.timing);
+        }, toolEntry.timing, document);
 
         if (canSendToolResponse()) {
           turn.repliedInput = inputTurn;
@@ -2159,7 +2188,10 @@ class GatewaySessionConnection {
       }
 
       if (call.name === "vfs_memory" || call.name === "manage_task") {
-        if ((this.liveTurn?.progress?.work && this.liveTurn.joinedInput === this.inputTurn) || batch.some(documentDeliverable)) {
+        const instruction = this.currentInstruction();
+        if ((this.liveTurn?.progress?.work && this.liveTurn.joinedInput === this.inputTurn) ||
+            (instruction && isDocumentRequest(instruction)) ||
+            batch.some(tool => tool.name === "run_desktop_automation" && documentRoute(undefined, tool))) {
           throw new Error("Persistent memory is unavailable for document work.");
         }
         this.pushTrace({
