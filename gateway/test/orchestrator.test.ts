@@ -2047,6 +2047,98 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       return status;
     };
 
+    it.each(["text", "speech", "tool", "CUA", "lookup", "early", "escape", "cancel", "URL"])(
+      "makes a pending open stoppable before authorizing it (%s)", async source => {
+        const goal = "打开地图";
+        const url = "https://example.test/private";
+        if (source === "text" || source === "escape") client.send({ type: "input.text", text: goal });
+        else if (source === "speech") say(goal);
+        else if (source === "early") say("打开地图，然后在搜索框输入上海", false);
+        else if (source === "CUA") run("open", goal);
+        else live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args:
+          source === "URL" ? { url } : { appName: source === "lookup" ? "SkyPilotFixtureMissing" : "Maps" } }]);
+        const open = await client.waitFor("command.dispatch");
+        expect(open.action.kind).toBe("authorize_open");
+        const before = client.drainReceived().filter(m => m.type === "session.status");
+        expect(before).toMatchObject([{ interactionStatus: "IN_PROGRESS", activeTask: expect.any(String) }]);
+        expect(JSON.stringify(before)).not.toContain(url);
+        if (source === "early") say(goal);
+        live.callbacks!.onInteractionStatus!("IDLE", false);
+        expect(await client.waitFor("session.status")).toMatchObject(before[0]!);
+        const cancel = source === "cancel" || source === "URL";
+        if (cancel) live.callbacks!.onToolCallCancellation!(["open"]);
+        if (source === "escape") client.send({ type: "input.nack", scope: "escape", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: 2 });
+        if (cancel || source === "escape") await client.waitFor("command.dispatch", m => m.op === "cancelled");
+        client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+        const end = await client.waitFor("session.status", m => m.interactionStatus === "IDLE");
+        expect(end.activeTask).toBeUndefined();
+        if (cancel) expect(end.receipt).toBeUndefined();
+        else if (source === "escape") expect(end.receipt?.text).toBe("已停止");
+        else expect(end.receipt?.kind).toBe("info");
+        await flush();
+        expect(receipts()).toEqual([]);
+        expect(cua.requests).toHaveLength(0);
+      },
+    );
+
+    it.each(["new question", "pointer", "interruption"])("clears an unfinished early open on %s without reviving it", async mode => {
+      say("打开地图，然后在搜索框输入上海", false);
+      const open = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "session.status")).toMatchObject([{ interactionStatus: "IN_PROGRESS" }]);
+      if (mode === "new question") say("解释页面");
+      else if (mode === "interruption") live.callbacks!.onInterrupted!();
+      else client.send({ type: "input.nack", scope: "pointer", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: 2 });
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "session.status")).toEqual([{ type: "session.status", interactionStatus: "IDLE" }]);
+    });
+
+    it("ends open progress if the dependent tool is cancelled while waiting for its window", async () => {
+      say("打开地图，然后在搜索框输入上海");
+      live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args: { appName: "Maps" } }]);
+      const open = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      run("follow", "在搜索框输入上海");
+      await flush();
+      client.drainReceived();
+      live.callbacks!.onToolCallCancellation!(["follow"]);
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "session.status")).toMatchObject([{ interactionStatus: "IDLE" }]);
+      expect(cua.requests).toHaveLength(0);
+    });
+
+    it("keeps the next task stoppable when a superseded instant launch completes", async () => {
+      let complete!: () => void;
+      vi.mocked(macOpen.launchMacApplication).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+      say("打开地图");
+      const old = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: old.commandId, status: "ok" });
+      await waitForCondition(() => !!complete);
+      say("打开日历");
+      const current = await client.waitFor("command.dispatch");
+      client.drainReceived();
+      complete();
+      live.callbacks!.onInteractionStatus!("IDLE", false);
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "session.status")).toMatchObject([
+        { interactionStatus: "IN_PROGRESS", activeTask: "打开日历" },
+      ]);
+      client.send({ type: "command.result", commandId: current.commandId, status: "error" });
+      expect((await oneReceipt()).receipt?.kind).toBe("error");
+    });
+
+    it("leaves ordinary scrolling and chat off the task status path", async () => {
+      say("往下滚");
+      const scroll = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: scroll.commandId, status: "ok" });
+      await flush();
+      say("介绍一下这个页面");
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "session.status")).toEqual([]);
+    });
+
     it.each(["text", "tool-first", "transcript-first", "direct URL"])("oneReceiptAcrossAllRoutes (%s)", async source => {
       const url = source === "direct URL";
       const args = url ? { url: "https://example.test/private" } : { appName: "Maps" };

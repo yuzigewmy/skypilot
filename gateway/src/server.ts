@@ -423,6 +423,7 @@ type LiveTurn = {
   openedApp?: string;
   progress?: DesktopTaskProgress;
   earlyReceipt?: TaskReceipt;
+  finishOpen?: (receipt?: TaskReceipt) => void;
   toolQuestionId?: string;
 };
 
@@ -728,10 +729,12 @@ class GatewaySessionConnection {
     return url?.[1] ?? goal.toLowerCase();
   }
 
-  private clearTurn(stopped = false): void {
+  private clearTurn(stopped = false, continuing?: LiveTurn): void {
     if (stopped && (this.activeAutomationToken || this.liveTurn?.controller || this.liveTurn?.progress?.paused ||
         this.earlyClauseTurn || this.liveInputHeld)) {
       this.finishAutomation({ kind: "info", text: "已停止" });
+    } else if (this.liveTurn !== continuing) {
+      this.liveTurn?.finishOpen?.();
     }
     if (this.interimText) {
       this.interruptedTurn = { key: this.turnKey(this.interimText), goal: this.interimText, toolFirst: false };
@@ -772,7 +775,7 @@ class GatewaySessionConnection {
     // The interim speech belongs to the incoming turn, not the task being replaced.
     const leadingKey = prior === this.earlyClauseTurn ? prior?.key : undefined;
     this.interimText = undefined;
-    this.clearTurn();
+    this.clearTurn(false, prior);
     this.cuaRunner?.abortActive("superseded");
     const openedApp = prior?.openedApp ?? prior?.progress?.openedApp;
     return this.liveTurn = { key, goal, toolFirst, leadingKey, ...(openedApp && { progress: { goal, openedApp } }) };
@@ -781,8 +784,8 @@ class GatewaySessionConnection {
   private async canContinue(prior: LiveTurn, signal: AbortSignal): Promise<boolean> {
     this.pendingContinuationSteering = undefined;
     const result = await prior.result;
-    if (signal.aborted || this.liveTurn !== prior) return false;
-    if (result?.status !== "ok") {
+    if (this.liveTurn !== prior) return false;
+    if (signal.aborted || result?.status !== "ok") {
       if (prior.earlyReceipt) this.finishEarlyClause(prior);
       return false;
     }
@@ -792,8 +795,8 @@ class GatewaySessionConnection {
       // Only a dependent operation needs the launched window. A standalone open ends immediately.
       const revision = this.fence.getLatestNackRevision();
       const target = await this.afterToolFrame(frame, signal, app.bundleId);
-      if (signal.aborted || this.liveTurn !== prior) return false;
-      if (!target || revision !== this.fence.getLatestNackRevision()) {
+      if (this.liveTurn !== prior) return false;
+      if (signal.aborted || !target || revision !== this.fence.getLatestNackRevision()) {
         this.finishEarlyClause(prior);
         return false;
       }
@@ -1169,15 +1172,20 @@ class GatewaySessionConnection {
   private finishInstant(turn: LiveTurn, result: InstantResult, receipt = openReceipt(result)): void {
     if (result.status !== "ok") turn.ended = true;
     if (turn === this.earlyClauseTurn) turn.earlyReceipt = receipt;
+    else if (turn.finishOpen) turn.finishOpen(receipt);
     else this.finishAutomation(receipt);
   }
 
   private startInstant(action: InstantAction, turn: LiveTurn, timing?: ExecutionTiming): Promise<InstantResult> {
     this.supervisor.touchActivity();
     const controller = turn.controller = new AbortController();
+    if (action.kind === "authorize_open") turn.finishOpen = this.beginAutomation(turn.goal);
     return turn.result = this.executeInstant(action, controller.signal, timing).then(result => {
       turn.controller = undefined;
-      if (controller.signal.aborted || this.liveTurn !== turn) return { status: "cancelled_by_user" } as const;
+      if (controller.signal.aborted || this.liveTurn !== turn) {
+        turn.finishOpen?.();
+        return { status: "cancelled_by_user" } as const;
+      }
       if (result.status === "ok") {
         if (action.kind === "authorize_open") turn.openedApp = action.appName;
         if (turn !== this.earlyClauseTurn) this.instantRouter.recordSuccess(action);
@@ -1460,6 +1468,7 @@ class GatewaySessionConnection {
         this.liveInputHeld = false;
         if (msg.scope === "escape") this.clearTurn(true);
         this.pendingContinuationSteering = undefined;
+        this.earlyClauseTurn?.finishOpen?.();
         this.earlyClauseTurn?.controller?.abort();
         this.earlyClauseTurn = undefined;
         this.speculativeHoverController?.abort();
@@ -1683,7 +1692,7 @@ class GatewaySessionConnection {
         latestFrame: () => this.latestLiveFrame(),
         afterToolFrame: (basis, signal) => this.afterToolFrame(basis, signal),
         callbacks: {
-          onReady: () => { if (!this.activeAutomationPromise && !this.liveTurn?.progress?.paused) this.liveTurn = undefined; },
+          onReady: () => { if (!this.activeAutomationPromise && !this.activeAutomationToken && !this.liveTurn?.progress?.paused) this.liveTurn = undefined; },
           onAudio: (pcm24Base64, playbackId) => {
             this.sendEnvelope({
               type: "voice.audio",
@@ -1706,6 +1715,7 @@ class GatewaySessionConnection {
           },
           onInterrupted: (replacementText) => {
             this.speculativeHoverController?.abort();
+            if (this.earlyClauseTurn?.finishOpen) this.clearTurn();
             this.interimReference = undefined;
             const turn = this.liveTurn;
             if (turn?.reference) {
@@ -1892,6 +1902,7 @@ class GatewaySessionConnection {
         const turn = this.openTurn(goal, key, prior);
         if (url) turn.browser = appName;
         const controller = turn.controller ??= new AbortController();
+        const finish = turn.finishOpen = this.beginAutomation(url ? "打开页面" : turn.goal);
         const pending = turn.result = this.executeInstant(
           { kind: call.name, args: call.args }, AbortSignal.any([controller.signal, toolEntry.controller.signal]), toolEntry.timing,
         );
@@ -1899,6 +1910,7 @@ class GatewaySessionConnection {
         if (turn.result === pending) {
           turn.controller = undefined;
           if (canSendToolResponse() && this.liveTurn === turn) this.finishInstant(turn, outcome);
+          else finish();
         }
         const { receipt: _receipt, searchStopped: _searchStopped, ...result } = outcome;
         if (result.status === "ok") await new Promise((r) => setTimeout(r, 450));
