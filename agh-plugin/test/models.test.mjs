@@ -714,6 +714,52 @@ for (const [provider, endpoint, model, voice] of [
   }
 })
 
+test('Bailian preserves legacy thinking off and sends the selected mode on probes and real turns', async () => {
+  const calls = []
+  const { open, input, key, stateDirectory } = fixture({ fetchImpl(url, options) {
+    calls.push(JSON.parse(options.body))
+    return response()
+  } })
+  const target = 'https://space.cn-beijing.maas.aliyuncs.com/compatible-mode/v1'
+  const manual = { provider: 'aliyun', baseUrl: target, model: 'qwen4-max', reasoningEffort: 'low' }
+  const save = entry => open().save({ ...input, mode: 'manual', revision: open().config().revision, manual: entry })
+  assert.equal(save({ ...manual, keyRef: key('manual', 'aliyun|' + target) }).action, 'saved')
+  const path = join(stateDirectory, 'models.json')
+  const stored = JSON.parse(readFileSync(path, 'utf8'))
+  assert.ok(!Object.hasOwn(stored, 'bailianThinking'))
+  const { live, manual: saved } = stored
+  for (const reasoningEffort of ['low', 'medium', 'high']) {
+    const legacy = { ...input, mode: 'manual', revision: 1, live, manual: { ...saved, reasoningEffort } }
+    writeFileSync(path, JSON.stringify(legacy))
+    assert.equal(open().config().manual.reasoningEffort, 'low')
+    assert.equal((await open().test('cua', new AbortController().signal)).action, 'ok')
+    assert.equal(calls.at(-1).enable_thinking, false)
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), legacy)
+  }
+  for (const reasoningEffort of ['high', 'low']) {
+    assert.equal(save({ ...manual, reasoningEffort }).action, 'saved')
+    assert.equal(open().config().manual.reasoningEffort, reasoningEffort)
+    assert.equal((await open().test('cua', new AbortController().signal)).action, 'ok')
+    await open().snapshot().cuaFactory().nextTurn({ goal: 'test' })
+    for (const body of calls.slice(-2)) {
+      assert.equal(body.enable_thinking, reasoningEffort === 'high')
+      assert.ok(!Object.hasOwn(body, 'reasoning_effort'))
+    }
+    if (reasoningEffort === 'high') {
+      assert.equal(save(input.manual).action, 'saved')
+      assert.deepEqual(open().config().profiles.manual, [{ ...manual, reasoningEffort, hasKey: true }])
+      assert.equal(save({ ...manual, reasoningEffort }).action, 'saved')
+      await open().snapshot().cuaFactory().nextTurn({ goal: 'test' })
+      assert.equal(calls.at(-1).enable_thinking, true)
+    }
+  }
+  assert.ok(!Object.hasOwn(JSON.parse(readFileSync(path, 'utf8')), 'bailianThinking'))
+  assert.equal(save({ ...manual, model: 'qwen3.8-2.4t-a95b', reasoningEffort: 'high' }).action, 'saved')
+  assert.equal(open().config().manual.reasoningEffort, 'low')
+  await open().snapshot().cuaFactory().nextTurn({ goal: 'test' })
+  assert.equal(calls.at(-1).enable_thinking, false)
+})
+
 test('manual transports pin credentials, reject redirects and send only synthetic screenshots for tests', async () => {
   for (const provider of ['openai', 'aliyun', 'gemini']) {
     const requests = []

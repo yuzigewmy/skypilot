@@ -82,7 +82,7 @@ function manualAdapter({ provider, model, baseUrl, reasoningEffort }, apiKey, fe
   return new Gpt62SolCuaAdapter({
     modelName: model, apiKey, baseUrl,
     ...(thinkingOff ? { thinkingOff } : { reasoningEffort }),
-    disableThinking: provider === 'aliyun',
+    ...(provider === 'aliyun' ? { bailianThinking: reasoningEffort === 'high' } : { disableThinking: false }),
     requireCompleteResponse: true,
     fetchImpl: (url, options) => fetchImpl(url, { ...options, redirect: 'error' }),
   })

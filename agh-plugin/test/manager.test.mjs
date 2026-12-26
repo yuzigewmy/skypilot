@@ -187,7 +187,11 @@ test('exposes supported manual targets only on config.get', async t => {
   const { call, services } = await fixture(t, { models: undefined }, createPlugin)
   assert.deepEqual([...services.keys()], row.services)
   const config = await call('config.get')
-  assert.deepEqual(config.manualOffTargets, [
+  const [deepseek, openai, bailian] = config.manualOffTargets
+  assert.deepEqual(bailian.baseUrls, [])
+  assert.ok(bailian.models.includes('qwen4-max'))
+  assert.ok(!bailian.models.includes('qwen3.8-2.4t-a95b'))
+  assert.deepEqual([deepseek, openai], [
     {
       baseUrls: [
         'https://api.deepseek.com',

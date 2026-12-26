@@ -512,6 +512,7 @@ export interface Gpt62SolCuaAdapterOptions {
   reasoningEffort?: ReasoningEffortLevel;
   thinkingOff?: "deepseek" | "openai";
   disableThinking?: boolean;
+  bailianThinking?: boolean;
   systemInstruction?: string;
   maxCachedSessions?: number;
   maxImagesInContext?: number;
@@ -637,7 +638,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly infer?: Gpt62SolCuaAdapterOptions["infer"];
   private readonly requireCompleteResponse: boolean;
-  private readonly disableThinking: boolean;
+  private readonly bailianThinking?: boolean;
   private supportsReasoningEffort = true;
 
   private readonly sessionHistories = new Map<string, ChatMessage[]>();
@@ -660,9 +661,10 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     this.endpointUrl = resolveOpenAiChatCompletionsUrl(
       options.baseUrl ?? env.OPENAI_BASE_URL,
     );
-    this.disableThinking =
+    const disableThinking =
       options.disableThinking ??
       this.endpointUrl.toLowerCase().includes("aliyuncs.com");
+    this.bailianThinking = options.bailianThinking ?? (disableThinking ? false : undefined);
     const rawEffort = (
       options.reasoningEffort ??
       env.OPENAI_REASONING_EFFORT ??
@@ -918,8 +920,8 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         payload.thinking = { type: "disabled" };
       } else if (this.thinkingOff === "openai") {
         payload.reasoning_effort = "none";
-      } else if (this.disableThinking) {
-        payload.enable_thinking = false;
+      } else if (this.bailianThinking !== undefined) {
+        payload.enable_thinking = this.bailianThinking;
       } else if (includeReasoningEffort) {
         payload.reasoning_effort = this.reasoningEffort;
       }
