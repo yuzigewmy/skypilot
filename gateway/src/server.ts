@@ -90,7 +90,7 @@ interface GatewaySessionModels {
 export interface GatewayServerOptions {
   onOperation?: (event: {
     stage: string; turn: number; source?: string; tool?: string; action?: string;
-    status?: string; reason?: string; step?: number;
+    status?: string; reason?: string; step?: number; target?: string; bodyFocused?: boolean;
   }) => void;
   readonly execution?: ExecutionPolicy;
   port: number;
@@ -966,6 +966,7 @@ class GatewaySessionConnection {
     const reference = this.currentReference();
     const execution = this.ensureCuaRunner().runner.run({
       onModelRequest: () => this.onOperation?.({ stage: "model.request", turn: inputTurn }),
+      onOperation: this.onOperation && (event => this.onOperation?.({ ...event, turn: inputTurn })),
       ...params, progress, referenceIsCurrent: () => this.currentReference() === reference,
     }, timing);
     const taskPromise = progress.work ? execution.then((outcome): CuaRunOutcome => {

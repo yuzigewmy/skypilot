@@ -2312,6 +2312,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(live.toolResponses.flat().find(r => r.id === "deliver")?.response)
         .toMatchObject({ status: "paused", summary: receipt?.text });
       expect(operations).toContainEqual(expect.objectContaining({ stage: "automation.result", status: "paused" }));
+      expect(operations).toContainEqual(expect.objectContaining({
+        stage: "document.source", turn: 1, target: "other", bodyFocused: false, step: 0,
+      }));
+      expect(operations).toContainEqual({ stage: "model.tool", turn: 1, tool: "click" });
       expect(JSON.stringify(operations)).not.toContain(original);
     });
 

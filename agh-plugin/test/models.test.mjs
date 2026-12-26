@@ -800,6 +800,25 @@ test('manual transports pin credentials, reject redirects and send only syntheti
   }
 })
 
+test('execution model errors expose a fixed diagnostic category without upstream details', async () => {
+  for (const [message, code] of [
+    [{ content: '' }, 'model_empty'],
+    [{ tool_calls: [{ function: { name: 'type', arguments: 'private' } }] }, 'model_invalid_json'],
+    [{ tool_calls: [{ function: { name: 'type', arguments: '{}' } }] }, 'model_invalid_tool'],
+    [null, 'model_incomplete'],
+    [undefined, 'model_request'],
+  ]) {
+    const { models, input } = fixture({ fetchImpl() {
+      if (message === undefined) throw new Error('private upstream failure')
+      return Response.json({ choices: [{ message, finish_reason: message ? 'stop' : 'length' }] })
+    } })
+    input.mode = 'manual'
+    assert.equal(models.save(input).action, 'saved')
+    await assert.rejects(models.snapshot().cuaFactory().nextTurn({ goal: 'private' }),
+      { message: 'SkyPilot execution model request failed', code })
+  }
+})
+
 test('real turns and probes reject empty, interrupted and truncated model replies before returning calls', async () => {
   const cases = [
     ['reuse', { async *infer() { yield { type: 'text_delta', delta: ' ' } } }],

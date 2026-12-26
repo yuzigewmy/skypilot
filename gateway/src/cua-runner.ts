@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep,
-  canWriteDocument, verifyDocumentAction, workReceipt, documentShortcut,
+  canWriteDocument, verifyDocumentAction, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
@@ -37,7 +37,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { CUA_INPUT_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
+import { CUA_INPUT_TOOLS, OPENAI_CUA_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
 import { annotationTargetDescription, clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export interface CuaFunctionCall {
@@ -1534,6 +1534,8 @@ export class CuaRunner {
     userReference?: UserReference | null;
     referenceIsCurrent?: () => boolean;
     onModelRequest?: () => void;
+    onOperation?: (event: { stage: string; tool?: string; action?: string; status?: string; reason?: string;
+      target?: string; bodyFocused?: boolean; step?: number }) => void;
     progress?: DesktopTaskProgress;
     allowPointerRecovery?: boolean;
     allowRenderWaitCredit?: boolean;
@@ -1567,6 +1569,8 @@ export class CuaRunner {
     const { signal } = abortController;
     const task = params.progress;
     const work = task?.work;
+    const log = work && params.onOperation;
+    const skipped = (reason: string) => log?.({ stage: "tool.skipped", reason });
     // Document work stays interruptible between model calls, including while a command is in flight.
     this.streamGeneration = work ? this.fence.getCurrentDisplayGeneration() ?? undefined : undefined;
     const userGoal = task?.goal ?? params.goal;
@@ -1948,7 +1952,10 @@ export class CuaRunner {
         }
         const revision = this.fence.getLatestNackRevision();
         if (work && task) {
-          if (!inspected) await inspectDocument(work);
+          if (!inspected) {
+            await inspectDocument(work);
+            log?.(documentProgress(work, document));
+          }
           if (documentPause || !nextWorkStep(work)) return;
           // A completed item is the only safe boundary for dropping the old tool history.
           if (verifiedCount !== work.verified.length && !work.pending && !heldFrame) {
@@ -2238,8 +2245,16 @@ export class CuaRunner {
             };
           }
 
+          if (log) {
+            const name = call.name.trim();
+            const tool = name === "work_step" || name === "type_text_at" || OPENAI_CUA_TOOLS.some(t => t.function.name === name)
+              ? name : "unknown";
+            const action = tool === "work_step" ? WorkStepSchema.options.find(o => o.shape.op.value === call.args.op)?.shape.op.value : undefined;
+            log({ stage: "model.tool", tool, action });
+          }
           // Keep dispatched actions and their receipts. Return unstarted calls for replanning.
           if (steeringChanged() && !preview && call.name !== "release") {
+            skipped("steering");
             allCallsSucceeded = false;
             skippedStaleCount++;
             functionResults.push({ callId: call.id, name: call.name,
@@ -2250,6 +2265,7 @@ export class CuaRunner {
           createFrom = undefined;
           if (work && (performedMutatingGuiAction || creating && creating !== document?.ref)) sawStaleThisTurn = true;
           if ((sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) && call.name !== "release") {
+            skipped("stale_frame");
             if (sawStaleThisTurn) skippedStaleCount += 1;
             functionResults.push({
               callId: call.id,
@@ -2273,7 +2289,10 @@ export class CuaRunner {
                 const chooser = work.pending?.kind === "create" && document.bodyFocused === false &&
                   document.ref !== work.pending.beforeRef && document.ref !== work.source.ref;
                 if (work.source.ref && !work.destination.ref && (!work.pending || chooser)) createFrom = document.ref;
-                else sawStaleThisTurn = true;
+                else {
+                  skipped("create_not_ready");
+                  sawStaleThisTurn = true;
+                }
               } else {
                 recordWorkStep(work, step.data, document);
                 // The last coverage marker may arrive on the source after all items were written.
@@ -2283,6 +2302,7 @@ export class CuaRunner {
               if (!next) return finish();
               functionResults.push({ callId: call.id, name: call.name, result: { next } });
             } else {
+              skipped(work.awaitingInput ? "await_input" : step.success ? "unknown_document" : "invalid_step");
               functionResults.push({ callId: call.id, name: call.name, isError: true,
                 result: { error: work.awaitingInput ? "Wait for the full instruction." :
                   step.success ? "Inspect the intended document first." : "Missing work step fields." } });
@@ -2291,6 +2311,7 @@ export class CuaRunner {
           }
           if (call.name === "vfs_memory" || call.name === "manage_task") {
             if (work || !this.taskStore) {
+              skipped("memory_disabled");
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({
@@ -2343,6 +2364,7 @@ export class CuaRunner {
 
           if (call.name === "open_application_or_url") {
             if (work?.awaitingInput || work?.pending?.kind === "create") {
+              skipped(work.awaitingInput ? "await_input" : "create_pending");
               sawStaleThisTurn = true;
               functionResults.push({ callId: call.id, name: call.name,
                 result: { status: "skipped_stale", detail: nextWorkStep(work) } });
@@ -2410,6 +2432,7 @@ export class CuaRunner {
               });
             } catch (err) {
               if (checkStream) signal.throwIfAborted();
+              skipped("open_failed");
               failedWrite("authorize_open");
               allCallsSucceeded = false;
               terminalDoneRequested = false;
@@ -2458,6 +2481,7 @@ export class CuaRunner {
           // A fresh click can select another field, but a failed launch leaves the entire window untrusted.
           if (failedTarget && mapped.actions.some(action => failedTarget === "window" ? isMutatingAction(action) :
               action.kind === "type" || action.kind === "hotkey" || action.kind === "hold")) {
+            skipped("preceding_action_failed");
             functionResults.push({
               callId: call.id, name: call.name, isError: true,
               result: { status: "error", detail: "Not executed because the preceding action failed." },
@@ -2481,6 +2505,7 @@ export class CuaRunner {
           }
 
           if (mapped.unsupportedReason) {
+            skipped("invalid_tool");
             if (call.name.trim() === "open_application_or_url") failedWrite("authorize_open");
             else if (!failedTarget && ["type", "type_text_at"].includes(call.name.trim())) failedWrite("type");
             allCallsSucceeded = false;
@@ -2534,8 +2559,8 @@ export class CuaRunner {
           for (const [index, action] of mapped.actions.entries()) {
             const actionIndex = localRoutineStep ?? index;
             if (work && isMutatingAction(action)) {
-              const invalidInput = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter ||
-                action.text.includes("\t") || !document || !canWriteDocument(work, action.text, document));
+              const invalidOptions = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter || action.text.includes("\t"));
+              const invalidInput = action.kind === "type" && (invalidOptions || !document || !canWriteDocument(work, action.text, document));
               if (invalidInput || action.kind === "hold" ||
                   creating && !work.pending && action.kind !== "hotkey" ||
                   action.kind === "hotkey" && !documentShortcut(action.keys, !!creating) ||
@@ -2544,6 +2569,8 @@ export class CuaRunner {
                 skippedStaleCount++;
                 sawStaleThisTurn = true;
                 callStatus = "skipped_stale";
+                skipped(invalidOptions ? "type_options" : invalidInput ? "write_not_ready" :
+                  work.awaitingInput ? "await_input" : work.pending?.kind === "create" ? "create_pending" : "unsupported_action");
                 callDetail = invalidInput ? "Use type on the new document body without coordinates, clearing, or Enter. " +
                   nextWorkStep(work) : nextWorkStep(work);
                 break;
@@ -2606,6 +2633,7 @@ export class CuaRunner {
               if (clicks.length === 2 && clicks.every(c => nearby(c.point, action.point, current)) &&
                   !visualChange(last.frame, this.getValidLatestFrame() ?? current)) {
                 callStatus = "error";
+                skipped("repeated_click");
                 callDetail = "repeated_click";
                 feedback.push("Two clicks within 24px produced no visual or AX change. Use a keyboard shortcut, inspect_active_window with x and y to zoom in, or choose another path.");
                 break;
@@ -2640,6 +2668,7 @@ export class CuaRunner {
               if (fillAfterClick) return clarify("未能确认原窗口，未输入");
               sawStaleThisTurn = true;
               callStatus = "skipped_stale";
+              skipped(changedApp ? "changed_app" : "stale_frame");
               callDetail = changedApp
                 ? "Launch already requested. Locate the target in the requested application on the fresh frame."
                 : "Frame invalidated by physical user input or display switch; skipping stale action.";
@@ -2755,6 +2784,7 @@ export class CuaRunner {
                 skippedStaleCount++;
                 sawStaleThisTurn = true;
                 callStatus = "skipped_stale";
+                skipped("layout_changed");
                 callDetail = "Layout changed since the model's original frame.";
                 break;
               }
@@ -2768,6 +2798,7 @@ export class CuaRunner {
             if (steeringChanged() && !preview && action.kind !== "release") {
               skippedStaleCount++;
               callStatus = "skipped_stale";
+              skipped("steering");
               callDetail = "User clarified the target before dispatch.";
               break;
             }
@@ -3186,6 +3217,7 @@ export class CuaRunner {
         if (work && stepIdx + 1 >= maxSteps) {
           if (work.pending) {
             await inspectDocument(work);
+            log?.(documentProgress(work, document));
             inspected = true;
           }
           const advanced = work.source.ref && work.destination.ref &&
@@ -3266,6 +3298,12 @@ export class CuaRunner {
           stepsExecuted,
           skippedStaleCount,
         };
+      }
+      if (log) {
+        const code = error instanceof Error && "code" in error ? error.code : undefined;
+        const reason = ["model_empty", "model_incomplete", "model_invalid_json", "model_invalid_tool", "model_request"]
+          .find(value => value === code) ?? "execution";
+        log({ stage: "document.error", reason });
       }
       return {
         status: "error",

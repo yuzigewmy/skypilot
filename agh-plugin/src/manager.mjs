@@ -60,9 +60,9 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
       let size, sequence = 0
       run.gateway = await createGatewayServer({
         port: 0, host: '127.0.0.1', dbPath: join(stateDirectory, 'tasks.sqlite'),
-        onOperation({ stage, turn, tool, action, status, reason, source, step }) {
+        onOperation({ stage, turn, tool, action, status, reason, source, step, target, bodyFocused }) {
           const at = new Date().toISOString()
-          const line = JSON.stringify({ at, sequence: ++sequence, stage, turn, tool, action, status, reason, source, step }) + '\n'
+          const line = JSON.stringify({ at, sequence: ++sequence, stage, turn, tool, action, status, reason, source, step, target, bodyFocused }) + '\n'
           operationWrites = operationWrites.then(async () => {
             size ??= await lstat(path).then(stat => stat.size, () => 0)
             const bytes = Buffer.byteLength(line)

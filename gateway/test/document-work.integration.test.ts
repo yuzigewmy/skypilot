@@ -19,6 +19,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   const fence = new CausalFrameFence();
   const progress: DesktopTaskProgress = { goal };
   const requests: CuaTurnRequest[] = [];
+  const onOperation = vi.fn();
   const actions: DesktopAction[] = [];
   const documents = { home: "", source: notes, A: "", B: unrelated, template: "选择模板" };
   let tab: keyof typeof documents = "home";
@@ -115,12 +116,12 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   }
   capture();
   return {
-    progress, requests, actions, documents, expectedRefs, pendingAtDispatch, capture, updatePreview,
+    progress, requests, onOperation, actions, documents, expectedRefs, pendingAtDispatch, capture, updatePreview,
     onRequest(fn: (request: CuaTurnRequest) => void) { whileThinking = fn; },
     switchTab() { tab = "B"; capture(); },
     run(plan: (CuaFunctionCall | CuaFunctionCall[])[], maxSteps?: number) {
       script = [...plan];
-      return runner.run({ goal: progress.goal, progress, maxSteps, allowPointerRecovery: !!pointerAt });
+      return runner.run({ goal: progress.goal, progress, maxSteps, onOperation, allowPointerRecovery: !!pointerAt });
     },
   };
 }
@@ -189,6 +190,7 @@ it("keeps the original tool set and skips document probes without a deliverable"
   await d.run([open]);
   expect(d.requests.every(r => r.workContext === undefined)).toBe(true);
   expect(d.actions.some(a => a.kind === "inspect" && a.localOnly)).toBe(false);
+  expect(d.onOperation).not.toHaveBeenCalled();
 });
 
 it("keeps ordinary field entry on its single non-submitting turn", async () => {
@@ -208,6 +210,7 @@ it("keeps informational questions out of document mode", async () => {
   expect(d.requests).toHaveLength(1);
   expect(d.requests[0]?.workContext).toBeUndefined();
   expect(d.actions.some(a => a.kind === "inspect" && a.localOnly)).toBe(false);
+  expect(d.onOperation).not.toHaveBeenCalled();
 });
 
 it("starts the next item with the goal and a fresh frame, without orphaned tool results or the old draft", async () => {
@@ -257,6 +260,61 @@ const append = (text: string) => ({ id: "append", name: "type",
 
 const toSource = { id: "sourceTab", name: "click", args: { x: 200, y: 80 } };
 const toTarget = { id: "targetTab", name: "click", args: { x: 700, y: 80 } };
+
+describe("document operation log", () => {
+  it("records phase, target, focus, and model tools without document contents or IDs", async () => {
+    const d = workDesktop();
+    await d.run([...prepare, append(first), toSource]);
+    const events = d.onOperation.mock.calls.map(([event]) => event);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ stage: "model.tool", tool: "work_step", action: "read" }),
+      expect.objectContaining({ stage: "model.tool", tool: "hotkey" }),
+      expect.objectContaining({ stage: "document.write", target: "destination", bodyFocused: true, step: 0 }),
+      expect.objectContaining({ stage: "document.read", target: "source", bodyFocused: false, step: 1 }),
+    ]));
+    expect(JSON.stringify(events)).not.toMatch(/会议|决议|周三|林青|行动清单|demo.editor|"A"/);
+  });
+
+  it("distinguishes writes blocked before dispatch from an editor ignoring the text", async () => {
+    const d = workDesktop("noCreate");
+    await d.run([...prepare, append(first)]);
+    expect(d.onOperation).toHaveBeenCalledWith(expect.objectContaining({ stage: "document.verify_create", target: "source" }));
+    expect(d.onOperation).toHaveBeenCalledWith(expect.objectContaining({ stage: "tool.skipped", reason: "write_not_ready" }));
+    expect(d.expectedRefs).toEqual([]);
+  });
+
+  it("does not label a blocked shortcut during write verification as pending creation", async () => {
+    const d = workDesktop("drop");
+    await d.run([...prepare, append(first), create]);
+    expect(d.onOperation).toHaveBeenCalledWith(expect.objectContaining({ stage: "document.verify_write" }));
+    expect(d.onOperation).toHaveBeenCalledWith({ stage: "tool.skipped", reason: "unsupported_action" });
+  });
+
+  it("logs a repeated click refusal without its coordinates", async () => {
+    const d = workDesktop();
+    const result = await d.run([open, toSource, toSource, toSource]);
+    expect(result.status).toBe("error");
+    expect(d.actions.filter(a => a.kind === "click")).toHaveLength(2);
+    expect(d.onOperation).toHaveBeenCalledWith({ stage: "tool.skipped", reason: "repeated_click" });
+  });
+
+  it("redacts unknown tool names and work operations", async () => {
+    const d = workDesktop();
+    await d.run([step({ op: "private operation" }), { name: "private tool", id: "secret", args: { text: first } }]);
+    expect(d.onOperation).toHaveBeenCalledWith(expect.objectContaining({ stage: "model.tool", tool: "unknown" }));
+    expect(d.onOperation).toHaveBeenCalledWith({ stage: "tool.skipped", reason: "invalid_step" });
+    expect(JSON.stringify(d.onOperation.mock.calls)).not.toMatch(/private|secret|林青/);
+  });
+
+  it.each([["model_invalid_tool", "model_invalid_tool"], ["private error", "execution"]])(
+    "only reports known error codes (%s)", async (code, reason) => {
+      const d = workDesktop();
+      d.onRequest(() => { throw Object.assign(new Error("secret"), { code }); });
+      expect((await d.run([])).status).toBe("error");
+      expect(d.onOperation).toHaveBeenCalledWith({ stage: "document.error", reason });
+      expect(JSON.stringify(d.onOperation.mock.calls)).not.toMatch(/private|secret/);
+    });
+});
 
 describe("verified document delivery", () => {
   it("pauses when the model stops after only opening the source", async () => {

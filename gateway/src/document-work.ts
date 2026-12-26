@@ -231,14 +231,30 @@ export function workReceipt(work: DocumentWork): TaskReceipt {
   return { kind: "success", text: `已将 ${count} 项写入新文档，未保存` };
 }
 
+function activeDocument(work: DocumentWork, ref?: string) {
+  return !ref ? "unknown" : ref === work.source.ref ? "source" : ref === work.destination.ref ? "destination" : "other";
+}
+
+export function documentProgress(work: DocumentWork, observed?: WorkObservation) {
+  const { pending, destination, current } = work;
+  const stage = work.awaitingInput ? "document.await_input"
+    : pending ? pending.kind === "create" ? "document.verify_create" : "document.verify_write"
+    : destination.recheck ? "document.recheck"
+    : !work.source.ref || work.scope.reselect ? "document.source"
+    : !destination.ref ? "document.create"
+    : current && !current.missing && !current.revise ? "document.write"
+    : nextWorkStep(work) ? "document.read" : "document.complete";
+  return { stage, step: work.verified.length, target: activeDocument(work, observed?.ref),
+    bodyFocused: observed?.bodyFocused, status: observed?.writeMatch };
+}
+
 export function workContext(work: DocumentWork, goal: string, observed?: WorkObservation, openedApp?: string): string {
   const { source, destination, scope, current, pending, verified } = work;
-  const ref = observed?.ref;
   return JSON.stringify({
     goal, openedApp, source: source.description, location: source.location, destination: destination.description,
     created: !!destination.ref, scope, current,
     verified: verified.map(v => v.item), pending: pending?.kind,
-    active: !ref ? "unknown" : ref === source.ref ? "source" : ref === destination.ref ? "destination" : "other",
+    active: activeDocument(work, observed?.ref),
     bodyFocused: observed?.bodyFocused, empty: observed?.empty,
     next: work.awaitingInput ? "等待完整用户指令，仅查看" : destination.recheck && destination.tail
       ? "确认正文无选区且光标在文末，用 observe 的 visibleEnd 完整抄录上次新增内容（较长时至少抄录最后 32 字），看不清则暂停" : nextWorkStep(work) || "已完成",

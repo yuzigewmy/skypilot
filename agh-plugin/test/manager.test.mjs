@@ -248,6 +248,10 @@ test('operation logs preserve event order and only include local diagnostic fiel
   const events = [
     { stage: 'session', turn: 0 },
     { stage: 'tool', turn: 1, tool: 'run_desktop_automation', source: 'live' },
+    { stage: 'document.write', turn: 1, target: 'destination', bodyFocused: false, step: 2 },
+    { stage: 'model.tool', turn: 1, tool: 'work_step', action: 'read' },
+    { stage: 'tool.skipped', turn: 1, reason: 'write_not_ready' },
+    { stage: 'document.error', turn: 1, reason: 'model_invalid_json' },
     { stage: 'result', turn: 1, step: 1, action: 'click', status: 'cancelled_by_user', reason: 'superseded' },
   ]
   for (const event of events) onOperation({ ...event, text: 'private', args: { apiKey: 'secret' }, jpegBase64: 'screen' })

@@ -136,8 +136,14 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
             init.companion.assertActive()
             if (!turn.outputText?.trim() && !turn.calls.length) throw new Error('Empty model reply')
             return turn
-          } catch {
-            throw new Error('SkyPilot execution model request failed')
+          } catch (error) {
+            const message = error?.message
+            const code = error instanceof SyntaxError ? 'model_invalid_json'
+              : message === 'Empty model reply' ? 'model_empty'
+              : ['Incomplete CUA response', 'Incomplete CUA stream', 'Interrupted CUA stream', 'Incomplete Gemini interaction'].includes(message) ? 'model_incomplete'
+              : ['Invalid CUA tool call', 'Invalid CUA arguments', 'Invalid typing text'].includes(message) ? 'model_invalid_tool'
+              : 'model_request'
+            throw Object.assign(new Error('SkyPilot execution model request failed'), { code })
           }
         },
       }
