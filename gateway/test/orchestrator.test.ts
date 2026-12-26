@@ -2657,6 +2657,68 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(calls).toHaveBeenCalledTimes(mode.includes("第二项") ? 2 : 1);
       });
 
+    it.each(["before dispatch", "spoken only", "after dispatch", "typed", "tool echo"])(
+      "applies a location to the running task without restarting confirmed commands (%s)", async mode => {
+        let settle!: (turn: CuaTurnResponse) => void;
+        const calls = vi.spyOn(cua, "nextTurn")
+          .mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+          .mockResolvedValueOnce(hit(200));
+        const goal = "打开 GitHub 并点击第 935 号 PR";
+        run("original", goal);
+        await waitForCondition(() => !!settle);
+        const dispatched = mode === "after dispatch" || mode === "tool echo";
+        if (dispatched) settle(hit(100));
+        const first = dispatched ? await client.waitFor("command.dispatch") : undefined;
+        const hint = "在谷歌里，对对对。";
+        if (mode === "typed") client.send({ type: "input.text", text: hint });
+        else {
+          live.callbacks!.onInterrupted!();
+          say(hint);
+          live.callbacks!.onInteractionStatus!("IDLE", mode !== "tool echo");
+          if (mode === "tool echo") run("echo", "在 Chrome 里查找 PR 935");
+        }
+        await flush();
+        expect(live.textInputs).toEqual([]);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        if (first) {
+          client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+          client.send({ ...frame, frameId: 2, captureNtpMs: 2030, jpegBase64: "fresh" });
+        } else {
+          settle(mode === "spoken only" ? { interactionId: "done", calls: [], outputText: "好的" } : hit(100));
+        }
+        const next = await client.waitFor("command.dispatch", m => m.op === "ready", 1200);
+        expect(next.action).toMatchObject({ point: { x: 200 } });
+        const update = calls.mock.calls[1]![0];
+        expect(update.promptMetadata).toContain(hint);
+        expect(update.previousInteractionId).toBe(mode === "spoken only" ? "done" : "click");
+        if (dispatched) {
+          expect(update.promptMetadata).toContain("Confirmed commands:");
+          expect(update.functionResults?.[0]?.result.status).toBe("ok");
+        } else if (mode !== "spoken only") {
+          expect(update.functionResults?.[0]?.result.status).toBe("skipped_stale");
+        }
+        client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+        await waitForCondition(() => live.toolResponses.length === (mode === "tool echo" ? 2 : 1));
+        expect(calls).toHaveBeenCalledTimes(2);
+        expect(live.toolResponses.flat()[0]?.response.status).toBe("ok");
+      });
+
+    it("rechecks the user's app clarification when approval arrives for an old target", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "old", calls: [
+        { id: "c", name: "click", args: { x: 880, y: 140, intent: "Delete selected invoice" } },
+      ] }).mockResolvedValueOnce(hit(200));
+      run("original", "点击按钮");
+      const first = await client.waitFor("command.dispatch");
+      if (first.action.kind !== "confirm") throw new Error("Expected a pending confirmation");
+      say("在谷歌里，对对对");
+      client.send({ type: "confirm.decision", confirmId: first.action.confirmId, approved: true });
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toMatchObject({ kind: "click", point: { x: 200 } });
+      expect(calls.mock.calls[1]![0].promptMetadata).toContain("在谷歌里");
+      client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+      await oneReceipt();
+    });
+
     it.each(["text", "speech"])("maintains the current action on bare continue via %s", async source => {
       const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
       const goal = "点击第一行";

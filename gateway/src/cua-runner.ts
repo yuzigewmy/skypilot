@@ -1300,6 +1300,7 @@ export interface CuaRunOutcome extends Record<string, unknown> {
 // Local to the current request. A successful tool response alone does not imply completion.
 export interface DesktopTaskProgress {
   goal: string;
+  steering?: string;
   completed?: boolean;
   paused?: "takeover" | "step_limit" | "uncertain";
   openedApp?: string;
@@ -1819,6 +1820,8 @@ export class CuaRunner {
       let first: PreparedFirst | undefined;
       let checkStream: (() => void) | undefined;
       let turnLineage: string | undefined;
+      let appliedSteering: string | undefined;
+      const steeringChanged = () => task?.steering !== appliedSteering;
       const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
         if (routine) {
           signal.throwIfAborted();
@@ -1864,9 +1867,11 @@ export class CuaRunner {
         const expired = () => accepted || this.activeAbortController !== abortController;
         let guard: (() => void) | undefined;
         let candidate: PreparedFirst | null | undefined;
+        appliedSteering = task?.steering;
         params.onModelRequest?.();
         const pending = this.adapter.nextTurn({
           ...request,
+          ...(appliedSteering && { promptMetadata: `User clarification for this task: ${appliedSteering}\n${request.promptMetadata ?? ""}` }),
           ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
           ...(timing && { onTiming: timing.beginAttempt() }),
           ...(prepare && { onFirstCandidate: (call: CuaFunctionCall) => {
@@ -1903,7 +1908,7 @@ export class CuaRunner {
             guard?.();
             checkVisual?.();
             if (op === "begin") {
-              if (preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
+              if (steeringChanged() || preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
                   !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
               const id = `cmd_${crypto.randomUUID()}`;
               recovery?.checkActive();
@@ -2039,7 +2044,7 @@ export class CuaRunner {
             skippedStaleCount,
           };
         }
-        if (!refused && turn.calls.length === 0) {
+        if (!refused && !steeringChanged() && turn.calls.length === 0) {
           return finish(turn.outputText);
         }
 
@@ -2127,6 +2132,14 @@ export class CuaRunner {
             };
           }
 
+          // Keep dispatched actions and their receipts. Return unstarted calls for replanning.
+          if (steeringChanged() && !preview && call.name !== "release") {
+            allCallsSucceeded = false;
+            skippedStaleCount++;
+            functionResults.push({ callId: call.id, name: call.name,
+              result: { status: "skipped_stale", detail: "User clarified the target before dispatch." } });
+            continue;
+          }
           if ((sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) && call.name !== "release") {
             if (sawStaleThisTurn) skippedStaleCount += 1;
             functionResults.push({
@@ -2594,6 +2607,12 @@ export class CuaRunner {
             recovery?.checkActive();
             checkStream?.();
             checkVisual?.();
+            if (steeringChanged() && !preview && action.kind !== "release") {
+              skippedStaleCount++;
+              callStatus = "skipped_stale";
+              callDetail = "User clarified the target before dispatch.";
+              break;
+            }
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
             const submitting = userConfirmedCall || pressesEnter(action);
             if (task && submitting) task.submitted = true;
@@ -2829,7 +2848,7 @@ export class CuaRunner {
           guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
-          terminalDoneRequested
+          terminalDoneRequested && !steeringChanged()
         ) {
           return finish();
         }
@@ -3006,7 +3025,7 @@ export class CuaRunner {
         }
         turn = await nextTurn({
           previousInteractionId: turn.interactionId,
-          ...(refused ? { goal: params.goal, screenshot: screenshotPayload } : {}),
+          ...(turn.calls.length === 0 ? { goal: params.goal, screenshot: screenshotPayload } : {}),
           promptMetadata: metadataForTurn({
             frame: basisFrame,
             cursorPosition,

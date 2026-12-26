@@ -1144,11 +1144,14 @@ class GatewaySessionConnection {
     this.interimReference = undefined;
     this.interimText = undefined;
     const turn = this.liveTurn;
-    if (turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused) &&
-        classifyTaskInterjection(text) === "ack") {
-      turn.joinedInput = this.inputTurn;
-      this.onOperation?.({ stage: "task.input", turn: this.inputTurn, status: "ack" });
-      return true;
+    if (turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
+      const input = classifyTaskInterjection(text);
+      if (input === "ack" || (input === "steer" && turn.progress)) {
+        if (input === "steer") turn.progress!.steering = text;
+        turn.joinedInput = this.inputTurn;
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, status: input });
+        return true;
+      }
     }
     if (turn && (!turn.toolFirst || turn.key !== key || turn.reference !== incoming)) turn.reference = undefined;
     if (isBareContinuation(text) || this.uncertainRepeat(text, key)) {
