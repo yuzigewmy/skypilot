@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
-import { type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep } from "./document-work.js";
+import {
+  type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep,
+  canWriteDocument, verifyDocumentAction, workReceipt, documentShortcut,
+} from "./document-work.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
@@ -1217,6 +1220,7 @@ export interface DispatchActionCallbacks {
     userConfirmed?: boolean;
     requiredBundleId?: string;
     documentCheck?: CommandDispatch["documentCheck"];
+    onDispatched?: (commandId: string) => void;
     signal: AbortSignal;
   }) => Promise<CommandResultEnvelope>;
   dispatchConfirmAndAwaitDecision: (params: {
@@ -1313,7 +1317,7 @@ export interface DesktopTaskProgress {
   goal: string;
   steering?: string;
   completed?: boolean;
-  paused?: "takeover" | "step_limit" | "uncertain";
+  paused?: "takeover" | "step_limit" | "uncertain" | "document_check";
   openedApp?: string;
   lastCommand?: string;
   confirmedCommands?: string[];
@@ -1609,7 +1613,7 @@ export class CuaRunner {
       }
       signal.throwIfAborted();
     } : undefined;
-    const prepare = this.execution?.prepareFirst && !params.routine && params.afterFrameId === undefined &&
+    const prepare = this.execution?.prepareFirst && !work && !params.routine && params.afterFrameId === undefined &&
       (this.adapter.routeKind ?? "manual") === "manual";
     // A superseded task may still be waiting for a command, confirmation or held-input cleanup.
     const trackWait = this.execution?.prepareFirst && this.execution.creditRenderWait;
@@ -1721,6 +1725,12 @@ export class CuaRunner {
         const counts = { stepsExecuted, skippedStaleCount };
         if (routine) return { status: "ok", summary: routine.finish(), ...counts };
         if (failure) return { status: "error", summary: progressSummary(), receipt: failure, ...counts };
+        if (work && task) {
+          const receipt = workReceipt(work);
+          task.completed = receipt.kind !== "paused";
+          if (!task.completed) task.paused = task.submitted ? "uncertain" : "document_check";
+          return { status: "ok", summary: receipt.text, receipt, ...counts };
+        }
         if (task) task.completed = !!task.lastCommand;
         if (openedApp && progress === openedApp.receipt) progress = openedReceipt(openedApp.name);
         if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(params.goal)) {
@@ -1745,7 +1755,7 @@ export class CuaRunner {
       if (reference === "destination" || params.userReference === null && requestedReference(params.goal) === "destination") {
         return clarify("请说明要拖到哪里");
       }
-      const partial = resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText : undefined;
+      const partial = !work && resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText : undefined;
       const prefix = partial?.text;
       let edit: { requested: string; remaining: string; commandId: string } | undefined;
       if (prefix) {
@@ -1843,7 +1853,24 @@ export class CuaRunner {
       const steeringChanged = () => task?.steering !== appliedSteering || work?.awaitingInput !== awaitingInput;
       let document: WorkObservation | undefined;
       let verifiedCount = work?.verified.length;
-      const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
+      let createFrom: string | undefined;
+      let beforeDocumentAction: RecordedFrame | undefined;
+      const inspectDocument = async (work: DocumentWork) => {
+        const pending = work.pending;
+        const changed = beforeDocumentAction ? visualChange(beforeDocumentAction, basisFrame)
+          : pending?.frameId !== undefined && this.fence.changedSince(pending.frameId);
+        const check = await this.callbacks.dispatchAndAwaitResult({
+          basisFrame, action: { kind: "inspect", localOnly: true }, signal,
+          documentCheck: pending?.kind === "write" ? { writeCommandId: pending.commandId } : {},
+        });
+        signal.throwIfAborted();
+        document = check.status === "ok" ? check.document : undefined;
+        if (document && pending?.frameId !== undefined && basisFrame.frameId > pending.frameId) {
+          document = { ...document, commandId: pending.commandId, changed };
+          verifyDocumentAction(work, document);
+        }
+      };
+      const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse | undefined> => {
         if (routine) {
           signal.throwIfAborted();
           // A local replay can resolve controls without making a model request.
@@ -1880,16 +1907,13 @@ export class CuaRunner {
         }
         const revision = this.fence.getLatestNackRevision();
         if (work && task) {
-          const check = await this.callbacks.dispatchAndAwaitResult({
-            basisFrame, action: { kind: "inspect", localOnly: true }, signal,
-            documentCheck: work.pending?.kind === "write" ? { writeCommandId: work.pending.commandId } : {},
-          });
-          signal.throwIfAborted();
-          document = check.status === "ok" ? check.document : undefined;
+          await inspectDocument(work);
+          if (!nextWorkStep(work)) return;
           // A completed item is the only safe boundary for dropping the old tool history.
           if (verifiedCount !== work.verified.length && !work.pending && !heldFrame) {
             verifiedCount = work.verified.length;
             recentConfirmedCommands.length = 0;
+            task.confirmedCommands = [];
             request = {
               goal: task.goal, promptMetadata: metadataForTurn({ frame: basisFrame, cursorPosition, recentCommands: [] }),
               screenshot: { dataBase64: basisFrame.jpegBase64, mimeType: "image/jpeg" }, abortSignal: signal,
@@ -1944,7 +1968,7 @@ export class CuaRunner {
           onToolPreview: ({ op, action, intent }) => {
             if (signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             // Only a ready command checks requiredBundleId on the client.
-            if (action.kind === "type" && (resuming || openedApp && localizedApplications.has(openedApp.name))) return;
+            if (action.kind === "type" && (work || resuming || openedApp && localizedApplications.has(openedApp.name))) return;
             guard?.();
             checkVisual?.();
             if (op === "begin") {
@@ -2051,7 +2075,7 @@ export class CuaRunner {
           userPoint: reference ? initialInspect?.userPoint : undefined,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
-          partialTypedText: routine ? undefined : prefix ?? this.takePartialTypedText(task?.goal),
+          partialTypedText: routine || work ? undefined : prefix ?? this.takePartialTypedText(task?.goal),
           sawStaleInterruption: !!resuming,
           ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
@@ -2072,6 +2096,7 @@ export class CuaRunner {
           };
         }
 
+        if (!turn) return finish();
         const refused = turn.calls.length === 0 && MODEL_REFUSAL.test(turn.outputText ?? "");
         consecutiveRefusals = refused ? consecutiveRefusals + 1 : 0;
         if (refused && (consecutiveRefusals === 3 || stepIdx + 1 >= maxSteps)) {
@@ -2180,6 +2205,9 @@ export class CuaRunner {
               result: { status: "skipped_stale", detail: "User clarified the target before dispatch." } });
             continue;
           }
+          const creating = createFrom;
+          createFrom = undefined;
+          if (work && (performedMutatingGuiAction || creating && creating !== document?.ref)) sawStaleThisTurn = true;
           if ((sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) && call.name !== "release") {
             if (sawStaleThisTurn) skippedStaleCount += 1;
             functionResults.push({
@@ -2199,7 +2227,15 @@ export class CuaRunner {
             onlyMemoryCallsThisTurn = false;
             const step = WorkStepSchema.safeParse(call.args);
             if (step.success && document && !work.awaitingInput) {
-              recordWorkStep(work, step.data, document);
+              if (step.data.op === "create") {
+                // A new template chooser can still require an explicit click on Blank.
+                const chooser = work.pending?.kind === "create" && document.bodyFocused === false &&
+                  document.ref !== work.pending.beforeRef && document.ref !== work.source.ref;
+                if (work.source.ref && !work.destination.ref && (!work.pending || chooser)) createFrom = document.ref;
+                else sawStaleThisTurn = true;
+              } else {
+                recordWorkStep(work, step.data, document);
+              }
               functionResults.push({ callId: call.id, name: call.name, result: { next: nextWorkStep(work) } });
             } else {
               functionResults.push({ callId: call.id, name: call.name, isError: true,
@@ -2261,6 +2297,12 @@ export class CuaRunner {
           onlyMemoryCallsThisTurn = false;
 
           if (call.name === "open_application_or_url") {
+            if (work?.awaitingInput || work?.pending?.kind === "create") {
+              sawStaleThisTurn = true;
+              functionResults.push({ callId: call.id, name: call.name,
+                result: { status: "skipped_stale", detail: nextWorkStep(work) } });
+              continue;
+            }
             if (edit) return pause("请确认原输入框和已有内容后继续");
             const appName =
               typeof call.args.appName === "string" ? canonicalApplicationName(call.args.appName.trim()) : "";
@@ -2446,6 +2488,22 @@ export class CuaRunner {
 
           for (const [index, action] of mapped.actions.entries()) {
             const actionIndex = localRoutineStep ?? index;
+            if (work && isMutatingAction(action)) {
+              const invalidInput = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter ||
+                action.text.includes("\t") || !document || !canWriteDocument(work, action.text, document));
+              if (invalidInput || action.kind === "hold" ||
+                  action.kind === "hotkey" && !documentShortcut(action.keys, !!creating) ||
+                  action.kind !== "move" && (work.awaitingInput ||
+                    work.pending?.kind === "create" && !(creating && action.kind === "click"))) {
+                skippedStaleCount++;
+                sawStaleThisTurn = true;
+                callStatus = "skipped_stale";
+                callDetail = invalidInput ? "Use type on the new document body without coordinates, clearing, or Enter. " +
+                  nextWorkStep(work) : nextWorkStep(work);
+                break;
+              }
+              if (action.kind === "type") action.clearFirst = action.pressEnter = false;
+            }
             if (edit && isMutatingAction(action)) {
               if (action.kind !== "type" || action.text !== edit.requested && action.text !== edit.remaining ||
                   this.getValidLatestFrame()?.frontmostBundleId !== original?.bundleId) {
@@ -2703,6 +2761,16 @@ export class CuaRunner {
                 ...(writing && (visual || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
                 basisFrame: matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
+                ...(work && action.kind === "type" && { documentCheck: { expectedRef: work.destination.ref } }),
+                ...(work && (action.kind === "type" || creating &&
+                  (action.kind === "click" || action.kind === "double_click" || action.kind === "hotkey")) && {
+                  onDispatched: (commandId: string) => {
+                    beforeDocumentAction = this.fence.latestFrame() ?? turnBasis;
+                    const frameId = beforeDocumentAction.frameId;
+                    work.pending = action.kind === "type" ? { kind: "write", commandId, frameId, text: action.text } :
+                      { kind: "create", commandId, frameId, beforeRef: creating! };
+                  },
+                }),
                 intent: mapped.intent,
                 requiredBundleId: routine?.bundleId ?? requiredBundleId,
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
@@ -2711,7 +2779,7 @@ export class CuaRunner {
               // Dispatch invalidates the shared index synchronously. A later Live update owns its snapshot.
               if (observe) axRevision = this.ax.currentRevision;
               execResult = await pending;
-              if (!signal.aborted && action.kind === "type" && execResult.partialTypedText !== undefined) {
+              if (!work && !signal.aborted && action.kind === "type" && execResult.partialTypedText !== undefined) {
                 rememberPartial(execResult.partialTypedText);
               }
             }
@@ -2719,6 +2787,10 @@ export class CuaRunner {
             // A late receipt can still require cleanup, but cannot replace the new owner's frame fence.
             if (execResult.status === "ok" && action.kind === "hold") heldFrame = basisFrame;
             if (execResult.status === "ok" && action.kind === "release") heldFrame = undefined;
+            if (work?.pending?.kind === "create" && work.pending.commandId === execResult.commandId &&
+                (execResult.status === "skipped_stale" || execResult.detail === "target_occluded")) {
+              work.pending = undefined;
+            }
             checkVisual?.();
             callStatus = execResult.status;
             callDetail = execResult.detail;
@@ -2752,8 +2824,8 @@ export class CuaRunner {
               }
               if (execResult.actionCompletedAtNtpMs !== undefined) {
                 this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: execResult.actionCompletedAtNtpMs };
-              } else if (dispatchAction !== action) {
-                // No client completion clock. A credited wait still needs a frame newer than the receipt.
+              } else if (dispatchAction !== action || work && isMutatingAction(action)) {
+                // Without a client clock, wait for a frame newer than the receipt.
                 const latest = this.fence.latestFrame()!;
                 this.afterAction = { frameId: latest.frameId, completedAtNtpMs: latest.captureNtpMs };
               } else if (routine) {
@@ -2901,19 +2973,19 @@ export class CuaRunner {
           guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
-          terminalDoneRequested && !steeringChanged()
+          terminalDoneRequested && !work && !steeringChanged()
         ) {
           return finish();
         }
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
-        if (visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+        if (!work && visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
           return { status: "skipped_stale", summary: "No steps remain to refresh a stale target.", stepsExecuted, skippedStaleCount };
         }
-        if (recovery?.recovered && stepIdx + 1 >= maxSteps) {
+        if (!work && recovery?.recovered && stepIdx + 1 >= maxSteps) {
           return { status: "skipped_stale", summary: "Recovery exhausted the remaining automation steps.", stepsExecuted, skippedStaleCount };
         }
-        if (!sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+        if (!work && !sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
           break;
         }
 
@@ -2942,6 +3014,7 @@ export class CuaRunner {
               };
             }
             if (timing) timing.timedOut = true;
+            if (work) return finish();
             return {
               status: "skipped_stale",
               summary:
@@ -3019,6 +3092,7 @@ export class CuaRunner {
                 skippedStaleCount,
               };
             }
+            if (work) return finish();
             return {
               status: "skipped_stale",
               reason: "post_action_frame_timeout",
@@ -3056,6 +3130,12 @@ export class CuaRunner {
           nextFrame = this.getValidLatestFrame() ?? nextFrame;
         }
         basisFrame = nextFrame;
+        if (work && stepIdx + 1 >= maxSteps) {
+          if (work.pending) await inspectDocument(work);
+          const result = finish();
+          if (task?.paused === "document_check") task.paused = "step_limit";
+          return result;
+        }
         const screenshotPayload: CuaScreenshot = {
           dataBase64: basisFrame.jpegBase64,
           mimeType: "image/jpeg",
@@ -3087,7 +3167,7 @@ export class CuaRunner {
             visualChanged,
             feedback,
             sawStaleInterruption: sawStaleThisTurn,
-            partialTypedText: routine ? undefined : prefix ?? this.takePartialTypedText(),
+            partialTypedText: routine || work ? undefined : prefix ?? this.takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
               ? { memoryLoopNudge: true }
               : {}),

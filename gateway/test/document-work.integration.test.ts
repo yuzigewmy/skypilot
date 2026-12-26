@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CuaRunner, type CuaFunctionCall, type CuaTurnRequest, type DesktopTaskProgress } from "../src/cua-runner.js";
 import { createDocumentWork } from "../src/document-work.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
@@ -13,34 +13,52 @@ const open = { id: "open", name: "double_click", args: { x: 200, y: 300 } };
 const create = { id: "create", name: "hotkey", args: { keys: ["Command", "N"] } };
 const write = (text: string) => ({ id: "write", name: "type", args: { text, press_enter: false } });
 
-function desktop(dropWrites = false, afterOpen?: () => void) {
+type Fault = "drop" | "visual" | "prefix" | "late" | "noCreate" | "staleCreate" | "template" | "timeout";
+
+function desktop(fault?: Fault, afterOpen?: () => void) {
   const fence = new CausalFrameFence();
   const progress: DesktopTaskProgress = { goal };
   const requests: CuaTurnRequest[] = [];
   const actions: DesktopAction[] = [];
-  const documents = { home: "", source: notes, A: "", B: unrelated };
+  const documents = { home: "", source: notes, A: "", B: unrelated, template: "选择模板" };
   let tab: keyof typeof documents = "home";
+  let insert: { id: string; ref: string; text: string; offset: number } | undefined;
+  const expectedRefs: (string | undefined)[] = [];
+  const pendingAtDispatch: boolean[] = [];
   let frameId = 0;
   let script: (CuaFunctionCall | CuaFunctionCall[])[] = [];
-  let whileThinking: (() => void) | undefined;
+  let whileThinking: ((request: CuaTurnRequest) => void) | undefined;
+  const updatePreview = vi.fn();
   const runner = new CuaRunner({
     fence, autoInspectOnStart: true, postActionFrameWaitMs: 1, freshFrameTimeoutMs: 50,
+    execution: { prepareFirst: true },
     adapter: {
       modelName: "script",
       async nextTurn(request) {
         requests.push(request);
-        whileThinking?.();
+        whileThinking?.(request);
         whileThinking = undefined;
         const call = script.shift();
         return { interactionId: String(requests.length), calls: call ? [call].flat() : [], outputText: call ? undefined : "完成" };
       },
     },
     callbacks: {
-      async dispatchAndAwaitResult({ action, documentCheck }) {
+      updatePreview,
+      async dispatchAndAwaitResult({ action, documentCheck, onDispatched, onUncertainEffect }) {
         actions.push(action);
         const result = { type: "command.result", status: "ok", commandId: String(actions.length) } as const;
+        onDispatched?.(result.commandId);
         if (action.kind === "inspect" && action.localOnly && documentCheck) {
-          return { ...result, document: { ref: tab, bodyFocused: tab === "A" || tab === "B", empty: !documents[tab] } };
+          const document = { ref: tab, bodyFocused: tab === "A" || tab === "B" };
+          if (fault === "visual") return { ...result, document };
+          if (insert && insert.id === documentCheck.writeCommandId && insert.ref === tab) {
+            const added = documents[tab].slice(insert.offset);
+            const writeMatch = added === insert.text ? "full" :
+              added && insert.text.startsWith(added) ? "prefix" : "mismatch";
+            return { ...result, document: { ...document, writeMatch,
+              prefixLength: writeMatch === "prefix" ? added.length : undefined } };
+          }
+          return { ...result, document: { ...document, empty: !documents[tab] } };
         }
         if (action.kind === "inspect") return {
           ...result, axSnapshot: 'TREE:\nAXWindow "Editor"',
@@ -51,10 +69,29 @@ function desktop(dropWrites = false, afterOpen?: () => void) {
           tab = "source";
           afterOpen?.();
         }
-        if (action.kind === "hotkey" && action.keys.includes("N")) tab = "A";
-        if (action.kind === "type" && !dropWrites) documents[tab] += action.text;
-        capture();
-        return result;
+        if (action.kind === "hotkey" && action.keys.includes("N")) {
+          if (fault === "timeout") {
+            onUncertainEffect?.();
+            return { ...result, status: "error", detail: "Command timed out waiting for client result (5000ms)" };
+          }
+          if (fault === "staleCreate") {
+            tab = "A";
+            capture();
+            return { ...result, status: "skipped_stale" };
+          }
+          if (fault !== "noCreate") tab = fault === "template" ? "template" : "A";
+        }
+        if (action.kind === "click") tab = action.point.x === 200 ? "source" : "A";
+        if (action.kind === "type") {
+          expectedRefs.push(documentCheck?.expectedRef);
+          pendingAtDispatch.push(progress.work?.pending?.commandId === result.commandId);
+          insert = { id: result.commandId, ref: tab, text: action.text, offset: documents[tab].length };
+          if (fault !== "drop") documents[tab] += fault === "prefix" && !insert.offset
+            ? action.text.slice(0, 2) : action.text;
+        }
+        const actionCompletedAtNtpMs = frameId * 50 + 10;
+        if (fault !== "late" || action.kind !== "type") capture();
+        return { ...result, actionCompletedAtNtpMs };
       },
       async dispatchConfirmAndAwaitDecision() { throw new Error("Unexpected confirmation"); },
     },
@@ -70,12 +107,12 @@ function desktop(dropWrites = false, afterOpen?: () => void) {
   }
   capture();
   return {
-    progress, requests, actions, documents,
-    onRequest(fn: () => void) { whileThinking = fn; },
+    progress, requests, actions, documents, expectedRefs, pendingAtDispatch, capture, updatePreview,
+    onRequest(fn: (request: CuaTurnRequest) => void) { whileThinking = fn; },
     switchTab() { tab = "B"; capture(); },
     run(plan: (CuaFunctionCall | CuaFunctionCall[])[], maxSteps?: number) {
       script = [...plan];
-      return runner.run({ goal, progress, maxSteps });
+      return runner.run({ goal: progress.goal, progress, maxSteps });
     },
   };
 }
@@ -94,7 +131,7 @@ describe("document delivery baseline without a work context", () => {
   });
 
   it("distinguishes a successful keyboard receipt from actual text", async () => {
-    const d = desktop(true);
+    const d = desktop("drop");
     const result = await d.run([open, create, write(first + second)]);
     expect(d.actions.filter(a => a.kind === "type")).toMatchObject([{ text: first + second }]);
     expect(d.documents.A).toBe("");
@@ -118,7 +155,7 @@ describe("document delivery baseline without a work context", () => {
     await d.run([open, create, write(first)], 3);
     const result = await d.run([write(second)]);
     expect(result.status).toBe("ok");
-    expect(d.documents).toEqual({ home: "", source: notes, A: first + second, B: unrelated });
+    expect(d.documents).toEqual({ home: "", source: notes, A: first + second, B: unrelated, template: "选择模板" });
   });
 });
 
@@ -146,10 +183,29 @@ it("keeps the original tool set and skips document probes without a deliverable"
   expect(d.actions.some(a => a.kind === "inspect" && a.localOnly)).toBe(false);
 });
 
+it("keeps ordinary field entry on its single non-submitting turn", async () => {
+  const d = desktop();
+  d.progress.goal = "只填上海，不敲回车";
+  await d.run([{ id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } }]);
+  expect(d.actions.filter(a => a.kind !== "inspect")).toMatchObject([{ kind: "type", text: "上海", pressEnter: false }]);
+  expect(d.requests).toHaveLength(1);
+  expect(d.requests[0]?.workContext).toBeUndefined();
+});
+
+it("keeps informational questions out of document mode", async () => {
+  const d = desktop();
+  d.progress.goal = "如何新建文档？";
+  const result = await d.run([]);
+  expect(result.stepsExecuted).toBe(0);
+  expect(d.requests).toHaveLength(1);
+  expect(d.requests[0]?.workContext).toBeUndefined();
+  expect(d.actions.some(a => a.kind === "inspect" && a.localOnly)).toBe(false);
+});
+
 it("starts the next item with the goal and a fresh frame, without orphaned tool results or the old draft", async () => {
   const work = createDocumentWork(deliverable);
   work.current = { item: "A", location: "P1", facts: "时间", draft: "第一项旧稿", offset: 0 };
-  const d = desktop(false, () => {
+  const d = desktop(undefined, () => {
     work.verified.push({ item: "A", location: "P1", evidence: "native" });
     work.current = undefined;
   });
@@ -177,4 +233,188 @@ it("replans instead of applying a provisional selection when speech finishes dur
   expect(work.scope.selectedIds).toBeUndefined();
   expect(d.requests[1]?.workContext).toContain(d.progress.goal);
   expect(d.requests[1]?.functionResults?.[0]?.result.status).toBe("skipped_stale");
+});
+
+function workDesktop(fault?: Fault) {
+  const d = desktop(fault);
+  d.progress.work = createDocumentWork(deliverable);
+  return d;
+}
+
+const readItem = (item: string, facts: string) => step({ op: "read", item, facts, location: "会议记录" });
+const start = [materials, readItem("A", first), step({ op: "create" }), create];
+const prepare = [open, start];
+const append = (text: string) => ({ id: "append", name: "type",
+  args: { text, press_enter: false, clear_before_typing: false, safety_decision: { decision: "allow" }, done: true } });
+
+const toSource = { id: "sourceTab", name: "click", args: { x: 200, y: 80 } };
+const toTarget = { id: "targetTab", name: "click", args: { x: 700, y: 80 } };
+
+describe("verified document delivery", () => {
+  it("pauses when the model stops after only opening the source", async () => {
+    const d = workDesktop();
+    const result = await d.run([open]);
+    expect(result.receipt?.kind).toBe("paused");
+    expect(d.progress.completed).not.toBe(true);
+    expect(d.documents.source).toBe(notes);
+  });
+
+  it("keeps a missing write pending despite a successful keyboard receipt and done=true", async () => {
+    const d = workDesktop("drop");
+    const result = await d.run([...prepare, append(first)]);
+    expect(d.actions.filter(a => a.kind === "type")).toHaveLength(1);
+    expect(d.documents.A).toBe("");
+    expect(d.progress.work?.pending?.kind).toBe("write");
+    expect(result.receipt?.kind).toBe("paused");
+    expect(d.progress.completed).not.toBe(true);
+  });
+
+  it("checks both additions on the target including the final budgeted turn", async () => {
+    const d = workDesktop();
+    const opened = { ...open, args: { ...open.args, done: true } };
+    const plan = [opened, start, append(first), toSource, [readItem("B", second), toTarget], append(second)];
+    const result = await d.run(plan, plan.length);
+    expect(d.documents).toEqual({ home: "", source: notes, A: first + second, B: unrelated, template: "选择模板" });
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A", "B"]);
+    expect(d.requests).toHaveLength(plan.length);
+    expect(d.progress.completed).toBe(true);
+    expect(result.receipt).toEqual({ kind: "success", text: expect.stringContaining("2 项") });
+  });
+
+  it("does not write back into the source before creating the destination", async () => {
+    const d = workDesktop();
+    await d.run([open, [materials, readItem("A", first)], append(first)]);
+    expect(d.expectedRefs).toEqual([]);
+    expect(d.documents.source).toBe(notes);
+  });
+
+  it("does not stream a preview or prepare a first write into an unrelated editor tab", async () => {
+    const d = workDesktop();
+    d.switchTab();
+    d.onRequest(request => {
+      request.onStreamStart?.();
+      const action = { kind: "type", text: "", clearFirst: false, pressEnter: false } as const;
+      request.onToolPreview?.({ op: "begin", action, intent: "写入" });
+      request.onToolPreview?.({ op: "delta", action: { ...action, text: first } });
+      request.onFirstCandidate?.(append(first));
+    });
+    await d.run([append(first)]);
+    expect(d.requests[0]?.onFirstCandidate).toBeUndefined();
+    expect(d.updatePreview).not.toHaveBeenCalled();
+    expect(d.expectedRefs).toEqual([]);
+    expect(d.documents.B).toBe(unrelated);
+  });
+
+  it.each(["Command+V", "Delete"])("rejects %s as a substitute for checked text entry", async keys => {
+    const d = workDesktop();
+    await d.run([...prepare, { id: "shortcut", name: "hotkey", args: { keys } }]);
+    expect(d.actions.filter(a => a.kind === "hotkey")).toEqual([{ kind: "hotkey", keys: ["Command", "N"] }]);
+    expect(d.progress.work?.verified).toEqual([]);
+  });
+
+  it("binds a create marker to the following command for single-call models", async () => {
+    const d = workDesktop();
+    await d.run([open, ...start, append(first)]);
+    expect(d.expectedRefs).toEqual(["A"]);
+    expect(d.documents.A).toBe(first);
+  });
+
+  it.each(["noCreate", "staleCreate"] as const)("never adopts an old blank tab after %s", async fault => {
+    const d = workDesktop(fault);
+    const result = await d.run([...prepare, ...(fault === "noCreate" ? [toTarget] : []), append(first)]);
+    expect(d.documents.A).toBe("");
+    expect(d.expectedRefs).toEqual([]);
+    expect(d.progress.work?.destination.ref).toBeUndefined();
+    expect(result.receipt?.kind).toBe("paused");
+  });
+
+  it("allows an explicit blank-template click on the new document chooser", async () => {
+    const d = workDesktop("template");
+    const blank = { id: "blank", name: "click", args: { x: 500, y: 450 } };
+    await d.run([...prepare, [step({ op: "create" }), blank], append(first)]);
+    expect(d.expectedRefs).toEqual(["A"]);
+    expect(d.documents.A).toBe(first);
+    expect(d.documents.source).toBe(notes);
+  });
+
+  it("keeps a timed-out creation pending instead of issuing another Cmd+N", async () => {
+    const d = workDesktop("timeout");
+    await d.run([...prepare, [step({ op: "create" }), create]]);
+    expect(d.actions.filter(a => a.kind === "hotkey")).toHaveLength(1);
+    expect(d.progress.work?.pending?.kind).toBe("create");
+    expect(d.progress.completed).not.toBe(true);
+  });
+
+  it("uses a new image after a switch instead of typing into the same batch", async () => {
+    const d = workDesktop();
+    await d.run([open, [...start, append(first)]]);
+    expect(d.expectedRefs).toEqual([]);
+    expect(d.documents.A).toBe("");
+    expect(d.requests.at(-1)?.functionResults?.at(-1)?.result.status).toBe("skipped_stale");
+  });
+
+  it("never resumes writing into a different tab in the same editor", async () => {
+    const d = workDesktop();
+    await d.run(prepare, 2);
+    expect(d.progress.work?.destination.ref).toBe("A");
+    d.switchTab();
+    await d.run([append(first)]);
+    expect(d.documents.B).toBe(unrelated);
+    expect(d.expectedRefs).toEqual([]);
+  });
+
+  it("accepts only the untyped suffix after reading back a partial insert", async () => {
+    const d = workDesktop("prefix");
+    await d.run([...prepare, append(first), append(first.slice(2))]);
+    expect(d.documents.A).toBe(first);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A"]);
+  });
+
+  it("splits a draft only between paragraphs and resumes at the first unwritten one", async () => {
+    const d = workDesktop();
+    const paragraph = "周三前交稿。\n";
+    const rest = "林青负责。";
+    const read = step({ ...readItem("A", first).args, draft: paragraph + rest });
+    await d.run([open, [materials, read, step({ op: "create" }), create], append("周三前"), append(paragraph)], 4);
+    expect(d.documents.A).toBe(paragraph);
+    expect(d.progress.work?.verified).toEqual([]);
+    await d.run([append(rest)]);
+    expect(d.documents.A).toBe(paragraph + rest);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A"]);
+  });
+
+  it("reconciles a late write on resume without dispatching it twice", async () => {
+    const d = workDesktop("late");
+    const stopped = await d.run([...prepare, append(first)], 3);
+    expect(d.pendingAtDispatch).toEqual([true]);
+    expect(stopped.receipt?.kind).toBe("paused");
+    expect(d.progress.work?.pending?.kind).toBe("write");
+    d.capture();
+    await d.run([append(first)]);
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A"]);
+    expect(d.expectedRefs).toEqual(["A"]);
+    expect(d.documents.A).toBe(first);
+  });
+
+  it("uses the visible text of a custom editor without claiming native verification", async () => {
+    const d = workDesktop("visual");
+    await d.run([...prepare, step({ op: "observe", blank: true }), append(first),
+      step({ op: "observe", item: "A", visibleText: first })]);
+    expect(d.documents.A).toBe(first);
+    expect(d.progress.work?.verified).toMatchObject([{ item: "A", evidence: "visual" }]);
+  });
+
+  it("reports limited coverage when the last entry is only visible at the edges", async () => {
+    const d = workDesktop("visual");
+    const result = await d.run([...prepare, step({ op: "observe", blank: true }), append(first),
+      step({ op: "observe", item: "A", visibleText: first }), toSource, [readItem("B", second), toTarget],
+      append(second), step({ op: "observe", item: "B", visibleStart: "许宁", visibleEnd: "未定。" })]);
+    expect(d.documents.A).toBe(first + second);
+    expect(d.progress.completed).toBe(true);
+    expect(result.receipt).toMatchObject({ kind: "info", text: expect.stringContaining("仅核对首尾") });
+    expect(result.summary).toBe(result.receipt?.text);
+  });
 });

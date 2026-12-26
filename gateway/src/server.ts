@@ -593,6 +593,7 @@ class GatewaySessionConnection {
             userConfirmed,
             requiredBundleId,
             documentCheck,
+            onDispatched,
             signal,
           }) =>
             await this.dispatchActionAndAwaitResult({
@@ -608,6 +609,7 @@ class GatewaySessionConnection {
               userConfirmed,
               requiredBundleId,
               documentCheck,
+              onDispatched,
               signal,
             }),
           dispatchConfirmAndAwaitDecision: async ({
@@ -968,16 +970,17 @@ class GatewaySessionConnection {
     turn.result = this.activeAutomationPromise = taskPromise;
     try {
       const outcome = await taskPromise;
+      const documentPaused = progress.work && outcome.status === "ok" && outcome.receipt?.kind === "paused";
       this.onOperation?.({
         stage: "automation.result", turn: inputTurn, step: outcome.stepsExecuted,
-        status: outcome.executed === false ? "not_executed" : outcome.status, reason: outcome.reason,
+        status: documentPaused ? "paused" : outcome.executed === false ? "not_executed" : outcome.status, reason: outcome.reason,
       });
       if (this.liveTurn === turn && !params.signal?.aborted) {
         receipt = desktopReceipt(outcome, progress);
         if (this.managed && !receipt && !progress.lastCommand && outcome.status === "ok" && outcome.summary) {
           this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
         }
-        if (outcome.status === "ok" && outcome.stepsExecuted === 1 && progress.completed) {
+        if (!progress.work && outcome.status === "ok" && outcome.stepsExecuted === 1 && progress.completed) {
           const shortcut = this.routeInstant(turn.goal);
           if (shortcut?.kind === "hotkey") receipt = undefined;
           if (shortcut?.kind === "scroll" && progress.scrollDeltaY && shortcut.deltaY * progress.scrollDeltaY > 0) {
@@ -2349,6 +2352,7 @@ class GatewaySessionConnection {
     userConfirmed?: boolean;
     requiredBundleId?: string;
     documentCheck?: CommandDispatch["documentCheck"];
+    onDispatched?: (commandId: string) => void;
     signal?: AbortSignal;
   }): Promise<CommandResultEnvelope> {
     const commandId = params.preview?.id ?? `cmd_${crypto.randomUUID()}`;
@@ -2456,6 +2460,7 @@ class GatewaySessionConnection {
 
       params.signal?.addEventListener("abort", onAbort, { once: true });
       this.onOperation?.({ stage: "command.dispatch", turn, action: params.action.kind });
+      params.onDispatched?.(commandId);
 
       this.sendEnvelope({
         type: "command.dispatch",

@@ -2160,6 +2160,32 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
     });
 
+    it("reports a document pause consistently after the model stops at the first click", async () => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(410))
+        .mockResolvedValueOnce({ interactionId: "stopped", calls: [] });
+      say(original);
+      deliver();
+      const inspect = await client.waitFor("command.dispatch");
+      expect(inspect).toMatchObject({ action: { kind: "inspect", localOnly: true }, documentCheck: {} });
+      client.send({ type: "command.result", commandId: inspect.commandId, status: "ok",
+        document: { ref: "first", bodyFocused: false } });
+      const click = await client.waitFor("command.dispatch");
+      expect(click.action.kind).toBe("click");
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok", actionCompletedAtNtpMs: 2010 });
+      client.send({ ...frame, frameId: 2, captureNtpMs: 2030, jpegBase64: "new" });
+      const check = await client.waitFor("command.dispatch");
+      expect(check).toMatchObject({ action: { kind: "inspect", localOnly: true }, documentCheck: {} });
+      client.send({ type: "command.result", commandId: check.commandId, status: "ok",
+        document: { ref: "opened", bodyFocused: true } });
+      const { receipt } = await oneReceipt();
+      expect(receipt?.kind).toBe("paused");
+      expect(receipt?.commandId).toBeUndefined();
+      expect(live.toolResponses.flat().find(r => r.id === "deliver")?.response)
+        .toMatchObject({ status: "paused", summary: receipt?.text });
+      expect(operations).toContainEqual(expect.objectContaining({ stage: "automation.result", status: "paused" }));
+      expect(JSON.stringify(operations)).not.toContain(original);
+    });
+
     it.each(["text", "speech"])("preserves the original document request before a paraphrased tool (%s)", async source => {
       const called = observeRun();
       if (source === "text") {

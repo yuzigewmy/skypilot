@@ -11,8 +11,9 @@ export interface DocumentWork {
   destination: { description: string; ref?: string; tail?: string };
   scope: { items: string[]; selectedIds?: string[]; pages: number[]; pageCount?: number; endEvidence?: string };
   current?: Reading & { offset: number; evidence?: Evidence };
-  pending?: { kind: "create"; commandId: string; beforeRef: string }
-    | { kind: "write"; commandId: string; text: string; mismatch?: boolean };
+  pending?: { commandId: string; frameId?: number } & (
+    { kind: "create"; beforeRef: string } | { kind: "write"; text: string; mismatch?: boolean }
+  );
   verified: (Item & { evidence: Evidence })[];
 }
 
@@ -93,11 +94,19 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
   };
 }
 
+// Keep navigation available. Only the checked type action may edit the body.
+export function documentShortcut(keys: string[], creating: boolean): boolean {
+  const chord = keys.join("+").toLowerCase().replace(/command|meta|⌘/g, "cmd").replace("control", "ctrl");
+  if (creating) return chord === "cmd+n";
+  return /^(?:escape|esc|(?:arrow)?(?:up|down|left|right)|pageup|pagedown|home|end|(?:cmd|ctrl)\+(?:shift\+)?(?:tab|\x60)|cmd\+(?:o|up|down|left|right)|switchapp|nextwindow)$/.test(chord);
+}
+
 export function canWriteDocument(work: DocumentWork, text: string, target: WorkObservation): boolean {
   const { current, destination } = work;
   return !!current && !current.missing && !work.pending && !!text && !!destination.ref &&
     target.ref === destination.ref && target.bodyFocused === true &&
-    (current.draft === undefined || current.draft.startsWith(text, current.offset));
+    (current.draft === undefined || current.draft.startsWith(text, current.offset) &&
+      (current.offset + text.length === current.draft.length || text.endsWith("\n")));
 }
 
 export function verifyDocumentAction(
