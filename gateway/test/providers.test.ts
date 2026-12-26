@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   CuaRunner,
@@ -323,7 +323,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(adapter.isOpen()).toBe(false);
   });
 
-  async function qwenTurn() {
+  async function qwenTurn(active = false, onUser?: (text: string) => void) {
     const ws = new FakeRealtimeSocket();
     const adapter = new QwenOmniLiveAdapter({
       apiKey: "synthetic", deferToolCancelOnSpeechStart: true,
@@ -338,7 +338,12 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     });
     const idle: boolean[] = [], inspections: boolean[] = [], transcripts: object[] = [], calls: string[] = [];
     await adapter.connect({ callbacks: {
-      onTranscript: ev => { if (ev.role === "user") transcripts.push(ev); },
+      hasActiveDesktopTask: () => active,
+      onTranscript: ev => {
+        if (ev.role !== "user") return;
+        transcripts.push(ev);
+        if (ev.final) onUser?.(ev.text);
+      },
       onInteractionStatus: (status, noTools, _id, inspectOnly) => {
         if (status === "IDLE") {
           idle.push(noTools === true);
@@ -360,6 +365,49 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       ws.serverEmit({ type: "response.done", response: { id, status, output } });
     return { adapter, ws, start, commit, final, create, done, transcripts, calls, idle, inspections };
   }
+
+  it.each(["可以的呀", "在谷歌里，对对对", "继续", "打开另一个应用", "停一下", "不对，点击第二项"])(
+    "routes new Qwen speech before its tool echo during a desktop task (%s)", async text => {
+      const q = await qwenTurn(true, value => {
+        if (value === "停一下") q.adapter.cancelActiveToolCalls();
+        if (value === "不对，点击第二项") q.adapter.cancelActiveToolCalls(true);
+      });
+      q.start("input");
+      q.commit("input");
+      q.create("echo");
+      q.done("echo", "completed", [{ type: "function_call", call_id: "echo", name: "run_desktop_automation" }]);
+      expect(q.calls).toEqual([]);
+      q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.completed", item_id: "input", transcript: text });
+      expect(q.transcripts).toEqual([{ role: "user", text, final: true }]);
+      expect(q.calls).toEqual(text === "停一下" ? [] : ["echo"]);
+      q.adapter.close();
+    });
+
+  it.each(["empty", "failed", "missing", "cancel", "replace", "close"])(
+    "settles Qwen desktop tools once when speech is unavailable or retired (%s)", async mode => {
+      const q = await qwenTurn(true);
+      vi.useFakeTimers();
+      try {
+        q.start("input");
+        q.commit("input");
+        q.create("echo");
+        q.done("echo", "completed", [{ type: "function_call", call_id: "echo", name: "open_application_or_url" }]);
+        expect(q.calls).toEqual([]);
+        if (mode === "empty" || mode === "failed") {
+          q.ws.serverEmit({ type: "conversation.item.input_audio_transcription." + (mode === "empty" ? "completed" : "failed"),
+            item_id: "input", transcript: "" });
+          expect(q.calls).toEqual(["echo"]);
+        }
+        if (mode === "cancel") q.adapter.cancelActiveToolCalls();
+        if (mode === "replace") q.start("next");
+        if (mode === "close") q.adapter.close();
+        vi.advanceTimersByTime(1000);
+        expect(q.calls).toEqual(["empty", "failed", "missing"].includes(mode) ? ["echo"] : []);
+      } finally {
+        vi.useRealTimers();
+        q.adapter.close();
+      }
+    });
 
   it("retains ordinary Qwen transcripts and manual audio commits without speech_started", async () => {
     const q = await qwenTurn();

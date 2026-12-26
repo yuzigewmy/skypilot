@@ -253,6 +253,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     interruptedResponse: boolean;
     final?: boolean;
     lateTranscript?: { completedWithoutTools: true } | { afterDesktopTool: true };
+    pendingDesktop?: { dispatch: () => void; timer: ReturnType<typeof setTimeout> };
   } | null;
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
@@ -717,9 +718,11 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     }
   }
 
-  public cancelActiveToolCalls(): void {
+  public cancelActiveToolCalls(preserveResponse = false): void {
     this.awaitingUserResponse = false;
-    if (this.speech?.lateTranscript) this.speech = null;
+    if (this.speech?.lateTranscript || (this.speech?.pendingDesktop && !(preserveResponse && this.speech.final))) {
+      this.speech = null;
+    }
     this.cancelOutstandingToolCalls();
   }
 
@@ -857,6 +860,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         break;
       }
 
+      case "conversation.item.input_audio_transcription.failed":
       case "conversation.item.input_audio_transcription.completed": {
         const transcript =
           typeof msg.transcript === "string" ? msg.transcript : "";
@@ -869,6 +873,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
             ...this.speech?.lateTranscript,
           });
         }
+        this.speech?.pendingDesktop?.dispatch();
         break;
       }
 
@@ -1055,13 +1060,25 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         }
 
         if (calls.length > 0) {
-          if (this.speech && !this.speech.final && calls.some(call => call.name === "run_desktop_automation")) {
-            this.speech.lateTranscript = { afterDesktopTool: true };
+          const speech = this.speech;
+          const automation = calls.some(call => call.name === "run_desktop_automation");
+          const dispatch = () => {
+            if (speech !== this.speech) return;
+            if (speech?.pendingDesktop) {
+              clearTimeout(speech.pendingDesktop.timer);
+              speech.pendingDesktop = undefined;
+            }
+            if (speech && !speech.final && automation) speech.lateTranscript = { afterDesktopTool: true };
+            for (const call of calls) this.activeServerToolCallIds.add(call.id);
+            callbacks.onToolCall?.(calls);
+          };
+          // During a task the new speech may be steering, not a replacement. Never wait on a missing ASR event.
+          if (speech && !speech.final && (automation || calls.some(call => call.name === "open_application_or_url")) &&
+              callbacks.hasActiveDesktopTask?.()) {
+            speech.pendingDesktop = { dispatch, timer: setTimeout(dispatch, 500) };
+          } else {
+            dispatch();
           }
-          for (const call of calls) {
-            this.activeServerToolCallIds.add(call.id);
-          }
-          callbacks.onToolCall?.(calls);
         } else if (this.pendingResponseCreate) {
           this.requestResponseCreate();
         }

@@ -985,7 +985,7 @@ class GatewaySessionConnection {
     this.speculativeHoverController = undefined;
     this.trackFieldRequest();
     this.trackActionRequest();
-    this.supervisor.cancelActiveToolCalls();
+    this.supervisor.cancelActiveToolCalls(correction.test(text));
     for (const [, active] of this.activeToolCalls) {
       active.cancelledByServer = true;
       active.controller.abort(reason);
@@ -1552,7 +1552,10 @@ class GatewaySessionConnection {
         }
         this.speechInvalidated = true;
         this.liveInputHeld = false;
-        if (msg.scope === "escape") this.clearTurn(true);
+        if (msg.scope === "escape") {
+          this.clearTurn(true);
+          this.supervisor.cancelActiveToolCalls();
+        }
         this.pendingContinuationSteering = undefined;
         this.earlyClauseTurn?.finishOpen?.();
         this.earlyClauseTurn?.controller?.abort();
@@ -1778,6 +1781,7 @@ class GatewaySessionConnection {
         latestFrame: () => this.latestLiveFrame(),
         afterToolFrame: (basis, signal) => this.afterToolFrame(basis, signal),
         callbacks: {
+          hasActiveDesktopTask: () => !!(this.activeAutomationPromise || this.liveTurn?.controller || this.liveTurn?.progress?.paused),
           onReady: () => { if (!this.activeAutomationPromise && !this.activeAutomationToken && !this.liveTurn?.progress?.paused) this.liveTurn = undefined; },
           onAudio: (pcm24Base64, playbackId) => {
             this.sendEnvelope({

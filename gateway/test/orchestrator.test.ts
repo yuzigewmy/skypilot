@@ -2719,6 +2719,20 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await oneReceipt();
     });
 
+    it("exposes the active task to Live and clears a deferred tool on Escape", async () => {
+      const cancel = vi.fn();
+      Object.assign(live, { cancelActiveToolCalls: cancel });
+      expect(live.callbacks!.hasActiveDesktopTask?.()).toBe(false);
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+      run("active", "点击第一个 PR");
+      const first = await client.waitFor("command.dispatch");
+      expect(live.callbacks!.hasActiveDesktopTask?.()).toBe(true);
+      client.send({ type: "input.nack", scope: "escape", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: 1 });
+      await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(live.callbacks!.hasActiveDesktopTask?.()).toBe(false);
+    });
+
     it.each(["text", "speech"])("maintains the current action on bare continue via %s", async source => {
       const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
       const goal = "点击第一行";

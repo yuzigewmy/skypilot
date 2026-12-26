@@ -71,6 +71,7 @@ export interface LiveToolResponseItem {
 }
 
 export interface LiveAdapterCallbacks {
+  hasActiveDesktopTask?: () => boolean;
   onReady?: () => void;
   onAudio?: (pcm24Base64: string, playbackId?: string) => void;
   onTranscript?: (event: {
@@ -111,7 +112,7 @@ export interface LiveModelAdapter {
   sendAudioEnd(): Promise<void> | void;
   readonly primeScreenOnConnect?: boolean;
   acknowledgePlayback?(playbackId: string): void;
-  cancelActiveToolCalls?(): void;
+  cancelActiveToolCalls?(preserveResponse?: boolean): void;
   sendVideoFrame(jpegBase64: string, mimeType?: string, basis?: LiveFrameBasis): Promise<void> | void;
   sendText(text: string): Promise<void> | void;
   sendToolResponse(responses: LiveToolResponseItem[]): Promise<void> | void;
@@ -852,8 +853,8 @@ export class LiveSessionSupervisor {
     this.adapter?.acknowledgePlayback?.(playbackId);
   }
 
-  public cancelActiveToolCalls(): void {
-    this.adapter?.cancelActiveToolCalls?.();
+  public cancelActiveToolCalls(preserveResponse?: boolean): void {
+    this.adapter?.cancelActiveToolCalls?.(preserveResponse);
   }
 
   public async sendVideoFrame(
@@ -951,6 +952,7 @@ export class LiveSessionSupervisor {
       !this.permanentlyClosed && this.supervisorEpoch === epoch;
 
     const wrappedCallbacks: LiveAdapterCallbacks = {
+      hasActiveDesktopTask: () => isCurrentEpoch() && !!baseOptions.callbacks.hasActiveDesktopTask?.(),
       onReady: () => {
         if (!isCurrentEpoch()) {
           return;
