@@ -15,7 +15,7 @@ const write = (text: string) => ({ id: "write", name: "type", args: { text, pres
 
 type Fault = "drop" | "visual" | "prefix" | "late" | "noCreate" | "staleCreate" | "template" | "timeout";
 
-function desktop(fault?: Fault, afterOpen?: () => void) {
+function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   const fence = new CausalFrameFence();
   const progress: DesktopTaskProgress = { goal };
   const requests: CuaTurnRequest[] = [];
@@ -30,12 +30,20 @@ function desktop(fault?: Fault, afterOpen?: () => void) {
   let whileThinking: ((request: CuaTurnRequest) => void) | undefined;
   const updatePreview = vi.fn();
   const runner = new CuaRunner({
-    fence, autoInspectOnStart: true, postActionFrameWaitMs: 1, freshFrameTimeoutMs: 50,
-    execution: { prepareFirst: true },
+    fence, autoInspectOnStart: true, postActionFrameWaitMs: 1, freshFrameTimeoutMs: pointerAt ? 1000 : 50,
+    execution: { prepareFirst: true, recoverPointer: !!pointerAt },
     adapter: {
       modelName: "script",
       async nextTurn(request) {
         requests.push(request);
+        if (requests.length === pointerAt) {
+          request.onStreamStart?.();
+          const nack = { type: "input.nack", revision: 1, scope: "pointer", latestValidFrameId: frameId + 1,
+            observedAtNtpMs: frameId * 50 + 5 } as const;
+          fence.recordNack(nack);
+          runner.notifyNack(nack);
+          capture();
+        }
         whileThinking?.(request);
         whileThinking = undefined;
         const call = script.shift();
@@ -112,7 +120,7 @@ function desktop(fault?: Fault, afterOpen?: () => void) {
     switchTab() { tab = "B"; capture(); },
     run(plan: (CuaFunctionCall | CuaFunctionCall[])[], maxSteps?: number) {
       script = [...plan];
-      return runner.run({ goal: progress.goal, progress, maxSteps });
+      return runner.run({ goal: progress.goal, progress, maxSteps, allowPointerRecovery: !!pointerAt });
     },
   };
 }
@@ -416,5 +424,114 @@ describe("verified document delivery", () => {
     expect(d.progress.completed).toBe(true);
     expect(result.receipt).toMatchObject({ kind: "info", text: expect.stringContaining("仅核对首尾") });
     expect(result.summary).toBe(result.receipt?.text);
+  });
+});
+
+describe("document turn budget", () => {
+  const view = { id: "view", name: "take_screenshot", args: {} };
+  const views = (count: number) => Array<CuaFunctionCall>(count).fill(view);
+  const readSecond = [readItem("B", second), toTarget];
+
+  it("uses a newly confirmed pair on turn 12 and a newly verified item on turn 24", async () => {
+    const d = workDesktop();
+    const result = await d.run([open, ...views(10), start, ...views(11), append(first),
+      toSource, readSecond, append(second)]);
+    expect(d.requests).toHaveLength(27);
+    expect(d.requests[24]?.previousInteractionId).toBeUndefined();
+    expect(d.documents.A).toBe(first + second);
+    expect(result.receipt?.kind).toBe("success");
+  });
+
+  it("uses each segment's progress once, including across explicit continuations", async () => {
+    const d = workDesktop();
+    await d.run([...prepare, append(first), ...views(30)]);
+    expect(d.requests).toHaveLength(24);
+    expect(d.progress.paused).toBe("step_limit");
+    await d.run(views(20));
+    expect(d.requests).toHaveLength(36);
+    expect(d.progress.paused).toBe("step_limit");
+    const result = await d.run([toSource, readSecond, append(second)]);
+    expect(d.documents.A).toBe(first + second);
+    expect(result.receipt?.kind).toBe("success");
+  });
+
+  it.each([[0, 1], [1, 1], [12, 12], [12.6, 13], [100, 50]])(
+    "honors explicit maxSteps=%s regardless of confirmed progress", async (maxSteps, turns) => {
+      const d = workDesktop();
+      await d.run([...prepare, ...views(70)], maxSteps);
+      expect(d.requests).toHaveLength(turns);
+      expect(d.progress.paused).toBe("step_limit");
+    });
+
+  it("counts record-only turns and repeated scrolling without extending the run", async () => {
+    const d = workDesktop();
+    const records = await d.run(Array(16).fill(materials));
+    expect(d.requests).toHaveLength(12);
+    expect(records.stepsExecuted).toBe(0);
+    const repeated = await d.run(Array(16).fill([materials, { id: "scroll", name: "scroll", args: { deltaY: -300 } }]));
+    expect(d.requests).toHaveLength(24);
+    expect(repeated.stepsExecuted).toBe(12);
+  });
+
+  it("does not retry an ordinary stale action beyond the last allowed turn", async () => {
+    const d = desktop("staleCreate");
+    const result = await d.run([create, create], 1);
+    expect(result.skippedStaleCount).toBe(1);
+    expect(d.requests).toHaveLength(1);
+  });
+
+  it("pauses on an empty source with a confirmed end and no remaining page", async () => {
+    const d = workDesktop();
+    const empty = step({ ...materials.args, items: [] });
+    const result = await d.run([open, [empty, step({ op: "create" }), create], ...views(20)]);
+    expect(d.requests).toHaveLength(12);
+    expect(result.receipt?.kind).toBe("paused");
+    expect(d.progress.paused).toBe("step_limit");
+  });
+
+  it("does not spend the pair's extension on a write that cannot be verified", async () => {
+    const d = workDesktop("drop");
+    const result = await d.run([...prepare, ...views(9), append(first), append(first)]);
+    expect(d.requests).toHaveLength(12);
+    expect(d.expectedRefs).toHaveLength(1);
+    expect(d.progress.work?.pending).toMatchObject({ kind: "write", mismatch: true });
+    expect(result.receipt?.kind).toBe("paused");
+  });
+
+  it("clips the last extension at 50 and still checks the final insertion", async () => {
+    const d = workDesktop();
+    const items = ["A", "B", "C", "D", "E", "F"];
+    const all = step({ ...materials.args, items });
+    const plan: (CuaFunctionCall | CuaFunctionCall[])[] = [open, [all, ...start.slice(1)], append(first)];
+    for (const item of items.slice(1, 4)) {
+      plan.push(...views(9), toSource, [readItem(item, item), toTarget], append(item));
+    }
+    plan.push(...views(8), toSource, [readItem("E", "E"), toTarget], append("E"), toSource);
+    const result = await d.run(plan);
+    expect(d.requests).toHaveLength(50);
+    expect(d.documents.A).toBe(first + "BCDE");
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(items.slice(0, 5));
+    expect(result.receipt?.kind).toBe("paused");
+  });
+
+  it.each([23, 24])("counts pointer recovery against the extended segment on turn %i", async pointerAt => {
+    vi.useFakeTimers();
+    try {
+      const d = desktop("late", undefined, 3 + pointerAt);
+      d.progress.work = createDocumentWork(deliverable);
+      const delayed = d.run([...prepare, append(first)], 3);
+      await vi.advanceTimersByTimeAsync(1100);
+      await delayed;
+      d.capture();
+      const run = d.run(views(26));
+      await vi.advanceTimersByTimeAsync(600);
+      await run;
+      expect(d.requests).toHaveLength(3 + 24);
+      expect(d.requests.at(-1)?.regroundAfterPointer).toEqual(pointerAt === 23 ? { goal } : undefined);
+      expect(d.progress.paused).toBe(pointerAt === 23 ? "step_limit" : "takeover");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

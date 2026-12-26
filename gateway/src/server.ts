@@ -19,7 +19,7 @@ import {
   type TaskReceipt,
   type UserReference,
 } from "./cua-runner.js";
-import { createDocumentWork } from "./document-work.js";
+import { createDocumentWork, reviseDocumentWork } from "./document-work.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
@@ -963,10 +963,15 @@ class GatewaySessionConnection {
     let receipt: TaskReceipt | undefined;
     const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
     const reference = this.currentReference();
-    const taskPromise = this.ensureCuaRunner().runner.run({
+    const execution = this.ensureCuaRunner().runner.run({
       onModelRequest: () => this.onOperation?.({ stage: "model.request", turn: inputTurn }),
       ...params, progress, referenceIsCurrent: () => this.currentReference() === reference,
     }, timing);
+    const taskPromise = progress.work ? execution.then((outcome): CuaRunOutcome => {
+      if (progress.paused !== "takeover") return outcome;
+      const receipt = outcome.receipt ?? { kind: "paused", text: "已暂停" };
+      return { ...outcome, status: "ok", receipt, summary: receipt.text };
+    }) : execution;
     turn.result = this.activeAutomationPromise = taskPromise;
     try {
       const outcome = await taskPromise;
@@ -1149,6 +1154,7 @@ class GatewaySessionConnection {
       this.interimReference = undefined;
       if (waiting && turn?.progress?.work) {
         turn.goal = turn.progress.goal = text;
+        turn.joinedInput = this.inputTurn;
         turn.toolFirst = false;
         delete turn.progress.work.awaitingInput;
       } else if (turn && turn === this.earlyClauseTurn) {
@@ -1179,8 +1185,10 @@ class GatewaySessionConnection {
     const turn = this.liveTurn;
     const resume = isBareContinuation(text);
     if (!resume && turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
-      const input = classifyTaskInterjection(text);
+      const work = turn.progress?.work;
+      const input = work && reviseDocumentWork(work, text) ? "steer" : classifyTaskInterjection(text);
       if (input === "ack" || (input === "steer" && turn.progress)) {
+        if (work) this.pendingContinuationSteering = undefined;
         if (input === "steer") turn.progress!.steering = text;
         turn.joinedInput = this.inputTurn;
         this.onOperation?.({ stage: "task.input", turn: this.inputTurn, status: input });
@@ -1191,6 +1199,7 @@ class GatewaySessionConnection {
     if (resume || this.uncertainRepeat(text, key)) {
       this.supervisor.touchActivity();
       if (resume && turn?.result) {
+        if (turn.progress?.work) this.pendingContinuationSteering = undefined;
         turn.joinedInput = this.inputTurn;
         this.onOperation?.({ stage: "task.input", turn: this.inputTurn,
           status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
@@ -2114,6 +2123,7 @@ class GatewaySessionConnection {
         if (delivery) {
           const work = createDocumentWork(delivery);
           if (!original) work.awaitingInput = true;
+          turn.joinedInput = this.inputTurn;
           turn.progress = { ...turn.progress, goal: original ?? goal, work };
         }
         const outcome = await this.runDesktopTask(call.id, {

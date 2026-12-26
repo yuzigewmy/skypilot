@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   CuaRunner, type ConfirmDecisionOutcome, type CuaFunctionCall, type CuaModelAdapter,
-  type CuaTurnRequest, type CuaTurnResponse, type DispatchActionCallbacks,
+  type CuaTurnRequest, type CuaTurnResponse, type DesktopTaskProgress, type DispatchActionCallbacks,
 } from "../src/cua-runner.js";
+import { createDocumentWork, recordWorkStep, verifyDocumentAction } from "../src/document-work.js";
 import { CausalFrameFence, type RecordedFrame } from "../src/frame-fence.js";
 import type { TimingSample } from "../src/execution-timing.js";
 import { launchMacApplication, launchMacUrl } from "../src/macos-open.js";
@@ -810,4 +811,272 @@ it("preserves a completed mock launch but reports cancellation during its settle
   d.nack(2, "escape", 12);
   await tick(450);
   expect(await result).toMatchObject({ status: "cancelled_by_user", stepsExecuted: 1 });
+});
+
+const source = { ref: "notes", bodyFocused: false, bundleId: "test.reader" };
+const destination = { ref: "list", bodyFocused: true, empty: true, bundleId: "test.editor" };
+const append = (text: string) => call("type", { text, clear_before_typing: false, press_enter: false,
+  safety_decision: { decision: "allow" } });
+
+function documentTask(onAction?: (command: Dispatch) => Promise<CommandResultEnvelope>) {
+  const work = createDocumentWork({ source: "会议记录", destination: "新文档" });
+  recordWorkStep(work, { op: "source", location: "p1", selectedIds: ["A", "B"] }, source);
+  recordWorkStep(work, { op: "read", item: "A", location: "p1", facts: "初稿" }, source);
+  const progress: DesktopTaskProgress = { goal: "整理会议记录到新文档", work, paused: "step_limit",
+    target: { bundleId: source.bundleId, displayGeneration: 1, displayId: 7, lineageId: "source-window" } };
+  let document: CommandResultEnvelope["document"] = source;
+  const d = desktop({ stream: false, initial: { activeDisplayId: 7, frontmostBundleId: source.bundleId },
+    callbacks: {
+      async dispatchAndAwaitResult(command) {
+        const { action, basisFrame, documentCheck, onDispatched } = command;
+        if (action.kind === "inspect") return receipt(documentCheck ? { document } : {
+          axControls: { ...ax(basisFrame), lineageId: document === source ? "source-window" : "other-window" },
+        });
+        onDispatched?.("synthetic");
+        return onAction ? onAction(command) : receipt({ actionCompletedAtNtpMs: basisFrame.captureNtpMs + 1 });
+      },
+    } });
+  return {
+    ...d, work, progress,
+    bind() {
+      work.pending = { kind: "create", beforeRef: "chooser", commandId: "new" };
+      const created = { ...destination, commandId: "new" };
+      verifyDocumentAction(work, created);
+    },
+    focus(frameId: number, value: NonNullable<typeof document> & { bundleId: string }, changes?: Partial<RecordedFrame>) {
+      document = value;
+      d.show(frameId, { frontmostBundleId: value.bundleId, ...changes });
+    },
+    run(maxSteps = 1) { return d.runner.run({ goal: progress.goal, progress, maxSteps }); },
+  };
+}
+
+it("re-identifies both documents before changing the required bundle on a resumed round trip", async () => {
+  const d = documentTask();
+  d.bind();
+  d.focus(11, destination);
+  const run = d.run(3);
+  await tick();
+  expect(d.turns).toHaveLength(1);
+  d.turns[0]!.resolve(reply(click(100)));
+  await tick();
+  d.focus(12, source);
+  await tick();
+  d.turns[1]!.resolve(reply(click(700), append("旧坐标")));
+  await tick();
+  d.focus(13, destination);
+  await tick();
+  d.turns[2]!.resolve(reply(append("初稿")));
+  await tick();
+  d.focus(14, { ...destination, empty: false, writeMatch: "full" });
+  await tick();
+  await run;
+  expect(d.commands.filter(c => c.action.kind !== "inspect").map(c =>
+    [c.basisFrame.frameId, c.requiredBundleId, c.documentCheck?.expectedRef]))
+    .toEqual([[11, destination.bundleId, undefined], [12, source.bundleId, undefined], [13, destination.bundleId, destination.ref]]);
+  expect(d.work.verified.map(v => v.item)).toEqual(["A"]);
+});
+
+it.each(["other", "wrong owner", "peek", "display", "generation"])(
+  "keeps the previous target without mutating an unverified window (%s)", async reason => {
+    const d = documentTask();
+    d.bind();
+    d.focus(11, { ...destination, ...(reason === "other" && { ref: "old" }),
+      ...(reason === "wrong owner" && { bundleId: "other" }) }, {
+      isPeekingDisplay: reason === "peek", activeDisplayId: reason === "display" ? 8 : 7,
+      displayGeneration: reason === "generation" ? 2 : 1,
+    });
+    const result = d.run();
+    await tick();
+    expect(d.turns).toEqual([]);
+    expect((await result).receipt?.kind).toBe("paused");
+    expect(d.progress.target?.bundleId).toBe(source.bundleId);
+    expect(d.commands.every(c => c.action.kind === "inspect")).toBe(true);
+    if (reason === "other") expect(d.commands.some(c => c.documentCheck)).toBe(true);
+  },
+);
+
+it("preserves an interrupted create without adopting an unrelated blank tab on either continue", async () => {
+  const pending = deferred<CommandResultEnvelope>();
+  const d = documentTask(() => pending.promise);
+  const started = d.run();
+  await tick();
+  d.turns[0]!.resolve(reply(call("work_step", { op: "create" }), call("hotkey", { keys: "Command+N" })));
+  await tick();
+  expect(d.work.pending?.kind).toBe("create");
+  d.nack(1, "click");
+  pending.resolve(receipt({ status: "skipped_stale" }));
+  d.focus(11, { ...destination, bundleId: source.bundleId, ref: "old" });
+  await tick();
+  await started;
+  expect(d.progress.paused).toBe("takeover");
+  for (let i = 0; i < 2; i++) {
+    const resumed = d.run();
+    await tick();
+    expect(d.turns).toHaveLength(1);
+    expect((await resumed).receipt?.kind).toBe("paused");
+    expect(d.work.pending?.kind).toBe("create");
+    expect(d.work.destination.ref).toBeUndefined();
+  }
+  expect(d.commands.filter(c => c.action.kind !== "inspect")).toHaveLength(1);
+});
+
+it.each(["mismatch", "visual", "full"] as const)("rechecks the last addition before appending (%s)", async match => {
+  const d = documentTask();
+  d.bind();
+  d.work.pending = { kind: "write", commandId: "previous", text: "初稿" };
+  verifyDocumentAction(d.work, { ...destination, commandId: "previous", writeMatch: "full" });
+  recordWorkStep(d.work, { op: "read", item: "B", location: "p1", facts: "复核" }, source);
+  d.progress.target = { bundleId: destination.bundleId, displayGeneration: 1, displayId: 7 };
+  d.focus(11, { ...destination, empty: false, writeMatch: match === "visual" ? undefined : match });
+  const run = d.run(match === "visual" ? 2 : 1);
+  await tick();
+  expect(d.commands.at(-1)?.documentCheck).toEqual({ writeCommandId: "previous" });
+  if (match === "mismatch") {
+    expect(d.turns).toHaveLength(0);
+    expect((await run).receipt?.kind).toBe("paused");
+    return;
+  }
+  if (match === "visual") {
+    d.turns[0]!.resolve(reply(append("复核")));
+    await tick();
+    expect(d.commands.every(c => c.action.kind === "inspect")).toBe(true);
+    d.turns[1]!.resolve(reply(call("work_step", { op: "observe", visibleEnd: "初稿" }), append("复核")));
+  } else d.turns[0]!.resolve(reply(append("复核")));
+  await tick();
+  d.focus(12, { ...destination, empty: false, writeMatch: "full" });
+  await tick();
+  expect((await run).receipt?.kind).toBe("success");
+  expect(d.commands.filter(c => c.action.kind === "type")).toHaveLength(1);
+});
+
+it("keeps a timed-out write resumable and checks its late effect before asking for another action", async () => {
+  const d = documentTask(async ({ onUncertainEffect }) => {
+    onUncertainEffect?.();
+    return receipt({ status: "error", detail: "Command timed out" });
+  });
+  d.bind();
+  d.work.scope.selectedIds = ["A"];
+  d.progress.target = { bundleId: destination.bundleId, displayGeneration: 1, displayId: 7 };
+  d.focus(11, destination);
+  const started = d.run();
+  await tick();
+  d.turns[0]!.resolve(reply(append("初稿")));
+  await tick();
+  await started;
+  expect(d.progress.paused).toBeTruthy();
+  expect(d.work.pending?.kind).toBe("write");
+  d.focus(12, { ...destination, empty: false, writeMatch: "full" });
+  const resumed = await d.run();
+  expect(resumed.receipt?.kind).toBe("success");
+  expect(d.turns).toHaveLength(1);
+  expect(d.commands.filter(c => c.action.kind === "type")).toHaveLength(1);
+});
+
+it("recognizes a late creation without a takeover and binds the first write to that editor", async () => {
+  const d = documentTask(async ({ action, onUncertainEffect }) => {
+    if (action.kind === "hotkey") {
+      onUncertainEffect?.();
+      return receipt({ status: "error", detail: "Command timed out" });
+    }
+    return receipt({ actionCompletedAtNtpMs: 111 });
+  });
+  const started = d.run();
+  await tick();
+  d.turns[0]!.resolve(reply(call("work_step", { op: "create" }), call("hotkey", { keys: "Command+N" })));
+  await tick();
+  await started;
+  expect(d.work.pending?.kind).toBe("create");
+  const editor = { ...destination, bundleId: source.bundleId };
+  d.focus(11, editor);
+  const resumed = d.run();
+  await tick();
+  expect(d.turns).toHaveLength(2);
+  d.turns[1]!.resolve(reply(append("初稿")));
+  await tick();
+  d.focus(12, { ...editor, empty: false, writeMatch: "full" });
+  await tick();
+  await resumed;
+  expect(d.commands.filter(c => c.action.kind !== "inspect")).toMatchObject([
+    { action: { kind: "hotkey" } }, { action: { kind: "type" }, requiredBundleId: editor.bundleId },
+  ]);
+  expect(d.work.verified).toHaveLength(1);
+});
+
+it("binds a visually confirmed new target to its actual application on the first write", async () => {
+  const d = documentTask();
+  d.progress.paused = undefined;
+  const started = d.run(2);
+  await tick();
+  d.turns[0]!.resolve(reply(call("work_step", { op: "create" }), click(400)));
+  await tick();
+  d.focus(11, { ...destination, empty: undefined }, { changedRect: { x1: 0, y1: 0, x2: 400, y2: 400 } });
+  await tick();
+  d.turns[1]!.resolve(reply(call("work_step", { op: "observe", blank: true }), append("初稿")));
+  await tick();
+  d.focus(12, { ...destination, empty: false, writeMatch: "full" });
+  await tick();
+  await started;
+  expect(d.commands.find(c => c.action.kind === "type")?.requiredBundleId).toBe(destination.bundleId);
+});
+
+it("rechecks the previous tail again after returning from the source", async () => {
+  const d = documentTask();
+  d.bind();
+  d.work.pending = { kind: "write", commandId: "previous", text: "初稿" };
+  verifyDocumentAction(d.work, { ...destination, commandId: "previous", writeMatch: "full" });
+  d.focus(11, { ...destination, empty: false, writeMatch: "full" });
+  const run = d.run(3);
+  await tick();
+  d.turns[0]!.resolve(reply(click(100)));
+  await tick();
+  d.focus(12, source);
+  await tick();
+  d.turns[1]!.resolve(reply(call("work_step", { op: "read", item: "B", location: "p1", facts: "复核" }), click(700)));
+  await tick();
+  d.focus(13, { ...destination, empty: false, writeMatch: "mismatch" });
+  await tick();
+  expect(d.work.current?.item).toBe("B");
+  expect(d.commands.at(-1)?.documentCheck).toEqual({ writeCommandId: "previous" });
+  expect(d.turns).toHaveLength(2);
+  expect((await run).receipt?.kind).toBe("paused");
+});
+
+it("preserves a paused task when the first continue has no valid frame", async () => {
+  const d = documentTask();
+  d.nack(1, "keyboard");
+  const result = d.run();
+  await tick(3000);
+  expect((await result).receipt?.kind).toBe("paused");
+  expect(d.progress.paused).toBeTruthy();
+  expect(d.commands).toHaveLength(0);
+});
+
+it("does not launch another application after a denied authorization on resume", async () => {
+  const d = documentTask(async () => receipt({ status: "blocked_safety" }));
+  d.bind();
+  const result = d.run();
+  await tick();
+  d.turns[0]!.resolve(reply(call("open_application_or_url", { appName: "Fixture" })));
+  await tick();
+  expect((await result).status).toBe("blocked_safety");
+  expect(launchMacApplication).not.toHaveBeenCalled();
+});
+
+it("records the source's final page on resume but does not finish until the target tail matches", async () => {
+  const d = documentTask();
+  d.bind();
+  d.work.scope.selectedIds = undefined;
+  d.work.pending = { kind: "write", commandId: "previous", text: "初稿" };
+  verifyDocumentAction(d.work, { ...destination, commandId: "previous", writeMatch: "full" });
+  const run = d.run();
+  await tick();
+  d.turns[0]!.resolve(reply(call("work_step", { op: "source", location: "p1", pageComplete: true, endEvidence: "结束" })));
+  await tick();
+  expect((await run).receipt?.kind).toBe("paused");
+  expect(d.work.scope.pages).toEqual([1]);
+  d.focus(11, { ...destination, empty: false, writeMatch: "full" });
+  expect((await d.run()).receipt?.kind).toBe("success");
+  expect(d.turns).toHaveLength(1);
+  expect(d.commands.at(-1)?.documentCheck).toEqual({ writeCommandId: "previous" });
 });

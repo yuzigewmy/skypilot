@@ -2160,6 +2160,82 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
     });
 
+    it.each(["只做第三项", "后面只要结论", "再加上单位"])(
+      "keeps document steering and repeated continue on a single execution (%s)", async edit => {
+        let settle!: (turn: CuaTurnResponse) => void;
+        const calls = vi.spyOn(cua, "nextTurn")
+          .mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+          .mockResolvedValue({ interactionId: "stopped", calls: [] });
+        const inspect = async () => {
+          const check = await client.waitFor("command.dispatch");
+          expect(check.action.kind).toBe("inspect");
+          client.send({ type: "command.result", commandId: check.commandId, status: "ok",
+            document: { ref: "first", bodyFocused: false } });
+        };
+        say(original);
+        deliver();
+        await inspect();
+        await waitForCondition(() => !!settle);
+        say("嗯");
+        say(edit);
+        settle(hit(410));
+        client.send({ ...frame, frameId: 2, captureNtpMs: 2030 });
+        await inspect();
+        expect((await oneReceipt()).receipt?.kind).toBe("paused");
+        expect(calls.mock.calls[1]![0].promptMetadata).toContain(edit);
+        say("继续");
+        say("继续");
+        await inspect();
+        await oneReceipt();
+        expect(calls).toHaveBeenCalledTimes(3);
+        expect(calls.mock.calls[2]![0].goal).toBe(original);
+        expect(calls.mock.calls[2]![0].workContext).toContain(deliverable.destination);
+        expect(operations.filter(e => "stage" in e && e.stage === "automation.start")).toHaveLength(2);
+      });
+
+    it.each(["停一下", "打开音乐"])("drops an interrupted document task on %s", async text => {
+      say(original);
+      deliver();
+      const check = await client.waitFor("command.dispatch");
+      say(text);
+      await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === check.commandId);
+      client.send({ type: "command.result", commandId: check.commandId, status: "ok",
+        document: { ref: "stale", bodyFocused: true } });
+      say("继续");
+      await flush();
+      expect(client.drainReceived().some(m => m.type === "command.dispatch" && m.documentCheck)).toBe(false);
+      expect(cua.requests.some(r => r.workContext)).toBe(false);
+    });
+
+    it.each(["running", "paused", "tool-first"])("shares a rephrased document tool in the same input while %s", async phase => {
+      const called = vi.spyOn(CuaRunner.prototype, "run").mockImplementation(async ({ progress }) => {
+        progress!.paused = "step_limit";
+        return { status: "ok", summary: "请继续", receipt: { kind: "paused", text: "请继续" },
+          stepsExecuted: 1, skippedStaleCount: 0 };
+      });
+      if (phase !== "tool-first") say(original);
+      deliver();
+      if (phase === "tool-first") say(original);
+      if (phase === "paused") await oneReceipt();
+      run("echo", "生成一份新的行动清单");
+      await waitForCondition(() => live.toolResponses.flat().length === 2);
+      expect(called).toHaveBeenCalledTimes(1);
+      expect(live.toolResponses.flat().map(r => r.response.status)).toEqual(["paused", "paused"]);
+    });
+
+    it("reports a document takeover through the same pause on both channels", async () => {
+      vi.spyOn(CuaRunner.prototype, "run").mockImplementationOnce(async ({ progress }) => {
+        progress!.paused = "takeover";
+        return { status: "cancelled_by_user", summary: "Desktop automation aborted.", stepsExecuted: 1, skippedStaleCount: 0 };
+      });
+      say(original);
+      deliver();
+      const { receipt } = await oneReceipt();
+      expect(receipt?.kind).toBe("paused");
+      expect(live.toolResponses.flat()[0]?.response).toMatchObject({ status: "paused", summary: receipt?.text });
+      expect(operations).toContainEqual(expect.objectContaining({ stage: "automation.result", status: "paused" }));
+    });
+
     it("reports a document pause consistently after the model stops at the first click", async () => {
       vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(410))
         .mockResolvedValueOnce({ interactionId: "stopped", calls: [] });

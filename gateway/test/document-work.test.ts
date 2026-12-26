@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   canWriteDocument, createDocumentWork, nextWorkStep, recordWorkStep, verifyDocumentAction,
-  workReceipt, type DocumentWork,
+  workReceipt, reviseDocumentWork, type DocumentWork,
 } from "../src/document-work.js";
 
 const source = { ref: "materials" };
@@ -35,6 +35,83 @@ function deliver(work: DocumentWork, item: string) {
 }
 
 describe("document work scoped to a single request", () => {
+  it("revises an unwritten draft in place, then accepts a smaller user selection only on the source", () => {
+    const w = fixture([first, third]);
+    read(w, first, "初稿，周三");
+    expect(reviseDocumentWork(w, "后面只要日期")).toBe(true);
+    expect(w.current?.facts).toBe("初稿，周三");
+    expect(w.current?.draft).toBeUndefined();
+    expect(canWriteDocument(w, "周三", target)).toBe(true);
+
+    expect(reviseDocumentWork(w, "只做第三项")).toBe(true);
+    expect(canWriteDocument(w, "周三", target)).toBe(false);
+    reviseDocumentWork(w, "再加上单位");
+    expect(w.scope.reselect).toBe("只做第三项");
+    const selection = { op: "source" as const, location: "乙", selectedIds: [third] };
+    recordWorkStep(w, selection, target);
+    expect(workReceipt(w).kind).toBe("paused");
+    recordWorkStep(w, selection, source);
+    expect(w.scope.reselect).toBeUndefined();
+    deliver(w, third);
+    expect(w.verified.map(v => v.item)).toEqual([third]);
+    expect(workReceipt(w).kind).toBe("success");
+  });
+
+  it.each(["before", "after"])("revises only the unwritten part %s a paragraph acknowledgement", timing => {
+    const w = fixture([first]);
+    read(w, first, "背景\n原结论");
+    write(w, "背景\n");
+    if (timing === "before") reviseDocumentWork(w, "后面只要日期");
+    verifyDocumentAction(w, { ...target, commandId: "input", writeMatch: "full" });
+    if (timing === "after") reviseDocumentWork(w, "后面只要日期");
+    expect(canWriteDocument(w, "原结论", target)).toBe(false);
+    read(w, first, "不同开头\n周三");
+    expect(canWriteDocument(w, "周三", target)).toBe(false);
+    recordWorkStep(w, { op: "read", item: first, location: "第 1 节", facts: "初稿",
+      missing: "日期未确认", draft: "背景\n周三" }, source);
+    expect(canWriteDocument(w, "周三", target)).toBe(false);
+    read(w, first, "背景\n周三");
+    expect(canWriteDocument(w, "背景\n周三", target)).toBe(false);
+    write(w, "周三", "revised");
+    verifyDocumentAction(w, { ...target, commandId: "revised", writeMatch: "full" });
+    expect(workReceipt(w).kind).toBe("success");
+  });
+
+  it.each(["prefix", "paragraph"])("does not finish excluded text after a %s", mode => {
+    const w = fixture([first, third]);
+    read(w, first, "背景\n旧结论");
+    write(w, mode === "paragraph" ? "背景\n" : "背景\n旧结论");
+    if (mode === "paragraph") verifyDocumentAction(w, { ...target, commandId: "input", writeMatch: "full" });
+    reviseDocumentWork(w, "只做第三项");
+    if (mode === "prefix") {
+      verifyDocumentAction(w, { ...target, commandId: "input", writeMatch: "prefix", prefixLength: 3 });
+    }
+    recordWorkStep(w, { op: "source", location: "乙", selectedIds: [third] }, source);
+    expect(w.destination.tail).toBe("背景\n");
+    expect(canWriteDocument(w, "旧结论", target)).toBe(false);
+    deliver(w, third);
+    expect(w.verified.map(v => v.item)).toEqual([third]);
+  });
+
+  it.each(["接下来用浏览器打开地图", "后面都不要了，打开音乐", "只写一封新的邮件"])(
+    "does not absorb a different request (%s)", edit => {
+      const w = fixture([first]);
+      expect(reviseDocumentWork(w, edit)).toBe(false);
+    });
+
+  it("checks an in-flight item before accepting the new scope and keeps verified work", () => {
+    const w = fixture([first]);
+    read(w, first);
+    write(w, "已发出");
+    reviseDocumentWork(w, "只做第三项");
+    verifyDocumentAction(w, { ...target, commandId: "input", writeMatch: "full" });
+    expect(workReceipt(w).kind).toBe("paused");
+    recordWorkStep(w, { op: "source", location: "乙", selectedIds: [third] }, source);
+    deliver(w, third);
+    expect(w.verified.map(v => v.item)).toEqual([first, third]);
+    expect(workReceipt(w).kind).toBe("success");
+  });
+
   it.each([true, false])("distinguishes explicit items from a gap in the source (selected=%s)", selected => {
     const w = fixture(selected ? [first, third] : undefined);
     deliver(w, first);

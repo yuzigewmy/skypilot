@@ -7,12 +7,13 @@ type Reading = Item & { facts: string; missing?: string; draft?: string };
 
 export interface DocumentWork {
   awaitingInput?: boolean;
-  source: { description: string; ref?: string; location?: string };
-  destination: { description: string; ref?: string; tail?: string };
-  scope: { items: string[]; selectedIds?: string[]; pages: number[]; pageCount?: number; endEvidence?: string };
-  current?: Reading & { offset: number; evidence?: Evidence };
+  source: { description: string; ref?: string; bundleId?: string; location?: string };
+  destination: { description: string; ref?: string; bundleId?: string; tail?: string;
+    lastWrite?: { commandId: string; prefixLength?: number }; recheck?: boolean };
+  scope: { reselect?: string; items: string[]; selectedIds?: string[]; pages: number[]; pageCount?: number; endEvidence?: string };
+  current?: Reading & { offset: number; revise?: boolean; evidence?: Evidence };
   pending?: { commandId: string; frameId?: number } & (
-    { kind: "create"; beforeRef: string } | { kind: "write"; text: string; mismatch?: boolean }
+    { kind: "create"; beforeRef: string; revision?: number } | { kind: "write"; text: string; mismatch?: boolean }
   );
   verified: (Item & { evidence: Evidence })[];
 }
@@ -39,6 +40,7 @@ export type WorkStep = z.infer<typeof WorkStepSchema>;
 // Supplied by the runner from the actual document and the post-action frame, never by the model.
 export interface WorkObservation {
   ref: string;
+  bundleId?: string;
   commandId?: string;
   bodyFocused?: boolean;
   empty?: boolean;
@@ -52,6 +54,21 @@ export function createDocumentWork({ source, destination }: { source: string; de
     scope: { items: [], pages: [] }, verified: [] };
 }
 
+// Only a user interjection may replace an established selection.
+export function reviseDocumentWork(work: DocumentWork, text: string): boolean {
+  const narrow = /^(?:只(?:做|写|整理|保留|处理|要)\s*(?:第|前|后|最后|[0-9])|only (?:do|include|write) (?:item|section|the |\d))/i.test(text);
+  const format = /^(?:(?:后面|接下来|剩下的)(?:只要|改成|不要|只写)|再加上|格式改成|also include )/i.test(text);
+  if ((!narrow && !format) || /打开|切换到|启动|停止|取消|\b(?:open|launch|stop)\b/i.test(text)) return false;
+  if (narrow) work.scope.reselect = text;
+  if (work.current) {
+    if (work.current.offset || work.pending?.kind === "write") {
+      if (format) work.current.revise = true;
+    } else if (narrow) work.current = undefined;
+    else work.current.draft = undefined;
+  }
+  return true;
+}
+
 function remaining(work: DocumentWork): string | undefined {
   return (work.scope.selectedIds ?? work.scope.items).find(id => !work.verified.some(v => v.item === id));
 }
@@ -59,6 +76,11 @@ function remaining(work: DocumentWork): string | undefined {
 export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: WorkObservation): void {
   const { scope, source, destination, current } = work;
   const { ref, commandId } = observation;
+  if (destination.recheck && ref !== source.ref) {
+    if (step.op === "observe" && ref === destination.ref && observation.bodyFocused &&
+        step.visibleEnd === destination.tail) destination.recheck = false;
+    return;
+  }
   if (step.op === "observe") {
     verifyDocumentAction(work, observation, step);
     return;
@@ -71,9 +93,14 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
   if (!ref || (source.ref && source.ref !== ref)) return;
   if (step.op === "source") {
     source.ref = ref;
+    source.bundleId = observation.bundleId;
     source.location = step.location;
     scope.items = [...new Set([...scope.items, ...step.items ?? []])];
-    if (step.selectedIds?.length) scope.selectedIds ??= step.selectedIds;
+    if (step.selectedIds?.length && (!scope.selectedIds || scope.reselect)) {
+      if (current && !step.selectedIds.includes(current.item)) work.current = undefined;
+      scope.selectedIds = step.selectedIds;
+      delete scope.reselect;
+    }
     const page = step.page ?? 1;
     const pageCount = Math.max(page, step.pageCount ?? 0);
     if (pageCount > (scope.pageCount ?? 0)) {
@@ -84,7 +111,15 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
     if (step.endEvidence && page === scope.pageCount) scope.endEvidence = step.endEvidence;
     return;
   }
-  if (!source.ref || (current && (current.item !== step.item || current.offset > 0))) return;
+  if (scope.reselect || !source.ref || (current && current.item !== step.item)) return;
+  if (current?.offset) {
+    if (current.revise && !step.missing && current.draft && step.draft && step.draft.length > current.offset &&
+        step.draft.startsWith(current.draft.slice(0, current.offset))) {
+      current.draft = step.draft;
+      delete current.revise;
+    }
+    return;
+  }
   if (!scope.items.includes(step.item)) scope.items.push(step.item);
   if (remaining(work) !== step.item) return;
   source.location = step.location;
@@ -103,8 +138,8 @@ export function documentShortcut(keys: string[], creating: boolean): boolean {
 
 export function canWriteDocument(work: DocumentWork, text: string, target: WorkObservation): boolean {
   const { current, destination } = work;
-  return !!current && !current.missing && !work.pending && !!text && !!destination.ref &&
-    target.ref === destination.ref && target.bodyFocused === true &&
+  return !!current && !work.scope.reselect && !current.revise && !current.missing && !work.pending && !!text && !!destination.ref &&
+    !destination.recheck && target.ref === destination.ref && target.bodyFocused === true &&
     (current.draft === undefined || current.draft.startsWith(text, current.offset) &&
       (current.offset + text.length === current.draft.length || text.endsWith("\n")));
 }
@@ -119,6 +154,7 @@ export function verifyDocumentAction(
     const blank = observation.empty ?? (changed && visible?.blank);
     if (blank && bodyFocused && ref !== pending.beforeRef && ref !== work.source.ref) {
       destination.ref = ref;
+      destination.bundleId = observation.bundleId;
       work.pending = undefined;
     }
     return;
@@ -141,6 +177,7 @@ export function verifyDocumentAction(
   current.offset += written.length;
   if (!current.evidence || current.evidence === "native" || evidence === "partial") current.evidence = evidence;
   destination.tail = written.slice(-32);
+  destination.lastWrite = { commandId, prefixLength };
   work.pending = undefined;
   if (current.draft && current.offset < current.draft.length) return;
   work.verified.push({ item: current.item, location: current.location, evidence: current.evidence });
@@ -151,8 +188,11 @@ export function nextWorkStep(work: DocumentWork): string {
   const { pending, source, destination, scope, current } = work;
   if (pending?.kind === "create") return "请先核对新建的空白文档";
   if (pending) return "请先核对刚输入的段落，不要重复写入";
+  if (destination.recheck) return "请切回目标文档核对上一段末尾";
   if (!source.ref) return "尚未确认来源";
+  if (scope.reselect) return "请按最新要求重新确认资料范围";
   if (!destination.ref) return "尚未建立目标文档";
+  if (current?.revise) return "请保留已写内容，按新要求重新拟定本项草稿";
   if (current?.missing) return `请补读${current.location}，缺少${current.missing}`;
   if (current) return `继续写入${current.item}`;
   const next = remaining(work);
@@ -185,6 +225,7 @@ export function workContext(work: DocumentWork, goal: string, observed?: WorkObs
     verified: verified.map(v => v.item), pending: pending?.kind,
     active: !ref ? "unknown" : ref === source.ref ? "source" : ref === destination.ref ? "destination" : "other",
     bodyFocused: observed?.bodyFocused, empty: observed?.empty,
-    next: work.awaitingInput ? "等待完整用户指令，仅查看" : nextWorkStep(work) || "已完成",
+    next: work.awaitingInput ? "等待完整用户指令，仅查看" : destination.recheck
+      ? "请在目标文档用 observe 的 visibleEnd 记录上一段末尾" : nextWorkStep(work) || "已完成",
   });
 }
