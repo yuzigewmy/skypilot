@@ -2056,11 +2056,14 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     let cua: ScriptedCuaAdapter;
     let client: WsTestClient;
     let port: number;
+    let operations: object[];
 
     beforeEach(async () => {
       live = new MockLiveAdapter();
       cua = new ScriptedCuaAdapter([]);
+      operations = [];
       gateway = createGatewayServer({
+        onOperation: event => operations.push(event),
         port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter: cua,
       });
       port = await gateway.ready;
@@ -3183,6 +3186,65 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         await flush();
         expect(cua.requests).toHaveLength(mode === "ok" ? 1 : 0);
       });
+
+    it("records only diagnostic stages for a recovered action, never content", async () => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+      live.callbacks!.onInterrupted!();
+      say("点第一个 PR private-title");
+      live.callbacks!.onTranscript!({ role: "assistant", text: "private-reply", final: true });
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      const click = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok", detail: "private-result" });
+      await oneReceipt();
+      expect(operations).toMatchObject([
+        { stage: "session", turn: 0 }, { stage: "input", source: "speech", turn: 1 },
+        { stage: "transcript", source: "user" }, { stage: "transcript", source: "assistant" },
+        { stage: "live.idle", status: "no_tools" }, { stage: "automation.start", source: "action_check" },
+        { stage: "model.request", turn: 1 }, { stage: "command.dispatch", action: "click" },
+        { stage: "command.result", action: "click", status: "ok" },
+        { stage: "automation.result", status: "ok", step: 1, turn: 1 },
+      ]);
+      expect(JSON.stringify(operations)).not.toMatch(/private|instant|2000|frame|jpegBase64/i);
+    });
+
+    it("records the cause of a cancellation and hides unrecognized tool names", async () => {
+      client.send({ type: "input.text", text: "解释 private-question" });
+      await flush();
+      live.callbacks!.onToolCall!([{ id: "private-id", name: "private-tool", args: { value: "private" } }]);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      run("private-task", "点击第一个结果");
+      await waitForCondition(() => live.toolResponses.length === 2);
+      client.send({ type: "input.nack", scope: "escape", revision: 1, latestValidFrameId: 1, observedAtNtpMs: 2010 });
+      await flush();
+      expect(operations).toEqual(expect.arrayContaining([
+        expect.objectContaining({ stage: "input", source: "text", turn: 1 }),
+        expect.objectContaining({ stage: "live.tool", tool: "unknown" }),
+        expect.objectContaining({ stage: "live.tool", tool: "run_desktop_automation" }),
+        expect.objectContaining({ stage: "automation.result", status: "not_executed", step: 0 }),
+        expect.objectContaining({ stage: "cancel", reason: "escape" }),
+      ]));
+      expect(JSON.stringify(operations)).not.toContain("private");
+    });
+
+    it("counts speech turns with no explicit start and skips idle pointer events", async () => {
+      client.send({ type: "input.nack", scope: "pointer", revision: 1, latestValidFrameId: 1, observedAtNtpMs: 2010 });
+      await flush();
+      say("解释", false);
+      say("解释第一项");
+      say("解释第二项");
+      live.callbacks!.onInterrupted!();
+      say("点击第一个结果");
+      for (const revision of [2, 3, 4]) {
+        client.send({ type: "input.nack", scope: "pointer", revision, latestValidFrameId: 1, observedAtNtpMs: 2010 + revision });
+      }
+      await flush();
+      expect(operations.filter(e => "stage" in e && e.stage === "input")).toMatchObject([
+        { turn: 1, source: "speech" }, { turn: 2, source: "speech" }, { turn: 3, source: "speech" },
+      ]);
+      expect(operations.filter(e => "stage" in e && e.stage === "cancel")).toEqual([
+        { stage: "cancel", turn: 3, reason: "pointer" },
+      ]);
+    });
 
     it.each(["text", "speech"])("checks a missed explicit field request once on a new frame (%s)", async source => {
       const goal = "在地图输入框中输入上海";

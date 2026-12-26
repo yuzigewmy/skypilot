@@ -73,7 +73,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { annotationTargetDescription, mapLiveToolCallToDesktopActions } from "./tools.js";
+import { annotationTargetDescription, LIVE_COPILOT_TOOLS, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export const SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
@@ -83,6 +83,10 @@ interface GatewaySessionModels {
 }
 
 export interface GatewayServerOptions {
+  onOperation?: (event: {
+    stage: string; turn: number; source?: string; tool?: string; action?: string;
+    status?: string; reason?: string; step?: number;
+  }) => void;
   readonly execution?: ExecutionPolicy;
   port: number;
   host?: string;
@@ -451,6 +455,7 @@ function desktopReceipt(outcome: CuaRunOutcome, progress: DesktopTaskProgress): 
 class GatewaySessionConnection {
   private readonly execution?: ExecutionPolicy;
   private readonly ws: WebSocket;
+  private readonly onOperation?: GatewayServerOptions["onOperation"];
   private readonly managed?: GatewayServerOptions["managed"];
   private readonly supervisor: LiveSessionSupervisor;
   private readonly createCuaAdapter: () => CuaModelAdapter;
@@ -466,6 +471,9 @@ class GatewaySessionConnection {
   private interimReference?: TurnReference;
   private interimAborted = false;
   private inputTurn = 0;
+  private speechPending = false;
+  private takeoverTurn?: number;
+  private automationTurn = 0;
   private inspectedTurn?: number;
   private speechInvalidated = false;
   private interruptedTurn?: Pick<LiveTurn, "key" | "goal" | "toolFirst">;
@@ -504,6 +512,7 @@ class GatewaySessionConnection {
     readonly execution?: ExecutionPolicy;
     ws: WebSocket;
     managed?: GatewayServerOptions["managed"];
+    onOperation?: GatewayServerOptions["onOperation"];
     taskStore: TaskCheckpointStore;
     liveFactory: () => LiveModelAdapter;
     cuaFactory: () => CuaModelAdapter;
@@ -519,6 +528,7 @@ class GatewaySessionConnection {
     this.execution = params.execution && { ...params.execution };
     this.ws = params.ws;
     this.managed = params.managed;
+    this.onOperation = params.onOperation;
     this.taskStore = params.taskStore;
     this.createCuaAdapter = params.cuaFactory;
     this.requireGeminiApiKey = params.requireGeminiApiKey;
@@ -674,6 +684,12 @@ class GatewaySessionConnection {
     return timing;
   }
 
+  private beginInput(source: "text" | "speech"): void {
+    this.inputTurn++;
+    this.speechPending = source === "speech";
+    this.onOperation?.({ stage: "input", turn: this.inputTurn, source });
+  }
+
   private pushTrace(entry: Record<string, unknown>): void {
     this.recentTrace.push({ ts: Date.now(), ...entry });
     if (this.recentTrace.length > 30) {
@@ -783,6 +799,7 @@ class GatewaySessionConnection {
     const leadingKey = prior === this.earlyClauseTurn ? prior?.key : undefined;
     this.interimText = undefined;
     this.clearTurn(false, prior);
+    if (this.activeAutomationPromise) this.onOperation?.({ stage: "cancel", turn: this.automationTurn, reason: "superseded" });
     this.cuaRunner?.abortActive("superseded");
     const openedApp = prior?.openedApp ?? prior?.progress?.openedApp;
     return this.liveTurn = { key, goal, toolFirst, leadingKey, ...(openedApp && { progress: { goal, openedApp } }) };
@@ -914,6 +931,9 @@ class GatewaySessionConnection {
   }
 
   private async runDesktopTask(callId: string, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming) {
+    const inputTurn = this.automationTurn = this.inputTurn;
+    const source = params.afterFrameId !== undefined ? "field_check" : this.activeToolCalls.has(callId) ? "live" : "action_check";
+    this.onOperation?.({ stage: "automation.start", turn: inputTurn, source });
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
     const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
     const finish = this.beginAutomation(turn.goal);
@@ -921,11 +941,16 @@ class GatewaySessionConnection {
     const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
     const reference = this.currentReference();
     const taskPromise = this.ensureCuaRunner().runner.run({
+      onModelRequest: () => this.onOperation?.({ stage: "model.request", turn: inputTurn }),
       ...params, progress, referenceIsCurrent: () => this.currentReference() === reference,
     }, timing);
     turn.result = this.activeAutomationPromise = taskPromise;
     try {
       const outcome = await taskPromise;
+      this.onOperation?.({
+        stage: "automation.result", turn: inputTurn, step: outcome.stepsExecuted,
+        status: outcome.executed === false ? "not_executed" : outcome.status, reason: outcome.reason,
+      });
       if (this.liveTurn === turn && !params.signal?.aborted) {
         receipt = desktopReceipt(outcome, progress);
         if (outcome.status === "ok" && outcome.stepsExecuted === 1 && progress.completed) {
@@ -950,6 +975,7 @@ class GatewaySessionConnection {
   }
 
   private abortActiveLiveAndCuaTasks(text: string): void {
+    this.onOperation?.({ stage: "cancel", turn: this.inputTurn, reason: correction.test(text) ? "correction" : "stop" });
     this.speechInvalidated = true;
     const reason: CuaAbortReason = "tool_cancelled";
     this.clearTurn(!correction.test(text));
@@ -1479,7 +1505,7 @@ class GatewaySessionConnection {
       }
 
       case "input.text": {
-        this.inputTurn++;
+        this.beginInput("text");
         this.speechInvalidated = true;
         const routine = parseRoutineCommand(msg.text);
         const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
@@ -1505,6 +1531,12 @@ class GatewaySessionConnection {
       }
 
       case "input.nack": {
+        if (msg.scope === "escape" || (this.takeoverTurn !== this.inputTurn &&
+            (this.activeAutomationToken || this.pendingCommands.size || this.activeToolCalls.size ||
+             this.actionRequest || this.fieldRequest || this.speechPending))) {
+          this.takeoverTurn = this.inputTurn;
+          this.onOperation?.({ stage: "cancel", turn: this.inputTurn, reason: msg.scope });
+        }
         this.speechInvalidated = true;
         this.liveInputHeld = false;
         if (msg.scope === "escape") this.clearTurn(true);
@@ -1742,6 +1774,15 @@ class GatewaySessionConnection {
             });
           },
           onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools, afterDesktopTool }) => {
+            if (role === "user") {
+              // Some providers only signal an interruption when a response is playing.
+              if (!this.speechPending) this.beginInput("speech");
+              if (final) this.speechPending = false;
+            }
+            if (final) this.onOperation?.({
+              stage: "transcript", turn: this.inputTurn, source: role,
+              status: completedWithoutTools ? "late" : afterDesktopTool ? "after_tool" : undefined,
+            });
             if (role === "user" && final && this.interrupted(this.turnKey(text))) return;
             this.sendEnvelope({
               type: "voice.transcript",
@@ -1758,7 +1799,7 @@ class GatewaySessionConnection {
             }
           },
           onInterrupted: (replacementText) => {
-            if (replacementText === undefined) this.inputTurn++;
+            if (replacementText === undefined) this.beginInput("speech");
             this.speechInvalidated = replacementText !== undefined;
             this.speculativeHoverController?.abort();
             if (this.earlyClauseTurn?.finishOpen) this.clearTurn();
@@ -1791,6 +1832,10 @@ class GatewaySessionConnection {
               // Qwen delivers this turn's tools immediately after IDLE.
               const reference = this.currentReference();
               if (reference) queueMicrotask(() => { reference.ended = true; });
+              this.onOperation?.({
+                stage: "live.idle", turn: this.inputTurn,
+                status: inspectOnly ? "inspect_only" : completedWithoutTools ? "no_tools" : undefined,
+              });
               if (inspectOnly) this.inspectedTurn = this.inputTurn;
               else if (this.checkMissedRequest(completedWithoutTools)) return;
               if (early && this.pendingContinuationSteering === early) {
@@ -1818,6 +1863,10 @@ class GatewaySessionConnection {
             let input: Promise<void> | undefined;
             let annotations: Promise<void> | undefined;
             for (const [index, call] of calls.entries()) {
+              this.onOperation?.({
+                stage: "live.tool", turn: this.inputTurn,
+                tool: LIVE_COPILOT_TOOLS.some(t => t.name === call.name) ? call.name : "unknown",
+              });
               if (call.name === "run_desktop_automation" && calls[index - 1]?.name === "open_application_or_url" &&
                   this.liveTurn?.result && typeof call.args.goal === "string" && this.turnKey(call.args.goal) !== this.liveTurn.key) {
                 this.earlyClauseTurn = this.pendingContinuationSteering = this.liveTurn;
@@ -1843,6 +1892,7 @@ class GatewaySessionConnection {
             for (const id of ids) {
               const active = this.activeToolCalls.get(id);
               if (active) {
+                this.onOperation?.({ stage: "cancel", turn: this.inputTurn, reason: "tool_cancelled" });
                 active.cancelledByServer = true;
                 active.controller.abort("tool_cancelled" satisfies CuaAbortReason);
               }
@@ -1862,6 +1912,7 @@ class GatewaySessionConnection {
       }
 
       this.started = true;
+      this.onOperation?.({ stage: "session", turn: this.inputTurn });
       this.sendEnvelope({
         type: "session.ready",
         sessionId: msg.sessionId,
@@ -2231,6 +2282,7 @@ class GatewaySessionConnection {
     if (isMutatingAction(params.action)) this.cuaRunner?.ax.invalidate();
     // Native cancellation also releases held input. Drop only a speculative read's local waiter.
     const discardLocal = params.discardLocal && params.action.kind === "inspect" && params.action.localOnly;
+    const turn = this.inputTurn;
     const result = await new Promise<CommandResultEnvelope>((resolve) => {
       const cleanupAbort = (): void => {
         params.signal?.removeEventListener("abort", onAbort);
@@ -2319,6 +2371,7 @@ class GatewaySessionConnection {
       });
 
       params.signal?.addEventListener("abort", onAbort, { once: true });
+      this.onOperation?.({ stage: "command.dispatch", turn, action: params.action.kind });
 
       this.sendEnvelope({
         type: "command.dispatch",
@@ -2333,6 +2386,7 @@ class GatewaySessionConnection {
         action: params.action,
       });
     });
+    this.onOperation?.({ stage: "command.result", turn, action: params.action.kind, status: result.status });
     if (reference && this.currentReference() !== reference) return { type: "command.result", commandId, status: "skipped_stale" };
     return result;
   }
@@ -2714,6 +2768,7 @@ export function createGatewayServer(
     rawSockets.add(ws);
     const sessionConn = new GatewaySessionConnection({
       execution: opts.execution,
+      onOperation: opts.onOperation,
       ws,
       managed,
       taskStore,

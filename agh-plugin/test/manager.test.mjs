@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -239,6 +239,53 @@ test('queries, unsupported platforms, missing models and unauthorized requests c
   const empty = await fixture(t, { models: { configured: () => false, snapshot: () => undefined } })
   assert.deepEqual(await empty.call('launch'), { action: 'configure' })
   assert.deepEqual(empty.gateways, [])
+})
+
+test('operation logs preserve event order and only include local diagnostic fields', async t => {
+  const { call, gateways, stateDirectory } = await fixture(t)
+  await call('launch')
+  const { onOperation } = gateways[0].opts
+  const events = [
+    { stage: 'session', turn: 0 },
+    { stage: 'tool', turn: 1, tool: 'run_desktop_automation', source: 'live' },
+    { stage: 'result', turn: 1, step: 1, action: 'click', status: 'cancelled_by_user', reason: 'superseded' },
+  ]
+  for (const event of events) onOperation({ ...event, text: 'private', args: { apiKey: 'secret' }, jpegBase64: 'screen' })
+  await call('stop')
+  const path = join(stateDirectory, 'operations.jsonl')
+  assert.equal(statSync(path).mode & 0o777, 0o600)
+  const rows = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(rows.map(({ at, sequence, ...event }, index) => {
+    assert.equal(sequence, index + 1)
+    assert.ok(Number.isFinite(Date.parse(at)))
+    return event
+  }), events)
+})
+
+test('operation logs rotate at a line boundary and retain only the last backup', async t => {
+  const { call, gateways, stateDirectory } = await fixture(t)
+  const path = join(stateDirectory, 'operations.jsonl')
+  const previous = join(stateDirectory, 'operations.1.jsonl')
+  const existing = '{}\n'.repeat(Math.floor(256 * 1024 / 3))
+  writeFileSync(path, existing, { mode: 0o600 })
+  writeFileSync(previous, 'older\n', { mode: 0o600 })
+  await call('launch')
+  gateways[0].opts.onOperation({ stage: 'session', turn: 0 })
+  await call('stop')
+  assert.equal(readFileSync(previous, 'utf8'), existing)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).stage, 'session')
+  assert.deepEqual(readdirSync(stateDirectory).sort(), ['operations.1.jsonl', 'operations.jsonl'])
+})
+
+test('operation logs never follow a symlink or block normal stop on a write error', async t => {
+  const { call, gateways, stateDirectory } = await fixture(t)
+  const target = join(stateDirectory, 'models.json')
+  writeFileSync(target, '{}')
+  symlinkSync(target, join(stateDirectory, 'operations.jsonl'))
+  await call('launch')
+  gateways[0].opts.onOperation({ stage: 'session', turn: 0 })
+  assert.deepEqual(await call('stop'), { action: 'stopped' })
+  assert.equal(readFileSync(target, 'utf8'), '{}')
 })
 
 test('one launch per instance, later clicks focus, and repeated stop releases the listener once', async t => {

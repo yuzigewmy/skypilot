@@ -1516,6 +1516,7 @@ export class CuaRunner {
     goal: string;
     userReference?: UserReference | null;
     referenceIsCurrent?: () => boolean;
+    onModelRequest?: () => void;
     progress?: DesktopTaskProgress;
     allowPointerRecovery?: boolean;
     allowRenderWaitCredit?: boolean;
@@ -1863,6 +1864,7 @@ export class CuaRunner {
         const expired = () => accepted || this.activeAbortController !== abortController;
         let guard: (() => void) | undefined;
         let candidate: PreparedFirst | null | undefined;
+        params.onModelRequest?.();
         const pending = this.adapter.nextTurn({
           ...request,
           ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
