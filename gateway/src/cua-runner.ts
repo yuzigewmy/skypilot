@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { DocumentWork } from "./document-work.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
@@ -1299,6 +1300,7 @@ export interface CuaRunOutcome extends Record<string, unknown> {
 
 // Local to the current request. A successful tool response alone does not imply completion.
 export interface DesktopTaskProgress {
+  work?: DocumentWork;
   goal: string;
   steering?: string;
   completed?: boolean;

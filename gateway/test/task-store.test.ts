@@ -13,6 +13,7 @@ import {
   type CuaTurnRequest,
   type CuaTurnResponse,
 } from "../src/cua-runner.js";
+import { createDocumentWork, recordWorkStep } from "../src/document-work.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import {
   buildLiveSystemInstruction,
@@ -138,6 +139,31 @@ describe("Milestone 1: SQLite WAL TaskCheckpointStore & VFS Memory", () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     }
+  });
+
+  it("keeps document progress out of an existing active task and its notes", async () => {
+    const store = trackStore(new TaskCheckpointStore({ dbPath: ":memory:" }));
+    store.manageTask({ action: "activate", title: "Existing task" });
+    store.write("notes.md", "Private note");
+    const generation = store.getGeneration();
+    const active = store.getActiveTask();
+    const goal = "Prepare the weekly report";
+    const work = createDocumentWork({ source: "Changelog", destination: "New report" });
+    recordWorkStep(work, { op: "source", location: "Week 4" }, { ref: "src" });
+    const fence = new CausalFrameFence();
+    fence.recordFrame({ frameId: 1, captureNtpMs: 100, displayGeneration: 1,
+      widthPx: 1280, heightPx: 800, jpegBase64: "F1" });
+    const runner = new CuaRunner({
+      adapter: new ScriptedCuaAdapter([]), fence, taskStore: store,
+      callbacks: {
+        dispatchAndAwaitResult: async () => ({ type: "command.result", commandId: "inspect", status: "ok" }),
+        dispatchConfirmAndAwaitDecision: async () => "approved",
+      },
+    });
+    await runner.run({ goal, progress: { goal, work } });
+    expect(store.getGeneration()).toBe(generation);
+    expect(store.getActiveTask()).toEqual(active);
+    expect(store.read("notes.md").contents).toBe("Private note");
   });
 
   it("auto-seeds (task_id = 0, path = 'preferences.md', contents = '', touched = 0) in WAL mode and persists across close/reopen", () => {
