@@ -143,3 +143,18 @@ describe("drawing wire parity", () => {
     expect(JSON.stringify(OPENAI_CUA_TOOLS[0]?.function.parameters)).toContain('"allow"');
   });
 });
+
+it("round trips optional document checks and readback evidence without document contents", () => {
+  const inspect = { type: "command.dispatch", commandId: "inspect", basisFrameId: 12,
+    basisCaptureNtpMs: 100, displayGeneration: 1, op: "ready", action: { kind: "inspect" } };
+  for (const documentCheck of [{}, { expectedRef: "tab" }, { writeCommandId: "insert" }]) {
+    const message = { ...inspect, documentCheck };
+    expect(CommandDispatchSchema.parse(message)).toEqual(message);
+  }
+  expect(CommandDispatchSchema.parse(inspect)).toEqual(inspect);
+  const result = { type: "command.result", commandId: "inspect", status: "ok" };
+  const document = { ref: "tab", bodyFocused: true, empty: false, writeMatch: "prefix", prefixLength: 5 };
+  expect(CommandResultEnvelopeSchema.parse({ ...result, document: { ...document, text: "private" } }))
+    .toEqual({ ...result, document });
+  expect(CommandResultEnvelopeSchema.parse(result)).toEqual(result);
+});

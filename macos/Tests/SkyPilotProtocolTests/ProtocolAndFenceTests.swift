@@ -1108,3 +1108,20 @@ struct ProtocolAndFenceTests {
         #expect(await freshFence.evaluate(dispatch: frameZeroPlatter, currentDisplayGeneration: 1) == .rejectStale)
     }
 }
+
+extension ProtocolAndFenceTests {
+    @Test("Document evidence and the command it checks survive the envelope round trip")
+    func documentWire() throws {
+        let input = Data(#"{"type":"command.dispatch","commandId":"inspect","basisFrameId":12,"basisCaptureNtpMs":100,"displayGeneration":1,"op":"ready","action":{"kind":"inspect"},"documentCheck":{"writeCommandId":"insert"}}"#.utf8)
+        let command = try decoder.decode(ServerEnvelope.self, from: input)
+        let request = try #require(JSONSerialization.jsonObject(with: encoder.encode(command)) as? [String: Any])
+        #expect((request["documentCheck"] as? [String: String])?["writeCommandId"] == "insert")
+
+        let output = Data(#"{"type":"command.result","commandId":"inspect","status":"ok","document":{"ref":"tab","bodyFocused":true,"empty":false,"writeMatch":"prefix","prefixLength":5}}"#.utf8)
+        let result = try decoder.decode(ClientEnvelope.self, from: output)
+        let encoded = try #require(JSONSerialization.jsonObject(with: encoder.encode(result)) as? [String: Any])
+        let document = try #require(encoded["document"] as? [String: Any])
+        #expect(document["ref"] as? String == "tab")
+        #expect(document["prefixLength"] as? Int == 5)
+    }
+}

@@ -1103,6 +1103,7 @@ public final class LiveTypingTarget {
 /// synthetic clicks/drags, `0x534B5944` event tagging, and `< 2ms` nonisolated emergency release).
 public actor DesktopActionExecutor {
     @TaskLocal package static var requiredTarget: (pid: pid_t, windowID: CGWindowID?)?
+    @TaskLocal package static var requiredDocument: (pid: pid_t, fieldID: Int)?
     @TaskLocal package static var verifiedFieldID: OSAllocatedUnfairLock<Int?>?
 
     private struct HeldMouseInput: Sendable, Equatable {
@@ -2002,6 +2003,13 @@ public actor DesktopActionExecutor {
                     throw DesktopActionExecutorError.targetWindowUnavailable
                 }
                 keyPID = foregroundPID
+            }
+            if let document = Self.requiredDocument {
+                let current = await MainActor.run {
+                    windowTargetResolver.foregroundPID() == document.pid &&
+                    windowTargetResolver.focusedField(document.pid).map { Int(bitPattern: CFHash($0)) } == document.fieldID
+                }
+                guard current else { throw DesktopActionExecutorError.targetOccluded }
             }
             if let didType {
                 if let liveTarget {

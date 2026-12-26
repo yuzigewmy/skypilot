@@ -63,6 +63,7 @@ import {
   isFenceExemptAction,
   isMutatingAction,
   type ClientEnvelope,
+  type CommandDispatch,
   type CommandResultEnvelope,
   type DesktopAction,
   type InteractionStatus,
@@ -589,6 +590,7 @@ class GatewaySessionConnection {
             intent,
             userConfirmed,
             requiredBundleId,
+            documentCheck,
             signal,
           }) =>
             await this.dispatchActionAndAwaitResult({
@@ -603,6 +605,7 @@ class GatewaySessionConnection {
               intent,
               userConfirmed,
               requiredBundleId,
+              documentCheck,
               signal,
             }),
           dispatchConfirmAndAwaitDecision: async ({
@@ -2317,6 +2320,7 @@ class GatewaySessionConnection {
     intent?: string;
     userConfirmed?: boolean;
     requiredBundleId?: string;
+    documentCheck?: CommandDispatch["documentCheck"];
     signal?: AbortSignal;
   }): Promise<CommandResultEnvelope> {
     const commandId = params.preview?.id ?? `cmd_${crypto.randomUUID()}`;
@@ -2433,6 +2437,7 @@ class GatewaySessionConnection {
         displayGeneration: params.displayGeneration,
         op: params.preview ? "begin" : "ready",
         requiredBundleId: params.requiredBundleId,
+        documentCheck: params.documentCheck,
         ...(params.intent ? { intent: params.intent } : {}),
         ...(params.userConfirmed ? { userConfirmed: true } : {}),
         action: params.action,

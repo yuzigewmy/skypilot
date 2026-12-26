@@ -1488,3 +1488,130 @@ public enum AXWindowInspector {
         return names.filter { !passiveNoiseActions.contains($0) }
     }
 }
+
+package struct DocumentInspection: Sendable {
+    package let observation: DocumentObservation
+    package let offset: Int?
+    package let fieldID: Int
+
+    package init(observation: DocumentObservation, offset: Int?, fieldID: Int = 0) {
+        self.observation = observation
+        self.offset = offset
+        self.fieldID = fieldID
+    }
+
+    package static func capture(
+        pid: pid_t, windowID: CGWindowID? = nil, write: (ref: String, offset: Int?, text: String)? = nil,
+        privateTitles: [String] = [], activeDisplay: DisplayGeometry? = nil
+    ) -> DocumentInspection? {
+        AXWindowInspector.inspectDocument(pid: pid, windowID: windowID, write: write,
+                                          privateTitles: privateTitles, activeDisplay: activeDisplay)
+    }
+
+    static func reference(pid: pid_t, window: Int, focus: Int, document: String?) -> String {
+        // A window may host multiple tabs with the same visible title.
+        var hasher = Hasher()
+        hasher.combine(pid)
+        hasher.combine(window)
+        hasher.combine(focus)
+        hasher.combine(document)
+        return String(hasher.finalize(), radix: 16)
+    }
+
+    static func evaluate(
+        ref: String, fieldID: Int = 0, role: String, editable: Bool, count: Int?, selection: CFRange?,
+        write: (ref: String, offset: Int?, text: String)?, read: (CFRange) -> String?
+    ) -> DocumentInspection {
+        let atEnd = selection?.length == 0 && selection?.location == count
+        let offset = role == kAXTextAreaRole && editable && atEnd ? count : nil
+        // Custom editors expose a focus container, but only the image can establish blankness or inserted text.
+        let visual = role == kAXSplitGroupRole && (selection?.length ?? 0) == 0
+        var match: String?
+        var prefix: Int?
+        if let write, write.ref == ref, let start = write.offset, let end = offset {
+            let length = end - start
+            if length <= 0 || length > write.text.utf16.count * 2 {
+                match = "mismatch"
+            } else if let actual = read(CFRange(location: start, length: length)) {
+                func normalized(_ text: String) -> String {
+                    text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                }
+                let expected = normalized(write.text)
+                let added = normalized(actual)
+                if expected == added {
+                    match = "full"
+                } else if !added.isEmpty && expected.hasPrefix(added) {
+                    match = "prefix"
+                    prefix = write.text.prefix(added.count).utf16.count
+                } else {
+                    match = "mismatch"
+                }
+            }
+        }
+        return DocumentInspection(observation: DocumentObservation(
+            ref: ref, bodyFocused: offset != nil || visual, empty: offset.map { $0 == 0 },
+            writeMatch: match, prefixLength: prefix
+        ), offset: offset, fieldID: fieldID)
+    }
+}
+
+extension AXWindowInspector {
+    fileprivate static func inspectDocument(
+        pid: pid_t, windowID: CGWindowID?, write: (ref: String, offset: Int?, text: String)?,
+        privateTitles: [String], activeDisplay: DisplayGeometry?
+    ) -> DocumentInspection? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, messagingTimeoutSeconds)
+        var aborted = false
+        guard copyBoolAttribute(app, attribute: kAXFrontmostAttribute as CFString, aborted: &aborted) == true,
+              let window = copyAXElementAttribute(app, attribute: kAXFocusedWindowAttribute as CFString, aborted: &aborted)
+        else { return nil }
+        if let windowID {
+            guard let bounds = copyElementBounds(window, aborted: &aborted),
+                  let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                    as? [[String: Any]],
+                  SingleAppTarget.mainWindowID(pid: pid, bounds: bounds, windows: windows) == windowID else { return nil }
+        }
+        if let display = activeDisplay {
+            let rect = CGRect(x: display.originX, y: display.originY, width: display.widthPoints, height: display.heightPoints)
+            guard elementIntersectsDisplay(window, displayRect: rect) else { return nil }
+        }
+        let windowTitle = copyStringAttribute(window, attribute: kAXTitleAttribute as CFString, aborted: &aborted) ?? ""
+        guard !aborted, !privateTitles.contains(where: windowTitle.localizedCaseInsensitiveContains) else { return nil }
+        guard let focus = copyAXElementAttribute(app, attribute: kAXFocusedUIElementAttribute as CFString, aborted: &aborted),
+              belongsToTarget(focus, pid: pid),
+              CFEqual(focus, window) || copyAXElementAttribute(focus, attribute: kAXWindowAttribute as CFString, aborted: &aborted) == window,
+              let role = copyStringAttribute(focus, attribute: kAXRoleAttribute as CFString, aborted: &aborted),
+              !isSecureTextField(focus, role: role, aborted: &aborted) else { return nil }
+        let title = copyStringAttribute(focus, attribute: kAXTitleAttribute as CFString, aborted: &aborted)
+        guard !sensitiveReference(referenceLabel(focus, title: title, aborted: &aborted)), !aborted else { return nil }
+        let document = copyStringAttribute(window, attribute: kAXDocumentAttribute as CFString, aborted: &aborted)
+        let fieldID = Int(bitPattern: CFHash(focus))
+        let ref = DocumentInspection.reference(pid: pid, window: Int(bitPattern: CFHash(window)), focus: fieldID, document: document)
+        var editable: DarwinBoolean = false
+        var selection: CFRange?
+        var count: Int?
+        if role == kAXTextAreaRole {
+            AXUIElementIsAttributeSettable(focus, kAXValueAttribute as CFString, &editable)
+            count = copyRawAttribute(focus, attribute: kAXNumberOfCharactersAttribute as CFString, aborted: &aborted) as? Int
+        }
+        if role == kAXTextAreaRole || role == kAXSplitGroupRole {
+            var range = CFRange()
+            if let raw = copyRawAttribute(focus, attribute: kAXSelectedTextRangeAttribute as CFString, aborted: &aborted),
+               CFGetTypeID(raw) == AXValueGetTypeID(),
+               AXValueGetValue(unsafeDowncast(raw, to: AXValue.self), .cfRange, &range) {
+                selection = range
+            }
+        }
+        guard !aborted else { return nil }
+        return DocumentInspection.evaluate(ref: ref, fieldID: fieldID, role: role, editable: editable.boolValue,
+                                            count: count, selection: selection, write: write) { range in
+            var requested = range
+            var value: CFTypeRef?
+            guard let parameter = AXValueCreate(.cfRange, &requested),
+                  AXUIElementCopyParameterizedAttributeValue(focus, kAXStringForRangeParameterizedAttribute as CFString,
+                                                            parameter, &value) == .success else { return nil }
+            return value as? String
+        }
+    }
+}

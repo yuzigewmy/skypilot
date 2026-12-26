@@ -1031,12 +1031,39 @@ public struct AXControlSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+public struct DocumentCheck: Codable, Sendable, Equatable {
+    public let expectedRef: String?
+    public let writeCommandId: String?
+
+    public init(expectedRef: String? = nil, writeCommandId: String? = nil) {
+        self.expectedRef = expectedRef
+        self.writeCommandId = writeCommandId
+    }
+}
+
+public struct DocumentObservation: Codable, Sendable, Equatable {
+    public let ref: String
+    public let bodyFocused: Bool
+    public let empty: Bool?
+    public let writeMatch: String?
+    public let prefixLength: Int?
+
+    public init(ref: String, bodyFocused: Bool, empty: Bool? = nil, writeMatch: String? = nil, prefixLength: Int? = nil) {
+        self.ref = ref
+        self.bodyFocused = bodyFocused
+        self.empty = empty
+        self.writeMatch = writeMatch
+        self.prefixLength = prefixLength
+    }
+}
+
 public struct CommandResultPayload: Codable, Sendable, Equatable {
     public let commandId: String
     public let status: CommandResultStatus
     public let detail: String?
     public let axSnapshot: String?
     public let axControls: AXControlSnapshot?
+    public let document: DocumentObservation?
     public let userPoint: NormalizedPoint?
     public let newDisplayGeneration: Int?
     public let partialTypedText: String?
@@ -1053,13 +1080,15 @@ public struct CommandResultPayload: Codable, Sendable, Equatable {
         newDisplayGeneration: Int? = nil,
         partialTypedText: String? = nil,
         actionCompletedAtNtpMs: Int64? = nil,
-        reticleJpegBase64: String? = nil
+        reticleJpegBase64: String? = nil,
+        document: DocumentObservation? = nil
     ) {
         self.commandId = commandId
         self.status = status
         self.detail = detail
         self.axSnapshot = axSnapshot
         self.axControls = axControls
+        self.document = document
         self.userPoint = userPoint
         self.newDisplayGeneration = newDisplayGeneration
         self.partialTypedText = partialTypedText
@@ -1132,7 +1161,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     }
 
     public static func commandResult(_ payload: CommandResultPayload) -> ClientEnvelope {
-        if payload.newDisplayGeneration != nil || payload.partialTypedText != nil || payload.axControls != nil
+        if payload.newDisplayGeneration != nil || payload.partialTypedText != nil || payload.axControls != nil || payload.document != nil
             || payload.actionCompletedAtNtpMs != nil || payload.reticleJpegBase64 != nil || payload.userPoint != nil {
             return .commandResultPayload(payload)
         }
@@ -1249,6 +1278,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case detail
         case axSnapshot
         case axControls
+        case document
         case userPoint
         case newDisplayGeneration
         case partialTypedText
@@ -1422,7 +1452,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     newDisplayGeneration: newDisplayGeneration,
                     partialTypedText: try container.decodeIfPresent(String.self, forKey: .partialTypedText),
                     actionCompletedAtNtpMs: try container.decodeIfPresent(Int64.self, forKey: .actionCompletedAtNtpMs),
-                    reticleJpegBase64: try container.decodeIfPresent(String.self, forKey: .reticleJpegBase64)
+                    reticleJpegBase64: try container.decodeIfPresent(String.self, forKey: .reticleJpegBase64),
+                    document: try container.decodeIfPresent(DocumentObservation.self, forKey: .document)
                 )
             )
 
@@ -1518,6 +1549,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.detail, forKey: .detail)
             try container.encodeIfPresent(payload.axSnapshot, forKey: .axSnapshot)
             try container.encodeIfPresent(payload.axControls, forKey: .axControls)
+            try container.encodeIfPresent(payload.document, forKey: .document)
             try container.encodeIfPresent(payload.userPoint, forKey: .userPoint)
             try container.encodeIfPresent(payload.newDisplayGeneration, forKey: .newDisplayGeneration)
             try container.encodeIfPresent(payload.partialTypedText, forKey: .partialTypedText)
@@ -1543,6 +1575,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
     public let intent: String?
     public let userConfirmed: Bool?
     public let requiredBundleId: String?
+    public let documentCheck: DocumentCheck?
     public let action: DesktopAction
 
     public init(
@@ -1554,6 +1587,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         intent: String? = nil,
         userConfirmed: Bool? = nil,
         requiredBundleId: String? = nil,
+        documentCheck: DocumentCheck? = nil,
         action: DesktopAction
     ) {
         self.commandId = commandId
@@ -1564,6 +1598,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.intent = intent
         self.userConfirmed = userConfirmed
         self.requiredBundleId = requiredBundleId
+        self.documentCheck = documentCheck
         self.action = action
     }
 
@@ -1576,6 +1611,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         case intent
         case userConfirmed
         case requiredBundleId
+        case documentCheck
         case action
     }
 
@@ -1606,6 +1642,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.intent = try container.decodeIfPresent(String.self, forKey: .intent)
         self.userConfirmed = try container.decodeIfPresent(Bool.self, forKey: .userConfirmed)
         self.requiredBundleId = try container.decodeIfPresent(String.self, forKey: .requiredBundleId)
+        self.documentCheck = try container.decodeIfPresent(DocumentCheck.self, forKey: .documentCheck)
         self.action = try DesktopAction(from: container.superDecoder(forKey: .action), dispatch: op)
     }
 
@@ -1619,6 +1656,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         try container.encodeIfPresent(intent, forKey: .intent)
         try container.encodeIfPresent(userConfirmed, forKey: .userConfirmed)
         try container.encodeIfPresent(requiredBundleId, forKey: .requiredBundleId)
+        try container.encodeIfPresent(documentCheck, forKey: .documentCheck)
         try container.encode(action, forKey: .action)
     }
 }

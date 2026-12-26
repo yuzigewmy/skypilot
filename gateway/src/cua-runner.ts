@@ -22,6 +22,7 @@ import {
   NormalizedCoordinateSchema,
   NormalizedPointSchema,
   type ApplicationOpenedEnvelope,
+  type CommandDispatch,
   type CommandResultEnvelope,
   type DesktopAction,
   type InputNackEnvelope,
@@ -1208,6 +1209,7 @@ export interface DispatchActionCallbacks {
     intent?: string;
     userConfirmed?: boolean;
     requiredBundleId?: string;
+    documentCheck?: CommandDispatch["documentCheck"];
     signal: AbortSignal;
   }) => Promise<CommandResultEnvelope>;
   dispatchConfirmAndAwaitDecision: (params: {

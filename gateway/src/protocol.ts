@@ -450,6 +450,13 @@ export const CommandResultEnvelopeSchema = z.object({
   reticleJpegBase64: z.string().min(1).optional(),
   axSnapshot: z.string().optional(),
   axControls: AXControlsSchema.optional(),
+  document: z.object({
+    ref: z.string().min(1),
+    bodyFocused: z.boolean(),
+    empty: z.boolean().optional(),
+    writeMatch: z.enum(["full", "prefix", "mismatch"]).optional(),
+    prefixLength: z.number().int().positive().optional(),
+  }).optional(),
   userPoint: NormalizedPointSchema.optional(),
   partialTypedText: z.string().optional(),
   newDisplayGeneration: z.number().int().safe().positive().optional(),
@@ -532,6 +539,10 @@ export const CommandDispatchSchema = z.object({
   intent: z.string().optional(),
   userConfirmed: z.boolean().optional(),
   requiredBundleId: z.string().min(1).optional(),
+  documentCheck: z.object({
+    expectedRef: z.string().min(1).optional(),
+    writeCommandId: z.string().min(1).optional(),
+  }).optional(),
   action: ActionFields,
 }).superRefine((dispatch, ctx) => validateAction(dispatch.action, ctx, dispatch.op));
 export type CommandDispatch = z.infer<typeof CommandDispatchSchema>;

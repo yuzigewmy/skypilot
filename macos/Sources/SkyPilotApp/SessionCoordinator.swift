@@ -465,6 +465,12 @@ public final class SessionCoordinator: ObservableObject {
     private var editorReference: UserReference?
     private var userReference: UserReference?
     private var transcribingUser = false
+    typealias DocumentWrite = (ref: String, offset: Int?, text: String)
+    var documentInspector: @Sendable (pid_t, CGWindowID?, DocumentWrite?, DisplayGeometry) -> DocumentInspection? = {
+        DocumentInspection.capture(pid: $0, windowID: $1, write: $2,
+                                   privateTitles: SafetyGuard.privateBrowsingTitleMarkers, activeDisplay: $3)
+    }
+    private var documentWrite: (commandID: String, frameID: Int, write: DocumentWrite)?
     var scopedInspector: @Sendable (String?, String?, DisplayGeometry, SingleAppTarget) -> AXWindowInspector.Inspection = {
         AXWindowInspector.inspectFrontmostApplicationWithBaseline(
             previousSnapshot: $0, previousLineageID: $1, activeDisplay: $2, target: $3
@@ -1090,6 +1096,7 @@ public final class SessionCoordinator: ObservableObject {
         isConnected = false
         isScreenRecordingPermissionRequired = false
         interactionStatus = .idle
+        documentWrite = nil
         activeTaskDescription = nil
         lastExcludedSyncState = ExcludedWindowSyncState()
         launcherPanel.clearTaskReceipt()
@@ -1913,6 +1920,7 @@ public final class SessionCoordinator: ObservableObject {
                 cursorPanel.cancelReturn()
             }
             interactionStatus = status
+            if let receipt, receipt.kind != .paused { documentWrite = nil }
             activeTaskDescription = activeTask
             launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt)
             if activeTask == nil, let receipt { presentReceipt(receipt) }
@@ -1978,6 +1986,13 @@ public final class SessionCoordinator: ObservableObject {
         let revision = scopeRevision
         if completedStreamIDs.contains(payload.commandId),
            payload.op != .cancelled || activeStream?.begin.commandId != payload.commandId { return }
+        if payload.documentCheck != nil, payload.action.kind == .type, payload.op != .cancelled {
+            guard payload.op == .ready, activeStream == nil,
+                  case let .type(text, nil, false, false) = payload.action, !text.contains("\t") else {
+                sendOutboundAsync(.commandResult(commandId: payload.commandId, status: .blockedSafety))
+                return
+            }
+        }
         if let current = activeStream {
             if current.begin.commandId == payload.commandId {
                 if payload.op == .cancelled {
@@ -2184,6 +2199,23 @@ public final class SessionCoordinator: ObservableObject {
                 return
             }
             let foreground = target == nil ? frontmostBundleId() : target?.bundleIdentifier
+            if localOnly, let check = payload.documentCheck {
+                guard generation == payload.displayGeneration, frameId == payload.basisFrameId,
+                      frameId > invalidatedFrameId, multiLayout?.isPeekingDisplay != true,
+                      let pid = foregroundPID(), target == nil || target?.pid == pid, let foreground,
+                      !SafetyGuard.blockedBundleIDs.contains(where: { $0.caseInsensitiveCompare(foreground) == .orderedSame }) else {
+                    sendOutboundAsync(.commandResult(commandId: commandId, status: .skippedStale))
+                    return
+                }
+                let write = documentWrite.flatMap {
+                    $0.commandID == check.writeCommandId && frameId > $0.frameID ? $0.write : nil
+                }
+                let document = documentInspector(pid, target?.windowID, write, targetDisplay)?.observation
+                sendOutboundAsync(.commandResult(CommandResultPayload(
+                    commandId: commandId, status: .ok, document: document
+                )), geometry: targetDisplay)
+                return
+            }
             let reference = includeUserReference ? userReference : nil
             let kind = payload.intent ?? "pointer"
             if includeUserReference {
@@ -2484,7 +2516,7 @@ public final class SessionCoordinator: ObservableObject {
                         commandId: commandId,
                         action: action,
                         in: displaySnapshot,
-                        routine: routine
+                        documentCheck: payload.documentCheck, routine: routine
                     )
                 }
                 inFlightCommandTasks[commandId] = confirmTask
@@ -2498,7 +2530,7 @@ public final class SessionCoordinator: ObservableObject {
                         commandId: commandId,
                         action: action,
                         in: displaySnapshot,
-                        routine: routine
+                        documentCheck: payload.documentCheck, routine: routine
                     )
                 }
                 inFlightCommandTasks[commandId] = execTask
@@ -2898,6 +2930,7 @@ public final class SessionCoordinator: ObservableObject {
         commandId: String,
         action: DesktopAction,
         in display: DisplayGeometry,
+        documentCheck: DocumentCheck? = nil,
         routine: RoutineTarget? = nil
     ) async {
         guard action.kind == .release || permitsInput(action, in: display, routine: routine) else {
@@ -2929,7 +2962,18 @@ public final class SessionCoordinator: ObservableObject {
                     ensureCursorPanelVisible()
                 }
                 let target = scopedInputTarget ?? routine?.pid.map { (pid: $0, windowID: nil) }
-                try await DesktopActionExecutor.$verifiedFieldID.withValue(readback) {
+                var document: (pid: pid_t, fieldID: Int)?
+                if let documentCheck, case let .type(text, _, _, _) = action {
+                    guard let pid = foregroundPID(), let ref = documentCheck.expectedRef,
+                          let current = documentInspector(pid, target?.windowID, nil, display),
+                          current.observation.ref == ref, current.observation.bodyFocused else {
+                        throw DesktopActionExecutorError.targetOccluded
+                    }
+                    document = (pid, current.fieldID)
+                    documentWrite = current.offset.map { (commandId, lastRecordedFrameId, (ref, $0, text)) }
+                }
+                try await DesktopActionExecutor.$requiredDocument.withValue(document) {
+                 try await DesktopActionExecutor.$verifiedFieldID.withValue(readback) {
                   try await DesktopActionExecutor.$requiredTarget.withValue(target) {
                     try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
                         guard let self else { return }
@@ -2944,6 +2988,7 @@ public final class SessionCoordinator: ObservableObject {
                         self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
                     }
                   }
+                 }
                 }
                 actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
                 if action.kind != .move && action.kind != .wait {

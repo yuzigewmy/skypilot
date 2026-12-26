@@ -86,11 +86,13 @@ struct SingleAppCoordinatorTests {
         try #require(condition())
     }
 
-    private func dispatch(_ action: DesktopAction, requiredBundleId: String? = nil) async -> CommandResultStatus? {
+    private func dispatch(
+        _ action: DesktopAction, requiredBundleId: String? = nil, check: DocumentCheck? = nil, basis: Int = 1
+    ) async -> CommandResultStatus? {
         let count = transport.sentEnvelopes.count
         transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
-            commandId: "action-\(count)", basisFrameId: 1, basisCaptureNtpMs: 10,
-            displayGeneration: 1, op: .ready, userConfirmed: true, requiredBundleId: requiredBundleId, action: action
+            commandId: "action-\(count)", basisFrameId: basis, basisCaptureNtpMs: 10,
+            displayGeneration: 1, op: .ready, userConfirmed: true, requiredBundleId: requiredBundleId, documentCheck: check, action: action
         )))
         return await transport.waitForSentCount(count + 1).last?.commandResultValue?.status
     }
@@ -206,6 +208,63 @@ struct SingleAppCoordinatorTests {
         screen.emit?(frame(3, .singleApp(target), crop))
         try await waitUntil { c.captureScope == .awaitingSelection && !transport.isConnected }
         #expect(transport.sentEnvelopes.count == before)
+        await c.shutdown()
+    }
+
+    @Test("Document checks use only the authorized foreground body and match the original write")
+    func documentReadback() async throws {
+        let c = makeCoordinator()
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        c.scopedInspector = { _, _, _, app in ("TREE: scoped", "TREE: scoped", "one", app.bundleIdentifier, []) }
+        c.documentInspector = { [target, crop] pid, windowID, write, display in
+            #expect(display == crop)
+            calls.withLock { $0 += 1 }
+            #expect(pid == target.pid)
+            #expect(windowID == target.windowID)
+            if let write {
+                #expect(write.ref == "A" && write.offset == 2 && write.text == "next")
+            }
+            return DocumentInspection(observation: .init(
+                ref: "A", bodyFocused: true, writeMatch: write == nil ? nil : "full"
+            ), offset: 2)
+        }
+        c.setSingleAppMode(true)
+        try await c.startSession()
+        screen.emit?(frame(1, .singleApp(target), crop))
+        _ = await transport.waitForSentCount(2)
+        #expect(await dispatch(.inspect()) == .ok)
+        #expect(calls.withLock { $0 } == 0)
+        c.scopedInspector = { _, _, _, _ in
+            Issue.record("A local document check should not capture the AX tree")
+            return ("", "", nil, nil, nil)
+        }
+        c.foregroundPID = { 900 }
+        _ = await dispatch(.inspect(localOnly: true), check: .init())
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.document == nil)
+        #expect(calls.withLock { $0 } == 0)
+        c.foregroundPID = { [target] in target.pid }
+        let check = DocumentCheck(expectedRef: "A")
+        #expect(await dispatch(.type(text: "next"), check: .init(expectedRef: "B")) == .skippedStale)
+        #expect(await dispatch(.type(text: "next", clearFirst: true), check: check) == .blockedSafety)
+        #expect(await dispatch(.type(text: "next", pressEnter: true), check: check) == .blockedSafety)
+        #expect(await dispatch(.type(text: "next", point: .init(x: 100, y: 100)), check: check) == .blockedSafety)
+        #expect(executor.executedActions.isEmpty)
+        screen.emit?(frame(2, .singleApp(target), crop))
+        try await waitUntil { transport.sentEnvelopes.last?.mediaFrameValue?.frameId == 2 }
+        let writeID = "action-\(transport.sentEnvelopes.count)"
+        #expect(await dispatch(.type(text: "next"), check: check, basis: 2) == .ok)
+        #expect(executor.executedActions == [.type(text: "next")])
+        #expect(await dispatch(.inspect(localOnly: true), check: .init(writeCommandId: writeID), basis: 2) == .ok)
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.document?.writeMatch == nil)
+        screen.emit?(frame(3, .singleApp(target), crop))
+        try await waitUntil { transport.sentEnvelopes.last?.mediaFrameValue?.frameId == 3 }
+        #expect(await dispatch(.inspect(localOnly: true), check: .init(writeCommandId: "unrelated"), basis: 3) == .ok)
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.document?.writeMatch == nil)
+        #expect(await dispatch(.inspect(localOnly: true), check: .init(writeCommandId: writeID), basis: 3) == .ok)
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.document?.writeMatch == "full")
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.axSnapshot == nil)
+        #expect(await dispatch(.inspect(localOnly: true), check: .init(writeCommandId: writeID), basis: 3) == .ok)
+        #expect(transport.sentEnvelopes.last?.commandResultValue?.document?.writeMatch == "full")
         await c.shutdown()
     }
 
