@@ -975,7 +975,6 @@ class GatewaySessionConnection {
   ) {
     const inputTurn = this.automationTurn = this.inputTurn;
     const source = params.afterFrameId !== undefined ? "field_check" : this.activeToolCalls.has(callId) ? "live" : "action_check";
-    this.onOperation?.({ stage: "automation.start", turn: inputTurn, source });
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
     const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
     const finish = this.beginAutomation(turn.goal);
@@ -988,6 +987,10 @@ class GatewaySessionConnection {
       progress.goal = params.goal;
       turn.joinedInput = inputTurn;
     }
+    this.onOperation?.({
+      stage: "automation.start", turn: inputTurn, source, status: progress.work ? "document" : "ordinary",
+      reason: route?.basis ?? (turn.result ? "resume" : "none"),
+    });
     const reference = this.currentReference();
     const execution = this.ensureCuaRunner().runner.run({
       onModelRequest: () => this.onOperation?.({ stage: "model.request", turn: inputTurn }),
@@ -1987,6 +1990,10 @@ class GatewaySessionConnection {
             for (const [index, call] of calls.entries()) {
               this.onOperation?.({
                 stage: "live.tool", turn: this.inputTurn,
+                ...(call.name === "run_desktop_automation" && {
+                  status: documentDeliverable(call) ? "deliverable_valid"
+                    : "deliverable" in call.args ? "deliverable_invalid" : "deliverable_missing",
+                }),
                 tool: LIVE_COPILOT_TOOLS.some(t => t.name === call.name) ? call.name : "unknown",
               });
               if (call.name === "run_desktop_automation" && calls[index - 1]?.name === "open_application_or_url" &&

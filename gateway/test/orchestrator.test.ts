@@ -2176,6 +2176,23 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(called).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      [original, "整理纪要", deliverable, "deliverable_valid", "document", "deliverable"],
+      [original, "整理纪要", undefined, "deliverable_missing", "document", "request"],
+      ["只要第一项", original, { source: "private" }, "deliverable_invalid", "document", "goal"],
+      ["点击第一项", "点击第一项", null, "deliverable_invalid", "ordinary", "none"],
+      ["点击第一项", "点击第一项", undefined, "deliverable_missing", "ordinary", "none"],
+    ] as const)("logs only document routing categories for %s / %s / %j", (text, goal, value, state, mode, basis) => {
+      observeRun();
+      say(text);
+      live.callbacks!.onToolCall!([{ id: "private", name: "run_desktop_automation", args: {
+        goal, ...(value !== undefined && { deliverable: value }),
+      } }]);
+      expect(operations).toContainEqual({ stage: "live.tool", tool: "run_desktop_automation", turn: 1, status: state });
+      expect(operations).toContainEqual({ stage: "automation.start", source: "live", turn: 1, status: mode, reason: basis });
+      expect(JSON.stringify(operations)).not.toMatch(/private|会议|纪要|第一项|文档/);
+    });
+
     it("uses a complete automation goal alongside a short user instruction", () => {
       const called = observeRun();
       say("只要第三项，不要保存");
@@ -2193,6 +2210,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       live.callbacks!.onInteractionStatus!("IDLE", true);
       expect(called.mock.calls[0]![0].progress?.work).toBeDefined();
       expect(called.mock.calls[0]![0].goal).toBe(request);
+      expect(operations).toContainEqual({
+        stage: "automation.start", source: "action_check", turn: 1, status: "document", reason: "request",
+      });
       run("late", "写总结");
       expect(called).toHaveBeenCalledTimes(1);
     });
@@ -2320,7 +2340,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(calls).toHaveBeenCalledTimes(3);
         expect(calls.mock.calls[2]![0].goal).toBe(original);
         expect(calls.mock.calls[2]![0].workContext).toContain(deliverable.destination);
-        expect(operations.filter(e => "stage" in e && e.stage === "automation.start")).toHaveLength(2);
+        expect(operations.filter(e => "stage" in e && e.stage === "automation.start")).toMatchObject([
+          { status: "document", reason: "deliverable" }, { status: "document", reason: "resume" },
+        ]);
       });
 
     it.each(["停一下", "打开音乐"])("drops an interrupted document task on %s", async text => {
