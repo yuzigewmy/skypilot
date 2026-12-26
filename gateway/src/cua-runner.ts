@@ -11,7 +11,10 @@ import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
 import { browserForBundleId, isDesktopActionRequest } from "./instant-router.js";
-import { launchMacApplication, launchMacUrl, resolveMacOpen, supportsAuthorizeOpen } from "./macos-open.js";
+import {
+  canonicalApplicationName, isMissingApplication, launchMacApplication, launchMacUrl,
+  localizedApplications, resolveMacOpen, spotlightApplication, supportsAuthorizeOpen,
+} from "./macos-open.js";
 import {
   isSymbolicHotkey,
   isMutatingAction,
@@ -1208,6 +1211,20 @@ export interface TaskReceipt {
   commandId?: string;
 }
 
+type OpenResult = Pick<CommandResultEnvelope, "status" | "detail"> & { receipt?: TaskReceipt; searchStopped?: true };
+
+function applicationReceipt(appName: string, frame: RecordedFrame | null, snapshot?: string): TaskReceipt {
+  const app = localizedApplications.get(appName);
+  // AXWindowInspector prefixes the root with the owning app and bundle before the document title.
+  const owner = snapshot?.match(/^TREE:\nAX(?:Window|Application) "[^"\n—]+ \(([\w-]+(?:\.[\w-]+)+)\)(?: — |")/)?.[1];
+  const noWindow = snapshot?.match(/^\[(?:no_window_on_display|no_frontmost_application|frontmost_is_skypilot)\]/);
+  if (app && !noWindow && !frame?.isPeekingDisplay && frame?.frontmostBundleId?.toLowerCase() === app.bundleId.toLowerCase() &&
+      (!owner || owner.toLowerCase() === app.bundleId.toLowerCase())) {
+    return { kind: "success", text: `${app.title}已打开` };
+  }
+  return { kind: "info", text: `已请求打开${app?.title ?? appName}` };
+}
+
 function actionReceipt(action: DesktopAction, commandId: string, clickOnly: boolean): TaskReceipt | undefined {
   switch (action.kind) {
     case "click":
@@ -1323,10 +1340,11 @@ export class CuaRunner {
     recovery?: PointerRecovery,
     checkStream?: () => void,
     onUncertainEffect?: () => void,
-  ): Promise<Pick<CommandResultEnvelope, "status" | "detail">> {
+  ): Promise<OpenResult> {
     const browser = browserForBundleId(basisFrame.activeBrowser ?? basisFrame.frontmostBundleId);
     const { appName, url } = resolveMacOpen(args, browser);
     const action = { kind: "authorize_open", appName: appName ?? "Default Browser" } as const;
+    const revision = this.fence.getLatestNackRevision();
     const valid = () => this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed;
     if (!valid()) return { status: "skipped_stale" };
     this.ax.invalidate();
@@ -1335,19 +1353,97 @@ export class CuaRunner {
         action, basisFrame, signal, onTiming,
         ...((onUncertainEffect || recovery?.guardsWrites) && { onUncertainEffect: onUncertainEffect ?? recovery!.uncertain }),
       });
-      if (status !== "ok") return { status, detail };
+      if (status !== "ok") {
+        return { status, detail: detail ?? (!url && status === "blocked_safety" ? "当前应用范围或安全限制不允许打开此应用" : undefined) };
+      }
     }
     recovery?.checkPermission();
     checkStream?.();
     if (signal.aborted) return { status: "cancelled_by_user" };
     if (!valid()) return { status: "skipped_stale" };
     if (url) await launchMacUrl(url, appName);
-    else await launchMacApplication(action.appName);
+    else {
+      try {
+        await launchMacApplication(action.appName);
+      } catch (error) {
+        if (!supportsAuthorizeOpen(basisFrame) || !isMissingApplication(error, action.appName)) throw error;
+        const result = await this.openWithSpotlight(action.appName, basisFrame, signal, () => {
+          recovery?.checkPermission();
+          checkStream?.();
+          return valid() && revision === this.fence.getLatestNackRevision() && this.callbacks.isActive?.() !== false;
+        }, onUncertainEffect ?? (recovery?.guardsWrites ? recovery.uncertain : undefined));
+        if (result.status !== "ok") {
+          if (result.status === "cancelled_by_user" || result.status === "blocked_safety") {
+            return { status: result.status, detail: result.detail };
+          }
+          const detail = result.detail ?? "暂时没找到这个应用";
+          return { status: result.status, detail, searchStopped: true, receipt: { kind: "error", text: detail } };
+        }
+      }
+    }
     if (basisFrame.supportsApplicationOpened && !signal.aborted && valid()) {
       this.callbacks.applicationOpened?.(appName ? { type: "application.opened", appName } :
         { type: "application.opened", urlScheme: url!.startsWith("https:") ? "https" : "http" });
     }
-    return { status: "ok" };
+    return url ? { status: "ok" } : { status: "ok", receipt: applicationReceipt(action.appName, this.getValidLatestFrame()) };
+  }
+
+  private async openWithSpotlight(
+    appName: string, frame: RecordedFrame, signal: AbortSignal, current: () => boolean, onUncertainEffect?: () => void,
+  ): Promise<OpenResult> {
+    const stale = { status: "skipped_stale", detail: "聚焦搜索已中断" } as const;
+    const missing = { status: "error", detail: "暂时没找到这个应用" } as const;
+    const latest = this.getValidLatestFrame();
+    if (!latest || latest.activeDisplayId !== frame.activeDisplayId || latest.isPeekingDisplay || !current()) return stale;
+    frame = latest;
+    const send = async (action: DesktopAction): Promise<Pick<CommandResultEnvelope, "status" | "detail" | "actionCompletedAtNtpMs">> => {
+      if (signal.aborted) return { status: "cancelled_by_user" };
+      if (!current() || this.getValidLatestFrame()?.frameId !== frame.frameId) return stale;
+      if (action.kind === "type" && (isDeniedCommand(action.text) || isHighRiskIntent(action).highRisk)) {
+        return { status: "blocked_safety", detail: "无法在聚焦中安全输入此名称" };
+      }
+      this.ax.invalidate();
+      return this.callbacks.dispatchAndAwaitResult({
+        action, basisFrame: frame, signal, onUncertainEffect,
+        requiredBundleId: action.kind === "hotkey" ? undefined : frame.frontmostBundleId,
+      });
+    };
+    let action: DesktopAction = { kind: "hotkey", keys: ["Spotlight"] };
+    for (const step of ["field", "results"]) {
+      if (step === "results" || frame.frontmostBundleId?.toLowerCase() !== "com.apple.spotlight") {
+        const result = await send(action);
+        if (result.status !== "ok") return result;
+        if (signal.aborted) return { status: "cancelled_by_user" };
+        if (!current()) return stale;
+        if (result.actionCompletedAtNtpMs !== undefined) {
+          this.afterAction = { frameId: frame.frameId, completedAtNtpMs: result.actionCompletedAtNtpMs };
+        }
+        const next = await this.waitForNewerValidFrame(frame.frameId, this.freshFrameTimeoutMs, signal);
+        if (!next || !current() || signal.aborted || next.isPeekingDisplay || next.activeDisplayId !== frame.activeDisplayId) return stale;
+        if (next.frontmostBundleId?.toLowerCase() !== "com.apple.spotlight") return missing;
+        frame = next;
+      }
+      const inspected = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+        action: { kind: "inspect", localOnly: true }, basisFrame: frame, signal,
+      }));
+      if (inspected.status !== "ok") return inspected;
+      const snapshot = this.ax.current(this.getValidLatestFrame());
+      if (!snapshot || snapshot.frameId !== frame.frameId || snapshot.bundleId !== frame.frontmostBundleId) return stale;
+      if (step === "field") {
+        const fields = snapshot.controls.filter(c => c.role === "AXSearchField" ||
+          (c.role === "AXTextField" && /^(?:Spotlight(?: Search)?|聚焦(?:搜索)?)$/i.test(c.title)));
+        if (fields.length !== 1 || !fields[0]?.enabled) return missing;
+        const { x1, y1, x2, y2 } = fields[0].bounds;
+        action = { kind: "type", text: appName, clearFirst: true, pressEnter: false,
+          point: { x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) } };
+      } else {
+        const point = spotlightApplication(appName, inspected.axSnapshot ?? "", snapshot.controls);
+        if (point === "ambiguous") return { status: "error", detail: "找到多个同名应用，请选择要打开的应用" };
+        if (!point) return missing;
+        action = { kind: "double_click", point };
+      }
+    }
+    return send(action);
   }
 
   public run(params: {
@@ -1503,6 +1599,13 @@ export class CuaRunner {
       let consecutiveRefusals = 0;
       let progress: TaskReceipt | undefined;
       let failure: TaskReceipt | undefined;
+      let openedApp: { name: string; receipt: TaskReceipt } | undefined;
+      const openGoal = canonicalApplicationName(/^(?:打开 *|open +)(.+?) *[。！.!]?$/i.exec(params.goal.trim())?.[1] ?? "");
+      const openedReceipt = (name: string) => {
+        const receipt = applicationReceipt(name, this.getValidLatestFrame());
+        if (name !== openGoal) receipt.kind = "info";
+        return receipt;
+      };
       const progressSummary = () => [progress?.text, failure?.text].filter(Boolean).join("。") || "未执行桌面操作";
       const hasFollowUp = /[，,；;]|然后|再|并|提交|发送|\b(?:then|and|submit|send)\b/i.test(params.goal);
       const clickOnly = !hasFollowUp && !/打开|\bopen\b/i.test(params.goal) &&
@@ -1515,7 +1618,10 @@ export class CuaRunner {
         const counts = { stepsExecuted, skippedStaleCount };
         if (routine) return { status: "ok", summary: routine.finish(), ...counts };
         if (failure) return { status: "error", summary: progressSummary(), receipt: failure, ...counts };
+        if (openedApp && progress === openedApp.receipt) progress = openedReceipt(openedApp.name);
         if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(params.goal)) {
+          const receipt = applicationReceipt(openGoal, this.getValidLatestFrame(), initialAxSnapshot);
+          if (receipt.kind === "success") return { status: "ok", summary: receipt.text, receipt, ...counts };
           // A completed model turn can be a no-op, including an already populated field.
           const summary = "未执行桌面操作";
           return { status: "ok", summary, receipt: { kind: "info", text: summary }, ...counts };
@@ -1656,6 +1762,8 @@ export class CuaRunner {
           },
           onToolPreview: ({ op, action, intent }) => {
             if (signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
+            // Only a ready command checks requiredBundleId on the client.
+            if (action.kind === "type" && openedApp && localizedApplications.has(openedApp.name)) return;
             guard?.();
             checkVisual?.();
             if (op === "begin") {
@@ -1950,17 +2058,25 @@ export class CuaRunner {
 
           if (call.name === "open_application_or_url") {
             const appName =
-              typeof call.args.appName === "string" ? call.args.appName.trim() : "";
+              typeof call.args.appName === "string" ? canonicalApplicationName(call.args.appName.trim()) : "";
             const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
+            if (!url && openedApp?.name === appName) {
+              terminalDoneRequested = call.args.done === true;
+              functionResults.push({ callId: call.id, name: call.name, result: { status: "ok", detail: "Launch already requested." } });
+              continue;
+            }
             try {
               recovery?.checkActive();
               recovery?.dispatchedWrite();
-              const { status, detail } = await this.openApplicationOrUrl(
+              const { status, detail, receipt, searchStopped } = await this.openApplicationOrUrl(
                 call.args, turnBasis, signal, timing?.command(ordinal, 0), recovery,
                 visual ? () => { checkStream?.(); checkVisual!(); } : checkStream, uncertain,
               );
               if (status === "blocked_safety" || status === "cancelled_by_user") {
                 return { status, summary: detail ?? "Application open denied.", stepsExecuted, skippedStaleCount };
+              }
+              if (searchStopped) {
+                return { status, summary: detail!, receipt, stepsExecuted, skippedStaleCount };
               }
               if (status === "skipped_stale") {
                 sawStaleThisTurn = true;
@@ -1985,7 +2101,8 @@ export class CuaRunner {
               failedTarget = undefined;
               if (allCallsSucceeded) failure = undefined;
               reportActionOnly = true;
-              progress = { kind: "info", text: url ? "已请求打开页面" : `已请求打开${appName}` };
+              progress = url ? { kind: "info", text: "已请求打开页面" } : openedReceipt(appName);
+              openedApp = url ? undefined : { name: appName, receipt: progress };
               terminalDoneRequested = call.args.done === true;
               recentConfirmedCommands.push(
                 `open_application_or_url(${[appName, url].filter(Boolean).join(", ")}) [ok]`,
@@ -2171,12 +2288,18 @@ export class CuaRunner {
               turnBasis.displayGeneration,
               action,
             );
-            if (!fenceCheck.allowed || (positioned && checkLayout && changedLayout())) {
+            const expectedApp = openedApp && isMutatingAction(action) && localizedApplications.get(openedApp.name);
+            const requiredBundleId = expectedApp ? turnBasis.frontmostBundleId : undefined;
+            const changedApp = expectedApp && (turnBasis.isPeekingDisplay ||
+              requiredBundleId?.toLowerCase() !== expectedApp.bundleId.toLowerCase() ||
+              this.getValidLatestFrame()?.frontmostBundleId !== requiredBundleId);
+            if (!fenceCheck.allowed || changedApp || (positioned && checkLayout && changedLayout())) {
               skippedStaleCount += 1;
               sawStaleThisTurn = true;
               callStatus = "skipped_stale";
-              callDetail =
-                "Frame invalidated by physical user input or display switch; skipping stale action.";
+              callDetail = changedApp
+                ? "Launch already requested. Locate the target in the requested application on the fresh frame."
+                : "Frame invalidated by physical user input or display switch; skipping stale action.";
               break;
             }
 
@@ -2335,7 +2458,7 @@ export class CuaRunner {
                 basisFrame: matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
                 intent: mapped.intent,
-                requiredBundleId: routine?.bundleId,
+                requiredBundleId: routine?.bundleId ?? requiredBundleId,
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
                 signal,
               });

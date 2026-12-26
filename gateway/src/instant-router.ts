@@ -1,32 +1,11 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { validateMacAppName } from "./macos-open.js";
+import { browserForBundleId, canonicalApplicationName, isKnownApplication, validateMacAppName } from "./macos-open.js";
 import type { DesktopAction } from "./protocol.js";
 
 export type InstantAction = Extract<DesktopAction, { kind: "scroll" | "hotkey" | "authorize_open" }>;
 
-const browsers = new Map([
-  ["com.apple.safari", "Safari"], ["com.google.chrome", "Google Chrome"],
-  ["company.thebrowser.browser", "Arc"], ["com.microsoft.edgemac", "Microsoft Edge"],
-  ["com.brave.browser", "Brave Browser"], ["org.mozilla.firefox", "Firefox"],
-]);
-
-export function browserForBundleId(bundleId: string | undefined): string | undefined {
-  return browsers.get(bundleId?.toLowerCase() ?? "");
-}
-
-// macOS accepts arbitrary prose as an app name. Require an exact known or installed name.
-const applications = new Map([
-  ...browsers.values(), "Finder", "Notes", "Mail", "Calendar", "Contacts", "Reminders",
-  "Photos", "Music", "Maps", "Messages", "Preview", "Calculator", "System Settings",
-  "TextEdit", "Terminal", "Xcode", "Visual Studio Code", "Cursor", "Slack", "WeChat",
-  "Spotify", "Pages", "Numbers", "Keynote", "Microsoft Word", "Microsoft Excel",
-].map(name => [name.toLowerCase(), name]));
-for (const [name, app] of [
-  ["chrome", "Google Chrome"], ["edge", "Microsoft Edge"], ["brave", "Brave Browser"],
-  ["微信", "WeChat"], ["备忘录", "Notes"], ["访达", "Finder"], ["日历", "Calendar"],
-  ["邮件", "Mail"], ["终端", "Terminal"], ["计算器", "Calculator"], ["系统设置", "System Settings"],
-] as const) applications.set(name, app);
+export { browserForBundleId };
 
 function installed(name: string): boolean {
   return ["/Applications", "/System/Applications", "/System/Applications/Utilities", `${homedir()}/Applications`]
@@ -161,13 +140,12 @@ export class InstantRouter {
 
     const name = /^(?:打开 *|open +)(.+)$/i.exec(normalized)?.[1];
     if (!name || name.includes(".")) return;
-    const known = applications.get(name.toLowerCase());
     let appName: string;
     try {
-      appName = validateMacAppName(known ?? name);
+      appName = canonicalApplicationName(validateMacAppName(name));
     } catch {
       return;
     }
-    if (known || this.isInstalled(appName)) return { kind: "authorize_open", appName };
+    if (isKnownApplication(appName) || this.isInstalled(appName)) return { kind: "authorize_open", appName };
   }
 }

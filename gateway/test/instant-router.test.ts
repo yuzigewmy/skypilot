@@ -9,6 +9,7 @@ import {
   isFieldEntryRequest,
 } from "../src/instant-router.js";
 import { DesktopActionSchema, getActionFenceCategory } from "../src/protocol.js";
+import { resolveMacOpen } from "../src/macos-open.js";
 
 describe("InstantRouter", () => {
   const router = new InstantRouter(() => false);
@@ -89,6 +90,16 @@ describe("InstantRouter", () => {
     expect(local.route("open Figma search")).toBeUndefined();
   });
 
+  it.each([
+    ["地图", "Maps"], ["照片", "Photos"], ["天气", "Weather"], ["备忘录", "Notes"], ["chrome", "Google Chrome"],
+  ])("uses the same application for %s and %s in shortcuts and desktop tools", (alias, appName) => {
+    for (const name of [alias, appName, appName.toLowerCase()]) {
+      expect(router.route(`打开${name}`)).toEqual({ kind: "authorize_open", appName });
+      expect(router.route(`open ${name}`)).toEqual({ kind: "authorize_open", appName });
+      expect(resolveMacOpen({ appName: `  ${name}  ` })).toEqual({ appName });
+    }
+  });
+
   it.each([["打开 Safari。", "Safari"], ["open Google Chrome", "Google Chrome"], ["打开备忘录", "Notes"]])(
     "requires a mutating authorization for %s", (text, appName) => {
       const action = DesktopActionSchema.parse(router.route(text));
@@ -98,6 +109,7 @@ describe("InstantRouter", () => {
   );
 
   it.each([
+    "打开地图，在里面搜索上海", "打开地图然后搜索上海", "open Maps and search Shanghai",
     "往下滚然后放大", "打开 Safari 并且搜索", "打开Safari顺便搜索", "打开Safari再把网页关了",
     "打开 Safari 之后退出", "open Safari AND Mail", "open Safari then quit", "open Safari after lunch",
     "open Safari, zoom in", "open Safari search recipes", "open a new tab", "打开我的文件", "open example.com",

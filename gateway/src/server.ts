@@ -398,7 +398,7 @@ interface ActiveToolCallEntry {
   cancelledByServer: boolean;
 }
 
-type InstantResult = Pick<CommandResultEnvelope, "status" | "detail">;
+type InstantResult = Awaited<ReturnType<CuaRunner["openApplicationOrUrl"]>>;
 type FieldRequest = { text: string; check?: AbortController };
 
 class GatewaySessionConnection {
@@ -1583,7 +1583,7 @@ class GatewaySessionConnection {
     try {
       const instant = this.matchLiveTool(call, toolEntry.controller.signal, toolEntry.timing);
       if (instant) {
-        const response = await instant;
+        const { receipt: _receipt, searchStopped: _searchStopped, ...response } = await instant;
         if (canSendToolResponse()) {
           await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
         }
@@ -1599,7 +1599,7 @@ class GatewaySessionConnection {
           ...(appName ? { appName } : {}),
           ...(url ? { hasUrl: true } : {}),
         });
-        const result = await this.executeInstant(
+        const { receipt: _receipt, searchStopped: _searchStopped, ...result } = await this.executeInstant(
           { kind: call.name, args: call.args }, toolEntry.controller.signal, toolEntry.timing,
         );
         if (result.status === "ok") await new Promise((r) => setTimeout(r, 450));

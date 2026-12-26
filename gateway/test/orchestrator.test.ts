@@ -37,6 +37,7 @@ import type { z } from "zod";
 import { createGatewayServer, type GatewayServerHandle } from "../src/server.js";
 import {
   ServerEnvelopeSchema,
+  type DesktopAction,
   type ClientEnvelopeSchema,
   type ServerEnvelope,
 } from "../src/protocol.js";
@@ -562,6 +563,241 @@ describe("CUA typing safety and model refusals", () => {
     expect(requests).toHaveLength(6);
     expect(posted).toEqual(["wait"]);
   });
+});
+
+describe("application evidence and Spotlight", () => {
+  const initial = { frameId: 1, displayGeneration: 1, captureNtpMs: 10, widthPx: 1440, heightPx: 900,
+    jpegBase64: "desktop", frontmostBundleId: "com.apple.finder", supportsApplicationOpened: true };
+  const open = { id: "open", name: "open_application_or_url", args: { appName: "地图", done: true } };
+  const missing = Object.assign(new Error("open failed"), { stderr: "Unable to find application named 'Maps'\n" });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["打开地图", "com.apple.Maps", "地图已打开", undefined], ["open Maps", "com.apple.Maps", "地图已打开", undefined],
+    ["打开地图", "com.apple.finder", "未执行桌面操作", undefined], ["打开地图，在里面搜索上海", "com.apple.Maps", "未执行桌面操作", undefined],
+    ["打开地图", "com.apple.Maps", "未执行桌面操作", "[no_window_on_display]"],
+    ["打开地图", "com.apple.Maps", "未执行桌面操作", 'TREE:\nAXWindow "Finder (com.apple.finder)"'],
+    ["打开地图", "com.apple.Maps", "地图已打开", 'TREE:\nAXWindow "地图 (com.apple.Maps) — Finder (com.apple.finder)"'],
+  ])("distinguishes a satisfied zero-step goal %s on %s with %s (%s)", async (goal, frontmostBundleId, summary, axSnapshot) => {
+    const fence = new CausalFrameFence();
+    fence.recordFrame({ ...initial, frontmostBundleId });
+    const adapter = new ScriptedCuaAdapter([() => ({ interactionId: "zero", calls: [], outputText: "没找到应用" })]);
+    const dispatchAndAwaitResult = vi.fn(async () => ({ type: "command.result", commandId: "ax", status: "ok", axSnapshot } as const));
+    const runner = new CuaRunner({ fence, adapter, autoInspectOnStart: !!axSnapshot, callbacks: {
+      dispatchAndAwaitResult, dispatchConfirmAndAwaitDecision: vi.fn(),
+    } });
+    expect(await runner.run({ goal })).toMatchObject({ stepsExecuted: 0, summary,
+      receipt: { kind: summary === "地图已打开" ? "success" : "info", text: summary } });
+    expect(dispatchAndAwaitResult).toHaveBeenCalledTimes(axSnapshot ? 1 : 0);
+    expect(adapter.requests).toHaveLength(1);
+  });
+
+  it.each([true, false])("slowLaunchDoesNotOpenTwice (visible=%s)", async visible => {
+    vi.useFakeTimers();
+    const fence = new CausalFrameFence();
+    fence.recordFrame(initial);
+    const adapter = new ScriptedCuaAdapter([
+      () => ({ interactionId: "first", calls: [{ ...open, args: { appName: "Maps" } }] }),
+      () => ({ interactionId: "second", calls: [open] }),
+    ]);
+    const launch = vi.spyOn(macOpen, "launchMacApplication").mockImplementation(async () => {
+      if (visible) fence.recordFrame({ ...initial, frameId: 2, captureNtpMs: 20, frontmostBundleId: "com.apple.Maps" });
+    });
+    const dispatchAndAwaitResult = vi.fn(async () => ({ type: "command.result", status: "ok", commandId: "c" } as const));
+    const runner = new CuaRunner({ fence, adapter, postActionFrameWaitMs: 5,
+      callbacks: { dispatchAndAwaitResult, dispatchConfirmAndAwaitDecision: vi.fn() } });
+    const outcome = runner.run({ goal: "打开地图" });
+    await vi.runAllTimersAsync();
+    expect(await outcome).toMatchObject({ status: "ok", stepsExecuted: 1,
+      receipt: visible ? { kind: "success", text: "地图已打开" } : { kind: "info", text: "已请求打开地图" } });
+    expect(launch).toHaveBeenCalledExactlyOnceWith("Maps");
+    expect(dispatchAndAwaitResult).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("only enters the follow-up search in the requested application (visible=%s)", async visible => {
+    vi.useFakeTimers();
+    const fence = new CausalFrameFence();
+    fence.recordFrame(initial);
+    const adapter = new ScriptedCuaAdapter([
+      () => ({ interactionId: "open", calls: [{ ...open, args: { appName: "地图" } }] }),
+      () => ({ interactionId: "type", calls: [{ id: "type", name: "type", args: { text: "上海", done: true } }] }),
+    ]);
+    vi.spyOn(macOpen, "launchMacApplication").mockImplementation(async () => {
+      fence.recordFrame({ ...initial, frameId: 2, captureNtpMs: 20,
+        frontmostBundleId: visible ? "com.apple.Maps" : initial.frontmostBundleId });
+    });
+    const dispatchAndAwaitResult = vi.fn(async () => ({ type: "command.result", status: "ok", commandId: "c" } as const));
+    const runner = new CuaRunner({ fence, adapter, postActionFrameWaitMs: 5,
+      callbacks: { dispatchAndAwaitResult, dispatchConfirmAndAwaitDecision: vi.fn() } });
+    const [result] = await Promise.all([runner.run({ goal: "打开地图，在搜索框输入上海" }), vi.runAllTimersAsync()]);
+    expect(dispatchAndAwaitResult).toHaveBeenCalledTimes(visible ? 2 : 1);
+    if (visible) expect(dispatchAndAwaitResult).toHaveBeenLastCalledWith(expect.objectContaining({
+      requiredBundleId: "com.apple.Maps", action: expect.objectContaining({ kind: "type", text: "上海" }),
+    }));
+    else expect(result.receipt).toEqual({ kind: "info", text: "已请求打开地图" });
+  });
+
+  it.each(["before-open", "switch", "switch-batch", "switch-preview", "same-app"])(
+    "keeps dependent clicks and typing on the launched window (%s)", async scenario => {
+      vi.useFakeTimers();
+      const fence = new CausalFrameFence();
+      fence.recordFrame(initial);
+      const maps = { ...initial, frameId: 2, captureNtpMs: 20, frontmostBundleId: "com.apple.Maps" };
+      const launch = vi.spyOn(macOpen, "launchMacApplication").mockImplementation(async () => fence.recordFrame(maps));
+      const click = { id: "click", name: "click", args: { x: 100, y: 200 } };
+      const type = { id: "type", name: "type", args: { text: "上海", done: true } };
+      const batch = scenario === "before-open" || scenario === "switch-batch";
+      const adapter = new ScriptedCuaAdapter([
+        () => ({ interactionId: "one", calls: [{ ...open, args: { appName: "地图" } },
+          ...(scenario === "before-open" ? [click, type] : [])] }),
+        () => ({ interactionId: "two", calls: batch ? [click, type] : [click] }),
+        request => {
+          if (scenario === "switch-preview") request.onToolPreview?.({ op: "begin", action: {
+            kind: "type", text: "", clearFirst: false, pressEnter: false,
+          } });
+          return { interactionId: "three", calls: batch ? [] : [type] };
+        },
+      ]);
+      const dispatched: [string, string?][] = [];
+      const runner = new CuaRunner({ adapter, fence, postActionFrameWaitMs: 5, callbacks: {
+        dispatchConfirmAndAwaitDecision: vi.fn(), updatePreview: vi.fn(),
+        dispatchAndAwaitResult: async ({ action, requiredBundleId }) => {
+          dispatched.push([action.kind, requiredBundleId]);
+          if (action.kind === "click") fence.recordFrame({ ...maps, frameId: 3, captureNtpMs: 30,
+            frontmostBundleId: scenario.startsWith("switch") ? initial.frontmostBundleId : maps.frontmostBundleId });
+          return { type: "command.result", commandId: "c", status: "ok" };
+        },
+      } });
+      const [result] = await Promise.all([runner.run({ goal: "打开地图，在搜索框输入上海" }), vi.runAllTimersAsync()]);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(dispatched).toEqual([["authorize_open", undefined], ["click", maps.frontmostBundleId],
+        ...(scenario.startsWith("switch") ? [] : [["type", maps.frontmostBundleId]])]);
+      if (!scenario.startsWith("switch")) expect(result.receipt?.text).toBe("已填写，尚未提交");
+      if (scenario === "before-open") expect(adapter.requests[1]?.functionResults?.map(r => [r.callId, r.result.status]))
+        .toEqual([["open", "ok"], ["click", "skipped_stale"], ["type", "skipped_stale"]]);
+    },
+  );
+
+  async function search(rows: string[], stop?: "field" | "owner" | "stale" | "cancelled" | "denied" | "changed" | "lagging" | "visible" | "advance", cua = false) {
+    vi.useFakeTimers();
+    const fence = new CausalFrameFence();
+    const start = stop === "visible" ? { ...initial, frontmostBundleId: "com.apple.Spotlight" } : initial;
+    fence.recordFrame(start);
+    const launch = vi.spyOn(macOpen, "launchMacApplication").mockImplementation(async () => {
+      if (stop === "advance") fence.recordFrame({ ...initial, frameId: 2, captureNtpMs: 20 });
+      throw missing;
+    });
+    const adapter = new ScriptedCuaAdapter([() => ({ interactionId: "one", calls: [open, open] })]);
+    const actions: DesktopAction[] = [];
+    const controller = new AbortController();
+    const runner = new CuaRunner({ fence, adapter, postActionFrameWaitMs: 5, freshFrameTimeoutMs: 10, callbacks: {
+      dispatchConfirmAndAwaitDecision: vi.fn(),
+      dispatchAndAwaitResult: async ({ action, basisFrame, requiredBundleId }) => {
+        actions.push(action);
+        const result = { type: "command.result", commandId: "c", status: "ok" } as const;
+        if (action.kind === "authorize_open" && stop === "denied") return { ...result, status: "blocked_safety" };
+        if (action.kind === "type" || action.kind === "double_click") expect(requiredBundleId).toBe("com.apple.Spotlight");
+        if (action.kind === "hotkey" || action.kind === "type") {
+          const frameId = basisFrame.frameId + 1;
+          const next = { ...initial, frameId, captureNtpMs: frameId * 10,
+            frontmostBundleId: stop === "owner" ? "com.apple.Safari" : "com.apple.Spotlight" };
+          fence.recordFrame(next);
+          if (stop === "lagging") {
+            setTimeout(() => {
+              const fresh = { ...next, frameId: frameId + 1, captureNtpMs: next.captureNtpMs + 2 };
+              fence.recordFrame(fresh);
+              runner.notifyFrameRecorded(fresh);
+            }, 1);
+            return { ...result, actionCompletedAtNtpMs: next.captureNtpMs + 1 };
+          }
+          if (stop === "cancelled") controller.abort();
+          return { ...result, actionCompletedAtNtpMs: frameId * 10 - 1 };
+        }
+        if (action.kind !== "inspect") return result;
+        const field = { role: "AXTextField", title: "Spotlight", enabled: true, bounds: { x1: 400, y1: 100, x2: 600, y2: 160 } };
+        const results = actions.some(a => a.kind === "type") ? rows : [];
+        const controls = results.map((label, i) => ({
+          role: "AXRow", title: label.split('"')[0]!, enabled: true,
+          bounds: { x1: 400, y1: 220 + i * 40, x2: 680, y2: 240 + i * 40 },
+        }));
+        if (stop === "stale") fence.recordNack({ revision: 1, latestValidFrameId: 3, scope: "pointer" });
+        return { ...result,
+          axSnapshot: `TREE:\nAXWindow "Spotlight"\n  AXTextField "Spotlight" value="${stop === "changed" ? "Notes" : "Maps"}" [focused] @(500,130)\n  AXList\n` +
+            results.map((label, i) => `    AXRow "${label}" @(540,${230 + i * 40}) (actions: press)`).join("\n"),
+          axControls: { frameId: basisFrame.frameId, displayGeneration: 1, activeDisplayId: 1, lineageId: "spotlight",
+            bundleId: basisFrame.frontmostBundleId, controls: stop === "field" ? [] : [field, ...controls] } };
+      },
+    } });
+    const pending = cua ? runner.run({ goal: "打开地图", signal: controller.signal }) :
+      runner.openApplicationOrUrl(open.args, start, controller.signal);
+    const [result] = await Promise.all([pending, vi.runAllTimersAsync()]);
+    expect(launch).toHaveBeenCalledTimes(stop === "denied" ? 0 : 1);
+    expect(adapter.requests).toHaveLength(cua ? 1 : 0);
+    return { result, actions };
+  }
+
+  it("missingAppUsesSpotlight only on a verified field, then the unique application row", async () => {
+    const { result, actions } = await search(['Maps" value="Web Page', 'Maps" value="Application', "Maps.pdf"]);
+    expect(result).toMatchObject({ status: "ok", receipt: { kind: "info", text: "已请求打开地图" } });
+    expect(actions).toEqual([
+      { kind: "authorize_open", appName: "Maps" }, { kind: "hotkey", keys: ["Spotlight"] },
+      { kind: "inspect", localOnly: true },
+      { kind: "type", text: "Maps", point: { x: 500, y: 130 }, clearFirst: true, pressEnter: false },
+      { kind: "inspect", localOnly: true }, { kind: "double_click", point: { x: 540, y: 270 } },
+    ]);
+  });
+
+  it("ignores a frame captured during the search and waits for the existing post-action frame", async () => {
+    const { result, actions } = await search(['地图" value="应用程序'], "lagging");
+    expect(result.status).toBe("ok");
+    expect(actions.at(-1)).toEqual({ kind: "double_click", point: { x: 540, y: 230 } });
+  });
+
+  it("does not open an old application row after the Spotlight query changed", async () => {
+    const { result, actions } = await search(['Maps" value="Application'], "changed");
+    expect(result.status).not.toBe("ok");
+    expect(actions.at(-1)?.kind).toBe("inspect");
+  });
+
+  it.each([true, false])("excludes a file named Maps Application in either order (first=%s)", async first => {
+    const app = 'Maps" value="Application';
+    const file = "Maps Application";
+    const { result, actions } = await search(first ? [file, app] : [app, file]);
+    expect(result.status).toBe("ok");
+    expect(actions.at(-1)).toEqual({ kind: "double_click", point: { x: 540, y: first ? 270 : 230 } });
+  });
+
+  it.each(["visible", "advance"] as const)("uses the current frame without toggling off an existing Spotlight panel (%s)", async mode => {
+    const { result, actions } = await search(['Maps" value="Application'], mode);
+    expect(result.status).toBe("ok");
+    expect(actions.filter(a => a.kind === "hotkey")).toHaveLength(mode === "visible" ? 0 : 1);
+    expect(actions.at(-1)?.kind).toBe("double_click");
+  });
+
+  it.each([
+    { rows: ['Maps" value="Application', '地图" value="应用程序'], message: /请选择|哪个/ },
+    { rows: ['Maps" value="Web Page', "Maps.pdf", "Maps"], message: /暂时没找到这个应用/ },
+  ])("stops the same CUA task on ambiguous or unsupported results ($rows)", async ({ rows, message }) => {
+    const { result, actions } = await search(rows, undefined, true);
+    expect(result).toMatchObject({ status: "error", summary: expect.stringMatching(message) });
+    expect(actions.map(action => action.kind)).toEqual(["authorize_open", "hotkey", "inspect", "type", "inspect"]);
+  });
+
+  it.each(["field", "owner", "stale", "cancelled", "denied"] as const)(
+    "never types on an unverified or interrupted Spotlight target (%s)", async stop => {
+      const { actions, result } = await search([], stop);
+      expect(result.status).not.toBe("ok");
+      expect(actions.some(action => action.kind === "type" || action.kind === "double_click")).toBe(false);
+      if (stop === "denied") {
+        expect(actions).toHaveLength(1);
+        expect(result).toMatchObject({ status: "blocked_safety", detail: expect.stringMatching(/范围/) });
+      }
+    },
+  );
 });
 
 describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", () => {
@@ -1530,6 +1766,68 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         client.ws.ping();
         await once(client.ws, "pong");
       }
+
+      it.each(["typed", "Live", "CUA"])("knownAppOpensDirectly (%s)", async source => {
+        await browserFrame();
+        const call = open({ appName: "地图", done: true });
+        if (source === "typed") client.send({ type: "input.text", text: "打开地图" });
+        else if (source === "Live") {
+          live.callbacks!.onTranscript!({ role: "user", final: true, text: "打开地图" });
+          live.callbacks!.onToolCall!([open({ appName: "Maps" })]);
+        } else {
+          vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "one", calls: [call] });
+          live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation", args: { goal: "打开地图并搜索上海" } }]);
+        }
+        const command = await client.waitFor("command.dispatch");
+        expect(command.action).toEqual({ kind: "authorize_open", appName: "Maps" });
+        client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        expect(await client.waitFor("application.opened")).toMatchObject({ appName: "Maps" });
+        if (source !== "typed") {
+          await waitForCondition(() => live.toolResponses.length === 1);
+          expect(live.toolResponses[0]![0]!.response).not.toHaveProperty("receipt");
+        }
+        expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith("Maps");
+        expect(cua.requests).toHaveLength(0);
+        expect(live.textInputs).toEqual([]);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      });
+
+      it("hands an unknown application to Live unchanged and never searches on permission or launch errors", async () => {
+        const text = "打开SkyPilotFixtureMissing";
+        client.send({ type: "input.text", text });
+        await waitForCondition(() => live.textInputs.length === 1);
+        expect(live.textInputs).toEqual([text]);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        vi.mocked(macOpen.launchMacApplication).mockRejectedValueOnce(new Error("Permission denied"));
+        live.callbacks!.onToolCall!([open({ appName: "SkyPilotFixtureMissing" })]);
+        const command = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(live.toolResponses[0]![0]!.response).toEqual({ status: "error", error: "Permission denied" });
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        expect(cua.requests).toHaveLength(0);
+      });
+
+      it.each(["Maps", "SkyPilotFixtureMissing"])("keeps a stopped lookup on the original Live request (%s)", async appName => {
+        vi.mocked(macOpen.launchMacApplication).mockRejectedValueOnce(Object.assign(new Error("open failed"), {
+          stderr: `Unable to find application named '${appName}'\n`,
+        }));
+        live.callbacks!.onToolCall!([open({ appName })]);
+        const authorization = await client.waitFor("command.dispatch");
+        expect(authorization.action).toEqual({ kind: "authorize_open", appName });
+        client.send({ type: "command.result", commandId: authorization.commandId, status: "ok" });
+        const search = await client.waitFor("command.dispatch");
+        expect(search.action).toEqual({ kind: "hotkey", keys: ["Spotlight"] });
+        client.send({ type: "command.result", commandId: search.commandId, status: "ok", actionCompletedAtNtpMs: 2010 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 2020 });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        const message = "暂时没找到这个应用";
+        expect(live.toolResponses[0]![0]!.response).toEqual(appName === "Maps" ?
+          { status: "error", detail: message } : { status: "error", error: message });
+        expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith(appName);
+        expect(cua.requests).toHaveLength(0);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch" || m.type === "application.opened")).toEqual([]);
+      });
 
       it.each([
         ["Live", "com.google.Chrome", undefined, "Google Chrome"],

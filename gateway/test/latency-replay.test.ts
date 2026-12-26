@@ -4,7 +4,10 @@ import { CuaRunner } from "../src/cua-runner.js";
 import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS, type OpenAiToolDefinition } from "../src/openai-cua.js";
 import { DesktopReplay, goals, reply, type Fault, type Task } from "./fixtures/desktop-replay.js";
 
-vi.mock("../src/macos-open.js", () => ({}));
+vi.mock("../src/macos-open.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../src/macos-open.js")>(),
+  launchMacApplication: vi.fn(), launchMacUrl: vi.fn(),
+}));
 
 const modes = ["A", "B", "C", "D"] as const;
 const subset = ["click", "move", "scroll", "type", "wait", "take_screenshot", "inspect_active_window"];
