@@ -1758,6 +1758,362 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       vi.restoreAllMocks();
     });
 
+    const run = (id: string, goal: string, maxSteps?: number) =>
+      live.callbacks!.onToolCall!([{ id, name: "run_desktop_automation", args: { goal, maxSteps } }]);
+    const say = (text: string, final = true) =>
+      live.callbacks!.onTranscript!({ role: "user", text, final, ...(!final && { stabilizedText: text }) });
+    const flush = async () => {
+      client.ws.ping();
+      await once(client.ws, "pong");
+    };
+    const hit = (x: number, done = true) => ({ interactionId: "click", calls: [
+      { id: "hit", name: "click", args: { x, y: 300, done } },
+    ] });
+
+    it.each(["text", "speech", "tool-first"])("forgets Calendar on a compound Maps request via %s", async source => {
+      const goal = "打开地图，在搜索框输入上海，不要回车";
+      client.send({ type: "input.text", text: "打开日历" });
+      const open = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      await flush();
+      expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith("Calendar");
+      if (source === "text") client.send({ type: "input.text", text: goal });
+      else if (source === "speech") say(goal);
+      else run("id", goal);
+      await flush();
+      const clock = Date.now;
+      vi.spyOn(Date, "now").mockImplementation(() => clock() + 9000);
+      client.send({ type: "input.text", text: "继续" });
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it.each(["继续", "再滚一点", "opposite", "late"])("records only a confirmed matching tool-first scroll for %s", async mode => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "scroll", calls: [
+        { id: "scroll", name: "scroll", args: { direction: mode === "opposite" ? "up" : "down", done: true } },
+      ] });
+      run("first", "往下滚");
+      say("往下滚");
+      const scroll = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: scroll.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      live.callbacks!.onInteractionStatus!("IDLE", false);
+      const clock = Date.now;
+      vi.spyOn(Date, "now").mockImplementation(() => clock() + (mode === "late" ? 16000 : 9000));
+      say(mode === "继续" ? "继续" : "再滚一点");
+      await flush();
+      const repeated = client.drainReceived().filter(m => m.type === "command.dispatch");
+      expect(repeated.map(m => m.action)).toEqual(mode === "opposite" || mode === "late" ? [] : [scroll.action]);
+    });
+
+    it.each(["failure", "no action", "step cap", "cancel", "after failure"])("priorFailureBlocksDependentContinuation (%s)", async mode => {
+      const goal = "点击左边的文件";
+      const next = "然后把它复制下来";
+      let resolve!: (turn: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+      run("first", goal, 1);
+      await waitForCondition(() => !!resolve);
+      const add = () => { say(next); run("then", next); };
+      if (mode !== "after failure") add();
+      resolve(mode === "no action" ? { interactionId: "empty", calls: [], outputText: "Done." } : hit(100, mode !== "step cap"));
+      if (mode !== "no action") {
+        const click = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: click.commandId,
+          status: mode === "step cap" ? "ok" : mode === "cancel" ? "cancelled_by_user" : "error" });
+      }
+      if (mode === "after failure") {
+        await waitForCondition(() => live.toolResponses.length === 1);
+        add();
+      }
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(calls.mock.calls.map(([req]) => req.goal)).toEqual([goal]);
+      expect(live.toolResponses.flat().find(r => r.id === "then")?.response.status).not.toBe("ok");
+    });
+
+    it("lateFinallyKeepsNewRun", async () => {
+      let settle!: (turn: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn")
+        .mockImplementationOnce(() => new Promise(r => { settle = r; }))
+        .mockResolvedValueOnce(hit(200))
+        .mockResolvedValueOnce(hit(300));
+      say("点击第一行");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await waitForCondition(() => !!settle);
+      run("new", "点击第二行");
+      const second = await client.waitFor("command.dispatch");
+      settle(hit(100));
+      await flush();
+      say("然后把它复制下来");
+      run("then", "复制");
+      await flush();
+      expect(calls).toHaveBeenCalledTimes(2);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch" ||
+        m.type === "session.status" && m.interactionStatus === "IDLE")).toEqual([]);
+      client.send({ type: "command.result", commandId: second.commandId, status: "ok" });
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toMatchObject({ kind: "click", point: { x: 300 } });
+      client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 2);
+    });
+
+    it.each(["text", "speech"])("maintains the current action on bare continue via %s", async source => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+      const goal = "点击第一行";
+      run("first", goal);
+      const click = await client.waitFor("command.dispatch");
+      if (source === "text") client.send({ type: "input.text", text: "继续" });
+      else { say("继续"); run("more", goal); }
+      await flush();
+      expect(live.textInputs).toEqual([]);
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === (source === "text" ? 1 : 2));
+    });
+
+    it.each(["text", "repeat tool", "original tool"])("does not replay an uncertain submission after %s", async source => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValue({ interactionId: "send", calls: [
+        { id: "enter", name: "hotkey", args: { keys: ["Return"], done: true } },
+      ] });
+      if (source === "repeat tool") say("按回车提交");
+      run("submit", "按回车提交");
+      const press = await client.waitFor("command.dispatch");
+      if (source === "text") {
+        client.send({ type: "input.nack", scope: "keyboard", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: 2 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 2020 });
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === press.commandId);
+        await flush();
+        say("继续");
+        client.send({ type: "input.text", text: "再来一次" });
+      } else {
+        client.send({ type: "command.result", commandId: press.commandId, status: "error" });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        say(source === "repeat tool" ? "再来一次" : "继续");
+        run("retry", source === "repeat tool" ? "再来一次" : "按回车提交");
+      }
+      await flush();
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(live.textInputs).toEqual([]);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it("releases an acknowledged Live hold on stop", async () => {
+      live.callbacks!.onToolCall!([{ id: "hold", name: "hold", args: { point: { x: 100, y: 100 }, keys: ["shift"] } }]);
+      const hold = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: hold.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      say("停", false);
+      say("停");
+      const release = await client.waitFor("command.dispatch", m => m.action.kind === "release", 300);
+      client.send({ type: "command.result", commandId: release.commandId, status: "ok" });
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it("keeps the corrected target when its tool arrives between interim and final speech", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+      run("old", "点击第一个");
+      const old = await client.waitFor("command.dispatch");
+      say("不对，是第二个", false);
+      await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === old.commandId);
+      run("new", "点击第二个");
+      const next = await client.waitFor("command.dispatch");
+      say("不对，是第二个");
+      client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+      await flush();
+      expect(calls).toHaveBeenCalledTimes(2);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      expect(live.toolResponses.flat().map(t => t.id)).toEqual(["new"]);
+    });
+
+    it.each(["tool-first", "transcript-first"])("reuses the early open with %s", async order => {
+      say("打开地图，然后输入上海", false);
+      const open = await client.waitFor("command.dispatch");
+      const tool = () => live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args: { appName: "Maps" } }]);
+      if (order === "tool-first") tool();
+      say("打开地图");
+      if (order === "transcript-first") tool();
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith("Maps");
+      expect(live.toolResponses.flat().map(t => t.response.status)).toEqual(["ok"]);
+    });
+
+    it.each(["speech", "tool"])("accepts an explicit return to an earlier completed goal via %s", async source => {
+      for (const name of ["Calendar", "Maps", "Calendar"]) {
+        if (source === "speech") say("open " + name);
+        else live.callbacks!.onToolCall!([{ id: name, name: "open_application_or_url", args: { appName: name } }]);
+        const open = await client.waitFor("command.dispatch", m => m.action.kind === "authorize_open", 300);
+        client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+        await flush();
+        live.callbacks!.onInteractionStatus!("IDLE");
+      }
+      expect(vi.mocked(macOpen.launchMacApplication).mock.calls.flat()).toEqual(["Calendar", "Maps", "Calendar"]);
+    });
+
+    it.each(["success", "error", "tool-first", "transcript-first"])("reuses an early Maps launch before the compound request (%s)", async status => {
+      const goal = "打开地图，然后在搜索框输入上海，不要回车";
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "fill", calls: [
+        { id: "open", name: "open_application_or_url", args: { appName: "Maps" } },
+        { id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } },
+      ] });
+      say(goal, false);
+      const first = await client.waitFor("command.dispatch");
+      if (status !== "tool-first") say(goal);
+      client.send({ type: "command.result", commandId: first.commandId, status: status === "error" ? "error" : "ok" });
+      client.send({ ...frame, frameId: 2, frontmostBundleId: "com.apple.Maps" });
+      await flush();
+      if (status.endsWith("first")) run("compound", goal);
+      else live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      if (status === "tool-first") say(goal);
+      if (status !== "error") {
+        const type = await client.waitFor("command.dispatch");
+        expect(type).toMatchObject({ requiredBundleId: "com.apple.Maps", action: { kind: "type", text: "上海", pressEnter: false } });
+        client.send({ type: "command.result", commandId: type.commandId, status: "ok" });
+      }
+      expect(calls).toHaveBeenCalledTimes(status === "error" ? 0 : 1);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it.each(["final", "new goal", "tool"])("does not revive a stopped spoken request through a late %s", async mode => {
+      const goal = mode === "tool" ? "点击第一项" : "打开地图，然后在搜索框输入上海";
+      say(goal, mode === "tool");
+      if (mode !== "tool") {
+        const launch = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: launch.commandId, status: "ok" });
+        await flush();
+      }
+      say("停止", false);
+      if (mode === "new goal") {
+        say("打开日历");
+        const calendar = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: calendar.commandId, status: "ok" });
+        await flush();
+      }
+      if (mode === "tool") run("late", goal);
+      else say(goal);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(cua.requests).toHaveLength(0);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it.each(["stop", "escape", "replacement", "interim final", "interim tool"])("drops late callbacks and missed-tool fallback after %s", async mode => {
+      const goal = "点击旧文件";
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValue(hit(100));
+      say(goal);
+      run("old", goal);
+      const old = await client.waitFor("command.dispatch");
+      if (mode === "escape") {
+        client.send({ type: "input.nack", scope: "escape", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: 2 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 2020 });
+      } else if (mode === "stop") say("停一下", false);
+      else {
+        if (mode.startsWith("interim")) say("点击新文件", false);
+        run("new", "点击新文件");
+        if (mode.startsWith("interim")) say("点击新文件");
+      }
+      await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === old.commandId);
+      await flush();
+      const current = mode === "replacement" || mode.startsWith("interim") ? await client.waitFor("command.dispatch") : undefined;
+      if (mode === "interim tool") run("late", goal);
+      else say(goal);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(calls).toHaveBeenCalledTimes(current ? 2 : 1);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      if (current) client.send({ type: "command.result", commandId: current.commandId, status: "ok" });
+    });
+
+    it("keeps the replacement request eligible for fallback when a cancelled tool arrives late", async () => {
+      say("点击旧文件");
+      say("停", false);
+      say("点击新文件");
+      await flush();
+      client.drainReceived();
+      run("late", "点击旧文件");
+      say("点击旧文件");
+      await flush();
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(cua.requests.map(req => req.goal)).toEqual(["点击新文件"]);
+      expect(client.drainReceived().some(m => m.type === "voice.transcript" && m.text === "点击旧文件")).toBe(false);
+    });
+
+    it.each(["text", "speech", "no comma", "tool-first", "tool-last", "other goal", "paused twice", "field nack", "field receipt"])("takeoverPreservesTypedPrefix (%s)", async source => {
+      const field = source.startsWith("field");
+      const goal = field ? "在搜索框输入上海" : source === "no comma" ? "在输入框输入上海不要回车" : "在搜索框输入上海，不要回车";
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(async req => {
+        req.onStreamStart!();
+        const action = { kind: "type", text: "", clearFirst: false, pressEnter: false } as const;
+        req.onToolPreview!({ op: "begin", action, intent: "填写" });
+        req.onToolPreview!({ op: "delta", action: { ...action, text: "上" } });
+        await once(req.abortSignal!, "abort");
+        req.abortSignal!.throwIfAborted();
+        return hit(100);
+      });
+      if (source === "paused twice") calls.mockResolvedValueOnce(hit(100));
+      calls.mockResolvedValueOnce({ interactionId: "duplicate", calls: source === "other goal" ? [] : [
+        { id: "again", name: "type", args: { text: "上海", clear_before_typing: true, press_enter: true, done: true } },
+      ] });
+      if (field) {
+        say(goal);
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        client.send({ ...frame, frameId: 2, captureNtpMs: 2005 });
+      } else run("fill", goal);
+      const begin = await client.waitFor("command.dispatch", m => m.op === "begin");
+      await client.waitFor("command.dispatch", m => m.op === "delta");
+      const frameId = field ? 3 : 2;
+      const prefix = { type: "command.result", commandId: begin.commandId, status: "skipped_stale", partialTypedText: "上" } as const;
+      if (source === "field receipt") { client.send(prefix); await flush(); }
+      client.send({ type: "input.nack", scope: "keyboard", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: frameId });
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+      if (source !== "field receipt") client.send(prefix);
+      client.send({ ...frame, frameId, captureNtpMs: 2020, jpegBase64: "CURRENT" });
+      await flush();
+      if (field) await client.waitFor("session.status", s => s.interactionStatus === "IDLE");
+      else await waitForCondition(() => live.toolResponses.length === 1);
+      if (source === "other goal") {
+        run("new", "说明今天的日期");
+        await flush();
+        expect(calls.mock.calls[1]?.[0].promptMetadata).not.toContain("partialTypedText");
+        return;
+      }
+      if (source === "text") client.send({ type: "input.text", text: "继续" });
+      else {
+        if (source === "tool-first") run("resume", "继续");
+        say("继续");
+        if (source === "tool-last" || source === "no comma") run("resume", "继续");
+      }
+      const value = source === "speech" || source === "no comma" ? "上海" : "上";
+      const inspect = async () => {
+        const check = await client.waitFor("command.dispatch", undefined, 300);
+        expect(check).toMatchObject({ basisFrameId: frameId, action: { kind: "inspect", localOnly: true } });
+        client.send({ type: "command.result", commandId: check.commandId, status: "ok",
+          axSnapshot: 'TREE:\nAXWindow "Browser"\n  AXSearchField "Search" value="' + value + '" [focused] @(100,200)' });
+      };
+      await inspect();
+      if (source === "paused twice") {
+        await flush();
+        say("继续");
+        await inspect();
+      }
+      if (value === "上") {
+        const suffix = await client.waitFor("command.dispatch");
+        expect(suffix.action).toMatchObject({ kind: "type", text: "海", clearFirst: false, pressEnter: false });
+        expect(calls.mock.calls.at(-1)?.[0]).toMatchObject({ goal, screenshot: { dataBase64: "CURRENT" } });
+        expect(calls.mock.calls.at(-1)?.[0].promptMetadata).toContain('partialTypedText="上"');
+        client.send({ type: "command.result", commandId: suffix.commandId, status: "ok" });
+      }
+      await flush();
+      expect(live.textInputs).toEqual([]);
+      expect(calls).toHaveBeenCalledTimes(source === "paused twice" ? 3 : value === "上" ? 2 : 1);
+      if (source === "no comma") expect(live.toolResponses.flat().at(-1)?.response.status).toBe("ok");
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
     describe("authorized application opens", () => {
       const url = "https://example.test/private";
       const open = (args: Record<string, unknown>) => ({ id: "open", name: "open_application_or_url", args });

@@ -42,11 +42,15 @@ export function isAbortOrCorrectionSpeech(raw: string): boolean {
     /^(?:stop|halt|wait|hold on|cancel|abort|never mind|no,? don'?t|wrong one)\b/iu.test(text);
 }
 
+export function isBareContinuation(raw: string): boolean {
+  return /^(?:继续|继续吧|接着|继续做|continue|resume)$/i.test(raw.trim().replace(/^[，。！？,.!\s]+|[，。！？,.!\s]+$/g, ""));
+}
+
 export function isContinuationSpeech(raw: string): boolean {
   const text = raw.trim().replace(/^[，。！？,.!?\s]+/u, "");
-  if (!text || isAbortOrCorrectionSpeech(text)) return false;
-  return /^(?:然后|接着|随后|之后|再帮我|再去|再点|再把|再搜|再打开|顺便|另外|还有|并且|接着再)/u.test(text) ||
-    /^(?:and then|then|after that|next|also)\b/iu.test(text);
+  if (!text || isAbortOrCorrectionSpeech(text) || isBareContinuation(text)) return false;
+  return /^(?:继续|然后|接着|随后|之后|再帮我|再去|再点|再把|再搜|再打开|顺便|另外|还有|并且|接着再)/u.test(text) ||
+    /^(?:continue|and then|then|after that|next|also)\b/iu.test(text);
 }
 
 export function isDesktopActionRequest(raw: string): boolean {
@@ -114,14 +118,18 @@ export class InstantRouter {
     this.last = { action, at };
   }
 
+  public clearLast(): void {
+    this.last = undefined;
+  }
+
   public route(raw: string, frontmostBundleId?: string, now = Date.now()): InstantAction | undefined {
     if (raw.length > 64 || /然后|并且|顺便|再把|之后|\b(and|then|after)\b/i.test(raw)) return;
     const normalized = raw.trim().replace(/^[，。！？,.!?]+|[，。！？,.!?]+$/g, "").trim();
     const text = normalized.toLowerCase();
-    if (/^(再来一次|再滚一点|继续|again|more)$/.test(text)) {
+    if (/^(再来一次|再滚一点|again|more)$/.test(text) || isBareContinuation(text)) {
       if (!this.last || now - this.last.at > 15_000) return;
       const { action } = this.last;
-      if (text === "再滚一点" && action.kind !== "scroll") return;
+      if ((text === "再滚一点" || isBareContinuation(text)) && action.kind !== "scroll") return;
       if (action.kind === "hotkey" && action.requiredBrowserBundleId &&
           action.requiredBrowserBundleId !== frontmostBundleId) return;
       return action;

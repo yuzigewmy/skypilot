@@ -1251,6 +1251,18 @@ export interface CuaRunOutcome extends Record<string, unknown> {
   skippedStaleCount: number;
 }
 
+// Local to the current request. A successful tool response alone does not imply completion.
+export interface DesktopTaskProgress {
+  goal: string;
+  completed?: boolean;
+  paused?: "takeover" | "step_limit" | "uncertain";
+  openedApp?: string;
+  lastCommand?: string;
+  scrollDeltaY?: number;
+  submitted?: boolean;
+  target?: { bundleId?: string; displayGeneration: number; displayId?: number; lineageId?: string };
+}
+
 export class CuaRunner {
   public readonly ax = new SemanticResolver();
   private readonly execution?: ExecutionPolicy;
@@ -1270,7 +1282,7 @@ export class CuaRunner {
   private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
-  private partialTypedText?: string;
+  private partialTypedText?: { goal: string; text: string };
   private previewReceipt?: Promise<void>;
   private holdCleanup?: Promise<void>;
   private unsettledRuns = 0;
@@ -1448,6 +1460,7 @@ export class CuaRunner {
 
   public run(params: {
     goal: string;
+    progress?: DesktopTaskProgress;
     allowPointerRecovery?: boolean;
     allowRenderWaitCredit?: boolean;
     routine?: RoutineCommand;
@@ -1479,6 +1492,10 @@ export class CuaRunner {
     this.routineTarget = params.routine ? {} : undefined;
     this.streamGeneration = undefined;
     const { signal } = abortController;
+    const task = params.progress;
+    const userGoal = task?.goal ?? params.goal;
+    const resuming = task?.paused;
+    if (task) task.paused = undefined;
     let preview: {
       id: string;
       action: ToolPreview["action"];
@@ -1579,6 +1596,15 @@ export class CuaRunner {
       }
       let basisFrame: RecordedFrame = initialFrame;
       signal.throwIfAborted();
+      const original = resuming && task?.target;
+      const pause = (summary: string): CuaRunOutcome => {
+        task!.paused = "takeover";
+        return { status: "skipped_stale", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
+      };
+      if (original && (basisFrame.isPeekingDisplay || original.displayGeneration !== basisFrame.displayGeneration ||
+          original.displayId !== basisFrame.activeDisplayId || original.bundleId !== basisFrame.frontmostBundleId)) {
+        return pause("请切回原来的窗口后继续");
+      }
       timing?.mark("basisSelected");
       const routine = params.routine && new SavedRoutine(params.routine, this.taskStore!, initialFrame);
       if (routine) {
@@ -1593,7 +1619,7 @@ export class CuaRunner {
         }
       };
       let cursorPosition: NormalizedPoint | null = null;
-      const recentConfirmedCommands: string[] = [];
+      const recentConfirmedCommands: string[] = task?.lastCommand ? [task.lastCommand] : [];
       let guiActionsExecuted = 0;
       let consecutiveMemoryOnlyTurns = 0;
       let consecutiveRefusals = 0;
@@ -1606,6 +1632,7 @@ export class CuaRunner {
         if (name !== openGoal) receipt.kind = "info";
         return receipt;
       };
+      if (task?.openedApp) openedApp = { name: task.openedApp, receipt: openedReceipt(task.openedApp) };
       const progressSummary = () => [progress?.text, failure?.text].filter(Boolean).join("。") || "未执行桌面操作";
       const hasFollowUp = /[，,；;]|然后|再|并|提交|发送|\b(?:then|and|submit|send)\b/i.test(params.goal);
       const clickOnly = !hasFollowUp && !/打开|\bopen\b/i.test(params.goal) &&
@@ -1618,6 +1645,7 @@ export class CuaRunner {
         const counts = { stepsExecuted, skippedStaleCount };
         if (routine) return { status: "ok", summary: routine.finish(), ...counts };
         if (failure) return { status: "error", summary: progressSummary(), receipt: failure, ...counts };
+        if (task) task.completed = !!task.lastCommand;
         if (openedApp && progress === openedApp.receipt) progress = openedReceipt(openedApp.name);
         if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(params.goal)) {
           const receipt = applicationReceipt(openGoal, this.getValidLatestFrame(), initialAxSnapshot);
@@ -1633,8 +1661,30 @@ export class CuaRunner {
 
       checkVisual?.();
       let initialAxSnapshot: string | undefined;
-      if (!routine && this.autoInspectOnStart && !signal.aborted) {
+      const prefix = resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText.text : undefined;
+      let edit: { requested: string; remaining: string } | undefined;
+      if (prefix) {
+        // A takeover may have finished the edit. This local read is never sent to the model.
+        const tree = await this.tryFastInspectSnapshot(basisFrame, signal, 550, true, timing);
+        signal.throwIfAborted();
+        const value = /^ *AX(?:TextField|TextArea|SearchField|ComboBox) (?:"[^"\n]*" )?value="([^"\n]*)" [^\n]*\[focused\]/m.exec(tree ?? "")?.[1];
+        const requested = /(?:输入(?!框)|键入|填入|填写|填|type +|enter +)[ “「"]*([^，。！？,;；!?\n”」"]+)/i.exec(userGoal)?.[1]
+          ?.replace(/(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)$/, "").trim();
+        if (!value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
+          return pause("请确认原输入框和已有内容后继续");
+        }
+        edit = { requested, remaining: requested.slice(value.length) };
+      } else if (!routine && this.autoInspectOnStart && !signal.aborted) {
         initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing);
+      }
+      if (original?.lineageId && this.ax.current(basisFrame)?.lineageId !== original.lineageId) {
+        return pause("请切回原来的窗口后继续");
+      }
+      if (edit?.remaining === "") {
+        this.partialTypedText = undefined;
+        task!.completed = true;
+        const summary = "已填写，尚未提交";
+        return { status: "ok", summary, receipt: { kind: "info", text: summary }, stepsExecuted, skippedStaleCount };
       }
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
@@ -1724,6 +1774,10 @@ export class CuaRunner {
             ? this.ax.current(basisFrame)?.lineageId : undefined;
         }
         const revision = this.fence.getLatestNackRevision();
+        if (task) task.target = {
+          bundleId: basisFrame.frontmostBundleId, displayGeneration: basisFrame.displayGeneration,
+          displayId: basisFrame.activeDisplayId, lineageId: this.ax.current(basisFrame)?.lineageId,
+        };
         const attempt = recovery?.begin(basisFrame, revision, this.ax.current(basisFrame));
         let accepted = false;
         const expired = () => accepted || this.activeAbortController !== abortController;
@@ -1763,7 +1817,7 @@ export class CuaRunner {
           onToolPreview: ({ op, action, intent }) => {
             if (signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             // Only a ready command checks requiredBundleId on the client.
-            if (action.kind === "type" && openedApp && localizedApplications.has(openedApp.name)) return;
+            if (action.kind === "type" && (resuming || openedApp && localizedApplications.has(openedApp.name))) return;
             guard?.();
             checkVisual?.();
             if (op === "begin") {
@@ -1782,7 +1836,7 @@ export class CuaRunner {
               this.previewReceipt = result.then(reply => {
                 this.previewReceipt = undefined;
                 recordOcclusion(reply);
-                if (reply.partialTypedText !== undefined) this.partialTypedText = reply.partialTypedText;
+                if (reply.partialTypedText !== undefined) this.partialTypedText = { goal: userGoal, text: reply.partialTypedText };
                 if (!preview?.ready || reply.status === "skipped_stale" ||
                     (recovery?.guardsWrites && (reply.status !== "ok" || reply.partialTypedText !== undefined))) {
                   abortController.abort("preview_rejected");
@@ -1869,7 +1923,8 @@ export class CuaRunner {
           cursorPosition,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
-          partialTypedText: routine ? undefined : this.takePartialTypedText(),
+          partialTypedText: routine ? undefined : prefix ?? this.takePartialTypedText(task?.goal),
+          sawStaleInterruption: !!resuming,
           ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
         screenshot: {
@@ -2057,6 +2112,7 @@ export class CuaRunner {
           onlyMemoryCallsThisTurn = false;
 
           if (call.name === "open_application_or_url") {
+            if (edit) return pause("请确认原输入框和已有内容后继续");
             const appName =
               typeof call.args.appName === "string" ? canonicalApplicationName(call.args.appName.trim()) : "";
             const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
@@ -2103,6 +2159,10 @@ export class CuaRunner {
               reportActionOnly = true;
               progress = url ? { kind: "info", text: "已请求打开页面" } : openedReceipt(appName);
               openedApp = url ? undefined : { name: appName, receipt: progress };
+              if (task) {
+                task.openedApp = openedApp?.name;
+                task.lastCommand = url ? "open_application_or_url() [ok]" : "open_application_or_url(" + appName + ") [ok]";
+              }
               terminalDoneRequested = call.args.done === true;
               recentConfirmedCommands.push(
                 `open_application_or_url(${[appName, url].filter(Boolean).join(", ")}) [ok]`,
@@ -2227,6 +2287,16 @@ export class CuaRunner {
 
           for (const [index, action] of mapped.actions.entries()) {
             const actionIndex = localRoutineStep ?? index;
+            if (edit && isMutatingAction(action)) {
+              if (action.kind !== "type" || action.text !== edit.requested && action.text !== edit.remaining ||
+                  this.getValidLatestFrame()?.frontmostBundleId !== original?.bundleId) {
+                return pause("请确认原输入框和已有内容后继续");
+              }
+              action.text = edit.remaining;
+              action.clearFirst = false;
+              action.pressEnter = false;
+              delete action.point;
+            }
             if (action.kind === "inspect") {
               const inspectResult = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(ordinal, actionIndex),
@@ -2289,7 +2359,7 @@ export class CuaRunner {
               action,
             );
             const expectedApp = openedApp && isMutatingAction(action) && localizedApplications.get(openedApp.name);
-            const requiredBundleId = expectedApp ? turnBasis.frontmostBundleId : undefined;
+            const requiredBundleId = expectedApp ? turnBasis.frontmostBundleId : original?.bundleId;
             const changedApp = expectedApp && (turnBasis.isPeekingDisplay ||
               requiredBundleId?.toLowerCase() !== expectedApp.bundleId.toLowerCase() ||
               this.getValidLatestFrame()?.frontmostBundleId !== requiredBundleId);
@@ -2423,6 +2493,9 @@ export class CuaRunner {
             checkStream?.();
             checkVisual?.();
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
+            const submitting = userConfirmedCall || action.kind === "type" && action.pressEnter ||
+              (action.kind === "hotkey" || action.kind === "hold") && action.keys?.some(key => /^(enter|return)$/i.test(key));
+            if (task && submitting) task.submitted = true;
             if (writing) recovery?.dispatchedWrite();
             const observe = visual && isMutatingAction(action) && action.kind !== "hold" &&
               !preview && !basisFrame.busyAnimation && !basisFrame.isPeekingDisplay;
@@ -2466,7 +2539,7 @@ export class CuaRunner {
               if (observe) axRevision = this.ax.currentRevision;
               execResult = await pending;
               if (!signal.aborted && action.kind === "type" && execResult.partialTypedText !== undefined) {
-                this.partialTypedText = execResult.partialTypedText;
+                this.partialTypedText = { goal: userGoal, text: execResult.partialTypedText };
               }
             }
 
@@ -2476,6 +2549,11 @@ export class CuaRunner {
             checkVisual?.();
             callStatus = execResult.status;
             callDetail = execResult.detail;
+            if (task && submitting && (callStatus === "skipped_stale" || callStatus === "error")) {
+              task.paused = "uncertain";
+              const summary = "请先确认上一步是否已提交";
+              return { status: callStatus, summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
+            }
 
             if (execResult.status === "ok") {
               needsNewFrame = true;
@@ -2548,6 +2626,14 @@ export class CuaRunner {
                 recentConfirmedCommands.push(
                   `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
                 );
+                if (task && isMutatingAction(action) && !["move", "hold", "release"].includes(action.kind)) {
+                  task.lastCommand = recentConfirmedCommands.at(-1);
+                  if (action.kind === "scroll" && !action.deltaX) task.scrollDeltaY = action.deltaY;
+                }
+                if (edit && action.kind === "type") {
+                  this.partialTypedText = undefined;
+                  return finish();
+                }
               }
             } else if (execResult.status === "skipped_stale" ||
                        (execResult.status === "error" && execResult.detail === "target_occluded")) {
@@ -2825,7 +2911,7 @@ export class CuaRunner {
             visualChanged,
             feedback,
             sawStaleInterruption: sawStaleThisTurn,
-            partialTypedText: routine ? undefined : this.takePartialTypedText(),
+            partialTypedText: routine ? undefined : prefix ?? this.takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
               ? { memoryLoopNudge: true }
               : {}),
@@ -2839,6 +2925,7 @@ export class CuaRunner {
       }
 
       if (routine) throw new Error("Routine stopped before completion.");
+      if (task && !failure && task.lastCommand) task.paused = task.submitted ? "uncertain" : "step_limit";
       const summary = `已达步数上限（${maxSteps}），${progressSummary()}`;
       return {
         status: failure || guiActionsExecuted === 0 ? "error" : "ok",
@@ -2865,6 +2952,10 @@ export class CuaRunner {
         skippedStaleCount,
       };
     } finally {
+      if (task && (["pointer", "keyboard", "click", "pointer_timeout", "target_changed", "unverified_target"].includes(signal.reason) ||
+          signal.reason === "preview_rejected" && this.partialTypedText)) {
+        task.paused = task.submitted ? "uncertain" : "takeover";
+      }
       params.signal?.removeEventListener("abort", onExternalAbort);
       recovery?.dispose();
       if (this.pointerRecovery === recovery) this.pointerRecovery = undefined;
@@ -2890,10 +2981,10 @@ export class CuaRunner {
     }
   }
 
-  private takePartialTypedText(): string | undefined {
+  private takePartialTypedText(goal?: string): string | undefined {
     const prefix = this.partialTypedText;
     this.partialTypedText = undefined;
-    return prefix;
+    if (!goal || prefix?.goal === goal) return prefix?.text;
   }
 
   private async tryFastInspectSnapshot(

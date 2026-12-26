@@ -81,6 +81,22 @@ describe("InstantRouter", () => {
     expect(local.route("again", "com.apple.Safari", 2001)).toEqual(back);
   });
 
+  it("continueAfterMapsDoesNotReopenCalendar", () => {
+    const local = new InstantRouter(() => false);
+    const calendar = local.route("打开日历")!;
+    local.recordSuccess(calendar, 0);
+    expect(local.route("再来一次", undefined, 9000)).toEqual(calendar);
+    expect(local.route("打开地图，在搜索框输入上海，不要回车")).toBeUndefined();
+    local.clearLast();
+    for (const at of [9000, 16000]) expect(local.route("继续", undefined, at)).toBeUndefined();
+    const scroll = local.route("往下滚")!;
+    local.recordSuccess(scroll, 0);
+    expect(local.route("继续", undefined, 15000)).toEqual(scroll);
+    expect(local.route("继续", undefined, 15001)).toBeUndefined();
+    expect(isContinuationSpeech("继续")).toBe(false);
+    expect(isContinuationSpeech("继续把它复制下来")).toBe(true);
+  });
+
   it("matches exact installed app names outside the shortcuts without treating prose or URLs as names", () => {
     const local = new InstantRouter(name => ["飞书", "Figma", "Unknown Project", "example.com"].includes(name));
     expect(local.route("打开飞书")).toEqual({ kind: "authorize_open", appName: "飞书" });
