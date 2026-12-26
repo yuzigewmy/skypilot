@@ -1660,38 +1660,42 @@ export class CuaRunner {
       };
 
       checkVisual?.();
-      let initialAxSnapshot: string | undefined;
+      let initialInspect: CommandResultEnvelope | undefined;
       const prefix = resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText.text : undefined;
-      let edit: { requested: string; remaining: string } | undefined;
+      let edit: { requested: string; remaining: string; commandId: string } | undefined;
       if (prefix) {
         // A takeover may have finished the edit. This local read is never sent to the model.
-        const tree = await this.tryFastInspectSnapshot(basisFrame, signal, 550, true, timing);
+        const inspection = await this.tryFastInspectSnapshot(basisFrame, signal, 550, true, timing);
         signal.throwIfAborted();
-        const value = /^ *AX(?:TextField|TextArea|SearchField|ComboBox) (?:"[^"\n]*" )?value="([^"\n]*)" [^\n]*\[focused\]/m.exec(tree ?? "")?.[1];
+        const tree = inspection?.axSnapshot;
+        const fields = [...(tree ?? "").matchAll(/^ *AX(?:TextField|TextArea|SearchField|ComboBox) (?:"[^"\n]*" )?(?:value="([^"\n]*)" )?[^\n]*\[focused\]/gm)];
+        const value = fields.length === 1 ? fields[0]?.[1] : undefined;
         const requested = /(?:输入(?!框)|键入|填入|填写|填|type +|enter +)[ “「"]*([^，。！？,;；!?\n”」"]+)/i.exec(userGoal)?.[1]
           ?.replace(/(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)$/, "").trim();
-        if (!value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
+        if (!inspection || !value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
           return pause("请确认原输入框和已有内容后继续");
         }
-        edit = { requested, remaining: requested.slice(value.length) };
+        edit = { requested, remaining: requested.slice(value.length), commandId: inspection.commandId };
       } else if (!routine && this.autoInspectOnStart && !signal.aborted) {
-        initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing);
+        initialInspect = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing);
       }
+      const initialAxSnapshot = initialInspect?.axSnapshot;
       if (original?.lineageId && this.ax.current(basisFrame)?.lineageId !== original.lineageId) {
         return pause("请切回原来的窗口后继续");
       }
       if (edit?.remaining === "") {
         this.partialTypedText = undefined;
         task!.completed = true;
-        const summary = "已填写，尚未提交";
-        return { status: "ok", summary, receipt: { kind: "info", text: summary }, stepsExecuted, skippedStaleCount };
+        const summary = "已有内容，尚未提交";
+        return { status: "ok", summary, receipt: { kind: "info", text: summary, commandId: edit.commandId }, stepsExecuted, skippedStaleCount };
       }
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
       let lastAXText: string | undefined;
       let observedAX = false;
       let checkBrowser = false;
-      const observeAX = (text?: string) => {
+      const observeAX = (inspection?: CommandResultEnvelope) => {
+        const text = inspection?.axSnapshot;
         if (!text) return;
         observedAX = true;
         if (text === "[unchanged]") return;
@@ -1701,13 +1705,13 @@ export class CuaRunner {
         if (checkBrowser && requestedPR && axTree && tree?.startsWith("TREE:") && tree !== axTree && isBrowser(basisFrame, tree)) {
           const id = currentPullRequest(tree);
           if (id && (!requestedPR[1] || id === requestedPR[1]) && currentPullRequest(axTree) !== id) {
-            progress = { kind: hasFollowUp ? "info" : "success", text: `已打开 PR #${id}` };
+            progress = { kind: hasFollowUp ? "info" : "success", text: `已打开 PR #${id}`, commandId: inspection.commandId };
           }
         }
         if (text.startsWith("DIFF:") || (axTree && tree !== axTree)) clicks.length = 0;
         axTree = text.startsWith("TREE:") ? tree : undefined;
       };
-      observeAX(initialAxSnapshot);
+      observeAX(initialInspect);
       if (!axTree && isBrowser(basisFrame, initialAxSnapshot) && initialAxSnapshot &&
           (initialAxSnapshot === "[unchanged]" || initialAxSnapshot.startsWith("DIFF:"))) {
         observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
@@ -2312,7 +2316,7 @@ export class CuaRunner {
                 if (checkLayout && callAxSnapshot && callAxSnapshot !== "[unchanged]" && lastAXText) {
                   changedAX ||= callAxSnapshot !== lastAXText;
                 }
-                observeAX(callAxSnapshot);
+                observeAX(inspectResult);
                 if (action.point && inspectResult.reticleJpegBase64) {
                   reticle = {
                     caption: `320×240 native crop. The magenta crosshair marks @(${action.point.x},${action.point.y}) on the full desktop. Keep using full desktop coordinates.`,
@@ -2616,6 +2620,9 @@ export class CuaRunner {
                 if (action.kind === "click" || action.kind === "double_click") failedTarget = undefined;
                 const result = actionReceipt(action, execResult.commandId, clickOnly);
                 if (result) {
+                  if (action.kind === "click" && /开关|开启|关闭|启用|停用|禁用|\b(?:switch|turn on|turn off|enable|disable)\b/i.test(userGoal)) {
+                    result.commandId = execResult.commandId;
+                  }
                   progress = result;
                   if (allCallsSucceeded) failure = undefined;
                   if (userConfirmedCall || action.kind === "hotkey" || action.kind === "type") reportActionOnly = true;
@@ -2864,13 +2871,13 @@ export class CuaRunner {
             isBrowser(nextFrame, axTree) && axTree && !observedAX && (!observation || canInspect(nextFrame))) {
           const previous = axTree;
           if (!observation || observation.needsInspect) {
-            const text = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
+            const inspection = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
             if (observation) checkObservation();
-            if (!observation || this.getValidLatestFrame()?.frameId === nextFrame.frameId) observeAX(text);
+            if (!observation || this.getValidLatestFrame()?.frameId === nextFrame.frameId) observeAX(inspection);
           } else if (observation.local && visualAction) {
             const local = await this.ax.inspect(Promise.resolve(observation.local));
             checkObservation();
-            if (visualAction.revision + 1 === this.ax.currentRevision) observeAX(local.axSnapshot);
+            if (visualAction.revision + 1 === this.ax.currentRevision) observeAX(local);
           }
           signal.throwIfAborted();
           if (observedAX && axTree) feedback.push(...browserChanges(previous, axTree, browserClick));
@@ -2993,7 +3000,7 @@ export class CuaRunner {
     timeoutMs: number,
     localOnly = false,
     timing?: ExecutionTiming,
-  ): Promise<string | undefined> {
+  ): Promise<CommandResultEnvelope | undefined> {
     const inspectController = new AbortController();
     const onOuterAbort = (): void => inspectController.abort();
     outerSignal.addEventListener("abort", onOuterAbort, { once: true });
@@ -3010,7 +3017,7 @@ export class CuaRunner {
         signal: inspectController.signal,
       }));
       if (res.status === "ok" && typeof res.axSnapshot === "string" && res.axSnapshot.length > 0) {
-        return res.axSnapshot;
+        return res;
       }
       return undefined;
     } catch {

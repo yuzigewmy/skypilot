@@ -2363,7 +2363,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(client.drainReceived().some(m => m.type === "voice.transcript" && m.text === "点击旧文件")).toBe(false);
     });
 
-    it.each(["text", "speech", "no comma", "tool-first", "tool-last", "other goal", "paused twice", "field nack", "field receipt"])("takeoverPreservesTypedPrefix (%s)", async source => {
+    it.each([
+      "text", "speech", "no comma", "tool-first", "tool-last", "other goal", "paused twice", "field nack", "field receipt",
+      "two focused partial first", "two focused complete first", "two focused identical", "two focused missing value", "focused button",
+    ])("takeoverPreservesTypedPrefix (%s)", async source => {
       const field = source.startsWith("field");
       const goal = field ? "在搜索框输入上海" : source === "no comma" ? "在输入框输入上海不要回车" : "在搜索框输入上海，不要回车";
       const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(async req => {
@@ -2409,14 +2412,32 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         say("继续");
         if (source === "tool-last" || source === "no comma") run("resume", "继续");
       }
-      const value = source === "speech" || source === "no comma" ? "上海" : "上";
+      const ambiguous = source.startsWith("two focused");
+      const value = ambiguous || source === "focused button" || source === "speech" || source === "no comma" ? "上海" : "上";
+      const rows = ['AXSearchField "Search" value="' + value + '" [focused] @(100,200)'];
+      const partial = 'AXTextField "Name" value="上" [focused] @(300,200)';
+      if (source === "two focused partial first") rows.unshift(partial);
+      if (source === "two focused complete first") rows.push(partial);
+      if (source === "two focused identical") rows.push('AXSearchField "Search" value="上海" [focused] @(300,200)');
+      if (source === "two focused missing value") rows.push('AXTextField "Name" [focused] @(300,200)');
+      if (source === "focused button") rows.unshift('AXButton "Name" value="上" [focused] @(300,200)');
+      let inspectedId: string;
       const inspect = async () => {
         const check = await client.waitFor("command.dispatch", undefined, 300);
+        inspectedId = check.commandId;
         expect(check).toMatchObject({ basisFrameId: frameId, action: { kind: "inspect", localOnly: true } });
         client.send({ type: "command.result", commandId: check.commandId, status: "ok",
-          axSnapshot: 'TREE:\nAXWindow "Browser"\n  AXSearchField "Search" value="' + value + '" [focused] @(100,200)' });
+          axSnapshot: 'TREE:\nAXWindow "Browser"\n  ' + rows.join("\n  ") });
       };
       await inspect();
+      if (ambiguous) {
+        await flush();
+        expect(calls).toHaveBeenCalledTimes(1);
+        const result = await client.waitFor("session.status", m => !!m.receipt, 300);
+        expect(result.receipt).toMatchObject({ kind: "paused", text: "请确认原输入框和已有内容后继续" });
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        return;
+      }
       if (source === "paused twice") {
         await flush();
         say("继续");
@@ -2433,6 +2454,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(live.textInputs).toEqual([]);
       expect(calls).toHaveBeenCalledTimes(source === "paused twice" ? 3 : value === "上" ? 2 : 1);
       if (source === "no comma") expect(live.toolResponses.flat().at(-1)?.response.status).toBe("ok");
+      if (value === "上海") {
+        const finished = await client.waitFor("session.status", m => m.receipt?.kind === "info");
+        expect(finished.receipt).toEqual({ kind: "info", text: "已有内容，尚未提交", commandId: inspectedId! });
+      }
       expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
     });
 

@@ -928,6 +928,7 @@ public struct BackgroundAX: Sendable {
         let setSelection: (NSRange) -> Bool
         let isCurrent: () -> Bool
         let confirm: (() -> AXError)?
+        var elementID: Int? = nil
     }
 
     var control: @Sendable (pid_t, CGPoint) throws -> Control? = { _, _ in nil }
@@ -1011,7 +1012,7 @@ public struct BackgroundAX: Sendable {
             return CFEqual(current, element)
         }, confirm: actions(element).contains(kAXConfirmAction) ? {
             AXUIElementPerformAction(element, kAXConfirmAction as CFString)
-        } : nil)
+        } : nil, elementID: Int(CFHash(element)))
     })
 }
 
@@ -1102,6 +1103,7 @@ public final class LiveTypingTarget {
 /// synthetic clicks/drags, `0x534B5944` event tagging, and `< 2ms` nonisolated emergency release).
 public actor DesktopActionExecutor {
     @TaskLocal package static var requiredTarget: (pid: pid_t, windowID: CGWindowID?)?
+    @TaskLocal package static var verifiedFieldID: OSAllocatedUnfairLock<Int?>?
 
     private struct HeldMouseInput: Sendable, Equatable {
         var button: MouseButton
@@ -1932,6 +1934,8 @@ public actor DesktopActionExecutor {
                 try tapSingleKey(keyCode: KeyCodeMapper.returnKeyCode, flags: [], unicodeText: nil,
                                  generation: generation, targetPID: pid)
             }
+        } else if observed == text {
+            Self.verifiedFieldID?.withLock { [id = field.elementID] in $0 = id }
         }
         return true
     }

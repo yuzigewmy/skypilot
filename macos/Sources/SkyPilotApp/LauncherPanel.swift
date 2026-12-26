@@ -1012,7 +1012,10 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
     private func beginRequest(_ text: String) {
         guard lastUserRequest != text else { return }
-        if let receiptRequest, receiptRequest != text { clearTaskReceipt() }
+        if let receiptRequest, receiptRequest != text {
+            clearTaskReceipt()
+            onDismissTaskReceipt?()
+        }
         if activity.receipt == nil {
             lastReceipt = nil
         } else {

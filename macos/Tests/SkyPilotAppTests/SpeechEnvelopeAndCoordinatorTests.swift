@@ -3502,6 +3502,178 @@ struct SessionCoordinatorClosedLoopTests {
         await h.coordinator.shutdown()
     }
 
+    @Test("Only verified, current local results have anchors", arguments: [
+        "typed", "background", "no readback", "old id", "title", "password", "code", "different value", "unfocused",
+        "toggle", "toggle unknown", "toggle prefix", "new heading", "list row", "row heading", "changed owner",
+        "changed window", "clear", "send", "security code", "clear during inspection",
+        "point unfocused", "point outside", "point focused", "field with heading", "toggle negated", "toggle with heading"
+    ])
+    @MainActor
+    func staleAnchorFallsBackToPill(_ scenario: String) async throws {
+        try await verifyReceipt(scenario)
+    }
+
+    @Test("A resumed field that the user filled is acknowledged without typing or taking credit")
+    @MainActor
+    func fieldAlreadyFilledIsNotAgentCredit() async throws {
+        try await verifyReceipt("manual")
+    }
+
+    @Test("An outstanding receipt cannot restore a card after switching scope")
+    @MainActor
+    func lateTaskReceiptAfterScopeChange() async throws {
+        try await verifyReceipt("scope")
+    }
+
+    @MainActor
+    private func verifyReceipt(_ scenario: String) async throws {
+        let h = makeHarness()
+        let c = h.coordinator
+        let overlay = c.annotationOverlay
+        let display = DisplayGeometry(id: 81, originX: -9000, originY: -6000, widthPoints: 1200, heightPoints: 900, scaleFactor: 2)
+        let target = CGRect(x: 500, y: 210, width: 200, height: 30)
+        let transition = ["new heading", "list row", "row heading"].contains(scenario)
+        let toggle = scenario.hasPrefix("toggle")
+        let name = transition ? "com.apple.Safari" : "com.apple.Maps"
+        let manual = ["manual", "scope", "clear during inspection"].contains(scenario)
+        let phrase = scenario == "code" ? "345678" : scenario == "security code" ? "ALPHA" : "上海"
+        let suffix = ["send": "然后发送", "security code": "这是安全码，不要回车"][scenario] ?? "不要回车"
+        let toggleGoal = ["toggle prefix": "开启通知增强开关", "toggle negated": "不要打开通知开关"][scenario] ?? "开启通知开关"
+        let goal = transition ? "打开第一个 PR" : toggle ? toggleGoal : "在搜索框输入\(phrase)，\(suffix)"
+        c.frontmostBundleId = { name }
+        c.axInspectorWithBaseline = { _, previous, display, layout in
+            var node = RawAXNode(role: "AXSearchField", title: "Search", value: phrase, identifier: "field", isFocused: true)
+            switch scenario {
+            case "background": node.value = nil
+            case "password": node.role = "AXSecureTextField"
+            case "title": node.title = phrase; node.value = nil
+            case "different value": node.value = "上"
+            case "unfocused", "point unfocused": node.isFocused = false
+            case _ where toggle:
+                node = RawAXNode(role: "AXSwitch", title: "通知", value: scenario == "toggle unknown" ? nil : "1", identifier: "field")
+            case "list row", "new heading", "row heading":
+                node = RawAXNode(role: scenario == "list row" || previous == nil && scenario == "new heading" ? "AXLink" : "AXHeading",
+                                 title: "Improve maps #957", identifier: "field")
+                if scenario == "row heading" {
+                    node = RawAXNode(role: "AXList", children: [RawAXNode(role: "AXRow", children: [node])])
+                }
+            case "clear during inspection":
+                let release = DispatchSemaphore(value: 0)
+                Task { @MainActor in
+                    overlay.apply(.clearAnnotations(targetId: nil), in: display)
+                    release.signal()
+                }
+                #expect(release.wait(timeout: .now() + 2) == .success)
+            default: break
+            }
+            let bounds = target.offsetBy(dx: display.originX, dy: display.originY)
+            let heading = RawAXNode(role: "AXHeading", title: "PR #957", identifier: "heading")
+            let tree = AXWindowInspector.projectRawWindowTree(
+                RawAXNode(role: "AXWindow", title: name, children: scenario.hasSuffix("with heading") ? [node, heading] : [node]),
+                elementFramesByIdentifier: ["field": bounds, "heading": bounds.offsetBy(dx: 0, dy: 100)],
+                targetDisplay: display, multiDisplayLayout: layout
+            )
+            let switched = previous != nil && (scenario == "changed window" || transition)
+            return (tree.wireOutput, tree.newTreeBaseline, switched ? "window-B" : "window-A", name, tree.controls)
+        }
+        try await c.startSession()
+        _ = await h.transport.waitForSentCount(1)
+        func frame(_ id: Int, _ change: NormalizedRect? = nil) async {
+            let count = h.transport.sentEnvelopes.count
+            h.capturer.emitFrame(CapturedScreenFrame(
+                frameId: id, captureNtpMs: Int64(id), displayGeneration: 1, geometry: display,
+                widthPx: 1200, heightPx: 900, jpegData: Data([42]), changedRect: change
+            ))
+            _ = await h.transport.waitForSentCount(count + 1)
+        }
+        func dispatch(_ id: String, _ action: DesktopAction) async throws {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: id, basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 1, op: .ready, action: action
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            #expect(sent.last?.commandResultValue?.status == .ok)
+        }
+        await frame(1)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: goal))
+        if transition || scenario == "changed window" || scenario == "background" { try await dispatch("before", .inspect) }
+        let point = NormalizedPoint(x: scenario == "point outside" ? 100 : 500, y: 250)
+        if scenario == "background" {
+            h.executor.onExecute = { DesktopActionExecutor.verifiedFieldID?.withLock { $0 = "field".hashValue } }
+        }
+        if !manual {
+            try await dispatch("act", transition || toggle
+                ? .click(point: point) : .type(text: phrase, point: scenario == "background" || scenario.hasPrefix("point") ? point : nil))
+            await frame(2)
+        }
+        if !["no readback", "background"].contains(scenario) { try await dispatch("read", .inspect(localOnly: true)) }
+        if scenario == "changed owner" { c.frontmostBundleId = { "com.apple.Notes" } }
+        if scenario == "clear" { try await dispatch("clear", .clearAnnotations(targetId: nil)) }
+        if scenario == "scope" {
+            c.currentSingleApp = { nil }
+            c.setSingleAppMode(true)
+        }
+        let summary = transition ? "已打开 PR #957" : toggle ? "已点击" : manual ? "已有内容，尚未提交" : "已填写，尚未提交"
+        let id = manual || transition ? "read" : scenario == "old id" ? "stale" : "act"
+        h.transport.simulateServerEnvelope(.sessionStatus(
+            interactionStatus: .idle, receipt: TaskReceipt(kind: .info, text: summary, commandId: id)
+        ))
+        if scenario != "scope" {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while c.interactionStatus != .idle && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(c.interactionStatus == .idle)
+        }
+        let expected = ["typed": "已填入「上海」", "background": "已填入「上海」", "manual": "已有「上海」",
+                        "point focused": "已填入「上海」", "field with heading": "已填入「上海」",
+                        "toggle": "已开启", "toggle with heading": "已开启", "new heading": "已打开 #957"][scenario]
+        if let expected {
+            #expect(overlay.dismissHitRectsInOverlay.count == 2)
+            #expect(overlay.dismissHitRectsInOverlay.allSatisfy { $0.minY >= target.maxY + 12 && $0.maxY <= target.maxY + 90 })
+            func labels(in view: NSView) -> [String] {
+                if let field = view as? NSTextField { return [field.stringValue] }
+                return view.subviews.flatMap { labels(in: $0) }
+            }
+            let texts = labels(in: try #require(overlay.contentView))
+            #expect(texts.contains(expected))
+            #expect(texts.contains("未提交") == expected.hasPrefix("已填入"))
+            #expect(h.capturer.excludedWindowIDs.contains(CGWindowID(overlay.windowNumber)))
+            await frame(4, NormalizedRect(x1: 0, y1: 0, x2: 120, y2: 100))
+            #expect(overlay.dismissHitRectsInOverlay.count == 2)
+            await frame(5, NormalizedRect(x1: 390, y1: 200, x2: 620, y2: 400))
+            #expect(overlay.dismissHitRectsInOverlay.isEmpty)
+        } else {
+            #expect(overlay.dismissHitRectsInOverlay.isEmpty)
+            if scenario != "scope" { #expect(c.launcherPanel.statusLabel.stringValue.contains(summary)) }
+        }
+        #expect(h.executor.executedActions.count == (manual ? 0 : 1))
+        await c.shutdown()
+    }
+
+    @Test("A new spoken question clears its predecessor's card only after the final transcript",
+          arguments: ["ordinary", "empty final", "late original"])
+    @MainActor
+    func speechTaskReceiptReplacement(_ scenario: String) async {
+        let c = makeHarness().coordinator
+        let panel = c.launcherPanel
+        let overlay = c.annotationOverlay
+        let late = scenario == "late original"
+        let goal = "在搜索框输入上海"
+        panel.setGlassForm(.orb)
+        panel.recordTranscript(role: .user, text: goal, isFinal: !late)
+        panel.updateActivityStatus(status: .inProgress, activeTask: goal)
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .info, text: "已填写，尚未提交"))
+        overlay.attachToDisplay(Self.sampleDisplay)
+        overlay.showTaskReceipt(.init(kind: .info, text: "已填入「上海」\n未提交"),
+                                anchor: CGRect(x: 480, y: 220, width: 200, height: 30))
+        let question = late ? goal : "解释一下天气预报"
+        if !late { panel.recordTranscript(role: .user, text: question, isFinal: false) }
+        #expect(!panel.resultButton.isHidden && overlay.taskReceiptAnchor != nil)
+        panel.recordTranscript(role: .user, text: scenario == "empty final" ? "" : question, isFinal: true)
+        #expect(panel.resultButton.isHidden == !late)
+        #expect((overlay.taskReceiptAnchor != nil) == late)
+        await c.shutdown()
+    }
+
     @Test("Ordinary IDLE keeps a desktop receipt until the next task replaces it")
     @MainActor
     func ordinaryIdlePreservesReceipt() async throws {

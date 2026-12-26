@@ -188,6 +188,21 @@ describe("post-action observations", () => {
     expect(outcome).toMatchObject({ summary: "已打开 PR #957", receipt: { kind: "info", text: "已打开 PR #957" } });
   });
 
+  it("uses the verifying inspection for a PR receipt, never the previous list click", async () => {
+    const { actions, outcome } = await run([[click(), inspect]], (action, i) => action.kind === "inspect" ? {
+      commandId: i ? "new-page" : "old-list",
+      axSnapshot: i ? 'TREE:\nAXWindow "Update · Pull Request #957"' : 'TREE:\nAXWindow "Safari"',
+    } : {}, { ...frame, frontmostBundleId: "com.apple.Safari" }, false, "打开第一个 PR");
+    expect(actions.map(a => a.kind)).toEqual(["inspect", "click", "inspect"]);
+    expect(outcome.receipt).toEqual({ kind: "success", text: "已打开 PR #957", commandId: "new-page" });
+  });
+
+  it.each(["开启通知开关", "启用声音", "停用声音", "禁用声音"])("links an explicit switch click for local value verification (%s)", async goal => {
+    const { actions, outcome } = await run([[click()]], undefined, frame, false, goal);
+    expect(actions.map(a => a.kind)).toEqual(["inspect", "click"]);
+    expect(outcome.receipt).toEqual({ kind: "info", text: "已点击", commandId: "c" });
+  });
+
   it.each(["打开第一个搜索结果", "Open the page"])("limits a final model reply to the observed action for %s", async goal => {
     const { outcome } = await run([[click()]], undefined, frame, false, goal, "已打开页面");
     expect(outcome).toMatchObject({ summary: "已点击", receipt: { kind: "info", text: "已点击" } });
@@ -201,11 +216,12 @@ describe("post-action observations", () => {
   ] as const)("only accepts a newly observed page title, not link or field content (%s)", async (node, verified) => {
     const browser = { ...frame, frontmostBundleId: "com.apple.Safari" };
     const { outcome } = await run([[click()]], (action, i, fence) => {
-      if (action.kind === "inspect") return { axSnapshot: "TREE:\n" + (i ? node : 'AXWindow "Safari"') };
+      if (action.kind === "inspect") return { commandId: i ? "new-page" : "list", axSnapshot: "TREE:\n" + (i ? node : 'AXWindow "Safari"') };
       fence.recordFrame({ ...browser, frameId: 2, captureNtpMs: 201, sentAtNtpMs: 210 });
       return { actionCompletedAtNtpMs: 200 };
     }, browser, false, "打开第一个 PR", "已打开 PR #42");
     expect(outcome.summary).toBe(verified ? "已打开 PR #957" : "已点击");
+    expect(outcome.receipt?.commandId).toBe(verified ? "new-page" : undefined);
   });
 
   it.each(["pull/957", "pull/9570", "issues/957"])("uses the already observed page identifier for %s", async path => {

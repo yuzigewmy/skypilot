@@ -6,6 +6,10 @@ import os
 import SkyPilotProtocol
 
 public enum AXWindowInspector {
+    // Observe only elements already read by the current inspection. Never put values in AXControl.
+    @TaskLocal package static var onReceiptElement: (@Sendable (RawAXNode, CGRect, Int) -> Void)?
+    private static let listRoles: Set<String> = ["AXList", "AXRow", "AXTable", "AXGrid", "AXOutline", "AXLink"]
+
     struct ManualAXCacheKey: Hashable, Sendable {
         let pid: pid_t
         let launchTime: TimeInterval?
@@ -443,16 +447,17 @@ public enum AXWindowInspector {
     ) -> (wireOutput: String, newTreeBaseline: String, controls: [AXControl]) {
         let display = targetDisplay ?? multiDisplayLayout?.activeDisplay ?? resolveMainDisplayGeometry()
         var controls: [AXControl] = []
-        func mapCenters(_ node: RawAXNode) -> RawAXNode {
+        func mapCenters(_ node: RawAXNode, insideList: Bool = false) -> RawAXNode {
             if node.role == kAXSecureTextFieldSubrole { return RawAXNode(role: node.role) }
             var updated = node
             if let id = node.identifier, let frame = elementFramesByIdentifier[id] {
+                if !insideList || node.role != "AXHeading" { onReceiptElement?(node, frame, id.hashValue) }
                 updated.normalizedCenter = projectElement(
                     frame, role: node.role, title: node.title, enabled: node.isEnabled,
                     in: display, multiDisplayLayout: multiDisplayLayout, controls: &controls
                 )
             }
-            updated.children = node.children.map(mapCenters)
+            updated.children = node.children.map { mapCenters($0, insideList: insideList || listRoles.contains(node.role)) }
             return updated
         }
 
@@ -930,7 +935,8 @@ public enum AXWindowInspector {
         targetPID: pid_t?,
         visitedElements: CFMutableSet?,
         visitedNodes: inout Int,
-        controls: inout [AXControl]
+        controls: inout [AXControl],
+        insideList: Bool = false
     ) -> RawAXNode {
         visitedNodes += 1
         _ = AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
@@ -996,7 +1002,8 @@ public enum AXWindowInspector {
             aborted: &aborted
         ) ?? false
         let actions = copyFilteredActions(element, aborted: &aborted)
-        let normalizedCenter = copyElementBounds(element, aborted: &aborted).flatMap { frame in
+        let bounds = copyElementBounds(element, aborted: &aborted)
+        let normalizedCenter = bounds.flatMap { frame in
             let editable = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role)
             return projectElement(
                 frame, role: role, title: editable ? explicitTitle : title, enabled: isEnabled,
@@ -1061,13 +1068,14 @@ public enum AXWindowInspector {
                     targetPID: targetPID,
                     visitedElements: visitedElements,
                     visitedNodes: &visitedNodes,
-                    controls: &controls
+                    controls: &controls,
+                    insideList: insideList || listRoles.contains(role)
                 )
                 extractedChildren.append(childNode)
             }
         }
 
-        return RawAXNode(
+        let node = RawAXNode(
             role: role,
             title: title,
             value: value,
@@ -1080,6 +1088,8 @@ public enum AXWindowInspector {
             actions: actions,
             children: extractedChildren
         )
+        if let bounds, !insideList || role != "AXHeading" { onReceiptElement?(node, bounds, Int(CFHash(element))) }
+        return node
     }
 
     // MARK: - Focused UI Element, Selected Text & Normalized Coordinate Helpers
