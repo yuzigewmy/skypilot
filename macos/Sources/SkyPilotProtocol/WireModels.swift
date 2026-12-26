@@ -245,6 +245,22 @@ public enum InteractionStatus: String, Codable, Sendable, Equatable, Hashable {
     case idle = "IDLE"
 }
 
+public struct TaskReceipt: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable {
+        case success, info, paused, error
+    }
+
+    public let kind: Kind
+    public let text: String
+    public let commandId: String?
+
+    public init(kind: Kind, text: String, commandId: String? = nil) {
+        self.kind = kind
+        self.text = text
+        self.commandId = commandId
+    }
+}
+
 public enum TranscriptRole: String, Codable, Sendable, Equatable, Hashable {
     case user
     case assistant
@@ -1603,7 +1619,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
     case voiceAudio(pcm24Base64: String, playbackId: String? = nil)
     case voiceTranscript(role: TranscriptRole, text: String, `final`: Bool)
     case voiceInterrupted
-    case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil)
+    case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil, receipt: TaskReceipt? = nil)
     case commandDispatch(CommandDispatchPayload)
     case applicationOpened(appName: String? = nil, urlScheme: String? = nil)
     case sessionError(code: String, message: String)
@@ -1631,6 +1647,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case `final`
         case interactionStatus
         case activeTask
+        case receipt
         case appName
         case urlScheme
         case code
@@ -1682,7 +1699,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case .sessionStatus:
             self = .sessionStatus(
                 interactionStatus: try container.decode(InteractionStatus.self, forKey: .interactionStatus),
-                activeTask: try container.decodeIfPresent(String.self, forKey: .activeTask)
+                activeTask: try container.decodeIfPresent(String.self, forKey: .activeTask),
+                receipt: try container.decodeIfPresent(TaskReceipt.self, forKey: .receipt)
             )
 
         case .commandDispatch:
@@ -1739,10 +1757,11 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case .voiceInterrupted:
             try container.encode(MessageType.voiceInterrupted, forKey: .type)
 
-        case let .sessionStatus(interactionStatus, activeTask):
+        case let .sessionStatus(interactionStatus, activeTask, receipt):
             try container.encode(MessageType.sessionStatus, forKey: .type)
             try container.encode(interactionStatus, forKey: .interactionStatus)
             try container.encodeIfPresent(activeTask, forKey: .activeTask)
+            try container.encodeIfPresent(receipt, forKey: .receipt)
 
         case let .commandDispatch(payload):
             try container.encode(MessageType.commandDispatch, forKey: .type)

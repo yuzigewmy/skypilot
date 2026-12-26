@@ -75,7 +75,7 @@ export function isDesktopActionRequest(raw: string): boolean {
     /\b(?:click|double[- ]click|right[- ]click|tap|press|open|launch|close|quit|switch to|go to|navigate to|visit|search|look up|type|enter|fill|paste|copy|delete|clear|select|scroll|refresh|reload|new tab|save|submit|send|drag)\b/iu.test(text);
 }
 
-const LEADING_CLAUSE_SPLIT = /^(.{2,48}?)(?:[，,。；;！!]\s*(?:然后|接着|随后|之后|再|顺便|并)?\S.*|\s+(?:然后|接着|随后|之后|再帮我|再去|再点|再搜|顺便)\S*|\s+(?:and then|then)\s+\S.*)$/iu;
+const LEADING_CLAUSE_SPLIT = /^(.{2,48}?)(?:[，,。；;！!]\s*(?:然后|接着|随后|之后|再|顺便|并)?\S.*|\s*(?:然后|接着|随后|之后|再帮我|再去|再点|再搜|顺便)\S*|\s+(?:and then|then)\s+\S.*)$/iu;
 
 export function extractCompletedLeadingClause(
   stabilizedText: string,

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mapCuaCallToDesktopActions } from "../src/cua-runner.js";
 import { OPENAI_CUA_TOOLS, CUA_INPUT_TOOLS } from "../src/openai-cua.js";
-import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema } from "../src/protocol.js";
+import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema, ServerEnvelopeSchema } from "../src/protocol.js";
 import { LIVE_COPILOT_TOOLS, mapLiveToolCallToDesktopActions } from "../src/tools.js";
 
 const point = { x: 200, y: 200 };
@@ -10,6 +10,18 @@ const rect = { x1: 100, y1: 200, x2: 700, y2: 800 };
 const arc = { center: point, radius: 100, startAngleDeg: 12.5, endAngleDeg: 180 };
 const selection = { kind: "ink", tool: "selection", points: [] };
 const canvas = { kind: "canvas", canvasId: "board", action: "open", title: "Plans", rect };
+
+it("keeps task receipts optional on session.status and independent of Live activity", () => {
+  const idle = { type: "session.status", interactionStatus: "IDLE" };
+  for (const message of [
+    idle, { ...idle, interactionStatus: "IN_PROGRESS", activeTask: "Exporting PDF" },
+    { ...idle, receipt: { kind: "success", text: "已填入", commandId: "cmd_45" } },
+    { ...idle, interactionStatus: "IN_PROGRESS", receipt: { kind: "info", text: "已点击" } },
+    { ...idle, receipt: { kind: "paused", text: "已暂停" } },
+    { ...idle, receipt: { kind: "error", text: "未能打开" } },
+  ]) expect(ServerEnvelopeSchema.parse(message)).toEqual(message);
+  expect(ServerEnvelopeSchema.safeParse({ ...idle, receipt: { kind: "working", text: "工作中" } }).success).toBe(false);
+});
 
 describe("drawing wire parity", () => {
   it("requires explicit geometry, supports an arc and two-corner rect / fill without rect", () => {

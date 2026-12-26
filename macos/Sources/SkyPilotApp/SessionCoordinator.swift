@@ -1007,6 +1007,7 @@ public final class SessionCoordinator: ObservableObject {
         interactionStatus = .idle
         activeTaskDescription = nil
         lastExcludedSyncState = ExcludedWindowSyncState()
+        launcherPanel.clearTaskReceipt()
         launcherPanel.updateSpeechAndInteraction(speechLevel: 0.0, status: .idle)
         statusMessage = finalStatusMessage
         launcherPanel.updateStatusText(finalStatusMessage)
@@ -1364,6 +1365,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func emergencyStop() {
+        launcherPanel.clearTaskReceipt()
         lastInterruptionScopeLock.withLock { $0 = .escape }
         actionExecutor.emergencyReleaseAllHeldInputs()
         voiceEngine.flushPlaybackImmediately()
@@ -1726,10 +1728,10 @@ public final class SessionCoordinator: ObservableObject {
         case .voiceInterrupted:
             voiceEngine.flushPlaybackImmediately()
 
-        case let .sessionStatus(status, activeTask):
+        case let .sessionStatus(status, activeTask, receipt):
             interactionStatus = status
             activeTaskDescription = activeTask
-            launcherPanel.updateActivityStatus(status: status, activeTask: activeTask)
+            launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt)
 
         case let .commandDispatch(payload):
             await handleCommandDispatch(payload)
@@ -2656,6 +2658,9 @@ public final class SessionCoordinator: ObservableObject {
         )))
 
         if status == .ok && action.kind != .authorizeOpen {
+            if action.kind == .scroll || action.kind == .hotkey {
+                launcherPanel.pulseShortcut()
+            }
             let continuation = self.eventContinuation
             let settleMs: Int
             switch action {

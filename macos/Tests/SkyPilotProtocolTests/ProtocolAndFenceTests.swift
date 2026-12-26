@@ -525,6 +525,24 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ServerEnvelope Wire Tests
 
+    @Test("Session status preserves optional receipts independently of Live activity")
+    func sessionStatusReceiptRoundTrip() throws {
+        for json in [
+            #"{"type":"session.status","interactionStatus":"IDLE"}"#,
+            #"{"type":"session.status","interactionStatus":"IN_PROGRESS","activeTask":"Exporting PDF"}"#,
+            #"{"type":"session.status","interactionStatus":"IDLE","receipt":{"kind":"success","text":"已填入","commandId":"cmd_45"}}"#,
+            #"{"type":"session.status","interactionStatus":"IN_PROGRESS","receipt":{"kind":"info","text":"已点击"}}"#,
+            #"{"type":"session.status","interactionStatus":"IDLE","receipt":{"kind":"paused","text":"已暂停"}}"#,
+            #"{"type":"session.status","interactionStatus":"IDLE","receipt":{"kind":"error","text":"未能打开"}}"#
+        ] {
+            let data = Data(json.utf8)
+            let decoded = try decoder.decode(ServerEnvelope.self, from: data)
+            let encoded = try encoder.encode(decoded)
+            let result = try #require(JSONSerialization.jsonObject(with: encoded) as? NSDictionary)
+            #expect(result == (try JSONSerialization.jsonObject(with: data) as? NSDictionary))
+        }
+    }
+
     @Test("ServerEnvelope round-trips each message type with TranscriptRole and flattened command.dispatch")
     func serverEnvelopeRoundTripsAllCasesWithFlattenedCommandDispatch() throws {
         let dispatchPayload = CommandDispatchPayload(

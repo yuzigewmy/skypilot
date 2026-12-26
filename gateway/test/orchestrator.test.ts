@@ -1570,6 +1570,22 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       store.close();
     });
 
+    it("settles only validated routine results and keeps local controls out of receipts", async () => {
+      await start(clickTurn(100, true));
+      for (const [index, request] of ["保存流程 偏好：打开设置", "运行流程 偏好", "运行流程 不存在"].entries()) {
+        input(request);
+        if (index < 2) {
+          await inspect("Settings", 100);
+          await click(100);
+          frame(index + 2);
+        }
+        await report();
+        const receipts = client.drainReceived().flatMap(m => m.type === "session.status" && m.receipt ? [m.receipt] : []);
+        expect(receipts).toEqual([index === 2 ? { kind: "error", text: "流程执行失败" }
+          : { kind: "success", text: index ? "流程已完成" : "流程已保存" }]);
+      }
+    });
+
     it("saves only semantic steps after completion and replays moved controls locally", async () => {
       await start(clickTurn(100), clickTurn(200, true));
       input("保存流程 偏好：打开设置并取消 (private goal)");
@@ -1769,6 +1785,300 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const hit = (x: number, done = true) => ({ interactionId: "click", calls: [
       { id: "hit", name: "click", args: { x, y: 300, done } },
     ] });
+    const receipts = () => client.drainReceived().flatMap(m => m.type === "session.status" && m.receipt ? [m.receipt] : []);
+    const oneReceipt = async () => {
+      const status = await client.waitFor("session.status", m => !!m.receipt);
+      await flush();
+      expect(receipts()).toEqual([]);
+      return status;
+    };
+
+    it.each(["text", "tool-first", "transcript-first", "direct URL"])("oneReceiptAcrossAllRoutes (%s)", async source => {
+      const url = source === "direct URL";
+      const args = url ? { url: "https://example.test/private" } : { appName: "Maps" };
+      live.callbacks!.onInteractionStatus!("IN_PROGRESS");
+      if (source === "text") client.send({ type: "input.text", text: "打开地图" });
+      if (source === "transcript-first") say("打开地图");
+      if (source !== "text") live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args }]);
+      const open = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      if (source !== "text") await waitForCondition(() => live.toolResponses.length === 1);
+      if (source === "tool-first") say("打开地图");
+      if (source.endsWith("first")) run("same", "打开地图");
+      expect(await oneReceipt()).toEqual({ type: "session.status", interactionStatus: "IN_PROGRESS",
+        receipt: { kind: "info", text: url ? "已请求打开页面" : "已请求打开地图" } });
+      expect(live.toolResponses.flat().every(r => !("receipt" in r.response || "searchStopped" in r.response))).toBe(true);
+      expect(cua.requests).toHaveLength(0);
+    });
+
+    it.each(["live", "missed action", "missed field"])("oneReceiptAcrossAllRoutes for %s", async source => {
+      const field = source === "missed field";
+      const goal = field ? "在搜索框输入上海" : "点击第一项";
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(field ? { interactionId: "fill", calls: [
+        { id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } },
+      ] } : hit(100));
+      say(goal);
+      if (source === "live") run("task", goal);
+      else {
+        live.callbacks!.onTranscript!({ role: "assistant", final: true, text: "操作失败" });
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        if (field) client.send({ ...frame, frameId: 2, captureNtpMs: 2030 });
+      }
+      const command = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+      expect((await oneReceipt()).receipt).toEqual(field ? { kind: "info", text: "已填写，尚未提交", commandId: command.commandId }
+        : { kind: "success", text: "已点击" });
+      if (source === "live") expect(live.toolResponses.flat()[0]?.response).not.toHaveProperty("receipt");
+    });
+
+    it("oldCompletionDoesNotReplaceNewRun", async () => {
+      let settle!: (turn: CuaTurnResponse) => void;
+      vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(r => { settle = r; }));
+      run("a", "点击第一项");
+      await waitForCondition(() => !!settle);
+      say("打开地图");
+      const open = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      await flush();
+      settle(hit(100));
+      await waitForCondition(() => live.toolResponses.length === 1);
+      await flush();
+      expect(receipts()).toEqual([{ kind: "info", text: "已请求打开地图" }]);
+    });
+
+    it.each(["compound", "short", "failed", "qwen", "qwen failed"])("earlyOpenIsOnlyProgress (%s)", async mode => {
+      const goal = "打开地图，然后在搜索框输入上海";
+      const failure = mode.endsWith("failed");
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "fill", calls: [
+        { id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } },
+      ] });
+      say(goal, false);
+      const open = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: open.commandId, status: failure ? "error" : "ok" });
+      if (mode !== "short" && !failure) client.send({ ...frame, frameId: 2, captureNtpMs: 2030, frontmostBundleId: "com.apple.Maps" });
+      await flush();
+      expect(receipts()).toEqual([]);
+      say(mode === "short" ? "打开地图" : goal);
+      const qwen = mode.startsWith("qwen");
+      live.callbacks!.onInteractionStatus!("IDLE", !qwen);
+      if (qwen) run("follow", goal);
+      if (mode !== "short" && !failure) {
+        const field = await client.waitFor("command.dispatch");
+        expect(field.requiredBundleId).toBe("com.apple.Maps");
+        expect(field.action.kind).toBe("type");
+        client.send({ type: "command.result", commandId: field.commandId, status: "ok" });
+      }
+      expect((await oneReceipt()).receipt).toMatchObject(mode === "short" ? { kind: "info", text: "已请求打开地图" }
+        : failure ? { kind: "error", text: "未能打开" } : { kind: "info", text: "已填写，尚未提交" });
+      if (failure) expect(cua.nextTurn).not.toHaveBeenCalled();
+    });
+
+    it("defers an early shortcut failure until the dependent action is skipped", async () => {
+      const goal = "往下滚，然后点击第一项";
+      say(goal, false);
+      const scroll = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: scroll.commandId, status: "error" });
+      await client.waitFor("voice.transcript", m => m.role === "assistant");
+      await flush();
+      expect(receipts()).toEqual([]);
+      say(goal);
+      run("follow", "点击第一项");
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(live.toolResponses[0]![0]!.response.status).toBe("skipped_stale");
+      expect((await oneReceipt()).receipt?.kind).toBe("error");
+    });
+
+    it("keeps shortcuts, questions and memory out of task cards", async () => {
+      for (const goal of ["往下滚", "再滚一点", "放大"]) {
+        say(goal);
+        const command = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        await flush();
+      }
+      say("解释当前页面");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      run("read", "read the menu");
+      live.callbacks!.onToolCall!([{ id: "vfs", name: "vfs_memory", args: { action: "list" } }]);
+      await waitForCondition(() => live.toolResponses.length === 2);
+      await flush();
+      expect(receipts()).toEqual([]);
+    });
+
+    it("keeps a tool-first zoom on the shortcut feedback path", async () => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "zoom", calls: [
+        { id: "zoom", name: "hotkey", args: { keys: ["Command", "+"], done: true } },
+      ] });
+      run("zoom", "放大");
+      say("放大");
+      const command = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      await flush();
+      expect(receipts()).toEqual([]);
+    });
+
+    it.each(["batch", "batch failed", "sequential", "failed", "full goal", "interim", "open only", "independent",
+      "qwen", "qwen failed", "batch first", "batch first failed", "batch only", "no comma", "no comma failed",
+      "batch url", "url", "url failed", "batch mid", "lost window"])(
+      "settles a split Live request only after its dependent action (%s)", async mode => {
+        const field = "在搜索框输入上海";
+        const url = mode.includes("url") ? "https://example.test/" : "";
+        const goal = mode.startsWith("no comma") ? "打开地图然后在搜索框输入上海不要回车"
+          : `打开${url ? " " + url : "地图"}，然后在搜索框输入上海，不要回车`;
+        const open = { id: "open", name: "open_application_or_url", args: url ? { url } : { appName: "Maps" } };
+        const follow = { id: "fill", name: "run_desktop_automation", args: { goal: mode === "full goal" ? goal : field } };
+        const failure = mode.endsWith("failed");
+        const batch = mode.startsWith("batch");
+        const independent = mode === "independent";
+        const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(async () => {
+          if (mode === "batch mid") say(goal);
+          return { interactionId: "fill", calls: [
+            { id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } },
+          ] };
+        });
+        if (mode === "lost window") {
+          client.send({ ...frame, frameId: 2, captureNtpMs: 2010, frontmostBundleId: "com.apple.Maps" });
+          await flush();
+        }
+        if (mode === "interim") live.callbacks!.onTranscript!({ role: "user", text: goal, final: false });
+        else if (!mode.startsWith("batch first") && mode !== "batch only" && mode !== "batch mid") say(independent ? "打开地图" : goal);
+        // Qwen response.done delivers IDLE immediately before the tool batch.
+        if (mode.startsWith("qwen")) live.callbacks!.onInteractionStatus!("IDLE", false);
+        live.callbacks!.onToolCall!(batch ? [open, follow] : [open]);
+        if (mode.startsWith("batch first")) say(goal);
+        const launch = await client.waitFor("command.dispatch");
+        expect(launch.action.kind).toBe("authorize_open");
+        expect(calls).not.toHaveBeenCalled();
+        client.send({ type: "command.result", commandId: launch.commandId, status: failure ? "error" : "ok" });
+        if (mode === "lost window") await waitForCondition(() => live.toolResponses.length === 1);
+        if (!failure) client.send({ ...frame, frameId: 3, captureNtpMs: 2030,
+          frontmostBundleId: url || mode === "lost window" ? "com.apple.Safari" : "com.apple.Maps" });
+        await waitForCondition(() => live.toolResponses.length >= 1);
+        if (!batch) {
+          await flush();
+          expect(receipts()).toHaveLength(independent ? 1 : 0);
+          if (mode === "interim") say(goal);
+          if (independent) { live.callbacks!.onInteractionStatus!("IDLE", false); say(field); }
+          if (mode === "open only") {
+            live.callbacks!.onInteractionStatus!("IDLE", false);
+            expect((await oneReceipt()).receipt?.kind).toBe("info");
+            return;
+          }
+          if (mode.startsWith("qwen")) live.callbacks!.onInteractionStatus!("IDLE", false);
+          live.callbacks!.onToolCall!([follow]);
+        }
+        if (failure || mode === "lost window") {
+          await waitForCondition(() => live.toolResponses.length === 2);
+          expect(calls).not.toHaveBeenCalled();
+          expect((await oneReceipt()).receipt?.kind).toBe(failure ? "error" : "info");
+        } else {
+          const type = await client.waitFor("command.dispatch");
+          expect(type.action).toMatchObject({ kind: "type", pressEnter: false });
+          if (!independent && !url) expect(type.requiredBundleId).toBe("com.apple.Maps");
+          client.send({ type: "command.result", commandId: type.commandId, status: "ok" });
+          expect((await oneReceipt()).receipt?.commandId).toBe(type.commandId);
+        }
+      },
+    );
+
+    it.each(["app", "url", "cua"])("shares a repeated %s tool until the next Live turn", async route => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValue(hit(100));
+      const call = route === "cua" ? { name: "run_desktop_automation", args: { goal: "点击第一项" } }
+        : { name: "open_application_or_url", args: route === "url" ? { url: "https://example.test/" } : { appName: "Maps" } };
+      for (const id of ["first", "duplicate", "independent"]) {
+        if (id === "independent") live.callbacks!.onInteractionStatus!("IDLE", false);
+        live.callbacks!.onToolCall!([{ ...call, id }]);
+        if (id === "duplicate") {
+          await flush();
+          expect(live.toolResponses).toHaveLength(2);
+          expect(receipts()).toEqual([]);
+        } else {
+          const command = await client.waitFor("command.dispatch", undefined, 500);
+          client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+          await waitForCondition(() => live.toolResponses.length === (id === "first" ? 1 : 3));
+          expect((await oneReceipt()).receipt).toBeDefined();
+        }
+      }
+    });
+
+    it("keeps a read-only model failure in its Live response", async () => {
+      vi.spyOn(cua, "nextTurn").mockRejectedValueOnce(new Error("read failed"));
+      run("read", "read the menu");
+      await waitForCondition(() => live.toolResponses.length === 1);
+      await flush();
+      expect(live.toolResponses[0]![0]!.response.status).toBe("error");
+      expect(receipts()).toEqual([]);
+    });
+
+    it.each(["matching", "replacement", "late tool"])("binds a direct URL authorization to the %s final transcript", async mode => {
+      const url = "https://example.test/";
+      live.callbacks!.onToolCall!([{ id: "url", name: "open_application_or_url", args: { url } }]);
+      const old = await client.waitFor("command.dispatch");
+      say(mode === "matching" ? "打开 " + url : "点击第一项");
+      if (mode === "late tool") live.callbacks!.onToolCall!([{ id: "late", name: "open_application_or_url", args: { url } }]);
+      client.send({ type: "command.result", commandId: old.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === (mode === "late tool" ? 2 : 1));
+      await flush();
+      if (mode === "matching") {
+        expect(macOpen.launchMacUrl).toHaveBeenCalledOnce();
+        expect(receipts()).toEqual([{ kind: "info", text: "已请求打开页面" }]);
+      } else {
+        expect(macOpen.launchMacUrl).not.toHaveBeenCalled();
+        expect(receipts()).toEqual([]);
+      }
+    });
+
+    it.each(["url", "app"])("allows a failed tool-only %s launch to be retried before IDLE", async route => {
+      const args = route === "url" ? { url: "https://example.test/" } : { appName: "Maps" };
+      for (const id of ["first", "retry"]) {
+        live.callbacks!.onToolCall!([{ id, name: "open_application_or_url", args }]);
+        const launch = await client.waitFor("command.dispatch", undefined, 500);
+        client.send({ type: "command.result", commandId: launch.commandId, status: id === "first" ? "error" : "ok" });
+        expect((await oneReceipt()).receipt?.kind).toBe(id === "first" ? "error" : "info");
+      }
+    });
+
+    it.each(["fresh", "after click"])("keeps the original missed field title and gives no credit for a read-only check (%s)", async source => {
+      if (source === "after click") {
+        vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+        run("old", "点击第一项");
+        const click = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+        await oneReceipt();
+        live.callbacks!.onInteractionStatus!("IDLE", false);
+      }
+      const goal = "在搜索框输入上海";
+      live.callbacks!.onInterrupted!(goal);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      expect((await client.waitFor("session.status", m => !!m.activeTask)).activeTask).toBe(goal);
+      client.send({ ...frame, frameId: 2, captureNtpMs: 2030 });
+      expect((await oneReceipt()).receipt).toEqual({ kind: "info", text: "未执行桌面操作" });
+    });
+
+    it("stops a pending direct URL once without exposing its address", async () => {
+      live.callbacks!.onToolCall!([{ id: "url", name: "open_application_or_url", args: { url: "https://example.test/private" } }]);
+      const old = await client.waitFor("command.dispatch");
+      say("停", false);
+      say("停");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+      client.send({ type: "command.result", commandId: old.commandId, status: "ok" });
+      await flush();
+      expect(receipts()).toEqual([{ kind: "info", text: "已停止" }]);
+      expect(macOpen.launchMacUrl).not.toHaveBeenCalled();
+    });
+
+    it.each(["stop", "escape"])("sends one stop receipt on %s before a late completion", async source => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+      run("old", "点击第一项");
+      const old = await client.waitFor("command.dispatch");
+      if (source === "stop") { say("停", false); say("停"); }
+      else client.send({ type: "input.nack", scope: "escape", revision: 1, observedAtNtpMs: 2010, latestValidFrameId: 2 });
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+      client.send({ type: "command.result", commandId: old.commandId, status: "ok" });
+      await flush();
+      expect(receipts()).toEqual([{ kind: "info", text: "已停止" }]);
+    });
 
     it.each(["text", "speech", "tool-first"])("forgets Calendar on a compound Maps request via %s", async source => {
       const goal = "打开地图，在搜索框输入上海，不要回车";
@@ -1828,6 +2138,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await waitForCondition(() => live.toolResponses.length === 2);
       expect(calls.mock.calls.map(([req]) => req.goal)).toEqual([goal]);
       expect(live.toolResponses.flat().find(r => r.id === "then")?.response.status).not.toBe("ok");
+      if (mode === "step cap") {
+        await flush();
+        expect(receipts()).toMatchObject([{ kind: "paused" }]);
+      }
     });
 
     it("lateFinallyKeepsNewRun", async () => {
@@ -1894,7 +2208,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await flush();
       expect(calls).toHaveBeenCalledTimes(1);
       expect(live.textInputs).toEqual([]);
-      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      const messages = client.drainReceived();
+      expect(messages.filter(m => m.type === "command.dispatch")).toEqual([]);
+      expect(messages.flatMap(m => m.type === "session.status" && m.receipt ? [m.receipt] : []))
+        .toEqual([{ kind: "info", text: "请先确认上一步是否已提交" }]);
     });
 
     it("releases an acknowledged Live hold on stop", async () => {
@@ -1920,9 +2237,13 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       const next = await client.waitFor("command.dispatch");
       say("不对，是第二个");
       client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 1);
       await flush();
       expect(calls).toHaveBeenCalledTimes(2);
-      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      const messages = client.drainReceived();
+      expect(messages.filter(m => m.type === "command.dispatch")).toEqual([]);
+      expect(messages.flatMap(m => m.type === "session.status" && m.receipt ? [m.receipt] : []))
+        .toEqual([{ kind: "success", text: "已点击" }]);
       expect(live.toolResponses.flat().map(t => t.id)).toEqual(["new"]);
     });
 
@@ -2073,8 +2394,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       if (source !== "field receipt") client.send(prefix);
       client.send({ ...frame, frameId, captureNtpMs: 2020, jpegBase64: "CURRENT" });
       await flush();
-      if (field) await client.waitFor("session.status", s => s.interactionStatus === "IDLE");
-      else await waitForCondition(() => live.toolResponses.length === 1);
+      if (!field) await waitForCondition(() => live.toolResponses.length === 1);
+      const paused = await client.waitFor("session.status", s => s.interactionStatus === "IDLE");
+      expect(paused.receipt).toMatchObject({ kind: "paused" });
       if (source === "other goal") {
         run("new", "说明今天的日期");
         await flush();

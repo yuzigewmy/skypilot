@@ -3248,6 +3248,47 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(gen2Data != zeroMic)
     }
 
+    @Test("Ordinary IDLE keeps a desktop receipt until the next task replaces it")
+    @MainActor
+    func ordinaryIdlePreservesReceipt() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "result", modelLive: "live", modelCua: "cua"))
+        let panel = h.coordinator.launcherPanel
+        panel.toggleOrbCollapse()
+        let json = #"{"type":"session.status","interactionStatus":"IN_PROGRESS","receipt":{"kind":"success","text":"已填入","commandId":"cmd_45"}}"#
+        h.transport.simulateServerEnvelope(try JSONDecoder().decode(ServerEnvelope.self, from: Data(json.utf8)))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(h.coordinator.interactionStatus == .inProgress)
+        #expect(h.coordinator.activeTaskDescription == nil)
+        #expect(panel.statusLabel.stringValue.contains("已填入"))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "这里是详情", final: true))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(!panel.statusLabel.isHidden)
+        #expect(panel.statusLabel.stringValue.contains("已填入"))
+        #expect(panel.latestAssistantReply == "这里是详情")
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "点击下一项"))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(panel.statusLabel.stringValue.contains("点击下一项"))
+        #expect(!panel.stopButton.isHidden)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Shortcut feedback replaces the previous receipt without opening a task card")
+    @MainActor
+    func shortcutReplacesReceipt() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.toggleOrbCollapse()
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: TaskReceipt(kind: .paused, text: "已暂停"))
+        #expect(panel.statusLabel.stringValue == "已暂停")
+        panel.pulseShortcut()
+        #expect(panel.statusLabel.isHidden)
+        #expect(panel.frame.size == LauncherPanel.miniOrbSize)
+        #expect(panel.orbView.layer?.animation(forKey: "shortcut") != nil)
+    }
+
     @Test("LauncherPanel reply drawer renders complete multi-paragraph replies, survives IDLE transition, and folds into Mini Orb")
     @MainActor
     func launcherReplyDrawerAndMiniOrbLifecycle() async throws {

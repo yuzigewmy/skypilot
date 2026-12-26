@@ -506,6 +506,11 @@ export const SessionStatusEnvelopeSchema = z.object({
   type: z.literal("session.status"),
   interactionStatus: InteractionStatusSchema,
   activeTask: z.string().optional(),
+  receipt: z.object({
+    kind: z.enum(["success", "info", "paused", "error"]),
+    text: z.string(),
+    commandId: z.string().optional(),
+  }).optional(),
 });
 export type SessionStatusEnvelope = z.infer<typeof SessionStatusEnvelopeSchema>;
 

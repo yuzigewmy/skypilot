@@ -172,6 +172,9 @@ describe("InstantRouter", () => {
       remainder: "然后去搜",
     });
     expect(extractCompletedLeadingClause("打开 Google")).toBeUndefined();
+    expect(extractCompletedLeadingClause("打开地图然后在搜索框输入上海")).toEqual({
+      firstClause: "打开地图", remainder: "然后在搜索框输入上海",
+    });
 
     expect(extractTargetLabelHint("帮我点一下右上角的设置按钮")).toBe("设置");
     expect(extractTargetLabelHint("Click the Save button")).toBe("Save");

@@ -371,6 +371,8 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     private var lastInteractionStatus: InteractionStatus = .idle
     private var activeTaskSummary: String?
+    private var taskReceipt: TaskReceipt?
+    private var receiptExpiryTask: Task<Void, Never>?
     private var rawStatusText: String = "Ready · ⌥Space to toggle"
     private var isApplyingProgrammaticFrame: Bool = false
     private var isSynchronizingPromptText: Bool = false
@@ -966,7 +968,6 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
         let prefix = (role == .user) ? "You: " : "SkyPilot: "
         rawStatusText = prefix + trimmed
-        statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(rawStatusText)" : rawStatusText
         clearReplyMenuItem.isHidden = transcriptEntries.isEmpty
 
         if role == .assistant {
@@ -999,6 +1000,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     }
 
     public func clearTranscript() {
+        clearTaskReceipt()
         transcriptEntries.removeAll()
         latestAssistantReply = ""
         isReplyDrawerCollapsed = false
@@ -1076,13 +1078,30 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     public func updateStatusText(_ text: String) {
         rawStatusText = text
-        statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(text)" : text
         refreshDrawerHeaderAndControls()
         refreshStatusIndicatorAppearance()
         resizeToFitCurrentState()
     }
 
-    public func updateActivityStatus(status: InteractionStatus, activeTask: String?) {
+    func clearTaskReceipt() {
+        receiptExpiryTask?.cancel()
+        taskReceipt = nil
+    }
+
+    func pulseShortcut() {
+        if taskReceipt != nil {
+            clearTaskReceipt()
+            refreshDrawerHeaderAndControls()
+            resizeToFitCurrentState()
+        }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 0.6
+        pulse.toValue = 1.0
+        pulse.duration = 0.16
+        orbView.layer?.add(pulse, forKey: "shortcut")
+    }
+
+    public func updateActivityStatus(status: InteractionStatus, activeTask: String?, receipt: TaskReceipt? = nil) {
         let trimmedTask = activeTask?.trimmingCharacters(in: .whitespacesAndNewlines)
         activeTaskSummary = (trimmedTask?.isEmpty == false) ? trimmedTask : nil
         orbView.interactionStatus = status
@@ -1092,13 +1111,25 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         }
 
         if let task = activeTaskSummary {
+            clearTaskReceipt()
             rawStatusText = "Working: \(task)"
-            statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(rawStatusText)" : rawStatusText
+        } else if let receipt {
+            clearTaskReceipt()
+            taskReceipt = receipt
+            rawStatusText = "Ready · ⌥Space to toggle"
+            if receipt.kind != .paused {
+                receiptExpiryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(2_200), clock: .continuous)
+                    guard !Task.isCancelled, let self else { return }
+                    self.taskReceipt = nil
+                    self.refreshDrawerHeaderAndControls()
+                    self.resizeToFitCurrentState()
+                }
+            }
         } else if status == .idle, !isCurrentStatusWarningOrError() {
             // Preserve any visible transcript reply instead of wiping it out on IDLE transition.
             if transcriptEntries.isEmpty {
                 rawStatusText = "Ready · ⌥Space to toggle"
-                statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(rawStatusText)" : rawStatusText
             }
         }
 
@@ -1136,7 +1167,6 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     func updateSingleAppMode(_ enabled: Bool) {
         singleAppItem.state = enabled ? .on : .off
         reselectItem.isHidden = !enabled
-        statusLabel.stringValue = enabled ? "🔒 \(rawStatusText)" : rawStatusText
         refreshDrawerHeaderAndControls()
         refreshStatusIndicatorAppearance()
         resizeToFitCurrentState()
@@ -1194,6 +1224,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     private func preferredOrbSize() -> NSSize {
         let needsActivePill = lastInteractionStatus == .inProgress
+            || taskReceipt != nil
             || isMicrophoneActive
             || isCurrentStatusWarningOrError()
         return needsActivePill ? Self.activeOrbPillSize : Self.miniOrbSize
@@ -1201,7 +1232,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     private func shouldShowInlineStatusStrip() -> Bool {
         guard glassForm == .collapsed else { return false }
-        if singleAppItem.state == .on { return true }
+        if singleAppItem.state == .on || taskReceipt != nil { return true }
         if isCurrentStatusWarningOrError() { return true }
         if lastInteractionStatus == .inProgress || isMicrophoneActive { return true }
         let lower = rawStatusText.lowercased()
@@ -1728,12 +1759,16 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         Self.applySymbol(chevronSymbol, pointSize: 11, weight: .semibold, to: replyToggleButton, fallbackTitle: isReplyDrawerCollapsed ? "▾" : "▴")
 
         let lockPrefix = singleAppItem.state == .on ? "🔒 " : ""
+        statusLabel.stringValue = lockPrefix + (taskReceipt?.text ?? rawStatusText)
         if isCurrentStatusWarningOrError() {
             drawerHeaderLabel.stringValue = lockPrefix + rawStatusText
             drawerHeaderLabel.textColor = Self.warningStatusTextColor
         } else if let task = activeTaskSummary, lastInteractionStatus == .inProgress {
             drawerHeaderLabel.stringValue = "\(lockPrefix)Working · \(task)"
             drawerHeaderLabel.textColor = Self.normalStatusTextColor
+        } else if let taskReceipt {
+            drawerHeaderLabel.stringValue = lockPrefix + taskReceipt.text
+            drawerHeaderLabel.textColor = taskReceipt.kind == .error ? Self.warningStatusTextColor : Self.normalStatusTextColor
         } else if lastInteractionStatus == .inProgress || transcriptEntries.last?.isFinal == false {
             drawerHeaderLabel.stringValue = "\(lockPrefix)SkyPilot · Replying…"
             drawerHeaderLabel.textColor = Self.normalStatusTextColor
