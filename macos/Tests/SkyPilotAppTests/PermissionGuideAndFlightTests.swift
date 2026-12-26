@@ -203,6 +203,58 @@ struct PermissionGuideAndFlightTests {
         }
     }
 
+    @Test func reversedFlightNeverStealsFocus() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        let controller = ComposerFlightController(launcher: panel)
+        let visible = CGRect(x: -1400, y: 80, width: 1200, height: 810)
+        panel.screenAreas = { [.init(displayID: 42, frame: visible, visibleFrame: visible)] }
+        panel.makeFirstResponder(panel.replyTextView)
+        var motion = FlightSpring(show: true)
+        motion.advance(by: 0.055)
+        for show in [false, true] {
+            let previous = motion.progress
+            motion.show = show
+            #expect(previous == motion.progress)
+            motion.advance(by: 0.001)
+            #expect(motion.progress > previous)
+        }
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        controller.interruptMotion(NSApplication.didChangeScreenParametersNotification)
+        #expect(visible.contains(panel.frame))
+        #expect(panel.alphaValue == 1 && !panel.ignoresMouseEvents)
+        #expect(panel.firstResponder === panel.replyTextView)
+        #expect(!panel.isKeyWindow && !panel.isVisible)
+        #expect(controller.overlay.ignoresMouseEvents)
+    }
+
+    @Test func emergencyStopAndDisplayChangeInterruptOnlyVisualReturn() async throws {
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787")!,
+            voiceEngine: MockVoiceAudioController(), actionExecutor: MockDesktopActionExecutor(),
+            screenCapturer: MockScreenCapturer(), userDefaults: UserDefaults(suiteName: UUID().uuidString)!,
+            installHardwareEventTap: false
+        )
+        let panel = coordinator.cursorPanel
+        let point = CGPoint(x: 210, y: 230)
+        for stop in [true, false] {
+            panel.updateCursor(cgPoint: point, angleDegrees: 12, isPressed: false, primaryScreenHeight: 900)
+            panel.returnCursor(to: CGPoint(x: 390, y: 700), in: CGRect(x: 0, y: 0, width: 1440, height: 900), reduceMotion: false)
+            let layers = try #require(panel.contentView?.layer?.sublayers)
+            #expect(layers.contains { $0.animation(forKey: "cursorReturn") != nil })
+            if stop {
+                coordinator.emergencyStop()
+            } else {
+                coordinator.composerFlight.interruptMotion(NSApplication.didChangeScreenParametersNotification)
+            }
+            #expect(layers.allSatisfy { $0.animation(forKey: "cursorReturn") == nil })
+            #expect(panel.currentCursorCGPoint == point)
+            #expect(!panel.isVisible && panel.ignoresMouseEvents)
+        }
+        await coordinator.shutdown()
+    }
+
     @Test("The flight image retains the Metal blossom even when the live launcher is hidden")
     func capturedBlossom() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { return }

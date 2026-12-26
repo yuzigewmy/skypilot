@@ -293,6 +293,65 @@ struct OverlayGeometryAndLabelTests {
     // MARK: - 5. AgentCursorPanel
 
     @MainActor
+    @Test func returnAnimationNeverMovesLogicalCursor() throws {
+        let panel = AgentCursorPanel()
+        defer { panel.close() }
+        let screen = CGRect(x: -1440, y: -100, width: 1440, height: 900)
+        let click = CGPoint(x: -300, y: 400)
+        let target = CGPoint(x: -135, y: 710)
+        for pressed in [true, false] {
+            panel.updateCursor(cgPoint: click, angleDegrees: -15, isPressed: pressed, primaryScreenHeight: 900)
+        }
+        panel.returnCursor(to: target, in: screen, reduceMotion: false)
+        let layers = try #require(panel.contentView?.layer?.sublayers)
+        let arrows = layers.filter { $0.animation(forKey: "cursorReturn") != nil }
+        #expect(arrows.count == 2)
+        for layer in arrows {
+            let group = try #require(layer.animation(forKey: "cursorReturn") as? CAAnimationGroup)
+            #expect(group.duration >= 0.18 && group.duration <= 0.26)
+            let move = try #require(group.animations?.compactMap { $0 as? CABasicAnimation }.first { $0.keyPath == "position" })
+            let end = try #require(move.toValue as? CGPoint)
+            #expect(end.x + panel.frame.minX == target.x)
+            #expect(panel.frame.maxY - end.y == target.y)
+        }
+        #expect(panel.currentCursorCGPoint == click && panel.currentAngleDegrees == -15)
+        #expect(!panel.isCursorPressed && panel.tapBurstGeneration == 1)
+        #expect(!panel.isVisible && panel.ignoresMouseEvents)
+        let next = CGPoint(x: -303, y: 408)
+        panel.updateCursor(cgPoint: next, angleDegrees: 30, isPressed: true, primaryScreenHeight: 900)
+        #expect(panel.currentCursorCGPoint == next)
+        #expect(panel.frame.midX == next.x && panel.frame.midY == 900 - next.y)
+        #expect(panel.tapBurstGeneration == 2)
+        #expect(arrows.allSatisfy { $0.opacity == 1 && $0.animation(forKey: "cursorReturn") == nil })
+    }
+
+    @MainActor
+    @Test func hiddenFarCrossScreenAndReducedMotionNeverFly() throws {
+        let panel = AgentCursorPanel()
+        defer { panel.close() }
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let start = CGPoint(x: 1370, y: 400)
+        for target in [nil, CGPoint(x: 1450, y: 500), CGPoint(x: 100, y: 300), CGPoint(x: 1200, y: 400)] {
+            panel.updateCursor(cgPoint: start, angleDegrees: 0, isPressed: false, primaryScreenHeight: 900)
+            let original = panel.frame
+            panel.returnCursor(to: target, in: screen, reduceMotion: target?.x == 1200)
+            #expect(panel.frame == original)
+            #expect(panel.currentCursorCGPoint == start)
+            let layers = try #require(panel.contentView?.layer?.sublayers)
+            for layer in layers {
+                let group = layer.animation(forKey: "cursorReturn") as? CAAnimationGroup
+                #expect(group?.animations?.count ?? 0 <= 1)
+            }
+        }
+        panel.presentConfirmation(confirmId: "existing", cgPoint: start, title: "确认", timeoutMs: 5000,
+                                  primaryScreenHeight: 900, onDecision: { _ in })
+        let frame = panel.frame
+        panel.returnCursor(to: CGPoint(x: 1260, y: 450), in: screen, reduceMotion: false)
+        #expect(panel.frame == frame)
+        #expect(panel.activeConfirmationID == "existing" && !panel.ignoresMouseEvents)
+    }
+
+    @MainActor
     @Test("AgentCursorPanel configures non-activating screen-capture-excluded flags, TapBurst edge trigger, and ConfirmPill idempotence")
     func agentCursorPanelFlagsTapBurstAndConfirmationLifecycle() async throws {
         let panel = AgentCursorPanel()

@@ -71,6 +71,20 @@ private final class LauncherResponsiveLayoutView: NSView {
         true
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control), let menu {
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            return
+        }
+        guard hitTest(superview!.convert(event.locationInWindow, from: nil)) === self else { return }
+        (window as? LauncherPanel)?.trackDrag(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) { (window as? LauncherPanel)?.trackDrag(event) }
+    override func mouseUp(with event: NSEvent) { (window as? LauncherPanel)?.trackDrag(event) }
+
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         needsLayout = true
@@ -399,6 +413,27 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     private var lastUserRequest: String?
     private var userPreferredDrawerHeight: CGFloat?
     private var isApplyingProgrammaticFrame: Bool = false
+    private(set) var placement: LauncherPlacement?
+    private var topCenterVisibleFrame: CGRect?
+    private var drag: LauncherPlacement.Drag?
+    private var snap: (from: CGPoint, spring: FlightSpring, lastTime: CFTimeInterval)?
+    private var snapLink: CADisplayLink?
+    private var orbOnRight = false
+    private var expandsUp = false
+    var reduceMotion = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    var screenAreas = {
+        NSScreen.screens.map { screen in
+            let frame = screen.frame, inset = screen.safeAreaInsets
+            let safe = CGRect(x: frame.minX + inset.left, y: frame.minY + inset.bottom,
+                              width: frame.width - inset.left - inset.right,
+                              height: frame.height - inset.top - inset.bottom)
+            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber
+            return LauncherPlacement.Area(displayID: id.uint32Value, frame: frame, visibleFrame: screen.visibleFrame.intersection(safe))
+        }
+    }
+    var orbCenter: CGPoint {
+        convertPoint(toScreen: orbView.convert(CGPoint(x: orbView.bounds.midX, y: orbView.bounds.midY), to: nil))
+    }
     private var isSynchronizingPromptText: Bool = false
     private var userPreferredComposerWidth: CGFloat = defaultPanelSize.width
     private var promptHistory: [String] = []
@@ -676,7 +711,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         ]
         self.isReleasedWhenClosed = false
         self.hidesOnDeactivate = false
-        self.isMovableByWindowBackground = true
+        self.isMovableByWindowBackground = false
         self.becomesKeyOnlyIfNeeded = true
 
         glass.autoresizingMask = [.width, .height]
@@ -776,19 +811,18 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
     public override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         let clampedSize: NSSize
-        if glassForm == .orb {
-            let targetOrbSize = preferredOrbSize()
-            clampedSize = isApplyingProgrammaticFrame ? frameRect.size : targetOrbSize
+        if isApplyingProgrammaticFrame {
+            clampedSize = frameRect.size
+        } else if glassForm == .orb {
+            clampedSize = preferredOrbSize()
         } else {
             clampedSize = NSSize(
                 width: min(max(frameRect.width, Self.minimumPanelSize.width), Self.maximumPanelSize.width),
                 height: min(max(frameRect.height, Self.minimumPanelSize.height), Self.maximumPanelSize.height)
             )
-            if !isApplyingProgrammaticFrame {
-                userPreferredComposerWidth = clampedSize.width
-                if glassForm == .expanded, abs(frame.height - clampedSize.height) > 0.5 {
-                    userPreferredDrawerHeight = clampedSize.height
-                }
+            userPreferredComposerWidth = clampedSize.width
+            if glassForm == .expanded, abs(frame.height - clampedSize.height) > 0.5 {
+                userPreferredDrawerHeight = clampedSize.height
             }
         }
         let clampedRect = NSRect(origin: frameRect.origin, size: clampedSize)
@@ -818,6 +852,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     public override func orderOut(_ sender: Any?) {
+        cancelMovement()
         orbView.isHidden = true
         super.orderOut(sender)
         onWindowVisibilityChanged?()
@@ -850,7 +885,17 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     public func positionAtTopCenter(of screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) {
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+        if placement != nil {
+            resizeToFitCurrentState()
+            return
+        }
+        let areas = screenAreas()
+        let area = areas.first(where: { $0.frame == screen?.frame }) ?? areas.first
+        let visible = area?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+        orbOnRight = false
+        expandsUp = false
+        topCenterVisibleFrame = visible
+        resizeToFitCurrentState()
         let size = frame.size
         let originX = round(visible.midX - size.width * 0.5)
         let originY = round(visible.maxY - size.height - Self.topSafeMargin)
@@ -925,19 +970,91 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             if isKeyWindow {
                 resignKey()
             }
-            let orbSize = preferredOrbSize()
-            self.minSize = orbSize
-            applyAnchoredFrame(size: orbSize, preserveHorizontalCenter: true)
-        } else {
-            self.minSize = Self.minimumPanelSize
-            let targetSize = preferredComposerPanelSize(forWidth: userPreferredComposerWidth)
-            applyAnchoredFrame(size: targetSize, preserveHorizontalCenter: true)
-            if focusEditor {
-                focusPromptEditor()
-            }
+        }
+        resizeToFitCurrentState(preserveHorizontalCenter: true)
+        if resolvedTarget != .orb && focusEditor {
+            focusPromptEditor()
         }
         refreshStatusIndicatorAppearance()
         onWindowVisibilityChanged?()
+    }
+
+    // MARK: - Manual placement
+
+    private var manualPosition: (center: CGPoint, area: LauncherPlacement.Area)? {
+        if let drag { return (drag.center ?? drag.initialCenter, drag.area) }
+        guard let placement else { return nil }
+        let areas = screenAreas()
+        guard let area = areas.first(where: { $0.displayID == placement.displayID }) ?? areas.first else { return nil }
+        var center = placement.center(in: area.visibleFrame)
+        if let snap { center.x = snap.from.x + (center.x - snap.from.x) * snap.spring.progress }
+        return (center, area)
+    }
+
+    func cancelMovement() {
+        drag = nil
+        snapLink?.invalidate()
+        snapLink = nil
+        snap = nil
+    }
+
+    func restorePlacement(recenter: Bool = true) {
+        let needsLayout = recenter || placement != nil || drag?.center != nil
+        cancelMovement()
+        if needsLayout { positionAtTopCenter() }
+    }
+
+    @discardableResult
+    func trackDrag(_ event: NSEvent) -> Bool {
+        let point = convertPoint(toScreen: event.locationInWindow)
+        if event.type == .leftMouseDown {
+            let caughtSnap = snap != nil
+            cancelMovement()
+            let areas = screenAreas()
+            guard let area = areas.first(where: { $0.frame.contains(point) }) ?? areas.first else { return false }
+            drag = LauncherPlacement.Drag(start: point, initialCenter: orbCenter, caughtSnap: caughtSnap,
+                                          areas: areas, area: area, samples: [(point.x, event.timestamp)])
+            return false
+        }
+        guard var drag else { return true }
+        let previousDisplay = drag.area.displayID
+        drag.move(to: point, time: event.timestamp)
+        let released = event.type == .leftMouseUp
+        self.drag = released ? nil : drag
+        guard let center = drag.center else {
+            if released && drag.caughtSnap {
+                placement = LauncherPlacement(area: drag.area, orbCenter: drag.initialCenter)
+            }
+            return false
+        }
+        if released {
+            let reduced = reduceMotion()
+            let lateral = abs(point.x - drag.start.x) > abs(point.y - drag.start.y)
+            let target = LauncherPlacement.landing(center: center, velocity: reduced || !lateral ? 0 : drag.velocity,
+                                                   visibleFrame: drag.area.visibleFrame)
+            placement = LauncherPlacement(area: drag.area, orbCenter: target)
+            if !reduced && abs(target.x - center.x) > 0.5 {
+                snap = (center, FlightSpring(show: true), CACurrentMediaTime())
+                let link = displayLink(target: self, selector: #selector(tickSnap))
+                link.add(to: .main, forMode: .common)
+                snapLink = link
+            }
+        }
+        resizeToFitCurrentState(moving: drag.area.displayID == previousDisplay)
+        return true
+    }
+
+    @objc private func tickSnap(_ link: CADisplayLink) {
+        guard let last = snap?.lastTime else { return }
+        snap?.lastTime = link.targetTimestamp
+        advanceSnap(by: link.targetTimestamp - last)
+    }
+
+    func advanceSnap(by dt: TimeInterval) {
+        guard snap != nil else { return }
+        snap?.spring.advance(by: dt * 1.65)
+        if snap?.spring.progress == 1 || reduceMotion() { cancelMovement() }
+        resizeToFitCurrentState(moving: true)
     }
 
     // MARK: - Prompt Input & Submission
@@ -1407,6 +1524,12 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         let editorRight = max(editorX + 80.0, round(leftMostActionX - 10.0))
         let editorWidth = editorRight - editorX
 
+        if orbOnRight {
+            let orb = NSRect(x: totalWidth - orbFrame.maxX, y: orbFrame.minY, width: orbSize, height: orbSize)
+            func buttonX(_ x: CGFloat) -> CGFloat { totalWidth - x - btnSize }
+            return (orb, totalWidth - editorRight, editorWidth, sendX.map(buttonX), toggleX.map(buttonX),
+                    buttonX(micX), buttonX(stopX), btnSize)
+        }
         return (orbFrame, editorX, editorWidth, sendX, toggleX, micX, stopX, btnSize)
     }
 
@@ -1475,18 +1598,43 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         return NSSize(width: round(w), height: clampedH)
     }
 
-    private func resizeToFitCurrentState() {
+    private func resizeToFitCurrentState(preserveHorizontalCenter: Bool = false, moving: Bool = false) {
+        let position = manualPosition
         let targetSize: NSSize
-        if glassForm == .orb {
+        if moving {
+            targetSize = frame.size
+        } else if glassForm == .orb {
             targetSize = preferredOrbSize()
             self.minSize = targetSize
         } else {
             self.minSize = Self.minimumPanelSize
-            targetSize = preferredComposerPanelSize(forWidth: userPreferredComposerWidth)
+            let width = position.map { $0.area.visibleFrame.width - 6 } ?? topCenterVisibleFrame.map { $0.width - 12 }
+            var size = preferredComposerPanelSize(forWidth: min(userPreferredComposerWidth, width ?? Self.maximumPanelSize.width))
+            if position == nil, let visible = topCenterVisibleFrame {
+                size.width = min(size.width, visible.width - 6)
+                size.height = min(size.height, visible.height - Self.topSafeMargin - 8)
+            }
+            targetSize = size
         }
 
-        if abs(frame.width - targetSize.width) > 0.5 || abs(frame.height - targetSize.height) > 0.5 {
-            applyAnchoredFrame(size: targetSize, preserveHorizontalCenter: false)
+        if let position {
+            let visible = position.area.visibleFrame
+            let rect = LauncherPlacement.frame(for: glassForm, size: targetSize, orbCenter: position.center, visibleFrame: visible)
+            let right = position.center.x > visible.midX
+            let up = rect.midY > position.center.y
+            let sameSize = frame.size == rect.size
+            if moving && sameSize && right == orbOnRight && up == expandsUp {
+                setFrameOrigin(rect.origin)
+                return
+            }
+            orbOnRight = right
+            expandsUp = up
+            isApplyingProgrammaticFrame = true
+            defer { isApplyingProgrammaticFrame = false }
+            setFrame(rect, display: isVisible)
+            if sameSize { layoutCapsuleControls(in: NSRect(origin: .zero, size: rect.size)) }
+        } else if preserveHorizontalCenter || abs(frame.width - targetSize.width) > 0.5 || abs(frame.height - targetSize.height) > 0.5 {
+            applyAnchoredFrame(size: targetSize, preserveHorizontalCenter: preserveHorizontalCenter)
         } else {
             layoutCapsuleControls(in: NSRect(origin: .zero, size: frame.size))
         }
@@ -1502,10 +1650,10 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             : currentFrame.origin.x
         var newOriginY = round(topY - size.height)
 
-        if let activeScreen = self.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(currentFrame) }) {
-            let visible = activeScreen.visibleFrame
+        if let visible = topCenterVisibleFrame ?? (self.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(currentFrame) }))?.visibleFrame {
             if currentFrame.origin != .zero {
-                newOriginX = min(max(newOriginX, visible.minX + 6.0), max(visible.minX + 6.0, visible.maxX - size.width - 6.0))
+                let margin = min(6, (visible.width - size.width) * 0.5)
+                newOriginX = min(max(newOriginX, visible.minX + margin), visible.maxX - size.width - margin)
                 newOriginY = max(visible.minY + 6.0, min(newOriginY, visible.maxY - size.height - 4.0))
             }
         }
@@ -1525,7 +1673,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             return
         }
 
-        let w = max(Self.minimumPanelSize.width, rawBounds.width)
+        let w = rawBounds.width
         let h = max(Self.minimumPanelSize.height, rawBounds.height)
 
         let targetRadius: CGFloat = h > 72.0 ? 16.0 : 20.0
@@ -1534,17 +1682,18 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         }
 
         let metrics = computeHeaderActionMetrics(in: w)
-        orbView.frame = metrics.orbFrame
+        let headerY = expandsUp ? h - 48 : 0
+        orbView.frame = metrics.orbFrame.offsetBy(dx: 0, dy: headerY)
         statusDotView.frame = NSRect(
-            x: metrics.orbFrame.maxX - 7.5,
-            y: metrics.orbFrame.maxY - 7.5,
+            x: orbView.frame.maxX - 7.5,
+            y: orbView.frame.maxY - 7.5,
             width: 6.5,
             height: 6.5
         )
         statusDotView.layer?.cornerRadius = 3.25
         statusDotView.isHidden = false
 
-        let actionBtnY: CGFloat = 10.0
+        let actionBtnY: CGFloat = headerY + 10.0
         stopButton.isHidden = false
         stopButton.frame = NSRect(x: metrics.stopX, y: actionBtnY, width: metrics.btnSize, height: metrics.btnSize)
         stopButton.layer?.cornerRadius = metrics.btnSize * 0.5
@@ -1576,7 +1725,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
         let promptViewportH: CGFloat
         if isDrawerOpen {
-            promptViewportH = min(Self.maxAutoPromptEditorHeight, naturalPromptH)
+            promptViewportH = min(Self.maxAutoPromptEditorHeight, naturalPromptH, max(Self.minPromptEditorHeight, h - 68 - Self.minReplyViewportHeight))
         } else {
             let reservedBottom: CGFloat = showsInlineStatus ? (presentation.result == nil ? 27.0 : 36.0) : 12.0
             let availableForPrompt = max(Self.minPromptEditorHeight, h - topPad - reservedBottom)
@@ -1585,7 +1734,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
         let promptFrame = NSRect(
             x: metrics.editorX,
-            y: topPad,
+            y: expandsUp ? h - 12 - promptViewportH : topPad,
             width: metrics.editorWidth,
             height: promptViewportH
         )
@@ -1606,23 +1755,25 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         promptPlaceholderLabel.isHidden = !showPlaceholder
         promptPlaceholderLabel.frame = NSRect(
             x: metrics.editorX + 1.0,
-            y: topPad,
+            y: promptFrame.minY,
             width: max(60.0, metrics.editorWidth - 4.0),
             height: 20.0
         )
 
         statusLabel.isHidden = !showsInlineStatus
         if showsInlineStatus {
-            let midY = promptFrame.maxY + (presentation.result == nil ? 11 : 16)
-            layoutStatus(statusLabel, from: metrics.editorX, to: w - 11, midY: midY)
+            let offset: CGFloat = presentation.result == nil ? 11 : 16
+            let midY = expandsUp ? h - topPad - promptViewportH - offset : promptFrame.maxY + offset
+            layoutStatus(statusLabel, from: orbOnRight ? 11 : metrics.editorX,
+                         to: orbOnRight ? orbView.frame.minX - 10 : w - 11, midY: midY, resultOnLeft: orbOnRight)
         }
 
         if isDrawerOpen {
-            let dividerY = promptFrame.maxY + 10.0
+            let dividerY = expandsUp ? promptFrame.minY - 12 : promptFrame.maxY + 10
             drawerDividerView.isHidden = false
             drawerDividerView.frame = NSRect(x: 12.0, y: dividerY, width: max(60.0, w - 24.0), height: 1.0)
 
-            let toolbarY = dividerY + 4.0
+            let toolbarY = expandsUp ? 10 : dividerY + 4
             let utilSize: CGFloat = 28.0
             let dismissX = round(w - 12.0 - utilSize)
             dismissReplyButton.isHidden = false
@@ -1643,7 +1794,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
             let replyY = toolbarY + utilSize + 2.0
             let replyWidth = max(80.0, w - 28.0)
-            let replyViewportH = max(Self.minReplyViewportHeight, h - replyY - 10.0)
+            let replyViewportH = max(Self.minReplyViewportHeight, (expandsUp ? dividerY - 4 : h - 10) - replyY)
             let naturalReplyH = measuredReplyNaturalHeight(forWidth: replyWidth)
 
             replyScrollView.isHidden = false
@@ -1684,7 +1835,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         let isExpandedOrbPill = w > Self.miniOrbSize.width + 20.0
         let orbSize: CGFloat = isExpandedOrbPill ? 30.0 : 36.0
         let orbY = round((h - orbSize) * 0.5)
-        let orbX: CGFloat = isExpandedOrbPill ? 8.0 : round((w - orbSize) * 0.5)
+        let orbX: CGFloat = isExpandedOrbPill ? (orbOnRight ? w - 38 : 8) : round((w - orbSize) * 0.5)
         orbView.frame = NSRect(x: orbX, y: orbY, width: orbSize, height: orbSize)
 
         statusDotView.isHidden = false
@@ -1701,26 +1852,27 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         stopButton.isHidden = !presentation.showsStop
         microphoneButton.isHidden = !presentation.showsMicrophone
         for button in [stopButton, microphoneButton] where !button.isHidden {
-            button.frame = NSRect(x: right - 28, y: round(h * 0.5) - 14, width: 28, height: 28)
+            button.frame = NSRect(x: orbOnRight ? w - right : right - 28, y: round(h * 0.5) - 14, width: 28, height: 28)
             button.layer?.cornerRadius = 14
             right -= 34
         }
         statusLabel.isHidden = !presentation.showsTitle
         if presentation.showsTitle {
-            layoutStatus(statusLabel, from: orbView.frame.maxX + 8, to: right, midY: round(h * 0.5))
+            layoutStatus(statusLabel, from: orbOnRight ? w - right : orbView.frame.maxX + 8,
+                         to: orbOnRight ? orbView.frame.minX - 8 : right, midY: round(h * 0.5), resultOnLeft: orbOnRight)
         }
     }
 
-    private func layoutStatus(_ label: NSTextField, from left: CGFloat, to right: CGFloat, midY: CGFloat) {
+    private func layoutStatus(_ label: NSTextField, from left: CGFloat, to right: CGFloat, midY: CGFloat, resultOnLeft: Bool = false) {
         var minX = left
         var maxX = right
-        if !statusIcon.isHidden {
-            statusIcon.frame = NSRect(x: left, y: midY - 7, width: 14, height: 14)
-            minX += 18
-        }
         if !resultButton.isHidden {
-            resultButton.frame = NSRect(x: right - 28, y: midY - 14, width: 28, height: 28)
-            maxX -= 34
+            resultButton.frame = NSRect(x: resultOnLeft ? left : right - 28, y: midY - 14, width: 28, height: 28)
+            if resultOnLeft { minX += 34 } else { maxX -= 34 }
+        }
+        if !statusIcon.isHidden {
+            statusIcon.frame = NSRect(x: minX, y: midY - 7, width: 14, height: 14)
+            minX += 18
         }
         label.frame = NSRect(x: minX, y: midY - 8, width: maxX - minX, height: 16)
     }
@@ -1906,6 +2058,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         drawerHeaderLabel.textColor = presentation.isWarning ? Self.warningStatusTextColor : Self.normalStatusTextColor
         let details = LauncherPresentation.label("查看任务结果", "View task result")
         for field in [statusLabel, drawerHeaderLabel] {
+            field.lineBreakMode = activity.startedAt != nil && presentation.symbol == nil ? .byTruncatingTail : .byTruncatingMiddle
             field.toolTip = presentation.showsTitle ? presentation.title : nil
             field.action = presentation.result != nil ? #selector(showResultDetails) : nil
             field.setAccessibilityRole(presentation.result != nil ? .button : .staticText)

@@ -113,6 +113,7 @@ public final class AgentCursorPanel: NSPanel {
         isPressed: Bool,
         primaryScreenHeight: CGFloat? = nil
     ) {
+        cursorCanvasView.setCursorVisible(true)
         let wasPressed = self.isCursorPressed
         self.currentCursorCGPoint = sanitizePoint(cgPoint)
         self.currentAngleDegrees = angleDegrees.isFinite ? angleDegrees : 0
@@ -130,6 +131,34 @@ public final class AgentCursorPanel: NSPanel {
             tapBurstGeneration += 1
             cursorCanvasView.spawnTapBurst()
         }
+    }
+
+    /// Animate only the two arrow layers. Keep the model point and the executor's next path untouched.
+    public func returnCursor(to orb: CGPoint?, in screen: CGRect, reduceMotion: Bool) {
+        guard activeConfirmation == nil, !isCursorPressed else { return }
+        if reduceMotion {
+            dismissCursor()
+            return
+        }
+        let start = CGPoint(x: frame.midX, y: frame.midY)
+        var destination: CGPoint?
+        if let orb, screen.contains(start), screen.contains(orb),
+           hypot(orb.x - start.x, orb.y - start.y) <= min(640, screen.width * 0.55) {
+            let area = frame.union(frame.offsetBy(dx: orb.x - start.x, dy: orb.y - start.y))
+            setFrame(area, display: false)
+            cursorCanvasView.updateHotspot(CGPoint(x: start.x - area.minX, y: area.maxY - start.y))
+            destination = CGPoint(x: orb.x - area.minX, y: area.maxY - orb.y)
+        }
+        cursorCanvasView.returnCursor(to: destination)
+    }
+
+    public func cancelReturn() {
+        if cursorCanvasView.isReturning { cursorCanvasView.setCursorVisible(false) }
+    }
+
+    public func dismissCursor() {
+        guard activeConfirmation == nil else { return }
+        cursorCanvasView.setCursorVisible(false)
     }
 
     /// Presents an interactive `ConfirmPill` next to the AI cursor (`Tab` / Approve button to approve,
@@ -172,6 +201,7 @@ public final class AgentCursorPanel: NSPanel {
             resolveActiveConfirmation(outcome: .rejected)
         }
 
+        cursorCanvasView.setCursorVisible(true)
         let safeAnchor = sanitizePoint(cgPoint)
         self.currentCursorCGPoint = safeAnchor
         let clampedPillCGRect = computeClampedPillCGRect(
@@ -585,6 +615,7 @@ private final class AgentCursorCanvasView: NSView {
 
     private let cursorShapeLayer = CAShapeLayer()
     private let cursorGlowLayer = CAShapeLayer()
+    private var tapEnds: CFTimeInterval = 0
 
     override var isFlipped: Bool {
         true
@@ -624,7 +655,48 @@ private final class AgentCursorCanvasView: NSView {
         CATransaction.setDisableActions(true)
         cursorGlowLayer.position = newHotspot
         cursorShapeLayer.position = newHotspot
+        for ring in layer?.sublayers ?? [] where ring.animation(forKey: "tapBurst") != nil {
+            ring.position = newHotspot
+        }
         CATransaction.commit()
+    }
+
+    var isReturning: Bool { cursorShapeLayer.animation(forKey: "cursorReturn") != nil }
+
+    func setCursorVisible(_ visible: Bool) {
+        if visible && cursorShapeLayer.opacity == 1 { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for arrow in [cursorShapeLayer, cursorGlowLayer] {
+            arrow.removeAnimation(forKey: "cursorReturn")
+            arrow.opacity = visible ? 1 : 0
+        }
+        CATransaction.commit()
+    }
+
+    func returnCursor(to destination: CGPoint?) {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        var animations = [fade]
+        if let destination {
+            let move = CABasicAnimation(keyPath: "position")
+            move.fromValue = hotspot
+            move.toValue = destination
+            let shrink = CABasicAnimation(keyPath: "transform.scale")
+            shrink.fromValue = 1
+            shrink.toValue = 0.18
+            animations += [move, shrink]
+        }
+        let group = CAAnimationGroup()
+        group.animations = animations
+        group.duration = 0.22
+        group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        group.beginTime = max(tapEnds, CACurrentMediaTime())
+        group.fillMode = .backwards
+        setCursorVisible(false)
+        cursorShapeLayer.add(group, forKey: "cursorReturn")
+        cursorGlowLayer.add(group, forKey: "cursorReturn")
     }
 
     func updateCursorAppearance(angleDegrees: Double, isPressed: Bool) {
@@ -669,6 +741,7 @@ private final class AgentCursorCanvasView: NSView {
         let group = CAAnimationGroup()
         group.animations = [scaleAnim, opacityAnim]
         group.duration = 0.32
+        tapEnds = CACurrentMediaTime() + group.duration
         group.timingFunction = CAMediaTimingFunction(name: .easeOut)
         group.fillMode = .forwards
         group.isRemovedOnCompletion = false

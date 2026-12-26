@@ -505,6 +505,7 @@ public final class SessionCoordinator: ObservableObject {
     private var receiptWindow: (owner: String, lineage: String)?
     private var receiptInspectionID: String?
     private var lastModelCursorCGPoint: CGPoint?
+    private var cursorCommandID: String?
     private var pendingThumbnailPeek: (displayID: UInt32, frame: CapturedScreenFrame?)?
     private var lastEscapeInterruptionUptime: TimeInterval = -.infinity
     private let lastInterruptionScopeLock = OSAllocatedUnfairLock<InterruptionScope?>(initialState: nil)
@@ -1910,7 +1911,10 @@ public final class SessionCoordinator: ObservableObject {
             voiceEngine.flushPlaybackImmediately()
 
         case let .sessionStatus(status, activeTask, receipt):
-            if let activeTask, activeTask != activeTaskDescription { clearReceiptTarget() }
+            if let activeTask, activeTask != activeTaskDescription {
+                clearReceiptTarget()
+                cursorPanel.cancelReturn()
+            }
             interactionStatus = status
             activeTaskDescription = activeTask
             launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt)
@@ -2015,6 +2019,10 @@ public final class SessionCoordinator: ObservableObject {
 
         // 1. Server cancellation handling.
         if payload.op == .cancelled {
+            if payload.commandId == cursorCommandID {
+                cursorCommandID = nil
+                cursorPanel.dismissCursor()
+            }
             if payload.commandId == receiptAction?.id { clearReceiptTarget() }
             authorizedOpens.removeAll { $0.commandId == payload.commandId }
             if case let .confirm(confirmId, _, _, _) = payload.action {
@@ -2608,6 +2616,7 @@ public final class SessionCoordinator: ObservableObject {
                 completedStreamIDs.insert(id)
                 if let interruption = stream.interruption { result = interruption }
                 if isSessionActive {
+                    finishCursor(for: id, action: .type, status: result.0)
                     if result.0 == .ok { recordReceiptAction(id, .type(text: literal, point: point)) }
                     sendOutboundAsync(.commandResult(CommandResultPayload(
                         commandId: id, status: result.0, detail: result.1,
@@ -2680,6 +2689,7 @@ public final class SessionCoordinator: ObservableObject {
                             didType: { character in sent.withLock { $0.append(character) } }
                         ) { [weak self] position, angle, pressed in
                             guard let self else { return }
+                            self.cursorCommandID = id
                             self.lastModelCursorCGPoint = position
                             self.ensureCursorPanelVisible()
                             self.cursorPanel.updateCursor(cgPoint: position, angleDegrees: angle, isPressed: pressed)
@@ -2922,6 +2932,7 @@ public final class SessionCoordinator: ObservableObject {
                   try await DesktopActionExecutor.$requiredTarget.withValue(target) {
                     try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
                         guard let self else { return }
+                        self.cursorCommandID = commandId
                         self.lastModelCursorCGPoint = point
                         self.cursorPanel.updateCursor(
                             cgPoint: point,
@@ -2967,6 +2978,7 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
         guard isSessionActive else { return }
+        finishCursor(for: commandId, action: action.kind, status: status)
         if status == .ok && (action.kind == .type || action.kind == .click) {
             recordReceiptAction(commandId, action, verifiedFieldID: readback?.withLock { $0 })
         }
@@ -3005,6 +3017,8 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func cancelAllInFlightCommandTasks(except preservedID: String? = nil, keepVisibleReceipt: Bool = false) {
+        cursorCommandID = nil
+        cursorPanel.dismissCursor()
         if !keepVisibleReceipt { clearReceiptTarget() }
         authorizedOpens.removeAll()
         interruptStream(.cancelledByUser, "Interrupted preview.")
@@ -3314,6 +3328,20 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func finishCursor(for commandID: String, action: DesktopActionKind, status: CommandResultStatus) {
+        guard cursorCommandID == commandID else { return }
+        cursorCommandID = nil
+        guard status == .ok else {
+            cursorPanel.dismissCursor()
+            return
+        }
+        // Explicit pointing, orientation and held input stay in place.
+        guard action != .move, action != .angle, action != .hold else { return }
+        let visible = launcherPanel.isVisible && !launcherPanel.ignoresMouseEvents && !launcherPanel.orbView.isHidden
+        cursorPanel.returnCursor(to: visible ? launcherPanel.orbCenter : nil,
+                                 in: launcherPanel.screen?.frame ?? .zero, reduceMotion: launcherPanel.reduceMotion())
+    }
+
     private func ensureCursorPanelVisible() {
         if !cursorPanel.isVisible {
             cursorPanel.orderFrontRegardless()
@@ -3354,7 +3382,12 @@ public final class SessionCoordinator: ObservableObject {
         }
         launcherPanel.onDismissTaskReceipt = { [weak self] in self?.clearReceiptTarget() }
         annotationOverlay.onClearAll = { [weak self] in self?.clearReceiptTarget() }
+        composerFlight.onMotionInterrupted = { [weak self] name in
+            self?.cursorPanel.cancelReturn()
+            if name == NSApplication.didChangeScreenParametersNotification { self?.clearReceiptTarget() }
+        }
         launcherPanel.onWindowVisibilityChanged = { [weak self] in
+            if self?.launcherPanel.isVisible != true { self?.cursorPanel.cancelReturn() }
             self?.refreshExcludedWindowsIfNeeded()
             self?.refreshFocusRouting()
         }
