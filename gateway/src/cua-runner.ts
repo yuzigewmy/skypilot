@@ -10,7 +10,7 @@ import { observePostAction, type ObservationResult, type ObservationTarget } fro
 import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
-import { browserForBundleId } from "./instant-router.js";
+import { browserForBundleId, isDesktopActionRequest } from "./instant-router.js";
 import { launchMacApplication, launchMacUrl, resolveMacOpen, supportsAuthorizeOpen } from "./macos-open.js";
 import {
   isSymbolicHotkey,
@@ -1015,6 +1015,14 @@ function isBrowser(frame: RecordedFrame, tree?: string): boolean {
     /^TREE:\nAX(?:Window|Application) "(?:Safari|Google Chrome|Firefox|Microsoft Edge|Brave Browser|Arc)\b/i.test(tree ?? "");
 }
 
+function currentPullRequest(tree: string): string | undefined {
+  // Only browser chrome or the page title can identify a destination. Links and form values belong to the document.
+  const chrome = tree.split(/^\s*AXWebArea\b/m, 1)[0]!;
+  const address = chrome.match(/^\s*AX(?:TextField|ComboBox|SearchField) "(?:Address(?: Bar| and Search Bar)?|Location|Smart Search Field|Search or enter website name|地址栏|智能搜索栏)" value="([^"]+)"/im)?.[1];
+  if (address) return address.split(/[?#]/, 1)[0]?.match(/\/pull\/(\d+)(?:\/|$)/)?.[1];
+  return tree.match(/^\s*AX(?:Window|WebArea) "[^"\n]*\b(?:PR|pull request)\s*#(\d+)\b/im)?.[1];
+}
+
 function browserChanges(before: string, after: string, point?: NormalizedPoint): string[] {
   const hints: string[] = [];
   const address = (tree: string) => tree.match(/^\s*AX(?:TextField|ComboBox|SearchField)\b[^\n]*(?:address|location|smart search|search or enter|地址|网址|智能搜索|url)[^\n]*value="([^"]+)"/im)?.[1];
@@ -1194,10 +1202,34 @@ export interface CuaRunnerOptions {
   autoInspectOnStart?: boolean;
 }
 
+export interface TaskReceipt {
+  kind: "success" | "info" | "paused" | "error";
+  text: string;
+  commandId?: string;
+}
+
+function actionReceipt(action: DesktopAction, commandId: string, clickOnly: boolean): TaskReceipt | undefined {
+  switch (action.kind) {
+    case "click":
+    case "double_click":
+    case "right_click":
+      return { kind: clickOnly ? "success" : "info", text: "已点击" };
+    case "type":
+      return { kind: "info", text: action.pressEnter ? "已输入，已按回车" : "已填写，尚未提交", commandId };
+    case "hotkey":
+      return { kind: "info", text: action.keys.some(key => /^(?:enter|return)$/i.test(key)) ? "已按回车" : "已按快捷键" };
+    case "drag":
+      return { kind: "info", text: "已拖动" };
+    case "scroll":
+      return { kind: "info", text: "已滚动" };
+  }
+}
+
 export interface CuaRunOutcome extends Record<string, unknown> {
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
   reason?: "post_action_frame_timeout";
   summary: string;
+  receipt?: TaskReceipt;
   stepsExecuted: number;
   skippedStaleCount: number;
 }
@@ -1469,6 +1501,29 @@ export class CuaRunner {
       let guiActionsExecuted = 0;
       let consecutiveMemoryOnlyTurns = 0;
       let consecutiveRefusals = 0;
+      let progress: TaskReceipt | undefined;
+      let failure: TaskReceipt | undefined;
+      const progressSummary = () => [progress?.text, failure?.text].filter(Boolean).join("。") || "未执行桌面操作";
+      const hasFollowUp = /[，,；;]|然后|再|并|提交|发送|\b(?:then|and|submit|send)\b/i.test(params.goal);
+      const clickOnly = !hasFollowUp && !/打开|\bopen\b/i.test(params.goal) &&
+        /^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/i.test(params.goal.trim());
+      const requestedPR = params.goal.match(/\b(?:PR|pull request)\b(?:\s*#?\s*(\d+)\b)?/i);
+      let reportActionOnly = clickOnly || !!requestedPR ||
+        /页面|网页|链接|搜索结果|提交|发送|回车|https?:\/\/|\b(?:page|website|link|result|submit|send)\b/i.test(params.goal) ||
+        (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(params.goal));
+      const finish = (reply?: string): CuaRunOutcome => {
+        const counts = { stepsExecuted, skippedStaleCount };
+        if (routine) return { status: "ok", summary: routine.finish(), ...counts };
+        if (failure) return { status: "error", summary: progressSummary(), receipt: failure, ...counts };
+        if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(params.goal)) {
+          // A completed model turn can be a no-op, including an already populated field.
+          const summary = "未执行桌面操作";
+          return { status: "ok", summary, receipt: { kind: "info", text: summary }, ...counts };
+        }
+        const summary = progress && reportActionOnly ? progress.text : reply ?? progress?.text ??
+          (guiActionsExecuted ? "桌面操作已结束" : "未执行桌面操作");
+        return { status: "ok", summary, ...(progress && { receipt: progress }), ...counts };
+      };
 
       checkVisual?.();
       let initialAxSnapshot: string | undefined;
@@ -1479,6 +1534,7 @@ export class CuaRunner {
       let axTree: string | undefined;
       let lastAXText: string | undefined;
       let observedAX = false;
+      let checkBrowser = false;
       const observeAX = (text?: string) => {
         if (!text) return;
         observedAX = true;
@@ -1486,6 +1542,12 @@ export class CuaRunner {
         if (visual) lastAXText = text;
         // The client's canonical baseline excludes focus and selection footers.
         const tree = text.split(/\n(?:The focused UI element is |Selected text: )/, 1)[0];
+        if (checkBrowser && requestedPR && axTree && tree?.startsWith("TREE:") && tree !== axTree && isBrowser(basisFrame, tree)) {
+          const id = currentPullRequest(tree);
+          if (id && (!requestedPR[1] || id === requestedPR[1]) && currentPullRequest(axTree) !== id) {
+            progress = { kind: hasFollowUp ? "info" : "success", text: `已打开 PR #${id}` };
+          }
+        }
         if (text.startsWith("DIFF:") || (axTree && tree !== axTree)) clicks.length = 0;
         axTree = text.startsWith("TREE:") ? tree : undefined;
       };
@@ -1558,7 +1620,7 @@ export class CuaRunner {
         const revision = this.fence.getLatestNackRevision();
         const attempt = recovery?.begin(basisFrame, revision, this.ax.current(basisFrame));
         let accepted = false;
-        const expired = () => visual && (accepted || this.activeAbortController !== abortController);
+        const expired = () => accepted || this.activeAbortController !== abortController;
         let guard: (() => void) | undefined;
         let candidate: PreparedFirst | null | undefined;
         const pending = this.adapter.nextTurn({
@@ -1732,12 +1794,7 @@ export class CuaRunner {
           };
         }
         if (!refused && turn.calls.length === 0) {
-          return {
-            status: "ok",
-            summary: routine?.finish() ?? turn.outputText ?? `Completed desktop automation for: ${params.goal}`,
-            stepsExecuted,
-            skippedStaleCount,
-          };
+          return finish(turn.outputText);
         }
 
         const functionResults: CuaFunctionResult[] = [];
@@ -1759,7 +1816,7 @@ export class CuaRunner {
           needsNewFrame = false;
         };
         const feedback: string[] = [];
-        let checkBrowser = false;
+        checkBrowser = false;
         let browserClick: NormalizedPoint | undefined;
         let changedAX = false;
         let checkLayout = false;
@@ -1803,7 +1860,13 @@ export class CuaRunner {
           return result;
         };
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
-        let lastExecutedIntent: string | undefined;
+        let failedTarget: "window" | "field" | undefined;
+        const failedWrite = (kind: DesktopAction["kind"]) => {
+          failedTarget = kind === "authorize_open" ? "window" : "field";
+          failure = kind === "type" && this.partialTypedText
+            ? { kind: "paused", text: "仅输入了部分内容" }
+            : { kind: "error", text: kind === "authorize_open" ? "未能打开" : kind === "type" ? "未能输入" : "操作未完成" };
+        };
 
         for (const [callIndex, call] of turn.calls.entries()) {
           const ordinal = localRoutineStep === undefined ? callIndex : undefined;
@@ -1834,11 +1897,6 @@ export class CuaRunner {
           }
 
           if (call.name === "vfs_memory" || call.name === "manage_task") {
-            const intent =
-              typeof call.args.intent === "string" &&
-              call.args.intent.trim().length > 0
-                ? call.args.intent.trim()
-                : undefined;
             if (!this.taskStore) {
               allCallsSucceeded = false;
               terminalDoneRequested = false;
@@ -1864,7 +1922,6 @@ export class CuaRunner {
                   ? executeVfsMemoryToolCall(this.taskStore, call.args)
                   : executeManageTaskToolCall(this.taskStore, call.args);
               stepsExecuted += 1;
-              lastExecutedIntent = intent ?? lastExecutedIntent;
               recentConfirmedCommands.push(
                 `${call.name}(${String(call.args.action ?? "")}) [ok]`,
               );
@@ -1895,8 +1952,6 @@ export class CuaRunner {
             const appName =
               typeof call.args.appName === "string" ? call.args.appName.trim() : "";
             const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
-            const intent =
-              typeof call.args.intent === "string" ? call.args.intent.trim() : undefined;
             try {
               recovery?.checkActive();
               recovery?.dispatchedWrite();
@@ -1927,7 +1982,10 @@ export class CuaRunner {
               clicks.length = 0;
               checkBrowser = url.length > 0;
               observedAX = false;
-              lastExecutedIntent = intent ?? lastExecutedIntent;
+              failedTarget = undefined;
+              if (allCallsSucceeded) failure = undefined;
+              reportActionOnly = true;
+              progress = { kind: "info", text: url ? "已请求打开页面" : `已请求打开${appName}` };
               terminalDoneRequested = call.args.done === true;
               recentConfirmedCommands.push(
                 `open_application_or_url(${[appName, url].filter(Boolean).join(", ")}) [ok]`,
@@ -1939,6 +1997,7 @@ export class CuaRunner {
               });
             } catch (err) {
               if (checkStream) signal.throwIfAborted();
+              failedWrite("authorize_open");
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({
@@ -1983,6 +2042,16 @@ export class CuaRunner {
             };
           }
 
+          // A fresh click can select another field, but a failed launch leaves the entire window untrusted.
+          if (failedTarget && mapped.actions.some(action => failedTarget === "window" ? isMutatingAction(action) :
+              action.kind === "type" || action.kind === "hotkey" || action.kind === "hold")) {
+            functionResults.push({
+              callId: call.id, name: call.name, isError: true,
+              result: { status: "error", detail: "Not executed because the preceding action failed." },
+            });
+            continue;
+          }
+
           if (preview) {
             const first = mapped.actions[0];
             const start = preview.action;
@@ -1999,6 +2068,8 @@ export class CuaRunner {
           }
 
           if (mapped.unsupportedReason) {
+            if (call.name.trim() === "open_application_or_url") failedWrite("authorize_open");
+            else if (!failedTarget && ["type", "type_text_at"].includes(call.name.trim())) failedWrite("type");
             allCallsSucceeded = false;
             terminalDoneRequested = false;
             functionResults.push({
@@ -2271,6 +2342,9 @@ export class CuaRunner {
               // Dispatch invalidates the shared index synchronously. A later Live update owns its snapshot.
               if (observe) axRevision = this.ax.currentRevision;
               execResult = await pending;
+              if (!signal.aborted && action.kind === "type" && execResult.partialTypedText !== undefined) {
+                this.partialTypedText = execResult.partialTypedText;
+              }
             }
 
             // A late receipt can still require cleanup, but cannot replace the new owner's frame fence.
@@ -2338,6 +2412,13 @@ export class CuaRunner {
                 break;
               } else {
                 cursorPosition = cursorAfterDesktopAction(action, cursorPosition, basisFrame);
+                if (action.kind === "click" || action.kind === "double_click") failedTarget = undefined;
+                const result = actionReceipt(action, execResult.commandId, clickOnly);
+                if (result) {
+                  progress = result;
+                  if (allCallsSucceeded) failure = undefined;
+                  if (userConfirmedCall || action.kind === "hotkey" || action.kind === "type") reportActionOnly = true;
+                }
                 if (isMutatingAction(action) && action.kind !== "move") {
                   performedMutatingGuiAction = true;
                 }
@@ -2380,10 +2461,11 @@ export class CuaRunner {
             if (stale) return stale;
           }
           if (callStatus === "ok") {
-            lastExecutedIntent = mapped.intent ?? lastExecutedIntent;
             terminalDoneRequested =
               callNewDisplayGeneration === undefined && mapped.isTerminalDone === true;
           } else {
+            const action = mapped.actions[0];
+            if (callStatus === "error" && action && isMutatingAction(action) && !sawStaleThisTurn) failedWrite(action.kind);
             allCallsSucceeded = false;
             terminalDoneRequested = false;
           }
@@ -2408,7 +2490,7 @@ export class CuaRunner {
         }
 
         recovery?.finishBatch();
-        if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) {
+        if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined || !allCallsSucceeded) {
           await releaseHeldInputs();
         }
 
@@ -2436,14 +2518,7 @@ export class CuaRunner {
           allCallsSucceeded &&
           terminalDoneRequested
         ) {
-          return {
-            status: "ok",
-            summary: routine?.finish() ?? (lastExecutedIntent
-              ? `Completed: ${lastExecutedIntent}`
-              : `Completed desktop automation for: ${params.goal}`),
-            stepsExecuted,
-            skippedStaleCount,
-          };
+          return finish();
         }
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
@@ -2641,23 +2716,11 @@ export class CuaRunner {
       }
 
       if (routine) throw new Error("Routine stopped before completion.");
-      if (
-        guiActionsExecuted === 0 &&
-        (!turn.outputText || turn.outputText.trim().length === 0)
-      ) {
-        return {
-          status: "error",
-          summary: `Exhausted step limit (${maxSteps}) without executing any GUI actions for: ${params.goal}`,
-          stepsExecuted,
-          skippedStaleCount,
-        };
-      }
-
+      const summary = `已达步数上限（${maxSteps}），${progressSummary()}`;
       return {
-        status: "ok",
-        summary:
-          turn.outputText ??
-          `Reached step limit (${maxSteps}) while automating: ${params.goal}`,
+        status: failure || guiActionsExecuted === 0 ? "error" : "ok",
+        summary,
+        receipt: { kind: "paused", text: summary },
         stepsExecuted,
         skippedStaleCount,
       };

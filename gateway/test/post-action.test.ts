@@ -25,6 +25,9 @@ async function run(
   reply: (action: DesktopAction, actionIndex: number, fence: CausalFrameFence) => Partial<CommandResultEnvelope> = () => ({}),
   initial: RecordedFrame = frame,
   visualOverlap = false,
+  goal = "Test post-action observations",
+  outputText?: string,
+  maxSteps?: number,
 ) {
   const fence = new CausalFrameFence();
   fence.recordFrame(initial);
@@ -37,7 +40,7 @@ async function run(
     adapter: { modelName: "test", async nextTurn(request) {
       const calls = turns[requests.length] ?? [];
       requests.push(request);
-      return { interactionId: String(requests.length), calls };
+      return { interactionId: String(requests.length), calls, outputText };
     } },
     callbacks: {
       dispatchAndAwaitResult: async ({ action }) => {
@@ -48,11 +51,180 @@ async function run(
       dispatchConfirmAndAwaitDecision: async () => "approved",
     },
   });
-  const outcome = await runner.run({ goal: "Test post-action observations" });
+  const outcome = await runner.run({ goal, maxSteps });
   return { requests, outcome, actions, count };
 }
 
 describe("post-action observations", () => {
+  it.each([false, true])("skipsDependentWritesAfterFailedClick (explicit release=%s)", async explicit => {
+    const calls = [call("hold", { x: 10, y: 20, keys: ["Shift"] }), click(), inspect,
+      call("type", { text: "上海" }), call("press_key", { key: "Enter", done: true }),
+      ...(explicit ? [call("release")] : [])];
+    const { actions, requests, outcome } = await run([calls], action =>
+      action.kind === "click" ? { status: "error", detail: "target_disabled" } : {});
+    expect(actions.map(a => a.kind)).toEqual(["inspect", "hold", "click", "inspect", "release"]);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.promptMetadata).toContain("Held modifiers: none");
+    expect(requests[1]?.functionResults?.map(r => r.callId)).toEqual(calls.map(c => c.id));
+    expect(requests[1]?.functionResults?.map(r => r.result.status)).toEqual([
+      "ok", "error", "ok", "error", "error", ...(explicit ? ["ok"] : []),
+    ]);
+    expect(requests[1]?.functionResults?.slice(3, 5)).toMatchObject([
+      { isError: true, result: { detail: expect.stringMatching(/not executed/i) } },
+      { isError: true, result: { detail: expect.stringMatching(/not executed/i) } },
+    ]);
+    expect(outcome).toMatchObject({ status: "error", skippedStaleCount: 0, receipt: { kind: "error" } });
+  });
+
+  it("openErrorCannotTypeIntoOldWindow", async () => {
+    const launch = vi.spyOn(macOpen, "launchMacApplication").mockRejectedValue(new Error("missing"));
+    try {
+      const calls = [call("open_application_or_url", { appName: "Maps" }), call("take_screenshot"),
+        click(), call("type_text_at", { x: 50, y: 90, text: "上海" }), call("hotkey", { keys: ["Return"] })];
+      const { actions, requests, outcome } = await run([calls]);
+      expect(launch).toHaveBeenCalledExactlyOnceWith("Maps");
+      expect(actions.map(a => a.kind)).toEqual(["inspect", "authorize_open"]);
+      expect(requests[1]?.functionResults?.map(r => [r.callId, r.result.status])).toEqual(
+        calls.map(c => [c.id, c.name === "take_screenshot" ? "ok" : "error"]),
+      );
+      expect(outcome).toMatchObject({ status: "error", stepsExecuted: 0, receipt: { kind: "error" } });
+    } finally {
+      launch.mockRestore();
+    }
+  });
+
+  it("keeps a failed window blocked across a malformed typing call", async () => {
+    const { actions, requests } = await run([[call("open_application_or_url", { appName: "Maps" }),
+      call("type", { x: 12 }), click(), call("press_key", { key: "Enter" })]],
+      action => action.kind === "authorize_open" ? { status: "error" } : {});
+    expect(actions.map(a => a.kind)).toEqual(["inspect", "authorize_open"]);
+    expect(requests[1]?.functionResults?.map(r => r.result.status)).toEqual(["error", "error", "error", "error"]);
+  });
+
+  it("rejects a malformed open name before typing into the old window", async () => {
+    const calls = [call("open_application_or_url ", { appName: "Maps" }), call("type", { text: "上海" }),
+      call("press_key", { key: "Enter" })];
+    const { actions, requests, outcome } = await run([calls], action =>
+      action.kind === "authorize_open" ? { status: "error" } : {});
+    expect(actions.map(a => a.kind)).toEqual(["inspect"]);
+    expect(requests[1]?.functionResults?.map(r => [r.callId, r.result.status])).toEqual(
+      calls.map(c => [c.id, "error"]),
+    );
+    expect(outcome.status).toBe("error");
+  });
+
+  it("keeps an independent click and input on its newly selected field", async () => {
+    const { actions, requests } = await run([[click(), call("type", { text: "skip" }),
+      { ...click(700), id: "other" }, { ...call("type", { text: "keep" }), id: "second" }]],
+      (action, i) => action.kind === "click" && i === 1 ? { status: "error" } : {});
+    expect(actions.map(a => a.kind === "type" ? a.text : a.kind)).toEqual(["inspect", "click", "click", "keep"]);
+    expect(requests[1]?.functionResults?.map(r => r.result.status)).toEqual(["error", "error", "ok", "ok"]);
+  });
+
+  it.each([call("type", { text: "上海" }), call("type", { x: 4 }), call("type ", { x: 4 })])(
+    "skips Enter after a rejected typing operation (%j)", async type => {
+      const { actions, requests, outcome } = await run([[type, call("hotkey", { keys: ["Return"] })]],
+        action => action.kind === "type" ? { status: "error" } : {});
+      expect(actions.map(a => a.kind)).toEqual(type.args.text ? ["inspect", "type"] : ["inspect"]);
+      expect(requests[1]?.functionResults?.map(r => [r.callId, r.result.status])).toEqual([
+        [type.id, "error"], ["hotkey", "error"],
+      ]);
+      expect(outcome.status).toBe("error");
+    },
+  );
+
+  it("keeps partial input progress without sending Enter or echoing text in the receipt", async () => {
+    const { actions, outcome, requests } = await run([[call("type", { text: "上海" }), call("press_key", { key: "Enter" })]],
+      action => action.kind === "type" ? { status: "error", partialTypedText: "上" } : {});
+    expect(actions.map(a => a.kind)).toEqual(["inspect", "type"]);
+    expect(requests[1]?.promptMetadata).toContain('partialTypedText="上"');
+    expect(outcome).toMatchObject({ status: "error", receipt: { kind: "paused", text: expect.stringContaining("部分") } });
+    expect(JSON.stringify(outcome)).not.toContain("上");
+  });
+
+  it.each([false, true])("reports input and Enter separately from submission (enter=%s)", async press_enter => {
+    const { outcome, requests } = await run([[call("type", { text: "上海", press_enter, intent: "已提交", done: true })]]);
+    expect(requests).toHaveLength(1);
+    expect(outcome).toMatchObject({ status: "ok", receipt: { commandId: "c" } });
+    expect(outcome.summary).toContain(press_enter ? "已按回车" : "未提交");
+    expect(JSON.stringify(outcome)).not.toMatch(/已提交|上海/);
+  });
+
+  it.each([1, 2])("preserves a completed edit when the subsequent Enter fails (maxSteps=%i)", async maxSteps => {
+    const { outcome } = await run([[call("type", { text: "上海" }), call("press_key", { key: "Enter" })]],
+      action => action.kind === "hotkey" ? { status: "error" } : {}, frame, false, "填写并提交", "已提交", maxSteps);
+    expect(outcome.status).toBe("error");
+    if (maxSteps === 1) expect(outcome.summary).toContain("步数上限");
+    expect(outcome.summary).toContain("已填写");
+    expect(outcome.summary).toContain("未提交");
+    expect(JSON.stringify(outcome)).not.toMatch(/已提交|上海/);
+  });
+
+  it.each([
+    ["在搜索框中输入上海", call("type", { text: "上海", press_enter: false }), "已提交上海", "已填写，尚未提交"],
+    ["输入上海", call("type", { text: "上海" }), "已提交上海", "已填写，尚未提交"],
+    ["填写上海", call("type", { text: "上海", press_enter: false }), "已提交上海", "已填写，尚未提交"],
+    ["点击设置", click(), "已打开设置", "已点击"],
+  ] as const)("keeps a clear action request grounded despite an inaccurate final reply (%s)", async (goal, action, reply, text) => {
+    const { outcome } = await run([[action]], undefined, frame, false, goal, reply);
+    expect(outcome).toMatchObject({ status: "ok", summary: text, receipt: { text } });
+  });
+
+  it("does not count editing the address bar as navigating to a PR", async () => {
+    const browser = { ...frame, frontmostBundleId: "com.apple.Safari" };
+    const url = "https://example.test/x/pull/957";
+    const { actions, outcome } = await run([[call("type", { text: url, press_enter: false }), inspect]],
+      (action, i) => action.kind === "inspect" ? {
+        axSnapshot: 'TREE:\nAXWindow "Safari"\n  AXTextField "Address" value="' + (i ? url : "https://example.test/x/pulls") + '"',
+      } : {}, browser, false, "打开 PR #957", "已打开 PR #957");
+    expect(actions.map(a => a.kind)).toEqual(["inspect", "type", "inspect"]);
+    expect(outcome).toMatchObject({ summary: "已填写，尚未提交", receipt: { kind: "info", commandId: "c" } });
+  });
+
+  it("treats a verified open as progress when another action is required", async () => {
+    const { outcome } = await run([[click(), inspect]], (action, i) => action.kind === "inspect" ? {
+      axSnapshot: i ? 'TREE:\nAXWindow "Update · Pull Request #957"' : 'TREE:\nAXWindow "Safari"',
+    } : {}, { ...frame, frontmostBundleId: "com.apple.Safari" }, false, "打开 PR #957 后提交评论", "已提交评论");
+    expect(outcome).toMatchObject({ summary: "已打开 PR #957", receipt: { kind: "info", text: "已打开 PR #957" } });
+  });
+
+  it.each(["打开第一个搜索结果", "Open the page"])("limits a final model reply to the observed action for %s", async goal => {
+    const { outcome } = await run([[click()]], undefined, frame, false, goal, "已打开页面");
+    expect(outcome).toMatchObject({ summary: "已点击", receipt: { kind: "info", text: "已点击" } });
+  });
+
+  it.each([
+    ['AXLink "PR #957"', false],
+    ['AXTextField "Image URL" value="https://example.test/private/pull/957"', false],
+    ['AXWebArea "List"\n  AXTextField "Address" value="https://example.test/private/pull/957"', false],
+    ['AXWindow "Update · Pull Request #957"', true],
+  ] as const)("only accepts a newly observed page title, not link or field content (%s)", async (node, verified) => {
+    const browser = { ...frame, frontmostBundleId: "com.apple.Safari" };
+    const { outcome } = await run([[click()]], (action, i, fence) => {
+      if (action.kind === "inspect") return { axSnapshot: "TREE:\n" + (i ? node : 'AXWindow "Safari"') };
+      fence.recordFrame({ ...browser, frameId: 2, captureNtpMs: 201, sentAtNtpMs: 210 });
+      return { actionCompletedAtNtpMs: 200 };
+    }, browser, false, "打开第一个 PR", "已打开 PR #42");
+    expect(outcome.summary).toBe(verified ? "已打开 PR #957" : "已点击");
+  });
+
+  it.each(["pull/957", "pull/9570", "issues/957"])("uses the already observed page identifier for %s", async path => {
+    const browser = { ...frame, frontmostBundleId: "com.apple.Safari" };
+    const { actions, requests, outcome } = await run([[click()]], (action, i, fence) => {
+      if (action.kind === "inspect") return {
+        axSnapshot: 'TREE:\nAXWindow "Safari"\n  AXTextField "Address" value="https://example.test/private/' +
+          (i ? path : "pulls") + '"',
+      };
+      fence.recordFrame({ ...browser, frameId: 2, captureNtpMs: 201, sentAtNtpMs: 210 });
+      return { actionCompletedAtNtpMs: 200 };
+    }, browser, false, "打开 PR #957");
+    expect(actions.map(a => a.kind)).toEqual(["inspect", "click", "inspect"]);
+    expect(requests).toHaveLength(2);
+    expect(outcome).toMatchObject({ receipt: path === "pull/957"
+      ? { kind: "success", text: "已打开 PR #957" } : { kind: "info", text: "已点击" } });
+    expect(JSON.stringify(outcome)).not.toContain("private");
+  });
+
   it("preserves client timing and reticle fields on the wire", () => {
     const sent = { type: "media.frame", ...frame };
     const result = {

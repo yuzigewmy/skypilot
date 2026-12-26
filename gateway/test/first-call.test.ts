@@ -33,6 +33,38 @@ const done = "data: [DONE]\n\n";
 
 afterEach(() => { vi.restoreAllMocks(); });
 
+it.each(["如何打开地图？", "打开地图"])("distinguishes a zero-tool answer from an unexecuted request (%s)", async goal => {
+  const fence = new CausalFrameFence();
+  fence.recordFrame(frame);
+  const outputText = goal.endsWith("？") ? "可以使用聚焦搜索。" : "已打开地图";
+  const nextTurn = vi.fn(async () => ({ interactionId: "answer", calls: [], outputText }));
+  const runner = new CuaRunner({ fence, adapter: { modelName: "test", nextTurn }, callbacks: {
+    dispatchAndAwaitResult: vi.fn(), dispatchConfirmAndAwaitDecision: vi.fn(),
+  } });
+  const outcome = await runner.run({ goal });
+  expect(nextTurn).toHaveBeenCalledOnce();
+  expect(outcome.stepsExecuted).toBe(0);
+  if (goal.endsWith("？")) {
+    expect(outcome).toMatchObject({ status: "ok", summary: outputText });
+    expect(outcome.receipt).toBeUndefined();
+  } else {
+    expect(outcome).toMatchObject({ status: "ok", receipt: { kind: "info" } });
+    expect(outcome.summary).toContain("未执行");
+    expect(outcome.summary).not.toContain(outputText);
+  }
+});
+
+it("reports progress at the step limit even if the model predicts success", async () => {
+  const d = stream();
+  await d.push(event({ content: "已打开并提交" }) + tool({ ...click, args: { ...click.args, done: false } }));
+  const outcome = await d.finish();
+  expect(d.history).toHaveLength(1);
+  expect(outcome).toMatchObject({ stepsExecuted: 1, receipt: { kind: "paused" } });
+  expect(outcome.summary).toContain("步数上限");
+  expect(outcome.summary).toContain("已点击");
+  expect(outcome.summary).not.toContain("已打开并提交");
+});
+
 function stream(options: {
   execution?: ExecutionPolicy;
   credit?: boolean;

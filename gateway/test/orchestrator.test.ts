@@ -769,6 +769,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           } else {
             expect(live.toolResponses.flat()).toHaveLength(1);
             expect(live.toolResponses[0]![0]!.response.status === "ok").toBe(mode === "retry");
+            expect(live.toolResponses[0]![0]!.response).not.toHaveProperty("receipt");
           }
           expect(client.drainReceived().filter(m => m.type === "command.dispatch" && m.op !== "cancelled")).toEqual([]);
         } finally {
@@ -2654,7 +2655,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     await waitForCondition(() => liveAdapter.toolResponses.length === 2);
     expect(liveAdapter.toolResponses[1]?.[0]?.response).toMatchObject({
       status: "ok",
-      summary: "Invoice deleted after confirmation.",
+      summary: "已点击",
     });
 
     await client.close();
@@ -3430,7 +3431,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     await waitForCondition(() => liveAdapter.toolResponses.length === 1);
     expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
       status: "ok",
-      summary: "Wire authorized and completed.",
+      summary: "已点击",
     });
 
     // Run 2: safety_decision.decision === "block" -> immediately blocked_safety with zero dispatches
@@ -3583,7 +3584,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     await waitForCondition(() => liveAdapter.toolResponses.length === 1);
     expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
       status: "ok",
-      summary: "Deleted relocated row.",
+      summary: "已点击",
       skippedStaleCount: 1,
     });
 

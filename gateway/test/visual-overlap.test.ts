@@ -367,6 +367,37 @@ it.each(["wait", "release", "legacy", "annotation"])("keeps layout invalidation 
   expect(d.commands).not.toContain("type");
 });
 
+it.each([false, true])("drops a late typing preview after a failed click (visualOverlap=%s)", async visualOverlap => {
+  const fence = new CausalFrameFence();
+  fence.recordFrame(basis);
+  const turns: CuaTurnRequest[] = [];
+  const effects: string[] = [];
+  const runner = new CuaRunner({
+    fence, execution: { visualOverlap },
+    adapter: { modelName: "fake", async nextTurn(request) {
+      turns.push(request);
+      if (turns.length === 1) return { interactionId: "first", calls: [click] };
+      const action = { kind: "type", text: "", clearFirst: false, pressEnter: false } as const;
+      turns[0]!.onToolPreview!({ op: "begin", action });
+      turns[0]!.onToolPreview!({ op: "delta", action: { ...action, text: "late" } });
+      return { interactionId: "second", calls: [], outputText: "已填写" };
+    } },
+    callbacks: {
+      updatePreview: (_, op) => effects.push(op),
+      dispatchAndAwaitResult: async ({ action }) => {
+        effects.push(action.kind);
+        return ok("failed", { status: "error" });
+      },
+      dispatchConfirmAndAwaitDecision: async () => "approved",
+    },
+  });
+  const result = await runner.run({ goal: "填写上海" });
+  expect(effects).toEqual(["click"]);
+  expect(turns).toHaveLength(2);
+  expect(result.status).toBe("error");
+  expect(result.summary).not.toContain("已填写");
+});
+
 it("ignores callbacks from an accepted attempt while settling", async () => {
   const d = browser();
   const result = d.start();

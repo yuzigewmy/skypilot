@@ -1647,7 +1647,7 @@ class GatewaySessionConnection {
         }, toolEntry.timing);
         this.activeAutomationPromise = taskPromise;
         try {
-          const outcome = await taskPromise;
+          const { receipt: _receipt, ...outcome } = await taskPromise;
 
           if (canSendToolResponse()) {
             await this.supervisor.sendToolResponse([

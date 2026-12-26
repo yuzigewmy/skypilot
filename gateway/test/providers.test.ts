@@ -899,7 +899,8 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(outcome).toMatchObject({
       status: "ok",
       stepsExecuted: 1,
-      summary: "Completed: Click Settings button",
+      summary: "已点击",
+      receipt: { kind: "success", text: "已点击" },
     });
 
     expect(resolveLiveProvider({})).toMatchObject({
@@ -920,6 +921,32 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     const port = await handle.ready;
     expect(port).toBeGreaterThan(0);
     await handle.close();
+  });
+
+  it("singleClickReturnsWithoutExtraObservation", async () => {
+    const fence = new CausalFrameFence();
+    fence.recordFrame({ frameId: 1, captureNtpMs: 100, displayGeneration: 1, widthPx: 1280, heightPx: 720,
+      jpegBase64: "list", frontmostBundleId: "com.apple.Safari" });
+    const requests: string[] = [];
+    const actions: string[] = [];
+    const adapter = new Gpt62SolCuaAdapter({ apiKey: "fixture", fetchImpl: async (_, init) => {
+      requests.push(String(init!.body));
+      return Response.json({ choices: [{ message: { tool_calls: [{ id: "one", type: "function", function: {
+        name: "click", arguments: JSON.stringify({ x: 500, y: 250, intent: "打开 PR #957", done: true }),
+      } }] } }] });
+    } });
+    const runner = new CuaRunner({ adapter, fence, execution: { visualOverlap: true }, callbacks: {
+      dispatchAndAwaitResult: async ({ action }) => {
+        actions.push(action.kind);
+        return { type: "command.result", commandId: "row", status: "ok", actionCompletedAtNtpMs: 200 };
+      },
+      dispatchConfirmAndAwaitDecision: async () => "approved",
+    } });
+    const outcome = await runner.run({ goal: "打开 PR #957" });
+    expect(requests).toHaveLength(1);
+    expect(actions).toEqual(["click"]);
+    expect(outcome).toMatchObject({ status: "ok", summary: "已点击", receipt: { kind: "info", text: "已点击" } });
+    expect(JSON.stringify(outcome)).not.toMatch(/打开|957|Completed/);
   });
 
   it("supports Skydive-parity inspect_active_window in CUA loop, tracks AI cursor & confirmed commands in PromptMetadata, and flags unchanged frames", async () => {

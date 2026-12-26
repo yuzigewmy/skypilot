@@ -113,7 +113,7 @@ it("preservesSafetyAndFollowupHistory", async () => {
     },
   });
   const { commands, confirm, outcome } = await desktop(adapter);
-  expect(outcome).toMatchObject({ status: "ok", summary: "填好了", stepsExecuted: 2 });
+  expect(outcome).toMatchObject({ status: "ok", summary: "已填写，尚未提交", stepsExecuted: 2 });
   expect(commands.map(c => c.action)).toEqual([
     { kind: "click", point: { x: 12, y: 34 }, button: "left" },
     { kind: "type", text: "上海", pressEnter: false, clearFirst: false },
