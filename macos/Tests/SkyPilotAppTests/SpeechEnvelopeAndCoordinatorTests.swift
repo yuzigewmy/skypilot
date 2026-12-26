@@ -3661,6 +3661,9 @@ struct SessionCoordinatorClosedLoopTests {
         let suffix = ["send": "然后发送", "security code": "这是安全码，不要回车"][scenario] ?? "不要回车"
         let toggleGoal = ["toggle prefix": "开启通知增强开关", "toggle negated": "不要打开通知开关"][scenario] ?? "开启通知开关"
         let goal = transition ? "打开第一个 PR" : toggle ? toggleGoal : "在搜索框输入\(phrase)，\(suffix)"
+        let clearAnnotations = { @MainActor (display: DisplayGeometry) -> Void in
+            overlay.apply(.clearAnnotations(targetId: nil), in: display)
+        }
         c.frontmostBundleId = { name }
         c.axInspectorWithBaseline = { _, previous, display, layout in
             var node = RawAXNode(role: "AXSearchField", title: "Search", value: phrase, identifier: "field", isFocused: true)
@@ -3681,7 +3684,7 @@ struct SessionCoordinatorClosedLoopTests {
             case "clear during inspection":
                 let release = DispatchSemaphore(value: 0)
                 Task { @MainActor in
-                    overlay.apply(.clearAnnotations(targetId: nil), in: display)
+                    clearAnnotations(display)
                     release.signal()
                 }
                 #expect(release.wait(timeout: .now() + 2) == .success)

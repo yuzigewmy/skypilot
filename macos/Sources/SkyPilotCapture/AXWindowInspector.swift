@@ -7,7 +7,12 @@ import SkyPilotProtocol
 
 public enum AXWindowInspector {
     // Observe only elements already read by the current inspection. Never put values in AXControl.
-    @TaskLocal package static var onReceiptElement: (@Sendable (RawAXNode, CGRect, Int) -> Void)?
+    // Swift 6.3 can emit invalid TaskLocal metadata for an optional @Sendable closure under -O.
+    private struct ReceiptObserver: Sendable {
+        let onElement: @Sendable (RawAXNode, CGRect, Int) -> Void
+    }
+
+    @TaskLocal private static var receiptObserver: ReceiptObserver?
     @TaskLocal package static var userReference: (pid: pid_t, window: CGRect, point: CGPoint?, kind: String, privateTitles: [String])?
     private static let listRoles: Set<String> = ["AXList", "AXRow", "AXTable", "AXGrid", "AXOutline", "AXLink"]
 
@@ -246,6 +251,13 @@ public enum AXWindowInspector {
     public typealias Inspection = (
         wireOutput: String, newTreeBaseline: String, lineageID: String?, bundleId: String?, controls: [AXControl]?
     )
+
+    package static func withReceiptObserver(
+        _ onElement: @escaping @Sendable (RawAXNode, CGRect, Int) -> Void,
+        operation: () -> Inspection
+    ) -> Inspection {
+        $receiptObserver.withValue(ReceiptObserver(onElement: onElement), operation: operation)
+    }
 
     public static func inspectFrontmostApplicationWithBaseline(
         previousSnapshot: String? = nil,
@@ -510,7 +522,7 @@ public enum AXWindowInspector {
             if node.role == kAXSecureTextFieldSubrole { return RawAXNode(role: node.role) }
             var updated = node
             if let id = node.identifier, let frame = elementFramesByIdentifier[id] {
-                if !insideList || node.role != "AXHeading" { onReceiptElement?(node, frame, id.hashValue) }
+                if !insideList || node.role != "AXHeading" { receiptObserver?.onElement(node, frame, id.hashValue) }
                 updated.normalizedCenter = projectElement(
                     frame, role: node.role, title: node.title, enabled: node.isEnabled,
                     in: display, multiDisplayLayout: multiDisplayLayout, controls: &controls
@@ -1147,7 +1159,7 @@ public enum AXWindowInspector {
             actions: actions,
             children: extractedChildren
         )
-        if let bounds, !insideList || role != "AXHeading" { onReceiptElement?(node, bounds, Int(CFHash(element))) }
+        if let bounds, !insideList || role != "AXHeading" { receiptObserver?.onElement(node, bounds, Int(CFHash(element))) }
         return node
     }
 

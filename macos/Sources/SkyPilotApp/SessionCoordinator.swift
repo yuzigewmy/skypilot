@@ -2216,7 +2216,7 @@ public final class SessionCoordinator: ObservableObject {
                         ), operation: inspect)
                     }
                     guard let goal, !ReceiptTarget.isSensitive(goal) else { return inspect() }
-                    return AXWindowInspector.$onReceiptElement.withValue({ node, frame, id in
+                    return AXWindowInspector.withReceiptObserver({ node, frame, id in
                         guard let candidate = ReceiptTarget.match(node, at: frame, elementID: id, goal: goal,
                                                                  commandID: commandId, action: action, localOnly: localOnly) else { return }
                         match.withLock {
