@@ -1080,8 +1080,19 @@ class GatewaySessionConnection {
     if (!this.acceptRequest(text, false, timing)) await this.supervisor.sendText(text);
   }
 
-  private handleLiveTranscript(text: string): void {
+  private handleLiveTranscript(text: string, afterDesktopTool?: boolean): void {
     this.lastSpeculativeHoverKey = undefined;
+    // Qwen has already delivered the tool for this utterance, even if it paraphrased the goal.
+    if (afterDesktopTool && !isAbortOrCorrectionSpeech(text)) {
+      this.interimText = undefined;
+      this.interimReference = undefined;
+      const turn = this.liveTurn;
+      if (turn?.toolFirst) {
+        turn.toolFirst = false;
+        if (turn.progress && isFillWithoutEnter(text)) turn.progress.goal = text;
+      }
+      return;
+    }
     this.acceptRequest(text, true, this.startTiming("transcriptFinal"));
   }
 
@@ -1723,7 +1734,7 @@ class GatewaySessionConnection {
               ...(playbackId ? { playbackId } : {}),
             });
           },
-          onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools }) => {
+          onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools, afterDesktopTool }) => {
             if (role === "user" && final && this.interrupted(this.turnKey(text))) return;
             this.sendEnvelope({
               type: "voice.transcript",
@@ -1734,7 +1745,7 @@ class GatewaySessionConnection {
             if (role === "user") {
               if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
               else if (!completedWithoutTools || !this.speechInvalidated) {
-                this.handleLiveTranscript(text);
+                this.handleLiveTranscript(text, afterDesktopTool);
                 if (completedWithoutTools) this.checkMissedRequest(true);
               }
             }

@@ -505,6 +505,25 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.adapter.close();
   });
 
+  it("marks only the matching Qwen transcript after a desktop tool, including a spoken follow-up", async () => {
+    const q = await qwenTurn();
+    q.start("first");
+    q.commit("first");
+    q.create("action");
+    q.done("action", "completed", [{ type: "function_call", call_id: "task", name: "run_desktop_automation" }]);
+    q.adapter.sendToolResponse([{ id: "task", name: "run_desktop_automation", response: { status: "ok" } }]);
+    q.create("spoken");
+    q.done("spoken");
+    q.final("first");
+    q.start("second");
+    q.commit("second");
+    q.final("second");
+    const final = { role: "user", text: "点击第一个结果", final: true };
+    expect(q.transcripts).toEqual([{ ...final, afterDesktopTool: true }, final]);
+    expect(q.idle).toEqual([false, false]);
+    q.adapter.close();
+  });
+
   it("delivers a Qwen desktop request once and ignores its late result after barge-in and reconnect", async () => {
     const sockets: FakeRealtimeSocket[] = [];
     const adapter = new QwenOmniLiveAdapter({

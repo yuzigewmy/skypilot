@@ -252,7 +252,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     itemId?: string;
     interruptedResponse: boolean;
     final?: boolean;
-    completedWithoutTools?: true;
+    lateTranscript?: { completedWithoutTools: true } | { afterDesktopTool: true };
   } | null;
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
@@ -719,7 +719,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
   public cancelActiveToolCalls(): void {
     this.awaitingUserResponse = false;
-    if (this.speech?.completedWithoutTools) this.speech = null;
+    if (this.speech?.lateTranscript) this.speech = null;
     this.cancelOutstandingToolCalls();
   }
 
@@ -866,7 +866,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
             role: "user",
             text: transcript,
             final: true,
-            ...(this.speech?.completedWithoutTools && { completedWithoutTools: true as const }),
+            ...this.speech?.lateTranscript,
           });
         }
         break;
@@ -1048,13 +1048,16 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         if (!this.pendingResponseCreate) this.awaitingUserResponse = false;
         // A late transcript must trigger the missing-tool check exactly once, without a second IDLE.
         if (completedWithoutTools && this.speech && !this.speech.final) {
-          this.speech.completedWithoutTools = true;
+          this.speech.lateTranscript = { completedWithoutTools: true };
           callbacks.onInteractionStatus?.("IDLE", false);
         } else {
           callbacks.onInteractionStatus?.("IDLE", completedWithoutTools);
         }
 
         if (calls.length > 0) {
+          if (this.speech && !this.speech.final && calls.some(call => call.name === "run_desktop_automation")) {
+            this.speech.lateTranscript = { afterDesktopTool: true };
+          }
           for (const call of calls) {
             this.activeServerToolCallIds.add(call.id);
           }

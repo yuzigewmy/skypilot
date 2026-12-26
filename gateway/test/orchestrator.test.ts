@@ -3087,6 +3087,35 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         } else expect(cua.requests).toHaveLength(0);
       });
 
+    it.each(["same turn", "stop", "new request"])("keeps a paraphrased tool-first goal in its own speech turn (%s)", async mode => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+      live.callbacks!.onInterrupted!();
+      run("first", "点击第一个拉取请求");
+      const first = await client.waitFor("command.dispatch");
+      live.callbacks!.onTranscript!({ role: "user", text: mode === "stop" ? "停一下" : "点第一个 PR。",
+        final: true, afterDesktopTool: true });
+      await flush();
+      if (mode === "new request") {
+        live.callbacks!.onInterrupted!();
+        say("点击第二项");
+        run("next", "点击第二项");
+      }
+      if (mode === "same turn") {
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(live.toolResponses[0]![0]!.response.status).toBe("ok");
+      } else {
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId, 300);
+        if (mode === "new request") {
+          const second = await client.waitFor("command.dispatch", m => m.op === "ready");
+          expect(second.action).toMatchObject({ point: { x: 200 } });
+          client.send({ type: "command.result", commandId: second.commandId, status: "ok" });
+        }
+      }
+      expect(calls).toHaveBeenCalledTimes(mode === "new request" ? 2 : 1);
+    });
+
     it.each(["text", "speech"])("checks a missed explicit field request once on a new frame (%s)", async source => {
       const goal = "在地图输入框中输入上海";
       if (source === "text") {
