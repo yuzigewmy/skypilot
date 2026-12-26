@@ -261,7 +261,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private pendingAssistantTranscriptOpen = false;
   private readonly pendingFunctionCalls = new Map<string, LiveToolCall>();
   private readonly activeServerToolCallIds = new Set<string>();
-  private toolBatchNeedsResponse = false;
+  private toolBatchResult: "replay" | "failed_annotation" | "fresh" = "replay";
+  private retryingAnnotation = false;
   private activeCallbacks: LiveAdapterCallbacks | null = null;
 
   public constructor(options: QwenOmniLiveAdapterOptions = {}) {
@@ -596,6 +597,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     }
     // A text replacement invalidates any outstanding transcription until the next audio turn.
     this.speech = null;
+    this.retryingAnnotation = false;
     const wasUserSpeaking = this.userSpeaking;
     const hadImageInActiveSpeech = this.hasImageInActiveSpeech;
     this.userSpeaking = false;
@@ -706,7 +708,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       return;
     }
     for (const item of validResponses) {
-      if (!item.replayed) this.toolBatchNeedsResponse = true;
+      if (!item.replayed && this.toolBatchResult !== "fresh") {
+        this.toolBatchResult = item.name === "draw_screen_annotation" && item.response.status !== "ok"
+          ? "failed_annotation" : "fresh";
+      }
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("fco"),
         type: "conversation.item.create",
@@ -717,10 +722,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         },
       });
     }
-    // Always acknowledge each call, but a batch of old results must not prompt another retry.
-    if (this.activeServerToolCallIds.size === 0 && (this.toolBatchNeedsResponse || this.pendingResponseCreate)) {
-      this.requestResponseCreate();
-    }
+    if (this.activeServerToolCallIds.size) return;
+    // Allow one automatic correction for a failed annotation batch. Other fresh tools still need their response.
+    const failed = this.toolBatchResult === "failed_annotation";
+    const retry = failed && !this.retryingAnnotation;
+    this.retryingAnnotation = failed;
+    if (this.toolBatchResult === "fresh" || retry || this.pendingResponseCreate) this.requestResponseCreate();
   }
 
   public cancelActiveToolCalls(preserveResponse = false): void {
@@ -780,6 +787,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        this.retryingAnnotation = false;
         this.speech = { itemId, interruptedResponse: this.responseInProgress };
         this.userSpeaking = true;
         this.hasImageInActiveSpeech = false;
@@ -825,6 +833,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         // Committing a new user audio turn invalidates earlier unanswered function_call IDs
         // on DashScope; drop upstream ID tracking without cancelling in-flight local CUA work.
         this.activeServerToolCallIds.clear();
+        this.retryingAnnotation = false;
         this.userSpeaking = false;
         this.hasImageInActiveSpeech = false;
         this.lastSpeechImageBase64 = null;
@@ -1083,7 +1092,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
               speech.pendingDesktop = undefined;
             }
             if (speech && !speech.final && automation) speech.lateTranscript = { afterDesktopTool: true };
-            if (!this.activeServerToolCallIds.size) this.toolBatchNeedsResponse = false;
+            if (!this.activeServerToolCallIds.size) this.toolBatchResult = "replay";
             for (const call of calls) this.activeServerToolCallIds.add(call.id);
             callbacks.onToolCall?.(calls);
           };
@@ -1245,6 +1254,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.awaitingUserResponse = false;
     this.responseId = undefined;
     this.speech = undefined;
+    this.retryingAnnotation = false;
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     this.pendingFunctionCalls.clear();

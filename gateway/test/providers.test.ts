@@ -387,6 +387,56 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.adapter.close();
   });
 
+  it.each(["speech", "text", "escape"])("allows one Qwen annotation correction and a fresh retry after %s", async input => {
+    const q = await qwenTurn();
+    const draw = (id: string, status: string) => {
+      const name = "draw_screen_annotation";
+      q.create(id);
+      q.done(id, "completed", [{ type: "function_call", call_id: id, name }]);
+      const before = q.ws.sentPayloads.length;
+      q.adapter.sendToolResponse([{ id, name, response: { status } }]);
+      const messages = q.ws.sentPayloads.slice(before);
+      expect(messages[0]).toMatchObject({ type: "conversation.item.create", item: {
+        type: "function_call_output", call_id: id, output: JSON.stringify({ status }),
+      } });
+      return messages.slice(1).map(m => m.type);
+    };
+    expect(draw("miss", "error")).toEqual(["response.create"]);
+    expect(draw("correction", "skipped_stale")).toEqual([]);
+    if (input === "text") q.adapter.sendText("标出另一个目标");
+    else {
+      if (input === "escape") q.adapter.cancelActiveToolCalls();
+      q.start("next");
+      q.commit("next");
+      q.final("next");
+    }
+    expect(draw("new", "error")).toEqual(["response.create"]);
+    expect(draw("corrected", "ok")).toEqual(["response.create"]);
+    expect(draw("other", "error")).toEqual(["response.create"]);
+    q.adapter.close();
+  });
+
+  it.each(["failed", "success", "mixed"])("handles Qwen annotation retries per response batch (%s)", async mode => {
+    const q = await qwenTurn();
+    const name = "draw_screen_annotation";
+    const batch = (id: string, other: string, status: string) => {
+      const results = [
+        { id: id + "_1", name: other, response: { status } },
+        { id: id + "_2", name, response: { status: "error" } },
+      ];
+      q.create(id);
+      q.done(id, "completed", results.map(r => ({ type: "function_call", call_id: r.id, name: r.name })));
+      const before = q.ws.sentPayloads.length;
+      for (const result of results) q.adapter.sendToolResponse([result]);
+      return q.ws.sentPayloads.slice(before).map(m => m.type);
+    };
+    const outputs = ["conversation.item.create", "conversation.item.create"];
+    expect(batch("first", name, "error")).toEqual([...outputs, "response.create"]);
+    const second = batch("next", mode === "mixed" ? "inspect_active_window" : name, mode === "success" ? "ok" : "error");
+    expect(second).toEqual(mode === "failed" ? outputs : [...outputs, "response.create"]);
+    q.adapter.close();
+  });
+
   it.each(["可以的呀", "在谷歌里，对对对", "继续", "打开另一个应用", "停一下", "不对，点击第二项"])(
     "routes new Qwen speech before its tool echo during a desktop task (%s)", async text => {
       const q = await qwenTurn(true, value => {
