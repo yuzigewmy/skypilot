@@ -76,21 +76,21 @@ export function isDesktopActionRequest(raw: string): boolean {
 }
 
 const LEADING_CLAUSE_SPLIT = /^(.{2,48}?)(?:[，,。；;！!]\s*(?:然后|接着|随后|之后|再|顺便|并)?\S.*|\s*(?:然后|接着|随后|之后|再帮我|再去|再点|再搜|顺便)\S*|\s+(?:and then|then)\s+\S.*)$/iu;
+const OPEN_AND_FILL = /^((?:打开 *|open +)[\p{L}\d ._-]{1,40}?)(?:\s*并(?:且)?\s*(?:在[^，,。；;！!]{1,20})?(?:输入|键入|填入|填写|填)\s*\S.*|\s+and\s+(?:type|enter|fill)\s+\S.*)$/iu;
 
 export function extractCompletedLeadingClause(
   stabilizedText: string,
 ): { firstClause: string; remainder: string } | undefined {
   const trimmed = stabilizedText.trim();
   if (!trimmed || isAbortOrCorrectionSpeech(trimmed)) return undefined;
-  const match = LEADING_CLAUSE_SPLIT.exec(trimmed);
-  if (!match?.[1]) return undefined;
-  const rawFirst = match[1].trim();
-  const firstClause = rawFirst
+  const text = trimmed
     .replace(/^(?:先|首先)?(?:请)?(?:帮我|麻烦你?|替我)?\s*/u, "")
     .replace(/^(?:first\s+)?(?:please\s+)?/iu, "")
     .trim();
+  const match = OPEN_AND_FILL.exec(text) ?? LEADING_CLAUSE_SPLIT.exec(text);
+  const firstClause = match?.[1]?.trim();
   if (!firstClause) return undefined;
-  const remainder = trimmed.slice(rawFirst.length).replace(/^[，,。；;！!\s]+/u, "").trim();
+  const remainder = text.slice(firstClause.length).replace(/^[，,。；;！!\s]+/u, "").trim();
   return { firstClause, remainder };
 }
 

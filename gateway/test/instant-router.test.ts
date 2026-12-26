@@ -133,6 +133,19 @@ describe("InstantRouter", () => {
     "open " + "A".repeat(100), "open Safari" + "!".repeat(100),
   ])("passes through ambiguous or compound input %s", text => expect(router.route(text)).toBeUndefined());
 
+  it.each([
+    ["打开地图并在搜索框输入上海，不要回车", "打开地图", "并在搜索框输入上海，不要回车"],
+    ["请帮我打开地图并填入上海", "打开地图", "并填入上海"],
+    ["Please open Maps and type Shanghai in the search box", "open Maps", "and type Shanghai in the search box"],
+  ])("separates an explicit open and fill in %s", (text, firstClause, remainder) => {
+    expect(extractCompletedLeadingClause(text)).toEqual({ firstClause, remainder });
+  });
+
+  it.each([
+    "Open Music and TV", "Open Maps and Notes", "打开合并工具", "Type Rock and Roll",
+    "Type open Maps and type Shanghai", "输入打开地图并在搜索框输入上海", "Open https://example.test/and/type",
+  ])("does not split a name, literal or URL in %s", text => expect(extractCompletedLeadingClause(text)).toBeUndefined());
+
   it("classifies general desktop action imperatives, abort/continuation speech, leading clauses, and target hints", () => {
     for (const actionText of [
       "点击左边侧边栏的插件",

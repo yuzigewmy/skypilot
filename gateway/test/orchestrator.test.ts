@@ -2097,11 +2097,14 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     it.each(["batch", "batch failed", "sequential", "failed", "full goal", "interim", "open only", "independent",
       "qwen", "qwen failed", "batch first", "batch first failed", "batch only", "no comma", "no comma failed",
-      "batch url", "url", "url failed", "batch mid", "lost window"])(
+      "batch url", "url", "url failed", "batch mid", "lost window", "并", "并 failed", "and", "and failed"])(
       "settles a split Live request only after its dependent action (%s)", async mode => {
-        const field = "在搜索框输入上海";
+        const english = mode.startsWith("and");
+        const field = english ? "Type Shanghai in the search box" : "在搜索框输入上海";
         const url = mode.includes("url") ? "https://example.test/" : "";
-        const goal = mode.startsWith("no comma") ? "打开地图然后在搜索框输入上海不要回车"
+        const goal = english ? "Open Maps and type Shanghai in the search box, don't press Enter"
+          : mode.startsWith("并") ? "打开地图并在搜索框输入上海，不要回车"
+          : mode.startsWith("no comma") ? "打开地图然后在搜索框输入上海不要回车"
           : `打开${url ? " " + url : "地图"}，然后在搜索框输入上海，不要回车`;
         const open = { id: "open", name: "open_application_or_url", args: url ? { url } : { appName: "Maps" } };
         const follow = { id: "fill", name: "run_desktop_automation", args: { goal: mode === "full goal" ? goal : field } };
@@ -2111,7 +2114,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(async () => {
           if (mode === "batch mid") say(goal);
           return { interactionId: "fill", calls: [
-            { id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } },
+            { id: "type", name: "type", args: { text: english ? "Shanghai" : "上海", press_enter: false, done: true } },
           ] };
         });
         if (mode === "lost window") {
