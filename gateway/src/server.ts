@@ -421,6 +421,7 @@ type LiveTurn = {
   openedApp?: string;
   progress?: DesktopTaskProgress;
   earlyReceipt?: TaskReceipt;
+  toolQuestionId?: string;
 };
 
 function openReceipt(result: InstantResult): TaskReceipt {
@@ -1719,8 +1720,12 @@ class GatewaySessionConnection {
               type: "voice.interrupted",
             });
           },
-          onInteractionStatus: (interactionStatus, completedWithoutTools) => {
+          onInteractionStatus: (interactionStatus, completedWithoutTools, toolQuestionId) => {
             this.lastLiveStatus = interactionStatus;
+            const early = this.earlyClauseTurn;
+            if (interactionStatus === "IN_PROGRESS" && early?.toolQuestionId && early.toolQuestionId !== toolQuestionId) {
+              this.finishEarlyClause(early);
+            }
             if (interactionStatus === "IDLE") {
               if (this.liveTurn?.toolFirst) this.liveTurn.ended = true;
               // Qwen delivers this turn's tools immediately after IDLE.
@@ -1741,10 +1746,10 @@ class GatewaySessionConnection {
                 }
                 this.trackActionRequest();
               }
-              const early = this.earlyClauseTurn;
               if (early && this.pendingContinuationSteering === early) {
+                if (toolQuestionId) early.toolQuestionId = toolQuestionId;
                 // Qwen emits IDLE immediately before dispatching this response's tool calls.
-                queueMicrotask(() => {
+                else queueMicrotask(() => {
                   if (this.pendingContinuationSteering !== early || this.activeToolCalls.size) return;
                   this.finishEarlyClause(early);
                 });

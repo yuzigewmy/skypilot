@@ -5,6 +5,7 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
 import { OpenAIRealtimeLiveAdapter } from "../src/openai-realtime-live.js";
+import { SeedRealtimeLiveAdapter } from "../src/seed-realtime-live.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import { TaskCheckpointStore } from "../src/task-store.js";
 import { IncrementalToolArgStreamer } from "../src/tool-stream-parser.js";
@@ -1164,6 +1165,71 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(cua.requests[0]?.goal).toContain(text);
         expect(cua.requests[0]?.screenshot?.dataBase64).toBe("after");
       } finally {
+        await client.close();
+      }
+    });
+
+    it.each(["success", "failure", "new question", "no follow-up"])("keeps a Seed open bound across response.done (%s)", async mode => {
+      const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+      let question_id = "one";
+      const receive = (type: string, fields = {}) => socket.emit("message", Buffer.from(JSON.stringify({ type, question_id, ...fields })));
+      const tool = (name: string, args: object) => receive("response.function_call_arguments.done", {
+        items: [{ call_id: name, name, arguments: JSON.stringify(args) }],
+      });
+      const responses = () => socket.send.mock.calls.flatMap(([data]) => JSON.parse(data).items ?? [])
+        .map(item => JSON.parse(item.content[0].text).status);
+      const cua = new ScriptedCuaAdapter([() => ({ interactionId: "fill", calls: [
+        { id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } },
+      ] })]);
+      gateway = createGatewayServer({
+        port: 0, host: "127.0.0.1", dbPath: ":memory:", cuaAdapter: cua,
+        liveFactory: () => new SeedRealtimeLiveAdapter({ apiKey: "fixture", webSocketFactory: () => {
+          queueMicrotask(() => { socket.emit("open"); receive("session.created"); });
+          return socket;
+        } }),
+      });
+      const launch = vi.spyOn(macOpen, "launchMacApplication").mockResolvedValue(undefined);
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`);
+      const flush = async () => { client.ws.ping(); await once(client.ws, "pong"); };
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, displayGeneration: 1,
+          widthPx: 1440, heightPx: 900, jpegBase64: "desktop", frontmostBundleId: "com.apple.finder" } as const;
+        client.send(frame);
+        await flush();
+        receive("conversation.item.input_audio_transcription.completed", {
+          item_id: question_id, transcript: "打开地图，然后在搜索框输入上海，不要回车",
+        });
+        receive("response.created");
+        tool("open_application_or_url", { appName: "Maps" });
+        const open = await client.waitFor("command.dispatch");
+        const independent = mode === "new question";
+        const failed = mode === "failure" || independent;
+        client.send({ type: "command.result", commandId: open.commandId, status: failed ? "error" : "ok" });
+        if (!failed) client.send({ ...frame, frameId: 2, captureNtpMs: 200, frontmostBundleId: "com.apple.Maps" });
+        await waitForCondition(() => responses().length === 1);
+        receive("response.done");
+        await flush();
+        if (independent) question_id = "two";
+        receive("response.created");
+        if (mode !== "no follow-up") tool("run_desktop_automation", { goal: "在搜索框输入上海" });
+        receive("response.done");
+        if (mode === "success" || independent) {
+          const type = await client.waitFor("command.dispatch");
+          expect(type.action.kind).toBe("type");
+          expect.soft(type.requiredBundleId).toBe(independent ? undefined : "com.apple.Maps");
+          client.send({ type: "command.result", commandId: type.commandId, status: "ok" });
+        }
+        await flush();
+        const messages = client.drainReceived();
+        expect.soft(messages.filter(m => m.type === "command.dispatch")).toEqual([]);
+        expect.soft(messages.flatMap(m => m.type === "session.status" && m.receipt ? [m.receipt.kind] : []))
+          .toEqual(independent ? ["error", "info"] : [failed ? "error" : "info"]);
+        expect.soft(responses()).toEqual(mode === "no follow-up" ? ["ok"] : [failed ? "error" : "ok", mode === "failure" ? "skipped_stale" : "ok"]);
+        expect(cua.requests).toHaveLength(mode === "success" || independent ? 1 : 0);
+      } finally {
+        launch.mockRestore();
         await client.close();
       }
     });
