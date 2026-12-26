@@ -1269,6 +1269,17 @@ function actionReceipt(action: DesktopAction, commandId: string, clickOnly: bool
   }
 }
 
+function focusedField(tree: string) {
+  const fields = [...tree.matchAll(/^(?:\+ )? *(AX(?:TextField|TextArea|SearchField|ComboBox)(?: "[^"\n]*")?)(?: value="([^"\n]*)")? [^\n]*\[focused\](?: \[selected\])?( @\(\d+,\d+\))?/gm)];
+  if (!fields.length) {
+    const identity = /^The focused UI element is (AX\w+(?: "[^"\n]*")?(?: @\(\d+,\d+\))?)$/m.exec(tree)?.[1];
+    return { identity, value: undefined };
+  }
+  if (fields.length !== 1) return;
+  const [, label, value, position = ""] = fields[0]!;
+  return { identity: label + position, value };
+}
+
 export interface CuaRunOutcome extends Record<string, unknown> {
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
   reason?: "post_action_frame_timeout";
@@ -1309,7 +1320,7 @@ export class CuaRunner {
   private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
-  private partialTypedText?: { goal: string; text: string };
+  private partialTypedText?: { goal: string; text: string; field?: string | null };
   private previewReceipt?: Promise<void>;
   private holdCleanup?: Promise<void>;
   private unsettledRuns = 0;
@@ -1698,18 +1709,19 @@ export class CuaRunner {
       if (reference === "destination" || params.userReference === null && requestedReference(params.goal) === "destination") {
         return clarify("请说明要拖到哪里");
       }
-      const prefix = resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText.text : undefined;
+      const partial = resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText : undefined;
+      const prefix = partial?.text;
       let edit: { requested: string; remaining: string; commandId: string } | undefined;
       if (prefix) {
         // A takeover may have finished the edit. This local read is never sent to the model.
         const inspection = await this.tryFastInspectSnapshot(basisFrame, signal, 550, true, timing);
         signal.throwIfAborted();
-        const tree = inspection?.axSnapshot;
-        const fields = [...(tree ?? "").matchAll(/^ *AX(?:TextField|TextArea|SearchField|ComboBox) (?:"[^"\n]*" )?(?:value="([^"\n]*)" )?[^\n]*\[focused\]/gm)];
-        const value = fields.length === 1 ? fields[0]?.[1] : undefined;
+        const field = focusedField(inspection?.axSnapshot ?? "");
+        const value = field?.value;
         const requested = /(?:输入(?!框)|键入|填入|填写|填|type +|enter +)[ “「"]*([^，。！？,;；!?\n”」"]+)/i.exec(userGoal)?.[1]
           ?.replace(/(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)$/, "").trim();
-        if (!inspection || !value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
+        if (!inspection || (partial.field !== undefined && partial.field !== field?.identity) ||
+            !value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
           return pause("请确认原输入框和已有内容后继续");
         }
         edit = { requested, remaining: requested.slice(value.length), commandId: inspection.commandId };
@@ -1736,13 +1748,18 @@ export class CuaRunner {
       let axTree: string | undefined;
       let lastAXText: string | undefined;
       let observedAX = false;
+      const rememberPartial = (text: string) => {
+        // Keep the legacy fallback only when no initial inspection was requested.
+        const field = observedAX && lastAXText ? focusedField(lastAXText)?.identity : partial?.field;
+        this.partialTypedText = { goal: userGoal, text, field: field ?? (this.autoInspectOnStart || observedAX ? null : undefined) };
+      };
       let checkBrowser = false;
       const observeAX = (inspection?: CommandResultEnvelope) => {
         const text = inspection?.axSnapshot;
         if (!text) return;
         observedAX = true;
         if (text === "[unchanged]") return;
-        if (visual) lastAXText = text;
+        lastAXText = text;
         // The client's canonical baseline excludes focus and selection footers.
         const tree = text.split(/\n(?:The focused UI element is |Selected text: )/, 1)[0];
         if (checkBrowser && requestedPR && axTree && tree?.startsWith("TREE:") && tree !== axTree && isBrowser(basisFrame, tree)) {
@@ -1883,7 +1900,7 @@ export class CuaRunner {
               this.previewReceipt = result.then(reply => {
                 this.previewReceipt = undefined;
                 recordOcclusion(reply);
-                if (reply.partialTypedText !== undefined) this.partialTypedText = { goal: userGoal, text: reply.partialTypedText };
+                if (reply.partialTypedText !== undefined) rememberPartial(reply.partialTypedText);
                 if (!preview?.ready || reply.status === "skipped_stale" ||
                     (recovery?.guardsWrites && (reply.status !== "ok" || reply.partialTypedText !== undefined))) {
                   abortController.abort("preview_rejected");
@@ -2587,7 +2604,7 @@ export class CuaRunner {
               if (observe) axRevision = this.ax.currentRevision;
               execResult = await pending;
               if (!signal.aborted && action.kind === "type" && execResult.partialTypedText !== undefined) {
-                this.partialTypedText = { goal: userGoal, text: execResult.partialTypedText };
+                rememberPartial(execResult.partialTypedText);
               }
             }
 

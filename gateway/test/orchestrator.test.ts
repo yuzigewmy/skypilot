@@ -522,6 +522,62 @@ describe("CUA typing safety and model refusals", () => {
     expect(posted).toEqual(["begin", "delta:sudok", "delta:u", "delta:🙂", "ready:sudoku🙂\r\nnext"]);
   });
 
+  it.each([
+    ["role", 'AXTextField "搜索"', "100,200"],
+    ["label", 'AXSearchField "收件人"', "100,200"],
+    ["position", 'AXSearchField "搜索"', "400,600"],
+    ["unknown focus", 'AXTextField "收件人"', "400,600"],
+    ["unchanged", 'AXSearchField "搜索"', "100,200"],
+    ["no snapshot", 'AXTextField "收件人"', "400,600"],
+    ["unchanged marker", 'AXTextField "收件人"', "400,600"],
+    ["diff without focus", 'AXTextField "收件人"', "400,600"],
+    ["diff row", 'AXSearchField "搜索"', "400,600"],
+    ["diff row same", 'AXSearchField "搜索"', "100,200"],
+    ["diff footer", 'AXTextField "收件人"', "400,600"],
+    ["diff footer same", 'AXSearchField "搜索"', "100,200"],
+  ])("checks the original field before resuming or crediting a partial edit (%s)", async (change, field, point) => {
+    for (const value of ["上", "上海"]) {
+      const goal = "在搜索框输入上海，不要回车";
+      const progress = { goal };
+      const frame = { frameId: 1, displayGeneration: 1, captureNtpMs: 1, widthPx: 1440, heightPx: 900, jpegBase64: "maps" };
+      const fence = new CausalFrameFence();
+      fence.recordFrame(frame);
+      const adapter = new ScriptedCuaAdapter([streamed("上海"), streamed("上海")]);
+      const posted: string[] = [];
+      const runner = new CuaRunner({ fence, adapter, autoInspectOnStart: true, callbacks: {
+        dispatchAndAwaitResult: async ({ action, basisFrame, preview }) => {
+          const result = { type: "command.result", status: "ok", commandId: "c" } as const;
+          if (preview) return { ...result, status: "skipped_stale", partialTypedText: "上" };
+          posted.push(action.kind === "type" ? action.text : action.kind);
+          if (action.kind !== "inspect") return result;
+          if (basisFrame.frameId === 1) {
+            if (change === "no snapshot") return result;
+            if (change === "unchanged marker") return { ...result, axSnapshot: "[unchanged]" };
+            if (change.startsWith("diff")) {
+              const delta = 'DIFF:\n-   AXSearchField "搜索" [focused] @(400,600)\n+   AXButton "目录"';
+              const focus = change.startsWith("diff row") ? '\n+   AXSearchField "搜索" [focused] @(100,200)'
+                : change.startsWith("diff footer") ? '\nThe focused UI element is AXSearchField "搜索" @(100,200)' : "";
+              return { ...result, axSnapshot: delta + focus };
+            }
+          }
+          const row = basisFrame.frameId === 1
+            ? 'AXSearchField "搜索"' + (change === "unknown focus" ? '' : ' [focused]') + ' @(100,200)\n  AXTextField "收件人" @(400,600)'
+            : `${field} value="${value}" [focused] @(${point})`;
+          return { ...result, axSnapshot: 'TREE:\nAXWindow "地图"\n  ' + row };
+        },
+        updatePreview: vi.fn(), dispatchConfirmAndAwaitDecision: vi.fn(),
+      } });
+      await runner.run({ goal, progress });
+      expect(progress).toMatchObject({ paused: "takeover" });
+      fence.recordFrame({ ...frame, frameId: 2, captureNtpMs: 2 });
+      const resumed = await runner.run({ goal, progress });
+      const same = change === "unchanged" || change.endsWith(" same");
+      expect.soft(posted).toEqual(same && value === "上" ? ["inspect", "inspect", "海"] : ["inspect", "inspect"]);
+      expect.soft(resumed.receipt?.kind).toBe(same ? "info" : "paused");
+      expect.soft(adapter.requests).toHaveLength(same && value === "上" ? 2 : 1);
+    }
+  });
+
   const refusal = (outputText: string) => () => ({ interactionId: "declined", calls: [], outputText });
   const refusals = [refusal("I cannot assist."), refusal("I'm sorry, I can't help."), refusal("抱歉，我无法执行。")];
 
