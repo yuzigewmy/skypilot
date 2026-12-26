@@ -237,7 +237,7 @@ export class OpenAIRealtimeLiveAdapter implements LiveModelAdapter {
       this.send({ type: "response.cancel", event_id: this.cancelId });
     }
     if (!interrupted) return;
-    this.options.callbacks.onInteractionStatus?.("IDLE", false);
+    this.options.callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "discard");
     this.options.callbacks.onInterrupted?.(replacementText);
     if (p && p.heard < p.bytes) this.send({ type: "conversation.item.truncate",
       item_id: p.itemId, content_index: p.index, audio_end_ms: Math.floor(p.heard / 48) });
@@ -322,7 +322,7 @@ export class OpenAIRealtimeLiveAdapter implements LiveModelAdapter {
     while (this.images.length > 2) this.send({ type: "conversation.item.delete", item_id: this.images.shift() });
     if (response.status !== "completed" || !Array.isArray(response.output)) {
       this.retireTurn();
-      callbacks.onInteractionStatus?.("IDLE", false);
+      callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "discard");
       return;
     }
     // Dispatch once from the terminal output only. Earlier deltas can be cancelled.
@@ -341,7 +341,8 @@ export class OpenAIRealtimeLiveAdapter implements LiveModelAdapter {
     }
     if (calls.length) return callbacks.onToolCall?.(calls);
     turn.completed = true;
-    callbacks.onInteractionStatus?.("IDLE", turn.transcript && !turn.hadTools);
+    callbacks.onInteractionStatus?.("IDLE", turn.transcript && !turn.hadTools, undefined, undefined,
+      turn.transcript ? undefined : "late");
   }
 
   sendToolResponse(responses: LiveToolResponseItem[]): void {
@@ -359,8 +360,8 @@ export class OpenAIRealtimeLiveAdapter implements LiveModelAdapter {
     const unverified = () => {
       if (this.turn !== turn) return;
       turn.completed = true;
-      this.options.callbacks.onTranscript?.({ role: "assistant", final: true, text: "工具已返回，尚未收到新的屏幕画面。" });
-      this.options.callbacks.onInteractionStatus?.("IDLE", false);
+      this.options.callbacks.onTranscript?.({ role: "assistant", final: true, notice: true, text: "工具已返回，尚未收到新的屏幕画面。" });
+      this.options.callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "discard");
     };
     if (!fresh) return unverified();
     void fresh.then(frame => {

@@ -172,7 +172,9 @@ struct LauncherPlacementTests {
         panel.updateActivityStatus(status: .inProgress, activeTask: "输入上海，不要提交")
         #expect(panel.statusLabel.lineBreakMode == .byTruncatingTail)
         #expect(panel.frame.size == LauncherPanel.activeOrbPillSize)
-        #expect(panel.statusLabel.stringValue == "输入上海，不要提交")
+        panel.updateTaskAction(.type, commandId: "type")
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("输入", "Type") + "…")
+        #expect(panel.statusLabel.toolTip == panel.statusLabel.stringValue)
     }
 
     @Test func snapLimitsAndProjection() {
@@ -434,7 +436,7 @@ struct LauncherPlacementTests {
         try send(.leftMouseDown, to: view, at: center(panel), time: 1)
         try send(.leftMouseDragged, to: view, at: start, time: 1.04)
         #expect(center(panel) == start)
-        panel.recordTranscript(role: .assistant, text: String(repeating: "本次示例回复。\n", count: 25), isFinal: false)
+        panel.recordTranscript(role: .assistant, text: String(repeating: "本次示例回复。\n", count: 25), isFinal: true)
         #expect(center(panel) == start)
         #expect(panel.replyScrollView.frame.height < 184)
         #expect(panel.replyScrollView.frame.maxY < panel.promptScrollView.frame.minY)

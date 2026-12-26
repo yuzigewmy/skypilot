@@ -58,7 +58,7 @@ it("pins the Seed session, sends JPEG at most twice a second and never uses TTS 
   expect(callbacks.onReady).toHaveBeenCalledTimes(1);
   expect(socket.sent.at(-1)?.type).toBe("input_audio_mute.commit");
   adapter.sendText("hi");
-  expect(callbacks.onTranscript).toHaveBeenCalledWith({ role: "assistant", text: expect.stringContaining("麦克风"), final: true });
+  expect(callbacks.onTranscript).toHaveBeenCalledWith({ role: "assistant", text: expect.stringContaining("麦克风"), final: true, notice: true });
   expect(callbacks.onInteractionStatus).toHaveBeenCalledWith("IDLE", false);
   adapter.sendVideoFrame("first");
   vi.advanceTimersByTime(499);
@@ -94,6 +94,16 @@ const asr = { type: "conversation.item.input_audio_transcription.completed", tra
 const item = { call_id: "field", name: "run_desktop_automation", arguments: JSON.stringify({ goal: asr.transcript }) };
 const tool = { type: "response.function_call_arguments.done", items: [item] };
 const result = { id: "field", name: item.name, response: { status: "ok" } };
+
+it("marks an answer that finishes before Seed recognition without requesting a retry", async () => {
+  const { adapter, socket, setup, callbacks } = fixture();
+  await setup();
+  socket.receive({ type: "response.created" });
+  socket.receive({ type: "response.output_text.done", text: "42" });
+  socket.receive({ type: "response.done" });
+  expect(callbacks.onInteractionStatus).toHaveBeenLastCalledWith("IDLE", false, undefined, undefined, "late");
+  adapter.close();
+});
 
 it("decouples ASR from playback and requests a missed-field check only on a natural tool-free response", async () => {
   const { adapter, socket, setup, callbacks } = fixture();

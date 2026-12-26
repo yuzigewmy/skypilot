@@ -411,6 +411,8 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     private var lastReceipt: TaskReceipt?
     private var receiptRequest: String?
     private var lastUserRequest: String?
+    private var partialSpeech: [TranscriptRole: String] = [:]
+    private var completedSteps: [String] = []
     private var userPreferredDrawerHeight: CGFloat?
     private var isApplyingProgrammaticFrame: Bool = false
     private(set) var placement: LauncherPlacement?
@@ -1118,15 +1120,13 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         // A deliberate submission starts a new request even when repeating the same words.
         clearTaskReceipt()
         lastUserRequest = nil
-        recordTranscript(role: .user, text: text, isFinal: true)
+        discardPartialSpeech()
+        beginRequest(text)
+        appendTranscript(role: .user, text: text)
     }
 
-    public func finalizeStreamingTranscript(role: TranscriptRole) {
-        if let idx = transcriptEntries.lastIndex(where: { $0.role == role && !$0.isFinal }) {
-            transcriptEntries[idx].isFinal = true
-            if role == .user { beginRequest(transcriptEntries[idx].text) }
-            rebuildReplyAttributedText()
-        }
+    func discardPartialSpeech() {
+        partialSpeech.removeAll()
     }
 
     private func beginRequest(_ text: String) {
@@ -1134,6 +1134,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         if let receiptRequest, receiptRequest != text {
             clearTaskReceipt()
             onDismissTaskReceipt?()
+            refreshPresentation()
         }
         if activity.receipt == nil {
             lastReceipt = nil
@@ -1145,34 +1146,21 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     public func recordTranscript(role: TranscriptRole, text: String, isFinal: Bool) {
+        // Some providers finish a turn with an empty final after a cumulative partial.
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            if isFinal {
-                finalizeStreamingTranscript(role: role)
-            }
-            return
+        if !trimmed.isEmpty { partialSpeech[role] = trimmed }
+        guard isFinal, let final = partialSpeech.removeValue(forKey: role) else { return }
+        if role == .user {
+            beginRequest(final)
+        } else if final != lastReceipt?.text {
+            appendTranscript(role: role, text: final)
         }
+    }
 
-        if role == .user && isFinal {
-            if lastUserRequest == trimmed && transcriptEntries.last?.role == .assistant { return }
-            beginRequest(trimmed)
-        }
-
-        if let lastIdx = transcriptEntries.indices.last,
-           transcriptEntries[lastIdx].role == role,
-           !transcriptEntries[lastIdx].isFinal {
-            transcriptEntries[lastIdx].text = trimmed
-            transcriptEntries[lastIdx].isFinal = isFinal
-        } else if role == .user,
-                  let lastIdx = transcriptEntries.indices.last,
-                  transcriptEntries[lastIdx].role == .user,
-                  transcriptEntries[lastIdx].text == trimmed {
-            transcriptEntries[lastIdx].isFinal = isFinal
-        } else {
-            transcriptEntries.append(LauncherTranscriptEntry(role: role, text: trimmed, isFinal: isFinal))
-            if transcriptEntries.count > Self.maxStoredTranscriptEntries {
-                transcriptEntries.removeFirst(transcriptEntries.count - Self.maxStoredTranscriptEntries)
-            }
+    private func appendTranscript(role: TranscriptRole, text trimmed: String) {
+        transcriptEntries.append(LauncherTranscriptEntry(role: role, text: trimmed, isFinal: true))
+        if transcriptEntries.count > Self.maxStoredTranscriptEntries {
+            transcriptEntries.removeFirst(transcriptEntries.count - Self.maxStoredTranscriptEntries)
         }
 
         let prefix = (role == .user) ? "You: " : "SkyPilot: "
@@ -1202,6 +1190,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
     public func clearTranscript() {
         clearTaskReceipt()
+        discardPartialSpeech()
         transcriptEntries.removeAll()
         lastUserRequest = nil
         lastReceipt = nil
@@ -1309,12 +1298,16 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         // Keep the wire value for deduplication when the gateway acknowledges a local stop.
         lastReceipt = result
         // A tool may settle during interim speech, before the final user transcript.
-        if transcriptEntries.last(where: { $0.role == .user })?.isFinal != false {
+        if partialSpeech[.user] == nil {
             receiptRequest = activity.task ?? lastUserRequest
         }
         let stopped = result == Self.stoppedReceipt
         let receipt = stopped ? TaskReceipt(kind: .info, text: LauncherPresentation.label("已停止", "Stopped")) : result
         activity.receipt = receipt
+        if !stopped {
+            let summary = completedSteps.count > 1 ? completedSteps.joined(separator: " → ") + "\n" : ""
+            appendTranscript(role: .assistant, text: summary + receipt.text)
+        }
         if isVisible {
             NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
                 .announcement: receipt.text, .priority: NSAccessibilityPriorityLevel.medium.rawValue
@@ -1335,6 +1328,9 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         titleRevealTask?.cancel()
         activity.startedAt = nil
         activity.task = nil
+        activity.stage = nil
+        completedSteps.removeAll()
+        discardPartialSpeech()
         orbView.interactionStatus = .idle
         showReceipt(Self.stoppedReceipt)
         refreshPresentation()
@@ -1350,6 +1346,30 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         pulse.toValue = 1.0
         pulse.duration = 0.16
         orbView.layer?.add(pulse, forKey: "shortcut")
+    }
+
+    func updateTaskAction(_ kind: DesktopActionKind, commandId: String) {
+        guard activity.task != nil else { return }
+        let step: String
+        switch kind {
+        case .click, .doubleClick, .rightClick: step = LauncherPresentation.label("点击", "Click")
+        case .type: step = LauncherPresentation.label("输入", "Type")
+        case .scroll: step = LauncherPresentation.label("滚动", "Scroll")
+        case .drag: step = LauncherPresentation.label("拖动", "Drag")
+        case .hotkey: step = LauncherPresentation.label("快捷键", "Shortcut")
+        case .authorizeOpen: step = LauncherPresentation.label("打开应用", "Open app")
+        case .inspect: step = LauncherPresentation.label("查看界面", "Inspect screen")
+        default: return
+        }
+        activity.stage = (commandId, step)
+        refreshPresentation()
+    }
+
+    func completeTaskAction(_ commandId: String) {
+        guard let stage = activity.stage, stage.commandId == commandId else { return }
+        guard completedSteps.last != stage.title else { return }
+        completedSteps.append(stage.title)
+        if completedSteps.count > 3 { completedSteps.removeFirst() }
     }
 
     public func updateActivityStatus(status: InteractionStatus, activeTask: String?, receipt: TaskReceipt? = nil) {
@@ -1375,6 +1395,10 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         }
         if task == nil, let receipt, receipt != lastReceipt {
             showReceipt(receipt)
+        }
+        if task != activity.task {
+            activity.stage = nil
+            completedSteps.removeAll()
         }
         activity.task = task
         orbView.interactionStatus = working ? .inProgress : .idle

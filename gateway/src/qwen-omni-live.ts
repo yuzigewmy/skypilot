@@ -1064,9 +1064,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         } else if (completedWithoutTools && this.speech && !this.speech.final) {
           // Deliver the missing-tool check on the late transcript, without a second IDLE.
           this.speech.lateTranscript = { completedWithoutTools: true };
-          callbacks.onInteractionStatus?.("IDLE", false);
+          callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "late");
         } else {
-          callbacks.onInteractionStatus?.("IDLE", completedWithoutTools);
+          callbacks.onInteractionStatus?.("IDLE", completedWithoutTools, undefined, undefined,
+            !isCompletedResponse || calls.length > 0 ? "discard" : undefined);
         }
 
         if (calls.length > 0) {

@@ -475,6 +475,7 @@ class GatewaySessionConnection {
   private interimAborted = false;
   private inputTurn = 0;
   private speechPending = false;
+  private pendingAnswer?: { text: string; late?: boolean };
   private takeoverTurn?: number;
   private automationTurn = 0;
   private inspectedTurn?: number;
@@ -689,8 +690,20 @@ class GatewaySessionConnection {
 
   private beginInput(source: "text" | "speech"): void {
     this.inputTurn++;
+    if (!this.pendingAnswer?.late || source === "text") this.pendingAnswer = undefined;
     this.speechPending = source === "speech";
     this.onOperation?.({ stage: "input", turn: this.inputTurn, source });
+  }
+
+  // Live can finish speaking before it dispatches a tool or finishes recognizing the user.
+  // Desktop actions have their own receipts. Only surface a separate answer for questions.
+  private finishLiveAnswer(): void {
+    if (this.speechPending) return;
+    const text = this.pendingAnswer?.text;
+    this.pendingAnswer = undefined;
+    if (text && this.liveTurn && !this.liveTurn.result && !this.actionRequest && !this.fieldRequest) {
+      this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text });
+    }
   }
 
   private pushTrace(entry: Record<string, unknown>): void {
@@ -956,6 +969,9 @@ class GatewaySessionConnection {
       });
       if (this.liveTurn === turn && !params.signal?.aborted) {
         receipt = desktopReceipt(outcome, progress);
+        if (this.managed && !receipt && !progress.lastCommand && outcome.status === "ok" && outcome.summary) {
+          this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
+        }
         if (outcome.status === "ok" && outcome.stepsExecuted === 1 && progress.completed) {
           const shortcut = this.routeInstant(turn.goal);
           if (shortcut?.kind === "hotkey") receipt = undefined;
@@ -1794,13 +1810,17 @@ class GatewaySessionConnection {
           hasActiveDesktopTask: () => !!(this.activeAutomationPromise || this.liveTurn?.controller || this.liveTurn?.progress?.paused),
           onReady: () => { if (!this.activeAutomationPromise && !this.activeAutomationToken && !this.liveTurn?.progress?.paused) this.liveTurn = undefined; },
           onAudio: (pcm24Base64, playbackId) => {
+            if (this.managed) {
+              if (playbackId) this.supervisor.acknowledgePlayback(playbackId);
+              return;
+            }
             this.sendEnvelope({
               type: "voice.audio",
               pcm24Base64,
               ...(playbackId ? { playbackId } : {}),
             });
           },
-          onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools, afterDesktopTool }) => {
+          onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools, afterDesktopTool, notice }) => {
             if (role === "user") {
               // Some providers only signal an interruption when a response is playing.
               if (!this.speechPending) this.beginInput("speech");
@@ -1811,21 +1831,22 @@ class GatewaySessionConnection {
               status: completedWithoutTools ? "late" : afterDesktopTool ? "after_tool" : undefined,
             });
             if (role === "user" && final && this.interrupted(this.turnKey(text))) return;
-            this.sendEnvelope({
-              type: "voice.transcript",
-              role,
-              text,
-              final,
-            });
+            if (this.managed && role === "assistant" && !notice) {
+              if (final) this.pendingAnswer = { text };
+              return;
+            }
+            this.sendEnvelope({ type: "voice.transcript", role, text, final });
             if (role === "user") {
               if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
               else if (!this.speechInvalidated || (!completedWithoutTools && this.inspectedTurn !== this.inputTurn) || isAbortOrCorrectionSpeech(text)) {
                 this.handleLiveTranscript(text, afterDesktopTool);
+                if (this.pendingAnswer?.late) this.finishLiveAnswer();
                 if (completedWithoutTools) this.checkMissedRequest(true);
               }
             }
           },
           onInterrupted: (replacementText) => {
+            this.pendingAnswer = undefined;
             if (replacementText === undefined) this.beginInput("speech");
             this.speechInvalidated = replacementText !== undefined;
             this.speculativeHoverController?.abort();
@@ -1848,7 +1869,7 @@ class GatewaySessionConnection {
               type: "voice.interrupted",
             });
           },
-          onInteractionStatus: (interactionStatus, completedWithoutTools, toolQuestionId, inspectOnly) => {
+          onInteractionStatus: (interactionStatus, completedWithoutTools, toolQuestionId, inspectOnly, answer) => {
             this.lastLiveStatus = interactionStatus;
             const early = this.earlyClauseTurn;
             if (interactionStatus === "IN_PROGRESS" && early?.toolQuestionId && early.toolQuestionId !== toolQuestionId) {
@@ -1863,6 +1884,9 @@ class GatewaySessionConnection {
                 stage: "live.idle", turn: this.inputTurn,
                 status: inspectOnly ? "inspect_only" : completedWithoutTools ? "no_tools" : undefined,
               });
+              if (inspectOnly || toolQuestionId || answer === "discard") this.pendingAnswer = undefined;
+              else if (answer === "late" && this.pendingAnswer) this.pendingAnswer.late = true;
+              else this.finishLiveAnswer();
               if (inspectOnly) this.inspectedTurn = this.inputTurn;
               else if (this.checkMissedRequest(completedWithoutTools)) return;
               if (early && this.pendingContinuationSteering === early) {
@@ -1886,6 +1910,7 @@ class GatewaySessionConnection {
             });
           },
           onToolCall: (calls) => {
+            this.pendingAnswer = undefined;
             this.speculativeHoverController?.abort();
             let input: Promise<void> | undefined;
             let annotations: Promise<void> | undefined;

@@ -3450,7 +3450,7 @@ struct SessionCoordinatorClosedLoopTests {
         _ = await h.transport.waitForSentCount(3)
         #expect(!h.coordinator.statusMessage.contains("failed"))
         panel.updateActivityStatus(status: .inProgress, activeTask: "手动重试")
-        #expect(panel.statusLabel.stringValue.contains("手动重试"))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
         panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .success, text: "已点击"))
         #expect(panel.statusLabel.stringValue == "已点击")
         await h.coordinator.shutdown()
@@ -3481,7 +3481,7 @@ struct SessionCoordinatorClosedLoopTests {
             _ = await h.transport.waitForSentCount(2)
         }
         panel.recordTranscript(role: .assistant, text: "补充说明", isFinal: true)
-        #expect(panel.statusLabel.stringValue == "任务 B")
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
         #expect(!h.coordinator.statusMessage.contains("unavailable"))
         panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .success, text: "已点击"))
         #expect(panel.statusLabel.stringValue == "已点击")
@@ -3535,7 +3535,7 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(!panel.microphoneButton.isHidden)
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "说明", final: true))
         try await Task.sleep(for: .milliseconds(20))
-        #expect(panel.statusLabel.stringValue.contains("搜索"))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
         #expect(!panel.stopButton.isHidden)
         #expect(!panel.microphoneButton.isHidden)
         await h.coordinator.shutdown()
@@ -3611,11 +3611,8 @@ struct SessionCoordinatorClosedLoopTests {
         for segment in 1...3 {
             let text = String(repeating: "后续内容", count: 30 * segment)
             h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: text, final: segment == 3))
-            let deadline = ContinuousClock.now + .seconds(1)
-            while panel.latestAssistantReply != text, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(5))
-            }
-            #expect(panel.latestAssistantReply == text)
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(panel.latestAssistantReply == (segment == 3 ? text : earlier.trimmingCharacters(in: .whitespacesAndNewlines)))
             #expect(panel.replyTextView.string.contains(earlier.trimmingCharacters(in: .whitespacesAndNewlines)))
             #expect(panel.replyTextView.selectedRange() == selection)
             #expect(clip.bounds.origin == previous)
@@ -3798,6 +3795,41 @@ struct SessionCoordinatorClosedLoopTests {
         await c.shutdown()
     }
 
+    @Test("Speech remains private while a task starts, and only the final answer is displayed")
+    @MainActor
+    func privateSpeechAndFinalAnswer() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        let goal = "给私人文档输入一段话"
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "给私人", final: false))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: goal))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "正在朗读", final: false))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(h.coordinator.activeTaskDescription == goal)
+        #expect(!panel.stopButton.isHidden)
+        #expect(panel.transcriptEntries.isEmpty)
+        #expect(panel.replyTextView.string.isEmpty)
+        #expect(h.coordinator.latestTranscript.isEmpty)
+        #expect(!panel.statusLabel.stringValue.contains("私人"))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: goal, final: true))
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "", final: true))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(panel.transcriptEntries.isEmpty)
+        #expect(h.coordinator.latestTranscript.isEmpty)
+        if panel.transcriptEntries.isEmpty { #expect(panel.copyLatestReplyToPasteboard() == nil) }
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "第二个问题", final: true))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "最终答案", final: true))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(panel.transcriptEntries.map(\.text) == ["最终答案"])
+        #expect(h.coordinator.latestTranscript == "最终答案")
+        h.coordinator.submitTextPrompt("键入的文字")
+        #expect(panel.transcriptEntries.last?.text == "键入的文字")
+        await h.coordinator.shutdown()
+    }
+
     @Test("Ordinary IDLE keeps a desktop receipt until the next task replaces it")
     @MainActor
     func ordinaryIdlePreservesReceipt() async throws {
@@ -3820,7 +3852,7 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(panel.latestAssistantReply == "这里是详情")
         h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "点击下一项"))
         try await Task.sleep(for: .milliseconds(25))
-        #expect(panel.statusLabel.stringValue.contains("点击下一项"))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
         #expect(!panel.stopButton.isHidden)
         await h.coordinator.shutdown()
     }
@@ -3863,9 +3895,9 @@ struct SessionCoordinatorClosedLoopTests {
         h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "Analyzing window"))
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "第 1 段详细说明：正在读取…", final: false))
         try await Task.sleep(for: .milliseconds(20), clock: .continuous)
-        #expect(panel.glassForm == .expanded)
-        #expect(!panel.replyScrollView.isHidden)
-        #expect(panel.replyTextView.string.contains("正在读取…"))
+        #expect(panel.glassForm == .collapsed)
+        #expect(panel.replyScrollView.isHidden)
+        #expect(!panel.replyTextView.string.contains("正在读取…"))
 
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: fullReply, final: true))
         // 2. Session transitions back to IDLE -> reply MUST remain completely intact and readable (never overwritten by "Ready")!

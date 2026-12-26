@@ -187,6 +187,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
             if (!speaking) return;
             speaking = false;
             if (toolQuestion) callbacks.onInteractionStatus?.("IDLE", false, toolQuestion);
+            else if (!finalInput && !this.hadTool) callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "late");
             else callbacks.onInteractionStatus?.("IDLE", finalInput && !this.hadTool && ![...this.calls.values()].includes(true));
             finalInput = this.hadTool = false;
             break;
@@ -239,7 +240,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
 
   sendText(_text: string): void {
     // The speech_text_buffer API speaks supplied text verbatim, not a user question.
-    this.options?.callbacks.onTranscript?.({ role: "assistant", text: "火山实时视听暂不支持文字提问，请使用麦克风。", final: true });
+    this.options?.callbacks.onTranscript?.({ role: "assistant", notice: true, text: "火山实时视听暂不支持文字提问，请使用麦克风。", final: true });
     this.options?.callbacks.onInteractionStatus?.("IDLE", false);
   }
 

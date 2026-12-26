@@ -17,6 +17,7 @@ struct LauncherPresentation {
         var microphone: Microphone = .off
         var startedAt: Duration?
         var task: String?
+        var stage: (commandId: String, title: String)?
         var receipt: TaskReceipt?
         var notice: Notice = .none
         var statusText = "Ready · ⌥Space to toggle"
@@ -65,7 +66,7 @@ struct LauncherPresentation {
             case .error: symbol = "exclamationmark.triangle.fill"
             }
         } else if let startedAt = state.startedAt {
-            title = state.task ?? label("正在处理…", "Working…")
+            title = state.stage.map { $0.title + "…" } ?? label("正在处理…", "Working…")
             visible = now - startedAt >= titleDelay
             symbol = nil
         } else {

@@ -36,7 +36,7 @@ export const SKYPILOT_LIVE_SYSTEM_INSTRUCTION = [
   "4. PERSISTENT MEMORY & TASK CHECKPOINTS:",
   "   - Call vfs_memory to read, write, append, search, or patch durable user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
   "   - Call manage_task (activate, pause, dismiss, finish) to track multi-step user tasks.",
-  "Keep spoken responses warm, concise, and immediately actionable.",
+  "Act directly without repeating the request or narrating steps. Return only a concise final answer, a necessary clarification, or a result supported by the tool response.",
 ].join("\n");
 
 export type LiveFrameBasis = Pick<RecordedFrame, "frameId" | "displayGeneration" | "captureNtpMs">;
@@ -81,10 +81,11 @@ export interface LiveAdapterCallbacks {
     stabilizedText?: string;
     completedWithoutTools?: true;
     afterDesktopTool?: true;
+    notice?: true;
   }) => void;
   onInterrupted?: (replacementText?: string) => void;
   // A provider can correlate a tool-bearing response's IDLE with the next response's start.
-  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean, toolQuestionId?: string, inspectOnly?: boolean) => void;
+  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean, toolQuestionId?: string, inspectOnly?: boolean, answer?: "discard" | "late") => void;
   onToolCall?: (calls: LiveToolCall[]) => void;
   onToolCallCancellation?: (ids: string[]) => void;
   onSessionResumptionUpdate?: (handle: string | undefined) => void;
@@ -646,7 +647,9 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         if (this.managed) {
           // With async reasoning, a Talker turnComplete alone may precede a tool call.
           const pending = Array.from(this.calls.values()).includes(true);
-          callbacks.onInteractionStatus?.("IDLE", this.userTranscriptFinal && !this.suppressRetry && !pending);
+          const withoutTools = this.userTranscriptFinal && !this.suppressRetry && !pending;
+          if (msg.toolCall || pending) callbacks.onInteractionStatus?.("IDLE", withoutTools, undefined, undefined, "discard");
+          else callbacks.onInteractionStatus?.("IDLE", withoutTools);
           this.userTranscriptFinal = this.suppressRetry = false;
           if (!msg.toolCall) this.turnFrame = undefined;
         } else {
@@ -980,7 +983,7 @@ export class LiveSessionSupervisor {
         this.modelInProgress = false;
         baseOptions.callbacks.onInterrupted?.(replacementText);
       },
-      onInteractionStatus: (status, completedWithoutTools, toolQuestionId, inspectOnly) => {
+      onInteractionStatus: (status, completedWithoutTools, toolQuestionId, inspectOnly, answer) => {
         if (!isCurrentEpoch()) {
           return;
         }
@@ -988,7 +991,7 @@ export class LiveSessionSupervisor {
         if (this.modelInProgress) {
           this.resetIdleWatchdog();
         }
-        baseOptions.callbacks.onInteractionStatus?.(status, completedWithoutTools, toolQuestionId, inspectOnly);
+        baseOptions.callbacks.onInteractionStatus?.(status, completedWithoutTools, toolQuestionId, inspectOnly, answer);
       },
       onToolCall: (calls) => {
         if (!isCurrentEpoch()) {

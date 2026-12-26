@@ -1435,21 +1435,71 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       }
     }, 2000);
 
-    it("forwards client playback acknowledgements and keeps unmarked audio unchanged", async () => {
+    it("silences playback without muting input or delaying a stabilized leading command", async () => {
       const live = Object.assign(new MockLiveAdapter(), { acknowledgePlayback: vi.fn() });
       gateway = createGatewayServer({ ...options, liveFactory: () => live });
       const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
-      client.send(start);
-      await client.waitFor("session.ready");
-      live.callbacks!.onAudio!("AQID");
-      expect(await client.waitFor("voice.audio")).toEqual({ type: "voice.audio", pcm24Base64: "AQID" });
-      live.callbacks!.onAudio!("BAUG", "chunk-1");
-      expect(await client.waitFor("voice.audio")).toMatchObject({ playbackId: "chunk-1" });
-      expect(live.acknowledgePlayback).not.toHaveBeenCalled();
-      client.send({ type: "media.played", playbackId: "chunk-1" });
-      await waitForCondition(() => live.acknowledgePlayback.mock.calls.length === 1);
-      expect(live.acknowledgePlayback).toHaveBeenCalledWith("chunk-1");
-      await client.close();
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        client.send({ type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+          widthPx: 1440, heightPx: 900, jpegBase64: "image", frontmostBundleId: "com.apple.Safari" });
+        client.send({ type: "media.audio", pcm16Base64: "AAAA", sampleRate: 16000 });
+        await waitForCondition(() => live.audioInputs.length === 1 && live.videoFrames.length === 1);
+        const callbacks = live.callbacks!;
+        callbacks.onAudio!("AQID");
+        callbacks.onAudio!("BAUG", "chunk-1");
+        const text = "打开地图，然后在搜索框输入上海";
+        callbacks.onTranscript!({ role: "user", text, stabilizedText: text, final: false });
+        const open = await client.waitFor("command.dispatch");
+        expect(open.action.kind).toBe("authorize_open");
+        callbacks.onTranscript!({ role: "assistant", text: "我来打开", final: false });
+        callbacks.onTranscript!({ role: "assistant", text: "我来打开地图", final: true });
+        callbacks.onTranscript!({ role: "user", text, final: true });
+        callbacks.onInteractionStatus!("IDLE", false);
+        client.ws.ping();
+        await once(client.ws, "pong");
+        const messages = client.drainReceived();
+        expect(messages.filter(m => m.type === "voice.audio" || m.type === "voice.transcript" && m.role === "assistant")).toEqual([]);
+        // Native pointer sampling still needs the original interim and final input.
+        expect(messages.filter(m => m.type === "voice.transcript")).toMatchObject([{ text, final: false }, { text, final: true }]);
+        expect(live.acknowledgePlayback).toHaveBeenCalledWith("chunk-1");
+      } finally {
+        await client.close();
+      }
+    });
+
+    it.each(["direct", "qwen", "openai", "seed"])("keeps only the final answer to a question (%s)", async order => {
+      const live = new MockLiveAdapter();
+      gateway = createGatewayServer({ ...options, liveFactory: () => live });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        const callbacks = live.callbacks!;
+        callbacks.onTranscript!({ role: "user", text: "可以帮我点击第一个吗？", final: true });
+        callbacks.onTranscript!({ role: "assistant", text: "我马上点", final: true });
+        callbacks.onInteractionStatus!("IDLE", false, undefined, undefined, "discard");
+        const input = { role: "user", text: "这道题的答案是什么？", final: true } as const;
+        if (order === "qwen") callbacks.onInterrupted!();
+        if (order === "seed") callbacks.onTranscript!({ ...input, final: false });
+        if (order === "direct") callbacks.onTranscript!(input);
+        callbacks.onTranscript!({ role: "assistant", text: "答案", final: false });
+        callbacks.onTranscript!({ role: "assistant", text: "答案是 42。", final: true });
+        if (order === "direct") callbacks.onInteractionStatus!("IDLE", true);
+        else {
+          callbacks.onInteractionStatus!("IDLE", false, undefined, undefined, "late");
+          if (order === "qwen") callbacks.onTranscript!({ ...input, completedWithoutTools: true });
+          else callbacks.onTranscript!(input);
+          if (order === "openai") callbacks.onInteractionStatus!("IDLE", true);
+        }
+        client.ws.ping();
+        await once(client.ws, "pong");
+        expect(client.drainReceived().filter(m => m.type === "voice.transcript" && m.role === "assistant"))
+          .toEqual([{ type: "voice.transcript", role: "assistant", text: "答案是 42。", final: true }]);
+      } finally {
+        await client.close();
+      }
     });
 
     it("binds coordinates to sent frames and waits for a same-display post-command capture off the media queue", async () => {

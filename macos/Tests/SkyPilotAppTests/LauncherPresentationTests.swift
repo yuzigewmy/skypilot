@@ -37,12 +37,13 @@ struct LauncherPresentationTests {
         let panel = LauncherPanel()
         defer { panel.close() }
         panel.recordUserPrompt("原问题")
-        panel.recordTranscript(role: .assistant, text: "第一段", isFinal: false)
+        panel.recordTranscript(role: .assistant, text: "前一条完整答复", isFinal: true)
         panel.toggleReplyDrawer()
         panel.recordTranscript(role: .assistant, text: "第一段\n第二段", isFinal: false)
         #expect(panel.isReplyDrawerCollapsed)
         #expect(panel.glassForm == .collapsed)
-        #expect(panel.hasUnreadReplyInOrb)
+        #expect(!panel.hasUnreadReplyInOrb)
+        #expect(!panel.replyTextView.string.contains("第一段"))
         panel.recordTranscript(role: .assistant, text: "第一段\n第二段\n第三段", isFinal: true)
         panel.recordTranscript(role: .user, text: "原问题", isFinal: true)
         panel.recordTranscript(role: .user, text: "临时", isFinal: false)
@@ -112,10 +113,11 @@ struct LauncherPresentationTests {
         defer { panel.close() }
         panel.toggleOrbCollapse()
         panel.updateActivityStatus(status: .inProgress, activeTask: "正在填写")
+        panel.updateTaskAction(.type, commandId: "type")
         panel.updateMicrophoneState(isActive: true)
         panel.updateStatusText("Listening…")
         panel.recordTranscript(role: .assistant, text: "说明", isFinal: false)
-        #expect(panel.statusLabel.stringValue.contains("正在填写"))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("输入", "Type") + "…")
         #expect(!panel.stopButton.isHidden)
         #expect(!panel.microphoneButton.isHidden)
     }
@@ -144,7 +146,7 @@ struct LauncherPresentationTests {
             #expect(panel.statusLabel.isHidden == (ms < 180))
             #expect(panel.frame.width == (ms < 180 ? 82 : 216))
         }
-        #expect(panel.statusLabel.stringValue.contains("180"))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
         panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .success, text: "已完成"))
         time = .milliseconds(200)
         panel.recordUserPrompt("另一项任务")
@@ -235,7 +237,7 @@ struct LauncherPresentationTests {
     func followsOnlyPinnedReplies() {
         let panel = LauncherPanel()
         defer { panel.close() }
-        panel.recordTranscript(role: .assistant, text: "开头", isFinal: false)
+        panel.recordTranscript(role: .assistant, text: "开头", isFinal: true)
         panel.setFrame(NSRect(x: 120, y: 240, width: 620, height: 300), display: false)
         for index in 1...3 {
             panel.recordTranscript(role: .assistant, text: String(repeating: "新内容\n", count: 30 * index), isFinal: index == 3)
@@ -333,6 +335,45 @@ struct LauncherPresentationTests {
             #expect(panel.statusLabel.isHidden)
             panel.recordUserPrompt("原问题")
         }
+    }
+
+    @Test("History groups successful steps with their receipt and never includes the goal or failed commands")
+    func actionSummaryIsScopedToTask() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.setGlassForm(.orb)
+        let goal = "我的私人内容"
+        panel.updateActivityStatus(status: .inProgress, activeTask: goal)
+        panel.updateTaskAction(.scroll, commandId: "first")
+        panel.completeTaskAction("first")
+        panel.updateTaskAction(.click, commandId: "click1")
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("点击", "Click") + "…")
+        panel.completeTaskAction("click1")
+        panel.updateTaskAction(.click, commandId: "click2")
+        panel.completeTaskAction("click2")
+        panel.updateActivityStatus(status: .inProgress, activeTask: goal)
+        panel.updateTaskAction(.type, commandId: "type")
+        panel.completeTaskAction("type")
+        panel.updateTaskAction(.click, commandId: "click3")
+        panel.completeTaskAction("click3")
+        panel.updateTaskAction(.scroll, commandId: "scroll")
+        let result = TaskReceipt(kind: .info, text: "已填写，尚未提交")
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: result)
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: result)
+        panel.recordTranscript(role: .assistant, text: result.text, isFinal: true)
+        let click = LauncherPresentation.label("点击", "Click")
+        let steps = [click, LauncherPresentation.label("输入", "Type"), click]
+        #expect(panel.transcriptEntries.map(\.text) == [steps.joined(separator: " → ") + "\n" + result.text])
+        #expect(panel.glassForm == .orb)
+        #expect(panel.statusLabel.stringValue == result.text)
+        panel.updateActivityStatus(status: .inProgress, activeTask: "下一个任务")
+        panel.updateTaskAction(.hotkey, commandId: "shortcut")
+        panel.completeTaskAction("shortcut")
+        panel.showStopped()
+        panel.updateActivityStatus(status: .inProgress, activeTask: "新的指令")
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .error, text: "没有找到"))
+        #expect(panel.transcriptEntries.count == 2)
+        #expect(panel.latestAssistantReply == "没有找到")
     }
 
     @Test("A receipt arriving before its final user transcript belongs to that turn")

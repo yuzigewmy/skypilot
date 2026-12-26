@@ -1894,19 +1894,16 @@ public final class SessionCoordinator: ObservableObject {
                 }
                 if isFinal { transcribingUser = false }
             }
-            guard !trimmed.isEmpty else {
-                if isFinal {
-                    launcherPanel.finalizeStreamingTranscript(role: role)
-                }
-                break
+            if !trimmed.isEmpty {
+                clearTransientLiveUpstreamErrorIfNeeded()
+                if role == .user && isFinal { clearInputFailure() }
             }
-            clearTransientLiveUpstreamErrorIfNeeded()
-            if role == .user && isFinal { clearInputFailure() }
-            latestTranscript = trimmed
             launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
+            if role == .assistant && isFinal { latestTranscript = launcherPanel.latestAssistantReply }
 
         case .voiceInterrupted:
             transcribingUser = false
+            launcherPanel.discardPartialSpeech()
             if userReference?.fromSpeech == true { userReference = nil }
             voiceEngine.flushPlaybackImmediately()
 
@@ -1928,6 +1925,7 @@ public final class SessionCoordinator: ObservableObject {
                 $0.name == (name ?? "Default Browser") && $0.deadline > .now
             }) else { return }
             let id = authorizedOpens.remove(at: index).commandId
+            launcherPanel.completeTaskAction(id)
             inFlightCommandTasks[id] = Task { @MainActor in
                 defer { inFlightCommandTasks.removeValue(forKey: id) }
                 // /usr/bin/open can return before the launched app exposes an AX window.
@@ -1968,8 +1966,8 @@ public final class SessionCoordinator: ObservableObject {
             launcherPanel.updateStatusText(statusMessage, notice: .warning)
             return
         }
-        if let task = activeTaskDescription, !task.isEmpty {
-            statusMessage = "Working: \(task)"
+        if activeTaskDescription != nil {
+            statusMessage = LauncherPresentation.label("正在处理…", "Working…")
         } else {
             statusMessage = isMicrophoneActive ? "Listening…" : "Connected · Ready"
         }
@@ -2197,6 +2195,7 @@ public final class SessionCoordinator: ObservableObject {
                     return
                 }
             }
+            launcherPanel.updateTaskAction(.inspect, commandId: commandId)
             let goal = activeTaskDescription
             let action = receiptAction
             if !includeUserReference { receiptInspectionID = commandId }
@@ -2609,6 +2608,7 @@ public final class SessionCoordinator: ObservableObject {
         var gate = decision
         var literal = ""
         let sent = stream.sent
+        launcherPanel.updateTaskAction(.type, commandId: id)
         defer {
             if activeStream === stream {
                 target?.setBackgroundRouting(false, on: inputMonitor)
@@ -2914,6 +2914,7 @@ public final class SessionCoordinator: ObservableObject {
             ))
             return
         }
+        launcherPanel.updateTaskAction(action.kind, commandId: commandId)
         if let routine { activeRoutinePID = routine.pid }
         defer { if routine != nil { activeRoutinePID = nil } }
         var actionCompletedAtNtpMs: Int64?
@@ -3329,6 +3330,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func finishCursor(for commandID: String, action: DesktopActionKind, status: CommandResultStatus) {
+        if status == .ok && action != .authorizeOpen { launcherPanel.completeTaskAction(commandID) }
         guard cursorCommandID == commandID else { return }
         cursorCommandID = nil
         guard status == .ok else {
