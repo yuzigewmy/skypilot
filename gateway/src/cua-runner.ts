@@ -12,7 +12,7 @@ import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
 import { browserForBundleId, isDesktopActionRequest, isFillWithoutEnter } from "./instant-router.js";
 import {
-  canonicalApplicationName, isMissingApplication, launchMacApplication, launchMacUrl,
+  canonicalApplicationName, findSpotlightApplications, isMissingApplication, launchMacApplication, launchMacUrl, launchSpotlightApplication,
   localizedApplications, resolveMacOpen, spotlightApplication, supportsAuthorizeOpen,
 } from "./macos-open.js";
 import {
@@ -1451,8 +1451,16 @@ export class CuaRunner {
   ): Promise<OpenResult> {
     const stale = { status: "skipped_stale", detail: "聚焦搜索已中断" } as const;
     const missing = { status: "error", detail: "暂时没找到这个应用" } as const;
+    const ambiguous = { status: "error", detail: "找到多个同名应用，请选择要打开的应用" } as const;
+    const paths = await findSpotlightApplications(appName);
+    if (signal.aborted) return { status: "cancelled_by_user" };
     const latest = this.getValidLatestFrame();
     if (!latest || latest.activeDisplayId !== frame.activeDisplayId || latest.isPeekingDisplay || !current()) return stale;
+    if (paths.length > 1) return ambiguous;
+    if (paths[0]) {
+      await launchSpotlightApplication(paths[0]);
+      return { status: "ok" };
+    }
     frame = latest;
     const send = async (action: DesktopAction): Promise<Pick<CommandResultEnvelope, "status" | "detail" | "actionCompletedAtNtpMs">> => {
       if (signal.aborted) return { status: "cancelled_by_user" };
@@ -1496,7 +1504,7 @@ export class CuaRunner {
           point: { x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) } };
       } else {
         const point = spotlightApplication(appName, inspected.axSnapshot ?? "", snapshot.controls);
-        if (point === "ambiguous") return { status: "error", detail: "找到多个同名应用，请选择要打开的应用" };
+        if (point === "ambiguous") return ambiguous;
         if (!point) return missing;
         action = { kind: "double_click", point };
       }

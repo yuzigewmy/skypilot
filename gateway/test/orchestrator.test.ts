@@ -646,6 +646,8 @@ describe("application evidence and Spotlight", () => {
 
   it.each([
     ["打开地图", "com.apple.Maps", "地图已打开", undefined], ["open Maps", "com.apple.Maps", "地图已打开", undefined],
+    ["打开QQ音乐。", "com.tencent.QQMusicMac", "QQ音乐已打开", undefined],
+    ["打开QQ音乐。", "com.apple.Music", "未执行桌面操作", undefined],
     ["打开地图", "com.apple.finder", "未执行桌面操作", undefined], ["打开地图，在里面搜索上海", "com.apple.Maps", "未执行桌面操作", undefined],
     ["打开地图", "com.apple.Maps", "未执行桌面操作", "[no_window_on_display]"],
     ["打开地图", "com.apple.Maps", "未执行桌面操作", 'TREE:\nAXWindow "Finder (com.apple.finder)"'],
@@ -659,7 +661,7 @@ describe("application evidence and Spotlight", () => {
       dispatchAndAwaitResult, dispatchConfirmAndAwaitDecision: vi.fn(),
     } });
     expect(await runner.run({ goal })).toMatchObject({ stepsExecuted: 0, summary,
-      receipt: { kind: summary === "地图已打开" ? "success" : "info", text: summary } });
+      receipt: { kind: summary.endsWith("已打开") ? "success" : "info", text: summary } });
     expect(dispatchAndAwaitResult).toHaveBeenCalledTimes(axSnapshot ? 1 : 0);
     expect(adapter.requests).toHaveLength(1);
   });
@@ -800,6 +802,7 @@ describe("application evidence and Spotlight", () => {
 
   async function search(rows: string[], stop?: "field" | "owner" | "stale" | "cancelled" | "denied" | "changed" | "lagging" | "visible" | "advance", cua = false) {
     vi.useFakeTimers();
+    vi.spyOn(macOpen, "findSpotlightApplications").mockResolvedValue([]);
     const fence = new CausalFrameFence();
     const start = stop === "visible" ? { ...initial, frontmostBundleId: "com.apple.Spotlight" } : initial;
     fence.recordFrame(start);
@@ -2949,6 +2952,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       });
 
       it.each(["Maps", "SkyPilotFixtureMissing"])("keeps a stopped lookup on the original Live request (%s)", async appName => {
+        vi.spyOn(macOpen, "findSpotlightApplications").mockResolvedValue([]);
         vi.mocked(macOpen.launchMacApplication).mockRejectedValueOnce(Object.assign(new Error("open failed"), {
           stderr: `Unable to find application named '${appName}'\n`,
         }));

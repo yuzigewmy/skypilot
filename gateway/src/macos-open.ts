@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { homedir } from "node:os";
 import { promisify } from "node:util";
 import type { RecordedFrame } from "./frame-fence.js";
 import type { AXControl, NormalizedPoint } from "./protocol.js";
@@ -19,6 +20,7 @@ export const localizedApplications = new Map([
   ["Maps", { title: "地图", bundleId: "com.apple.Maps" }],
   ["Photos", { title: "照片", bundleId: "com.apple.Photos" }],
   ["Weather", { title: "天气", bundleId: "com.apple.weather" }],
+  ["QQMusic", { title: "QQ音乐", bundleId: "com.tencent.QQMusicMac" }],
 ]);
 
 // macOS accepts arbitrary prose as an app name. Require an exact known or installed name.
@@ -32,8 +34,9 @@ for (const [name, app] of [
   ["chrome", "Google Chrome"], ["edge", "Microsoft Edge"], ["brave", "Brave Browser"],
   ["微信", "WeChat"], ["备忘录", "Notes"], ["访达", "Finder"], ["日历", "Calendar"],
   ["邮件", "Mail"], ["终端", "Terminal"], ["计算器", "Calculator"], ["系统设置", "System Settings"],
+  ["qq 音乐", "QQMusic"], ["qq music", "QQMusic"],
 ] as const) applications.set(name, app);
-for (const [app, { title }] of localizedApplications) applications.set(title, app);
+for (const [app, { title }] of localizedApplications) applications.set(title.toLowerCase(), app);
 
 export function canonicalApplicationName(name: string): string {
   return applications.get(name.toLowerCase()) ?? name;
@@ -49,6 +52,22 @@ export function isMissingApplication(error: unknown, appName: string): boolean {
   return diagnostic === `Unable to find application named '${appName}'` ||
     diagnostic === `Unable to find application named “${appName}”` ||
     diagnostic === `找不到名为“${appName}”的应用程序`;
+}
+
+// Spotlight's display name can differ from the .app filename used by open -a.
+export async function findSpotlightApplications(appName: string): Promise<string[]> {
+  const name = validateMacAppName(appName);
+  const names = new Set([name, name.replaceAll(" ", "")]);
+  const matches = [...names].map(n => `kMDItemDisplayName == "${n}"c || kMDItemFSName == "${n}.app"c`);
+  const query = `kMDItemContentType == "com.apple.application-bundle" && (${matches.join(" || ")})`;
+  const { stdout } = await execFileAsync("/usr/bin/mdfind", [
+    "-0", "-onlyin", "/Applications", "-onlyin", "/System/Applications", "-onlyin", `${homedir()}/Applications`, query,
+  ], { timeout: 1_500 }).catch(() => ({ stdout: "" }));
+  return stdout.split("\0").filter(path => path.endsWith(".app") && !path.includes(".app/"));
+}
+
+export async function launchSpotlightApplication(path: string): Promise<void> {
+  await execFileAsync("/usr/bin/open", ["-a", path], { timeout: 5_000 });
 }
 
 // AXTreePruner can fold the application category into the row title. The local index

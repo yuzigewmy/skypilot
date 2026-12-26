@@ -108,6 +108,7 @@ describe("InstantRouter", () => {
 
   it.each([
     ["地图", "Maps"], ["照片", "Photos"], ["天气", "Weather"], ["备忘录", "Notes"], ["chrome", "Google Chrome"],
+    ["QQ音乐", "QQMusic"], ["qq音乐", "QQMusic"], ["QQ 音乐", "QQMusic"], ["QQ Music", "QQMusic"],
   ])("uses the same application for %s and %s in shortcuts and desktop tools", (alias, appName) => {
     for (const name of [alias, appName, appName.toLowerCase()]) {
       expect(router.route(`打开${name}`)).toEqual({ kind: "authorize_open", appName });
