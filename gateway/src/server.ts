@@ -9,6 +9,7 @@ import {
   CuaRunner,
   Gemini4HydrogenCuaAdapter,
   isHighRiskIntent,
+  pressesEnter,
   requestedReference,
   type ConfirmDecisionOutcome,
   type CuaAbortReason,
@@ -31,6 +32,7 @@ import {
   isContinuationSpeech,
   isDesktopActionRequest,
   isFieldEntryRequest,
+  isFillWithoutEnter,
   type InstantAction,
 } from "./instant-router.js";
 import { parseRoutineCommand } from "./saved-routines.js";
@@ -1089,6 +1091,7 @@ class GatewaySessionConnection {
     const split = speech && turn?.toolFirst && turn.leadingKey && extractCompletedLeadingClause(text);
     if (split && this.turnKey(split.firstClause) === turn.leadingKey && split.remainder.includes(turn.goal)) {
       turn.toolFirst = false;
+      if (turn.progress && isFillWithoutEnter(text)) turn.progress.goal = text;
       return true;
     }
     if (speech && turn?.key === key && (turn.toolFirst || turn === this.earlyClauseTurn)) {
@@ -1098,6 +1101,7 @@ class GatewaySessionConnection {
     }
     this.speculativeHoverController?.abort();
     if (!action && turn?.result && this.continuesTurn(text)) {
+      if (turn === this.earlyClauseTurn) turn.goal = text;
       this.pendingContinuationSteering = turn;
       if (!this.actionRequest?.check) this.trackActionRequest(text);
       return false;
@@ -1921,7 +1925,11 @@ class GatewaySessionConnection {
         if (prior || this.liveTurn?.key !== key || this.liveTurn.result) {
           // A tool can start before the last interim and final transcript of this same utterance.
           const interim = this.interimReference;
-          this.newTurn(goal, key, true, prior).reference = token;
+          const request = this.interimText ?? (prior && prior === this.earlyClauseTurn ? prior.goal
+            : !this.liveTurn?.result ? this.liveTurn?.goal : undefined);
+          const turn = this.newTurn(goal, key, true, prior);
+          turn.reference = token;
+          if (request && isFillWithoutEnter(request)) turn.progress = { ...turn.progress, goal: request };
           this.interimReference = interim;
         }
         const { receipt: _receipt, ...outcome } = await this.runDesktopTask(call.id, {
@@ -2043,7 +2051,7 @@ class GatewaySessionConnection {
         this.fence.validateDispatch(basisFrameId, displayGeneration, action).allowed &&
         (call.basis === undefined || isFenceExemptAction(action) ||
           (!this.fence.changedSince(basisFrameId) && basisCaptureNtpMs > (this.lastAction?.completedAtNtpMs ?? -1)));
-      let finalStatus: CommandResultEnvelope["status"] = "ok";
+      let finalStatus: CommandResultEnvelope["status"] | "skipped" = "ok";
       let finalDetail: string | undefined;
 
       for (const [actionIndex, action] of actions.entries()) {
@@ -2061,6 +2069,11 @@ class GatewaySessionConnection {
 
         let userConfirmed = false;
         if (action.kind === "hold" && frame) {
+          if (pressesEnter(action) && isFillWithoutEnter(this.liveTurn?.progress?.goal ?? this.liveTurn?.goal ?? "")) {
+            finalStatus = "skipped";
+            finalDetail = "Not executed because the user requested no Enter.";
+            break;
+          }
           const risk = isHighRiskIntent(action, typeof call.args.intent === "string" ? call.args.intent : undefined);
           if (risk.highRisk) {
             toolEntry.timing?.mark("confirmStart", { ordinal: 0, actionIndex });

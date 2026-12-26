@@ -34,6 +34,11 @@ export function isFieldEntryRequest(raw: string): boolean {
     /^(?:please )?(?:type|enter) [\w\p{L}][\w\p{L} .-]* (?:in|into) (?:the )?[\w\p{L} .-]*(?:field|text box|search box|search bar|address bar)[.!]?$/iu.test(text);
 }
 
+export function isFillWithoutEnter(text: string): boolean {
+  return /输入|键入|填|粘贴|\b(?:type|enter|fill|paste)\s+/iu.test(text) &&
+    /(?:(?:别|不要|不用|先不)\s*(?:按下?|敲)?\s*(?:回车|提交|发送|enter|return)(?:键)?|\b(?:do not|don['’]?t|without)\s+(?:(?:press(?:ing)?|hit(?:ting)?)\s+(?:enter|return)|submit(?:ting)?|send(?:ing)?))(?=$|[\s，,。.!！；;])/iu.test(text);
+}
+
 export function isAbortOrCorrectionSpeech(raw: string): boolean {
   const text = raw.trim();
   if (!text) return false;

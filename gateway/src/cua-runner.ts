@@ -10,7 +10,7 @@ import { observePostAction, type ObservationResult, type ObservationTarget } fro
 import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
-import { browserForBundleId, isDesktopActionRequest } from "./instant-router.js";
+import { browserForBundleId, isDesktopActionRequest, isFillWithoutEnter } from "./instant-router.js";
 import {
   canonicalApplicationName, isMissingApplication, launchMacApplication, launchMacUrl,
   localizedApplications, resolveMacOpen, spotlightApplication, supportsAuthorizeOpen,
@@ -1252,6 +1252,12 @@ function applicationReceipt(appName: string, frame: RecordedFrame | null, snapsh
   return { kind: "info", text: `已请求打开${app?.title ?? appName}` };
 }
 
+export function pressesEnter(action: DesktopAction): boolean {
+  if (action.kind === "type") return action.pressEnter === true;
+  return (action.kind === "hotkey" || action.kind === "hold") &&
+    (action.keys ?? []).some(key => key.split("+").some(part => /^(?:enter|return|kp_enter|numpadenter)$/i.test(part.trim())));
+}
+
 function actionReceipt(action: DesktopAction, commandId: string, clickOnly: boolean): TaskReceipt | undefined {
   switch (action.kind) {
     case "click":
@@ -1260,8 +1266,10 @@ function actionReceipt(action: DesktopAction, commandId: string, clickOnly: bool
       return { kind: clickOnly ? "success" : "info", text: "已点击" };
     case "type":
       return { kind: "info", text: action.pressEnter ? "已输入，已按回车" : "已填写，尚未提交", commandId };
+    case "hold":
     case "hotkey":
-      return { kind: "info", text: action.keys.some(key => /^(?:enter|return)$/i.test(key)) ? "已按回车" : "已按快捷键" };
+      if (pressesEnter(action)) return { kind: "info", text: "已按回车" };
+      return action.kind === "hotkey" ? { kind: "info", text: "已按快捷键" } : undefined;
     case "drag":
       return { kind: "info", text: "已拖动" };
     case "scroll":
@@ -2340,6 +2348,16 @@ export class CuaRunner {
             continue;
           }
 
+          const firstAction = mapped.actions[0];
+          if (firstAction && pressesEnter(firstAction) && isFillWithoutEnter(task?.goal ?? params.goal)) {
+            if (firstAction.kind === "type") firstAction.pressEnter = false;
+            else {
+              terminalDoneRequested = mapped.isTerminalDone === true;
+              functionResults.push({ callId: call.id, name: call.name,
+                result: { status: "skipped", detail: "Not executed because the user requested no Enter." } });
+              continue;
+            }
+          }
           const requiresModelSafetyAck =
             mapped.safetyDecision?.decision === "require_confirmation";
           let acknowledgedModelSafety = false;
@@ -2558,8 +2576,7 @@ export class CuaRunner {
             checkStream?.();
             checkVisual?.();
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
-            const submitting = userConfirmedCall || action.kind === "type" && action.pressEnter ||
-              (action.kind === "hotkey" || action.kind === "hold") && action.keys?.some(key => /^(enter|return)$/i.test(key));
+            const submitting = userConfirmedCall || pressesEnter(action);
             if (task && submitting) task.submitted = true;
             if (writing) recovery?.dispatchedWrite();
             const observe = visual && isMutatingAction(action) && action.kind !== "hold" &&

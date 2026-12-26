@@ -523,6 +523,17 @@ describe("CUA typing safety and model refusals", () => {
     expect(posted).toEqual(["begin", "delta:sudok", "delta:u", "delta:🙂", "ready:sudoku🙂\r\nnext"]);
   });
 
+  it("does not submit a streamed fill with a separate Return", async () => {
+    const { runner, posted, requests } = scenario(request => {
+      const turn = streamed("Shanghai")(request);
+      return { ...turn, calls: [...turn.calls, { id: "enter", name: "press_key", args: { key: "Return", done: true } }] };
+    });
+    const result = await runner.run({ goal: "Type Shanghai without pressing Return" });
+    expect(posted.at(-1)).toBe("ready:Shanghai");
+    expect(requests).toHaveLength(1);
+    expect(result.receipt?.text).toBe("已填写，尚未提交");
+  });
+
   it.each([
     ["role", 'AXTextField "搜索"', "100,200"],
     ["label", 'AXSearchField "收件人"', "100,200"],
@@ -2227,6 +2238,46 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         }
       },
     );
+
+    it.each(["split", "early", "batch", "direct", "allowed"])("retains the user's Enter instruction when Live shortens the goal (%s)", async mode => {
+      const allowed = mode === "allowed";
+      const field = "在搜索框输入上海";
+      const goal = (mode === "direct" ? "" : "打开地图，然后") + field + (allowed ? "，按回车" : "，不要回车");
+      const open = { id: "open", name: "open_application_or_url", args: { appName: "Maps" } };
+      const fill = { id: "fill", name: "run_desktop_automation", args: { goal: field } };
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "fill", calls: [
+        { id: "type", name: "type", args: { text: "上海", press_enter: true, done: allowed } },
+        ...allowed ? [] : [{ id: "return", name: "press_key", args: { key: "Return", done: true } }],
+      ] });
+      if (mode === "early") say("打开地图，然后在搜索框输入上海", false);
+      say(goal);
+      if (mode !== "direct") {
+        if (mode !== "early") live.callbacks!.onToolCall!(mode === "batch" ? [open, fill] : [open]);
+        const launch = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: launch.commandId, status: "ok" });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 2030, frontmostBundleId: "com.apple.Maps" });
+        await flush();
+      }
+      if (mode !== "batch") live.callbacks!.onToolCall!([fill]);
+      const type = await client.waitFor("command.dispatch");
+      expect(type.action).toMatchObject({ kind: "type", pressEnter: allowed });
+      client.send({ type: "command.result", commandId: type.commandId, status: "ok" });
+      expect((await oneReceipt()).receipt).toMatchObject({ commandId: type.commandId, text: allowed ? "已输入，已按回车" : "已填写，尚未提交" });
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it("rejects a Live Return hold for a fill-only goal but keeps release", async () => {
+      say("输入上海，不要回车");
+      live.callbacks!.onToolCall!([
+        { id: "hold", name: "hold", args: { point: { x: 100, y: 200 }, keys: ["Cmd+Return"] } },
+        { id: "release", name: "release", args: {} },
+      ]);
+      const release = await client.waitFor("command.dispatch");
+      expect(release.action.kind).toBe("release");
+      client.send({ type: "command.result", commandId: release.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(live.toolResponses.flat().map(r => r.response.status)).toEqual(["skipped", "ok"]);
+    });
 
     it.each(["app", "url", "cua"])("shares a repeated %s tool until the next Live turn", async route => {
       vi.spyOn(cua, "nextTurn").mockResolvedValue(hit(100));

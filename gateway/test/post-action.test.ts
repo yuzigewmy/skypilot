@@ -150,6 +150,50 @@ describe("post-action observations", () => {
     expect(JSON.stringify(outcome)).not.toMatch(/已提交|上海/);
   });
 
+  it.each([
+    ["打开地图，在搜索框里填上海，先别回车", "Return"],
+    ["在搜索框输入上海不要按回车", "Enter"],
+    ["填入上海，先不要提交", "kp_enter"],
+    ["Type 上海 in the search box, don't press Enter", "return"],
+    ["Type 上海 in the search box, don’t hit Return", "NumpadEnter"],
+    ["Enter 上海 in the field without pressing Enter", "Enter"],
+    ["Fill in 上海, do not submit", "Return"],
+  ])("honors explicit fill-only instructions in %s", async (goal, key) => {
+    const { actions, requests, outcome } = await run([[
+      call("type_text_at", { x: 25, y: 50, text: "上海", pressEnter: true }),
+      call("press_key", { key, done: true }),
+    ]], undefined, frame, false, goal);
+    expect(actions.slice(1)).toEqual([{ kind: "type", point: { x: 25, y: 50 }, text: "上海", pressEnter: false }]);
+    expect(requests).toHaveLength(1);
+    expect(outcome).toMatchObject({ stepsExecuted: 1, summary: "已填写，尚未提交", receipt: { commandId: "c" } });
+  });
+
+  it("keeps unrelated keys and reports the skipped Enter to a subsequent model turn", async () => {
+    const { actions, requests } = await run([[call("hotkey", { keys: ["Command", "F"] }),
+      call("type", { text: "上海", press_enter: true }), call("hotkey", { keys: ["Enter"] }), inspect]],
+    undefined, frame, false, "输入上海，不要回车");
+    expect(actions.map(a => a.kind === "hotkey" ? a.keys : a.kind)).toEqual(["inspect", ["Command", "F"], "type", "inspect"]);
+    expect(requests[1]?.functionResults?.map(r => r.result.status)).toEqual(["ok", "ok", "skipped", "ok"]);
+  });
+
+  it.each([["Return", false], ["Cmd + Return", false], ["Return", true]] as const)(
+    "honors Enter instructions for held keys and still releases them (%s, allowed=%s)", async (key, allowed) => {
+      const { actions, outcome } = await run([[call("type", { text: "上海" }),
+        call("hold", { x: 100, y: 200, keys: [key] }), call("release", { done: true })]],
+      undefined, frame, false, "输入上海，" + (allowed ? "按回车" : "先别回车"));
+      expect(actions.map(a => a.kind)).toEqual(allowed ? ["inspect", "type", "hold", "release"] : ["inspect", "type", "release"]);
+      expect(outcome.receipt?.text).toBe(allowed ? "已按回车" : "已填写，尚未提交");
+    },
+  );
+
+  it.each(['输入「不要回车」然后按回车', 'Type "do not press Enter" then press Return', "输入上海并提交"])(
+    "preserves an intentional Enter for %s", async goal => {
+      const { actions } = await run([[call("type", { text: "上海", press_enter: true }),
+        call("press_key", { key: "Return", done: true })]], undefined, frame, false, goal);
+      expect(actions.slice(1)).toEqual([{ kind: "type", text: "上海", pressEnter: true }, { kind: "hotkey", keys: ["Return"] }]);
+    },
+  );
+
   it.each([1, 2])("preserves a completed edit when the subsequent Enter fails (maxSteps=%i)", async maxSteps => {
     const { outcome } = await run([[call("type", { text: "上海" }), call("press_key", { key: "Enter" })]],
       action => action.kind === "hotkey" ? { status: "error" } : {}, frame, false, "填写并提交", "已提交", maxSteps);
