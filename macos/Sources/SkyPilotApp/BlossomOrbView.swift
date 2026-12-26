@@ -251,6 +251,9 @@ public final class BlossomOrbView: NSView {
     }
 
     public var interactionStatus: InteractionStatus = .idle
+    var isTaskPaused = false {
+        didSet { if isTaskPaused != oldValue { syncDisplayLinkLifecycle() } }
+    }
 
     /// Invoked on a stationary primary click (`<= 3.5pt` drag) so the orb can fold/unfold `LauncherPanel`
     /// between `.orb` mini mode and the composer while dragging moves the floating window smoothly.
@@ -282,6 +285,8 @@ public final class BlossomOrbView: NSView {
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
         self.displayLinkProxy.owner = self
         setupMetalBacking()
         updateDrawableSize()
@@ -307,6 +312,11 @@ public final class BlossomOrbView: NSView {
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    public override func accessibilityPerformPress() -> Bool {
+        onOrbClicked?()
+        return true
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -556,7 +566,7 @@ public final class BlossomOrbView: NSView {
             return
         }
 
-        if isHiddenOrHasHiddenAncestor {
+        if isHiddenOrHasHiddenAncestor || isTaskPaused {
             activeDisplayLink?.isPaused = true
             lastStepTimestamp = nil
             return

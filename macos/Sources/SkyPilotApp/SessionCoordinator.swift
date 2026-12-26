@@ -409,6 +409,7 @@ public final class SessionCoordinator: ObservableObject {
     private var lastSystemAudioDrainInstant: ContinuousClock.Instant?
     private var systemAudioEnvelopeFFT = SpeechEnvelopeFFT()
     private var microphoneCaptureGeneration: UInt64 = 0
+    private var pendingMicrophoneStart: UInt64?
     private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
 
     private var outboundQueue: [(ClientEnvelope, DisplayGeometry?)] = []
@@ -663,7 +664,7 @@ public final class SessionCoordinator: ObservableObject {
     private func promptForSelection() {
         statusMessage = Self.reselectMessage
         lastSessionErrorMessage = statusMessage
-        launcherPanel.updateStatusText(statusMessage)
+        launcherPanel.updateStatusText(statusMessage, notice: .warning)
     }
 
     private func validScope(for geometry: DisplayGeometry? = nil) -> Bool {
@@ -698,20 +699,18 @@ public final class SessionCoordinator: ObservableObject {
         }
         let revision = scopeRevision
         let endpoint = gatewayURL
-        guard let localGateway, localGateway.manages(endpoint) else {
-            await closeSession()
-            return try await openSession(revision: revision)
-        }
-        // A prompt or microphone request during cold startup joins the same WebSocket session.
-        if let pendingGatewaySession, !pendingGatewaySession.isCancelled, !isSessionActive {
+        // Both local and companion transports become active before session.start is sent.
+        if let pendingGatewaySession, !pendingGatewaySession.isCancelled {
             return try await pendingGatewaySession.value
         }
         await closeSession()
         guard revision == scopeRevision else { throw CancellationError() }
         statusMessage = "Connecting…"
-        launcherPanel.updateStatusText(statusMessage)
+        launcherPanel.updateStatusText(statusMessage, notice: .connecting)
         let pending = Task {
-            try await localGateway.ensureReady(for: endpoint)
+            if let localGateway, localGateway.manages(endpoint) {
+                try await localGateway.ensureReady(for: endpoint)
+            }
             try await openSession(revision: revision)
         }
         pendingGatewaySession = pending
@@ -725,7 +724,7 @@ public final class SessionCoordinator: ObservableObject {
         } catch {
             if pendingGatewaySession == pending, revision == scopeRevision {
                 statusMessage = pending.isCancelled ? "Disconnected" : "Connection failed: \(error.localizedDescription)"
-                launcherPanel.updateStatusText(statusMessage)
+                launcherPanel.updateStatusText(statusMessage, notice: pending.isCancelled ? .none : .warning)
             }
             throw error
         }
@@ -807,9 +806,6 @@ public final class SessionCoordinator: ObservableObject {
         observeFocusRouting()
         let transport = transportFactory()
         self.activeTransport = transport
-        self.statusMessage = "Connecting…"
-        self.launcherPanel.updateStatusText(statusMessage)
-
         do {
             try await transport.connect(
                 url: gatewayURL,
@@ -834,10 +830,10 @@ public final class SessionCoordinator: ObservableObject {
             guard revision == scopeRevision else { throw CancellationError() }
             if self.lastSessionErrorMessage == nil && !self.isConnected {
                 self.statusMessage = "Connecting…"
-                self.launcherPanel.updateStatusText("Connecting…")
+                self.launcherPanel.updateStatusText("Connecting…", notice: .connecting)
             }
         } catch {
-            if revision == scopeRevision { await closeSession() }
+            if revision == scopeRevision { await closeSession(cancelPending: false) }
             throw error
         }
 
@@ -875,7 +871,7 @@ public final class SessionCoordinator: ObservableObject {
             // Keep WebSocket session alive (voice & text prompts remain operational even before TCC Screen Recording is granted).
             if isSessionActive && lastSessionErrorMessage == nil {
                 self.statusMessage = "Screen Recording permission required"
-                self.launcherPanel.updateStatusText(statusMessage)
+                self.launcherPanel.updateStatusText(statusMessage, notice: .warning)
                 if installHardwareEventTap {
                     permissionGuide.request()
                     startLivePermissionRecoveryLoop(continuation: continuation)
@@ -930,8 +926,8 @@ public final class SessionCoordinator: ObservableObject {
         await closeSession()
     }
 
-    private func closeSession() async {
-        if let pendingGatewaySession {
+    private func closeSession(cancelPending: Bool = true) async {
+        if cancelPending, let pendingGatewaySession {
             pendingGatewaySession.cancel()
             self.pendingGatewaySession = nil
             statusMessage = "Disconnected"
@@ -1008,9 +1004,9 @@ public final class SessionCoordinator: ObservableObject {
         activeTaskDescription = nil
         lastExcludedSyncState = ExcludedWindowSyncState()
         launcherPanel.clearTaskReceipt()
-        launcherPanel.updateSpeechAndInteraction(speechLevel: 0.0, status: .idle)
+        launcherPanel.updateActivityStatus(status: .idle, activeTask: nil)
         statusMessage = finalStatusMessage
-        launcherPanel.updateStatusText(finalStatusMessage)
+        launcherPanel.updateStatusText(finalStatusMessage, notice: cancelEventLoop ? .none : .warning)
     }
 
     public func shutdown() async {
@@ -1039,80 +1035,114 @@ public final class SessionCoordinator: ObservableObject {
         refreshExcludedWindowsIfNeeded()
     }
 
+    private func reportInputFailure(_ notice: LauncherPresentation.Notice, message: String) {
+        guard launcherPanel.notice != .warning else { return }
+        statusMessage = message
+        launcherPanel.updateStatusText(message, notice: notice)
+    }
+
+    private func clearInputFailure(_ source: LauncherPresentation.Notice? = nil) {
+        let notice = launcherPanel.notice
+        guard notice == .microphoneFailure || notice == .sendFailure,
+              source == nil || source == notice else { return }
+        statusMessage = isConnected ? "Connected · Ready" : "Connecting…"
+        launcherPanel.updateStatusText(statusMessage, notice: isConnected ? .none : .connecting)
+    }
+
     public func submitTextPrompt(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let clamped = ClientEnvelope.truncateInputTextToUTF16Limit(trimmed)
-        guard !clamped.isEmpty else { return }
-
-        if isSessionActive {
-            if lastSessionErrorMessage?.contains("[LIVE_UPSTREAM_ERROR]") == true {
-                lastSessionErrorMessage = nil
-                statusMessage = isMicrophoneActive ? "Listening…" : "Connected · Ready"
-                launcherPanel.updateStatusText(statusMessage)
-            }
-            launcherPanel.recordUserPrompt(clamped)
-            sendOutboundAsync(.inputText(text: clamped))
+        guard text.utf16.count <= LauncherPresentation.inputLimit else {
+            launcherPanel.showInputLimit()
             return
         }
 
-        guard captureScope != .awaitingSelection else { return promptForSelection() }
+        if isSessionActive && pendingGatewaySession == nil {
+            clearInputFailure()
+            clearTransientLiveUpstreamErrorIfNeeded()
+            launcherPanel.recordUserPrompt(trimmed)
+            sendOutboundAsync(.inputText(text: trimmed))
+            return
+        }
+
+        guard captureScope != .awaitingSelection else {
+            launcherPanel.restoreUnsentPrompt(trimmed)
+            return promptForSelection()
+        }
         let revision = scopeRevision
         Task { @MainActor [weak self] in
-            guard let self, self.scopeRevision == revision else { return }
+            guard let self else { return }
+            guard self.scopeRevision == revision else {
+                self.launcherPanel.restoreUnsentPrompt(trimmed)
+                return
+            }
             do {
-                if !self.isSessionActive {
+                if !self.isSessionActive || self.pendingGatewaySession != nil {
                     try await self.startSession()
                 }
                 guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
+                    self.launcherPanel.restoreUnsentPrompt(trimmed)
                     return
                 }
-                self.launcherPanel.recordUserPrompt(clamped)
-                self.sendOutboundAsync(.inputText(text: clamped))
+                self.launcherPanel.recordUserPrompt(trimmed)
+                self.sendOutboundAsync(.inputText(text: trimmed))
             } catch {
-                guard revision == self.scopeRevision else { return }
+                self.launcherPanel.restoreUnsentPrompt(trimmed)
+                guard revision == self.scopeRevision, !(error is CancellationError) else { return }
                 let errText = self.lastSessionErrorMessage
                     ?? "Connection failed: \(error.localizedDescription)"
                 self.statusMessage = errText
-                self.launcherPanel.updateStatusText(errText)
+                self.launcherPanel.updateStatusText(errText, notice: .warning)
             }
         }
     }
 
     public func toggleMicrophone() {
+        if pendingMicrophoneStart != nil {
+            pendingMicrophoneStart = nil
+            launcherPanel.updateMicrophoneState(isActive: false)
+            return
+        }
         if isMicrophoneActive {
             stopMicrophoneCapture(sendAudioEnd: true)
             return
         }
 
-        if isSessionActive {
+        if isSessionActive && pendingGatewaySession == nil {
             do {
                 try startMicrophoneCapture()
             } catch {
-                statusMessage = "Microphone unavailable: \(error.localizedDescription)"
-                launcherPanel.updateStatusText(statusMessage)
+                reportInputFailure(.microphoneFailure, message: "Microphone unavailable: \(error.localizedDescription)")
             }
             return
         }
 
         guard captureScope != .awaitingSelection else { return promptForSelection() }
         let revision = scopeRevision
+        microphoneCaptureGeneration &+= 1
+        let request = microphoneCaptureGeneration
+        pendingMicrophoneStart = request
+        launcherPanel.updateMicrophoneState(isActive: false, isConnecting: true)
         Task { @MainActor [weak self] in
-            guard let self, self.scopeRevision == revision else { return }
+            guard let self else { return }
+            defer {
+                if self.pendingMicrophoneStart == request {
+                    self.pendingMicrophoneStart = nil
+                    if !self.isMicrophoneActive { self.launcherPanel.updateMicrophoneState(isActive: false) }
+                }
+            }
+            guard self.scopeRevision == revision else { return }
             do {
-                if !self.isSessionActive {
+                if !self.isSessionActive || self.pendingGatewaySession != nil {
                     try await self.startSession()
                 }
-                guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
-                    return
-                }
+                guard self.pendingMicrophoneStart == request, revision == self.scopeRevision,
+                      self.isSessionActive, self.lastSessionErrorMessage == nil else { return }
                 try self.startMicrophoneCapture()
             } catch {
-                guard revision == self.scopeRevision else { return }
-                let errText = self.lastSessionErrorMessage
-                    ?? "Connection failed: \(error.localizedDescription)"
-                self.statusMessage = errText
-                self.launcherPanel.updateStatusText(errText)
+                guard self.pendingMicrophoneStart == request, revision == self.scopeRevision,
+                      !(error is CancellationError) else { return }
+                self.reportInputFailure(.microphoneFailure, message: "Microphone unavailable: \(error.localizedDescription)")
             }
         }
     }
@@ -1181,13 +1211,12 @@ public final class SessionCoordinator: ObservableObject {
             throw error
         }
 
+        clearInputFailure(.microphoneFailure)
         launcherPanel.updateMicrophoneState(isActive: true)
-        launcherPanel.updateStatusText(
-            isScreenRecordingPermissionRequired ? "Listening · Screen Recording required" : "Listening…"
-        )
     }
 
     public func stopMicrophoneCapture(sendAudioEnd: Bool = true) {
+        pendingMicrophoneStart = nil
         let wasActive = isMicrophoneActive
         microphoneCaptureGeneration &+= 1
         voiceEngine.stopCapture()
@@ -1380,7 +1409,7 @@ public final class SessionCoordinator: ObservableObject {
                 .humanInterruption(.escape, observedAtNtpMs: Self.currentNtpMilliseconds())
             )
         }
-        launcherPanel.updateStatusText(captureScope == .awaitingSelection ? Self.reselectMessage : "Stopped")
+        if captureScope == .awaitingSelection { promptForSelection() } else { launcherPanel.showStopped() }
     }
 
     // MARK: - Self-Excluding Window ID Management
@@ -1455,6 +1484,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     func applicationActivated(pid: pid_t?) {
+        if let pid, pid != getpid() { launcherPanel.relinquishPromptFocus() }
         guard isSessionActive, let expected = captureScope.target?.pid ?? activeRoutinePID, expected != pid else { return }
         actionExecutor.emergencyReleaseAllHeldInputs()
         cancelAllInFlightCommandTasks()
@@ -1492,6 +1522,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func syncConfirmationGateWithCursorPanel() {
+        launcherPanel.updateConfirmation(cursorPanel.activeConfirmationID != nil)
         refreshFocusRouting()
         if cursorPanel.activeConfirmationID != nil,
            let pillFrame = cursorPanel.activeConfirmPillScreenFrame {
@@ -1625,6 +1656,7 @@ public final class SessionCoordinator: ObservableObject {
         observedAtNtpMs: Int64
     ) async {
         lastInterruptionScopeLock.withLock { $0 = scope }
+        if scope == .click { launcherPanel.relinquishPromptFocus() }
         invalidatedFrameId = screenCapturer.invalidatePendingFrames()
         let (status, detail) = resolveInterruptionCommandStatus()
         interruptStream(status, detail)
@@ -1690,9 +1722,7 @@ public final class SessionCoordinator: ObservableObject {
             }
             if isScreenRecordingPermissionRequired {
                 statusMessage = "Screen Recording permission required"
-                launcherPanel.updateStatusText(
-                    isMicrophoneActive ? "Listening · Screen Recording required" : statusMessage
-                )
+                launcherPanel.updateStatusText(statusMessage, notice: .warning)
             } else {
                 statusMessage = "Connected (\(modelLive)) · Ready"
                 launcherPanel.updateStatusText(statusMessage)
@@ -1722,6 +1752,7 @@ public final class SessionCoordinator: ObservableObject {
                 break
             }
             clearTransientLiveUpstreamErrorIfNeeded()
+            if role == .user && isFinal { clearInputFailure() }
             latestTranscript = trimmed
             launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
 
@@ -1763,7 +1794,7 @@ public final class SessionCoordinator: ObservableObject {
                 : "Error [\(code)]: \(message)"
             lastSessionErrorMessage = formatted
             statusMessage = formatted
-            launcherPanel.updateStatusText(formatted)
+            launcherPanel.updateStatusText(formatted, notice: .warning)
             if !isConnected {
                 stopMicrophoneCapture(sendAudioEnd: false)
                 stopSystemOnlyAudioDrainLoop()
@@ -1776,6 +1807,11 @@ public final class SessionCoordinator: ObservableObject {
     private func clearTransientLiveUpstreamErrorIfNeeded() {
         guard lastSessionErrorMessage?.contains("[LIVE_UPSTREAM_ERROR]") == true else { return }
         lastSessionErrorMessage = nil
+        if isScreenRecordingPermissionRequired {
+            statusMessage = "Screen Recording permission required"
+            launcherPanel.updateStatusText(statusMessage, notice: .warning)
+            return
+        }
         if let task = activeTaskDescription, !task.isEmpty {
             statusMessage = "Working: \(task)"
         } else {
@@ -2128,7 +2164,7 @@ public final class SessionCoordinator: ObservableObject {
                         axSnapshot: nil
                     )
                 )
-                launcherPanel.updateStatusText("Accessibility permission required (/Applications/SkyPilot.app)")
+                launcherPanel.updateStatusText("Accessibility permission required (/Applications/SkyPilot.app)", notice: .warning)
                 return
             }
 
@@ -2976,7 +3012,16 @@ public final class SessionCoordinator: ObservableObject {
                     frame.sentAtNtpMs = Self.currentNtpMilliseconds()
                     next = .mediaFramePayload(frame)
                 }
-                try? await transport.send(next)
+                do {
+                    try await transport.send(next)
+                    if case .inputText = next, revision == self.scopeRevision, !Task.isCancelled {
+                        self.clearInputFailure(.sendFailure)
+                    }
+                } catch {
+                    if case .inputText = next, revision == self.scopeRevision, !Task.isCancelled {
+                        self.reportInputFailure(.sendFailure, message: "Send failed: \(error.localizedDescription)")
+                    }
+                }
             }
         }
     }

@@ -258,17 +258,13 @@ final class ComposerFlightController: NSObject {
     }
 
     func finish() {
-        let focusAfterShow = flight?.motion.show == true
         link?.invalidate()
         link = nil
         flight = nil
         overlay.orderOut(nil)
         launcher.alphaValue = 1
         launcher.ignoresMouseEvents = false
-        if focusAfterShow && launcher.isVisible && launcher.glassForm != .orb {
-            launcher.showLauncher(focusPrompt: true, reposition: false)
-        } else {
-            launcher.onWindowVisibilityChanged?()
-        }
+        // The summon already requested focus. A later outside click or menu takes precedence.
+        launcher.onWindowVisibilityChanged?()
     }
 }

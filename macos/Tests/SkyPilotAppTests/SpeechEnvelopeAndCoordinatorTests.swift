@@ -15,6 +15,8 @@ import SkyPilotProtocol
 
 final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendable {
     private let lock = NSLock()
+    var beforeConnect: (@Sendable () async throws -> Void)?
+    var failInputText = false
     private var _connectedURL: URL?
     private var _sentEnvelopes: [ClientEnvelope] = []
     private var _isConnected = false
@@ -44,6 +46,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
         onReceive: @escaping @Sendable (ServerEnvelope) -> Void,
         onDisconnect: @escaping @Sendable ((any Error)?) -> Void
     ) async throws {
+        try await beforeConnect?()
         lock.withLock {
             _connectedURL = url
             _isConnected = true
@@ -56,6 +59,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
         lock.withLock {
             _sentEnvelopes.append(envelope)
         }
+        if failInputText, case .inputText = envelope { throw URLError(.networkConnectionLost) }
     }
 
     func disconnect() async {
@@ -96,6 +100,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
 
 final class MockVoiceAudioController: VoiceAudioControlling, @unchecked Sendable {
     private let lock = NSLock()
+    var failCapture = false
     private var _isCapturing = false
     private var _enqueuedPlaybackChunks: [Data] = []
     private var playbackCompletions: [@Sendable () -> Void] = []
@@ -128,6 +133,7 @@ final class MockVoiceAudioController: VoiceAudioControlling, @unchecked Sendable
     }
 
     func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {
+        if failCapture { throw URLError(.resourceUnavailable) }
         lock.lock()
         _isCapturing = true
         chunkHandler = onPCM16Chunk
@@ -1328,12 +1334,18 @@ struct SessionCoordinatorClosedLoopTests {
             try await Task.sleep(for: .milliseconds(20), clock: .continuous)
             #expect(coordinator.statusMessage == "Screen Recording permission required")
             try coordinator.startMicrophoneCapture()
-            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Listening · Screen Recording required")
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
             coordinator.stopMicrophoneCapture(sendAudioEnd: false)
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
             #expect(await capturer.captureNow() == nil)
             coordinator.submitTextPrompt("Hello")
             let sent = await transport.waitForSentCount(attempt * 2)
             #expect(sent.last == .inputText(text: "Hello"))
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
+            transport.simulateServerEnvelope(.sessionError(code: "LIVE_UPSTREAM_ERROR", message: "暂时断开"))
+            transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "恢复", final: true))
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
         }
         await coordinator.shutdown()
     }
@@ -3248,6 +3260,248 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(gen2Data != zeroMic)
     }
 
+    @Test("Cancelling a microphone start leaves the cold text connection available")
+    @MainActor
+    func micStartCanBeCancelled() async throws {
+        let h = makeHarness()
+        let panel = h.coordinator.launcherPanel
+        panel.toggleOrbCollapse()
+        h.coordinator.toggleMicrophone()
+        #expect(!panel.microphoneButton.isHidden)
+        h.coordinator.toggleMicrophone()
+        _ = await h.transport.waitForSentCount(1)
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "ready", modelLive: "live", modelCua: "cua"))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(h.coordinator.isConnected)
+        #expect(!h.coordinator.isMicrophoneActive)
+        #expect(!h.voice.isCapturing)
+        #expect(panel.frame.size == LauncherPanel.miniOrbSize)
+        h.coordinator.submitTextPrompt("仍可发送")
+        #expect(await h.transport.waitForSentCount(2).contains(.inputText(text: "仍可发送")))
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A cancelled mic, a new request and text share the in-flight start", arguments: [true, false])
+    @MainActor
+    func textWaitsForPendingMicrophoneSession(_ reopen: Bool) async throws {
+        let h = makeHarness()
+        let started = AsyncStream<Void>.makeStream()
+        let ready = AsyncStream<Void>.makeStream()
+        h.transport.beforeConnect = {
+            started.continuation.yield()
+            for await _ in ready.stream {}
+        }
+        h.coordinator.toggleMicrophone()
+        for await _ in started.stream { break }
+        h.coordinator.toggleMicrophone()
+        if reopen { h.coordinator.toggleMicrophone() }
+        h.coordinator.submitTextPrompt("手动发送")
+        #expect(!h.voice.isCapturing)
+        ready.continuation.finish()
+        let sent = await h.transport.waitForSentCount(2)
+        #expect(sent.count == 2)
+        if case .sessionStart = sent.first {} else { Issue.record("The socket must start before text") }
+        #expect(sent.last == .inputText(text: "手动发送"))
+        #expect(h.voice.isCapturing == reopen)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("An interrupted send reports the failure, preserves history and does not replay")
+    @MainActor
+    func interruptedSendKeepsHistory() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.transport.failInputText = true
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("只发一次")
+        panel.submitCurrentPrompt()
+        panel.setPromptText("新草稿")
+        _ = await h.transport.waitForSentCount(2)
+        try await Task.sleep(for: .milliseconds(15))
+        #expect(panel.promptText == "新草稿")
+        #expect(!panel.statusLabel.isHidden)
+        #expect(h.coordinator.statusMessage.contains("failed"))
+        #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveUp(_:)), modifierFlags: [.option]))
+        #expect(panel.promptText == "只发一次")
+        #expect(h.transport.sentEnvelopes.filter { $0 == .inputText(text: "只发一次") }.count == 1)
+        h.transport.failInputText = false
+        panel.submitCurrentPrompt()
+        _ = await h.transport.waitForSentCount(3)
+        #expect(!h.coordinator.statusMessage.contains("failed"))
+        panel.updateActivityStatus(status: .inProgress, activeTask: "手动重试")
+        #expect(panel.statusLabel.stringValue.contains("手动重试"))
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .success, text: "已点击"))
+        #expect(panel.statusLabel.stringValue == "已点击")
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A failed microphone attempt clears after capture recovers or text takes over", arguments: [true, false])
+    @MainActor
+    func microphoneNoticeRecovery(_ reopen: Bool) async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        var now = Duration.zero
+        panel.presentationTime = { now }
+        panel.setGlassForm(.orb)
+        panel.updateActivityStatus(status: .inProgress, activeTask: "任务 B")
+        now = .milliseconds(200)
+        h.voice.failCapture = true
+        h.coordinator.toggleMicrophone()
+        #expect(!h.voice.isCapturing)
+        #expect(panel.statusLabel.stringValue.contains("unavailable"))
+        #expect(!panel.stopButton.isHidden)
+        if reopen {
+            h.voice.failCapture = false
+            h.coordinator.toggleMicrophone()
+            #expect(h.voice.isCapturing)
+        } else {
+            h.coordinator.submitTextPrompt("用文字继续")
+            _ = await h.transport.waitForSentCount(2)
+        }
+        panel.recordTranscript(role: .assistant, text: "补充说明", isFinal: true)
+        #expect(panel.statusLabel.stringValue == "任务 B")
+        #expect(!h.coordinator.statusMessage.contains("unavailable"))
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .success, text: "已点击"))
+        #expect(panel.statusLabel.stringValue == "已点击")
+        #expect(!panel.resultButton.isHidden)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("External focus cancels editor input without affecting menu tracking or composition")
+    @MainActor
+    func externalFocusCancelsEditing() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("草稿")
+        panel.makeFirstResponder(panel.promptTextView)
+        #expect(panel.firstResponder === panel.promptTextView)
+        panel.promptTextView.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0),
+                                           replacementRange: NSRange(location: 2, length: 0))
+        h.coordinator.applicationActivated(pid: 42)
+        #expect(panel.firstResponder === panel.promptTextView)
+        #expect(panel.promptTextView.hasMarkedText())
+        panel.promptTextView.unmarkText()
+        let menu = try #require(panel.orbView.menu)
+        menu.delegate?.menuWillOpen?(menu)
+        h.coordinator.applicationActivated(pid: 42)
+        #expect(panel.firstResponder === panel.promptTextView)
+        menu.delegate?.menuDidClose?(menu)
+        h.coordinator.applicationActivated(pid: 42)
+        h.coordinator.composerFlight.finish()
+        #expect(panel.firstResponder !== panel.promptTextView)
+        #expect(panel.promptText.hasPrefix("草稿"))
+        #expect(h.transport.sentEnvelopes.count == 1)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A genuine non-fatal warning preserves stop and mic, then reveals the same task")
+    @MainActor
+    func voiceWarningKeepsTaskAndControls() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        panel.toggleOrbCollapse()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "warn", modelLive: "live", modelCua: "cua"))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "搜索"))
+        try h.coordinator.startMicrophoneCapture()
+        h.transport.simulateServerEnvelope(.sessionError(code: "LIVE_UPSTREAM_ERROR", message: "连接异常"))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(!panel.statusLabel.isHidden)
+        #expect(panel.statusLabel.stringValue.contains("连接异常"))
+        #expect(!panel.stopButton.isHidden)
+        #expect(!panel.microphoneButton.isHidden)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "说明", final: true))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(panel.statusLabel.stringValue.contains("搜索"))
+        #expect(!panel.stopButton.isHidden)
+        #expect(!panel.microphoneButton.isHidden)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Only the unsent draft is restored on startup failure", arguments: ["", "新草稿"])
+    @MainActor
+    func lateFailureDoesNotReplaceNewDraft(_ newerDraft: String) async throws {
+        let h = makeHarness()
+        h.transport.beforeConnect = { throw URLError(.cannotConnectToHost) }
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("  未发出的请求  ")
+        panel.submitCurrentPrompt()
+        #expect(panel.promptText.isEmpty)
+        panel.setPromptText(newerDraft)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while !h.coordinator.statusMessage.contains("failed"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(panel.promptText == (newerDraft.isEmpty ? "  未发出的请求  " : newerDraft))
+        #expect(!panel.statusLabel.isHidden)
+        #expect(h.transport.sentEnvelopes.isEmpty)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("An unavailable single-app target keeps a submitted draft editable")
+    @MainActor
+    func pendingSelectionKeepsDraft() async throws {
+        let h = makeHarness()
+        h.coordinator.currentSingleApp = { nil }
+        h.coordinator.setSingleAppMode(true)
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("请在选定窗口中输入")
+        panel.submitCurrentPrompt()
+        #expect(panel.promptText == "请在选定窗口中输入")
+        #expect(panel.statusLabel.stringValue.contains("重新指定窗口"))
+        #expect(h.transport.sentEnvelopes.isEmpty)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Selection lost before the scheduled startup preserves the unsent editor state", arguments: ["", "新草稿"])
+    @MainActor
+    func selectionLostBeforeStartup(_ newerDraft: String) async throws {
+        let h = makeHarness()
+        h.coordinator.currentSingleApp = { nil }
+        let panel = h.coordinator.launcherPanel
+        let original = "  上海，先别按回车  "
+        panel.setPromptText(original)
+        panel.submitCurrentPrompt()
+        h.coordinator.setSingleAppMode(true)
+        panel.setPromptText(newerDraft)
+        try await Task.sleep(for: .milliseconds(15))
+        #expect(panel.promptText == (newerDraft.isEmpty ? original : newerDraft))
+        #expect(h.transport.sentEnvelopes.isEmpty)
+        #expect(panel.statusLabel.stringValue.contains("重新指定窗口"))
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Three streaming segments preserve earlier selected text and a reader's scroll position")
+    @MainActor
+    func readingEarlierMessagesDuringStream() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        let earlier = String(repeating: "Earlier selected text and details.\n", count: 35)
+        panel.recordTranscript(role: .assistant, text: earlier, isFinal: true)
+        panel.recordUserPrompt("新问题")
+        let clip = panel.replyScrollView.contentView
+        clip.scroll(to: NSPoint(x: 0, y: 24))
+        let previous = clip.bounds.origin
+        let selection = NSRange(location: 8, length: 8)
+        panel.replyTextView.setSelectedRange(selection)
+        for segment in 1...3 {
+            let text = String(repeating: "后续内容", count: 30 * segment)
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: text, final: segment == 3))
+            let deadline = ContinuousClock.now + .seconds(1)
+            while panel.latestAssistantReply != text, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(panel.latestAssistantReply == text)
+            #expect(panel.replyTextView.string.contains(earlier.trimmingCharacters(in: .whitespacesAndNewlines)))
+            #expect(panel.replyTextView.selectedRange() == selection)
+            #expect(clip.bounds.origin == previous)
+        }
+        await h.coordinator.shutdown()
+    }
+
     @Test("Ordinary IDLE keeps a desktop receipt until the next task replaces it")
     @MainActor
     func ordinaryIdlePreservesReceipt() async throws {
@@ -3340,17 +3594,19 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(!panel.replyScrollView.isHidden)
         #expect(panel.replyTextView.string.contains("第 12 段详细说明"))
 
-        // 4. Collapsing into `.orb` shrinks footprint to 46×46pt when idle, expands to 196×46pt micro pill when working,
+        // 4. The idle orb shows a stop control immediately without flashing a working title,
         //    marks unread replies arriving while minimized, and restores composer on click.
         panel.toggleOrbCollapse()
         #expect(panel.glassForm == .orb)
         #expect(panel.frame.size == LauncherPanel.miniOrbSize)
 
+        panel.presentationTime = { .zero }
         h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "Clicking Export"))
         try await Task.sleep(for: .milliseconds(20), clock: .continuous)
         #expect(panel.glassForm == .orb)
-        #expect(panel.frame.size == LauncherPanel.activeOrbPillSize)
+        #expect(panel.statusLabel.isHidden)
         #expect(!panel.stopButton.isHidden)
+        #expect(panel.stopButton.isEnabled)
 
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "后台导出已完成。", final: true))
         h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil))
