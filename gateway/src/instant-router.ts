@@ -48,7 +48,7 @@ export function isAbortOrCorrectionSpeech(raw: string): boolean {
 }
 
 export function isBareContinuation(raw: string): boolean {
-  return /^(?:继续|继续吧|接着|继续做|continue|resume)$/i.test(raw.trim().replace(/^[，。！？,.!\s]+|[，。！？,.!\s]+$/g, ""));
+  return /^(?:(?:(?:好的?|可以)[，,\s]*)?继续[吧做]?|接着|continue|resume)$/i.test(raw.trim().replace(/^[，。！？,.!\s]+|[，。！？,.!\s]+$/g, ""));
 }
 
 export function classifyTaskInterjection(raw: string): "ack" | "steer" | undefined {

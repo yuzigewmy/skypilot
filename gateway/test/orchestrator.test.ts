@@ -2733,6 +2733,60 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(live.callbacks!.hasActiveDesktopTask?.()).toBe(false);
     });
 
+    it.each(["继续", "好，继续吧", "tool echo", "stop", "new task", "context"])(
+      "resumes a step-limited task from its confirmed progress only on request (%s)", async mode => {
+        const goal = "点击第一项再点第二项，然后点击第三项";
+        const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100, false))
+          .mockResolvedValueOnce(hit(200, false)).mockResolvedValue(hit(300));
+        run("task", goal, 2);
+        for (const [i, x] of [100, 200].entries()) {
+          const click = await client.waitFor("command.dispatch");
+          expect(click.action).toMatchObject({ point: { x } });
+          client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+          client.send({ ...frame, frameId: i + 2, captureNtpMs: 2100 + i * 100, jpegBase64: "screen" + i });
+        }
+        expect((await oneReceipt()).receipt?.kind).toBe("paused");
+        expect(live.toolResponses[0]![0]!.response.status).toBe("paused");
+        say(mode === "context" ? "在谷歌里面" : "可以的呀");
+        await flush();
+        expect(calls).toHaveBeenCalledTimes(2);
+        if (mode === "stop" || mode === "new task") {
+          say(mode === "stop" ? "停一下" : "解释这个词");
+          say("继续");
+          await flush();
+          expect(calls).toHaveBeenCalledTimes(2);
+          return;
+        }
+        say(mode === "好，继续吧" ? mode : "继续");
+        if (mode === "tool echo") run("echo", "继续点击最后的第三项");
+        const next = await client.waitFor("command.dispatch", m => m.op === "ready");
+        expect(next.action).toMatchObject({ point: { x: 300 } });
+        expect(calls).toHaveBeenCalledTimes(3);
+        const resumed = calls.mock.calls[2]![0];
+        expect(resumed.goal).toBe(goal);
+        expect(resumed.screenshot?.dataBase64).toBe("screen1");
+        expect(resumed.promptMetadata).toMatch(/100, 300[\s\S]*200, 300/);
+        if (mode === "context") expect(resumed.promptMetadata).toContain("在谷歌里面");
+        client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+        await oneReceipt();
+        say("继续");
+        await flush();
+        expect(calls).toHaveBeenCalledTimes(3);
+      });
+
+    it("does not let a paraphrased Live continue tool replace an active run", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+      run("task", "打开仓库并找到 PR");
+      const click = await client.waitFor("command.dispatch");
+      say("继续");
+      run("echo", "继续寻找第 935 个 PR");
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(calls).toHaveBeenCalledTimes(1);
+    });
+
     it.each(["text", "speech"])("maintains the current action on bare continue via %s", async source => {
       const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
       const goal = "点击第一行";
@@ -2748,7 +2802,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await waitForCondition(() => live.toolResponses.length === (source === "text" ? 1 : 2));
     });
 
-    it.each(["text", "repeat tool", "original tool"])("does not replay an uncertain submission after %s", async source => {
+    it.each(["text", "repeat tool", "original tool", "paraphrase"])("does not replay an uncertain submission after %s", async source => {
       const calls = vi.spyOn(cua, "nextTurn").mockResolvedValue({ interactionId: "send", calls: [
         { id: "enter", name: "hotkey", args: { keys: ["Return"], done: true } },
       ] });
@@ -2766,7 +2820,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         client.send({ type: "command.result", commandId: press.commandId, status: "error" });
         await waitForCondition(() => live.toolResponses.length === 1);
         say(source === "repeat tool" ? "再来一次" : "继续");
-        run("retry", source === "repeat tool" ? "再来一次" : "按回车提交");
+        run("retry", source === "repeat tool" ? "再来一次" : source === "paraphrase" ? "完成刚才的提交" : "按回车提交");
       }
       await flush();
       expect(calls).toHaveBeenCalledTimes(1);

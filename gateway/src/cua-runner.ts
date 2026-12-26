@@ -1305,6 +1305,7 @@ export interface DesktopTaskProgress {
   paused?: "takeover" | "step_limit" | "uncertain";
   openedApp?: string;
   lastCommand?: string;
+  confirmedCommands?: string[];
   scrollDeltaY?: number;
   submitted?: boolean;
   target?: { bundleId?: string; displayGeneration: number; displayId?: number; lineageId?: string };
@@ -1677,7 +1678,12 @@ export class CuaRunner {
         }
       };
       let cursorPosition: NormalizedPoint | null = null;
-      const recentConfirmedCommands: string[] = task?.lastCommand ? [task.lastCommand] : [];
+      const recentConfirmedCommands = task?.confirmedCommands?.slice() ?? [];
+      const rememberCommand = (command: string) => {
+        if (!task) return;
+        task.lastCommand = command;
+        task.confirmedCommands = [...(task.confirmedCommands ?? []), command].slice(-6);
+      };
       let guiActionsExecuted = 0;
       let consecutiveMemoryOnlyTurns = 0;
       let consecutiveRefusals = 0;
@@ -2257,7 +2263,7 @@ export class CuaRunner {
               openedApp = url ? undefined : { name: appName, receipt: progress };
               if (task) {
                 task.openedApp = openedApp?.name;
-                task.lastCommand = url ? "open_application_or_url() [ok]" : "open_application_or_url(" + appName + ") [ok]";
+                rememberCommand(url ? "open_application_or_url() [ok]" : "open_application_or_url(" + appName + ") [ok]");
               }
               terminalDoneRequested = call.args.done === true;
               recentConfirmedCommands.push(
@@ -2750,7 +2756,7 @@ export class CuaRunner {
                   `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
                 );
                 if (task && isMutatingAction(action) && !["move", "hold", "release"].includes(action.kind)) {
-                  task.lastCommand = recentConfirmedCommands.at(-1);
+                  rememberCommand(recentConfirmedCommands.at(-1)!);
                   if (action.kind === "scroll" && !action.deltaX) task.scrollDeltaY = action.deltaY;
                 }
                 if (edit && action.kind === "type") {

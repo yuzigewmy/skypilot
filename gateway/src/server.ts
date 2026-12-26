@@ -434,6 +434,7 @@ type LiveTurn = {
 };
 
 function desktopToolResponse({ receipt, searchStopped, executed, ...response }: InstantResult & { executed?: boolean }) {
+  if (receipt?.kind === "paused" && response.status === "ok") return { ...response, status: "paused" };
   return executed === false ? { ...response, status: "not_executed" } : response;
 }
 
@@ -1144,7 +1145,8 @@ class GatewaySessionConnection {
     this.interimReference = undefined;
     this.interimText = undefined;
     const turn = this.liveTurn;
-    if (turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
+    const resume = isBareContinuation(text);
+    if (!resume && turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
       const input = classifyTaskInterjection(text);
       if (input === "ack" || (input === "steer" && turn.progress)) {
         if (input === "steer") turn.progress!.steering = text;
@@ -1154,8 +1156,13 @@ class GatewaySessionConnection {
       }
     }
     if (turn && (!turn.toolFirst || turn.key !== key || turn.reference !== incoming)) turn.reference = undefined;
-    if (isBareContinuation(text) || this.uncertainRepeat(text, key)) {
+    if (resume || this.uncertainRepeat(text, key)) {
       this.supervisor.touchActivity();
+      if (resume && turn?.result) {
+        turn.joinedInput = this.inputTurn;
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn,
+          status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
+      }
       if (turn?.progress?.paused === "uncertain") {
         this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "请先确认上一步是否已提交" });
       } else if (turn?.progress?.paused && !this.activeAutomationPromise) {
@@ -1205,8 +1212,11 @@ class GatewaySessionConnection {
     const key = this.turnKey(text, action);
     const turn = this.liveTurn;
     // A Live echo of this input must share the original task, even with a paraphrased goal.
-    if (turn?.joinedInput === this.inputTurn) return turn.result;
-    if (this.uncertainRepeat(text, key)) return Promise.resolve({ status: "skipped_stale", detail: "请先确认上一步是否已提交" });
+    const joined = turn?.joinedInput === this.inputTurn;
+    if (this.uncertainRepeat(text, key) || (joined && turn.progress?.paused === "uncertain")) {
+      return Promise.resolve({ status: "skipped_stale", detail: "请先确认上一步是否已提交" });
+    }
+    if (joined) return turn.result;
     // A rejected, interrupted or stale tool-only attempt may be retried even before IDLE.
     if (turn?.key === key && turn.result && (!url || turn.browser === (call.args.appName ?? "")) &&
         (!turn.toolFirst || turn.controller || this.activeAutomationPromise === turn.result ||
