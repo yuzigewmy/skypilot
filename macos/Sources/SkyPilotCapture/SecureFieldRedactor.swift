@@ -13,7 +13,7 @@ actor SecureFieldMonitor {
         if targetPID != nil && !trusted { return nil }
         let focused = trusted ? pid.flatMap { AXWindowInspector.focusedSecureFieldRect(pid: $0, targetPID: targetPID) } : nil
         if secureInput && focused == nil { return nil }
-        guard let rects = trusted ? AXWindowInspector.visibleSecureFieldRects(targetPID: targetPID) : [] else { return nil }
+        guard let rects = trusted ? AXWindowInspector.visibleSecureFieldRects(displays: displays, targetPID: targetPID) : [] else { return nil }
         return SecureFieldRedactor(rects: rects, focusedRect: focused, secureInput: secureInput, displays: displays)
     }
 }

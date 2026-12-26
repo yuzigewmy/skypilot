@@ -19,6 +19,26 @@ public enum AXWindowInspector {
         "AXShowDefaultUI"
     ]
 
+    private static let nonContainerNonSecureAXRoles: Set<String> = [
+        kAXStaticTextRole as String,
+        kAXImageRole as String,
+        kAXButtonRole as String,
+        kAXCheckBoxRole as String,
+        kAXRadioButtonRole as String,
+        kAXPopUpButtonRole as String,
+        kAXMenuButtonRole as String,
+        kAXSliderRole as String,
+        kAXIncrementorRole as String,
+        kAXProgressIndicatorRole as String,
+        kAXBusyIndicatorRole as String,
+        kAXScrollBarRole as String,
+        kAXSplitterRole as String,
+        kAXMenuBarRole as String,
+        kAXMenuBarItemRole as String,
+        kAXMenuRole as String,
+        kAXMenuItemRole as String
+    ]
+
     private static let electronOrChromiumBundlePrefixes: [String] = [
         "com.google.chrome",
         "org.chromium.",
@@ -572,11 +592,11 @@ public enum AXWindowInspector {
     static func focusedSecureFieldRect(pid: pid_t, targetPID: pid_t? = nil) -> CGRect? {
         var aborted = false
         let app = AXUIElementCreateApplication(pid)
-        _ = AXUIElementSetMessagingTimeout(app, 0.02)
+        _ = AXUIElementSetMessagingTimeout(app, 0.05)
         guard let field = copyAXElementAttribute(
             app, attribute: kAXFocusedUIElementAttribute as CFString, aborted: &aborted
         ), belongsToTarget(field, pid: targetPID) else { return nil }
-        _ = AXUIElementSetMessagingTimeout(field, 0.02)
+        _ = AXUIElementSetMessagingTimeout(field, 0.05)
         let role = copyStringAttribute(field, attribute: kAXRoleAttribute as CFString, aborted: &aborted)
         guard isSecureTextField(field, role: role ?? "", aborted: &aborted) else { return nil }
         return copyElementBounds(field, aborted: &aborted)
@@ -630,8 +650,20 @@ public enum AXWindowInspector {
         }
     }
 
+    static func windowIntersectsDisplays(_ bounds: CGRect, displays: [DisplayGeometry]) -> Bool {
+        guard !bounds.isEmpty else { return false }
+        guard !displays.isEmpty else { return true }
+        return displays.contains {
+            CGRect(x: $0.originX, y: $0.originY, width: $0.widthPoints, height: $0.heightPoints)
+                .intersects(bounds)
+        }
+    }
+
     // Capture also runs without an inspect command. Read structural attributes only.
-    static func visibleSecureFieldRects(targetPID: pid_t? = nil) -> [CGRect]? {
+    static func visibleSecureFieldRects(
+        displays: [DisplayGeometry] = [],
+        targetPID: pid_t? = nil
+    ) -> [CGRect]? {
         guard let info = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
         ) as? [[String: Any]] else { return nil }
@@ -639,58 +671,63 @@ public enum AXWindowInspector {
             guard let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   isValidTargetProcess(pid: pid), isVisibleApplicationWindow(item),
                   let raw = item[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: raw), !bounds.isEmpty else { return nil }
+                  let bounds = CGRect(dictionaryRepresentation: raw),
+                  windowIntersectsDisplays(bounds, displays: displays) else { return nil }
             let opaque = (item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue == 1
             return (pid, bounds, opaque)
         }
         let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute] as CFArray
-        let deadline = ContinuousClock.now + .milliseconds(150)
-        let scanDeadline = deadline - .milliseconds(30)
-        var remaining = 1200
+        let deadline = ContinuousClock.now + .milliseconds(180)
+        var remaining = 1600
 
-        func collect(_ element: AXUIElement, depth: Int, rects: inout [CGRect]) -> Bool {
-            guard ContinuousClock.now < deadline, belongsToTarget(element, pid: targetPID) else { return false }
-            _ = AXUIElementSetMessagingTimeout(element, 0.015)
-            if remaining > 0, depth < 40, ContinuousClock.now < scanDeadline {
-                remaining -= 1
-                var result: CFArray?
-                guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &result) == .success,
-                      let values = result as? [Any] else { return false }
-                if !isSecureTextField(role: values[0] as? String, subrole: values[1] as? String) {
-                    // The app filter can reveal a field covered by a different application.
-                    let all = values[3] as? [AXUIElement], visible = values[2] as? [AXUIElement]
-                    let children = (targetPID == nil ? visible ?? all : all ?? visible) ?? []
-                    if children.allSatisfy({ collect($0, depth: depth + 1, rects: &rects) }) { return true }
+        func collect(_ element: AXUIElement, depth: Int, rects: inout [CGRect]) {
+            guard remaining > 0, depth < 40, ContinuousClock.now < deadline,
+                  belongsToTarget(element, pid: targetPID) else { return }
+            remaining -= 1
+            _ = AXUIElementSetMessagingTimeout(element, 0.04)
+            var result: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &result) == .success,
+                  let values = result as? [Any] else { return }
+            let role = values[0] as? String
+            let subrole = values[1] as? String
+            if isSecureTextField(role: role, subrole: subrole) {
+                var aborted = false
+                if let frame = copyElementBounds(element, aborted: &aborted), !frame.isEmpty {
+                    rects.append(frame)
                 }
+                return
             }
-            // Reserve time to mask unvisited branches individually before falling back to their parent.
-            var aborted = false
-            guard ContinuousClock.now < deadline,
-                  let frame = copyElementBounds(element, aborted: &aborted) else { return false }
-            rects.append(frame)
-            return true
+            if let role, nonContainerNonSecureAXRoles.contains(role) {
+                return
+            }
+            // The app filter can reveal a field covered by a different application.
+            let all = values[3] as? [AXUIElement], visible = values[2] as? [AXUIElement]
+            let children = (targetPID == nil ? visible ?? all : all ?? visible) ?? []
+            for child in children {
+                if remaining <= 0 || ContinuousClock.now >= deadline { break }
+                collect(child, depth: depth + 1, rects: &rects)
+            }
         }
 
         if let targetPID, !windows.contains(where: { $0.0 == targetPID }) { return nil }
         return visibleSecureFieldRects(windows: windows, targetPID: targetPID) { pid, regions in
-            guard remaining > 0, ContinuousClock.now < scanDeadline else { return nil }
+            guard remaining > 0, ContinuousClock.now < deadline else { return [] }
             let app = AXUIElementCreateApplication(pid)
-            _ = AXUIElementSetMessagingTimeout(app, 0.015)
+            _ = AXUIElementSetMessagingTimeout(app, 0.05)
             var aborted = false
             guard let roots = copyAXElementArrayAttribute(
                 app, attribute: kAXWindowsAttribute as CFString, aborted: &aborted
-            ) else { return nil }
+            ) else { return [] }
             var rects: [CGRect] = []
-            var covered: [CGRect] = []
             for root in roots {
-                if ContinuousClock.now >= scanDeadline { break }
-                _ = AXUIElementSetMessagingTimeout(root, 0.015)
+                if remaining <= 0 || ContinuousClock.now >= deadline { break }
+                _ = AXUIElementSetMessagingTimeout(root, 0.04)
                 var rootAborted = false
                 guard let frame = copyElementBounds(root, aborted: &rootAborted),
                       regions.contains(where: { $0.intersects(frame) }) else { continue }
-                if collect(root, depth: 0, rects: &rects) { covered.append(frame) }
+                collect(root, depth: 0, rects: &rects)
             }
-            return rects + uncovered(regions, by: covered)
+            return rects
         }
     }
 
