@@ -76,6 +76,12 @@ export function isDesktopActionRequest(raw: string): boolean {
       /\b(?:do not|don'?t|never)\s+(?:click|open|type|enter|close|press|scroll)\b/iu.test(text)) {
     return false;
   }
+  // Match short spoken verbs only at the start of an instruction with a target.
+  const command = text.replace(/^(?:(?:然后|接着|继续|顺便|再)[，,\s]*)?(?:请)?(?:帮我|替我|麻烦你?)?(?:再|先)?\s*/u, "")
+    .replace(/[。！!.]+$/u, "");
+  if (!/[，,。；;！？!?]|怎样|还是|什么|等一下|等等|了$/u.test(command) &&
+      (/^点\s*(?:第|最后)\s*[\d一二三四五六七八九十]/u.test(command) ||
+       /^(?:搜(?!不(?:到|出来|着)|[过了到的完狗])|切回到?(?!到))\s*[“「"]?[\p{L}\d]/u.test(command))) return true;
   return /(?:点击|点一下|点开|双击|右键|长按|按住|按下|按一下|打开|启动|关闭|关掉|退出|最小化|最大化|切换|切到|转到|前往|跳转到|访问|进入|搜索|搜一下|查一下|查找|输入|键入|填入|填写|粘贴|复制|剪切|删除|清空|选中|选择|勾选|下拉|滚动|往下|往上|向下|向上|翻页|刷新|后退|前进|新建|创建|保存|提交|发送|确认|登录|下载|上传|拖拽|拖动|拖到)/u.test(text) ||
     /\b(?:click|double[- ]click|right[- ]click|tap|press|open|launch|close|quit|switch to|go to|navigate to|visit|search|look up|type|enter|fill|paste|copy|delete|clear|select|scroll|refresh|reload|new tab|save|submit|send|drag)\b/iu.test(text);
 }

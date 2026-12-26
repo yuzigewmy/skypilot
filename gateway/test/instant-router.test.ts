@@ -147,6 +147,24 @@ describe("InstantRouter", () => {
     "Type open Maps and type Shanghai", "输入打开地图并在搜索框输入上海", "Open https://example.test/and/type",
   ])("does not split a name, literal or URL in %s", text => expect(extractCompletedLeadingClause(text)).toBeUndefined());
 
+  it.each([
+    "点第一个 PR。", "然后点第二个 PR", "接着，点第 3 项", "帮我搜上海。", "搜影视飓风",
+    "切回到 GitHub 页面。", "再切回飞书", "然后，点第一个", "再帮我搜上海", "帮我搜不锈钢",
+  ])("checks a missed spoken action without turning it into a shortcut: %s", text => {
+    expect(isDesktopActionRequest(text)).toBe(true);
+    expect(router.route(text)).toBeUndefined();
+  });
+
+  it.each([
+    "八点十分", "少一点", "标点符号", "点心不错", "我刚才点第一个 PR 了", "点第一个 PR 吗？",
+    "不要点第一个 PR", "别搜上海", "搜不到上海", "搜过上海了", "我切回到 GitHub 了",
+    "点第一个 PR 会怎样", "切回到 GitHub 了。", "切回到", "再来一次", "停一下", "帮我推荐一首适合播放的歌",
+    "点第一个 PR，等一下。", "点第一个 PR，先等等。", "点第一个还是第二个。", "搜什么好。",
+    "点第一个先等一下", "点第一个 PR 先等等", "搜不出来", "搜不着",
+  ])("does not act on an ambiguous or withdrawn spoken request: %s", text => {
+    expect(isDesktopActionRequest(text)).toBe(false);
+  });
+
   it("classifies general desktop action imperatives, abort/continuation speech, leading clauses, and target hints", () => {
     for (const actionText of [
       "点击左边侧边栏的插件",
