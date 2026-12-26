@@ -190,7 +190,7 @@ it("keeps the original tool set and skips document probes without a deliverable"
   await d.run([open]);
   expect(d.requests.every(r => r.workContext === undefined)).toBe(true);
   expect(d.actions.some(a => a.kind === "inspect" && a.localOnly)).toBe(false);
-  expect(d.onOperation).not.toHaveBeenCalled();
+  expect(d.onOperation.mock.calls).toEqual([[{ stage: "model.tool", tool: "double_click" }]]);
 });
 
 it("keeps ordinary field entry on its single non-submitting turn", async () => {
@@ -260,6 +260,37 @@ const append = (text: string) => ({ id: "append", name: "type",
 
 const toSource = { id: "sourceTab", name: "click", args: { x: 200, y: 80 } };
 const toTarget = { id: "targetTab", name: "click", args: { x: 700, y: 80 } };
+
+describe("ordinary operation log", () => {
+  it("reports rejected tools and the step limit without leaking arguments or tool names", async () => {
+    const d = desktop();
+    const result = await d.run([open, { name: "private tool", id: "secret", args: { text: first } }], 2);
+    expect(result.receipt?.kind).toBe("paused");
+    expect(d.onOperation.mock.calls.map(([event]) => event)).toEqual([
+      { stage: "model.tool", tool: "double_click" },
+      { stage: "model.tool", tool: "unknown" },
+      { stage: "tool.skipped", reason: "invalid_tool" },
+      { stage: "automation.limit", reason: "step_limit", step: 2 },
+    ]);
+  });
+
+  it("identifies memory-only loops separately from model failures", async () => {
+    const d = desktop();
+    const result = await d.run(Array(5).fill({ name: "manage_task", id: "secret", args: { action: first } }));
+    expect(result.status).toBe("error");
+    expect(d.onOperation).toHaveBeenCalledWith({ stage: "tool.skipped", reason: "memory_disabled" });
+    expect(d.onOperation).toHaveBeenLastCalledWith({ stage: "automation.error", reason: "memory_loop" });
+    expect(JSON.stringify(d.onOperation.mock.calls)).not.toMatch(/secret|林青/);
+  });
+
+  it.each([["model_invalid_json", "model_invalid_json"], ["private error", "execution"]])(
+    "distinguishes exceptions from exhausted steps (%s)", async (code, reason) => {
+      const d = desktop();
+      d.onRequest(() => { throw Object.assign(new Error("secret"), { code }); });
+      expect((await d.run([])).status).toBe("error");
+      expect(d.onOperation.mock.calls).toEqual([[{ stage: "automation.error", reason }]]);
+    });
+});
 
 describe("document operation log", () => {
   it("records phase, target, focus, and model tools without document contents or IDs", async () => {

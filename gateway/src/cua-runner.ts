@@ -1569,7 +1569,7 @@ export class CuaRunner {
     const { signal } = abortController;
     const task = params.progress;
     const work = task?.work;
-    const log = work && params.onOperation;
+    const log = params.onOperation;
     const skipped = (reason: string) => log?.({ stage: "tool.skipped", reason });
     // Document work stays interruptible between model calls, including while a command is in flight.
     this.streamGeneration = work ? this.fence.getCurrentDisplayGeneration() ?? undefined : undefined;
@@ -2345,6 +2345,7 @@ export class CuaRunner {
                 result: out,
               });
             } catch (err) {
+              skipped("memory_failed");
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({
@@ -3036,6 +3037,7 @@ export class CuaRunner {
         if (onlyMemoryCallsThisTurn) {
           consecutiveMemoryOnlyTurns += 1;
           if (consecutiveMemoryOnlyTurns > 4) {
+            log?.({ stage: "automation.error", reason: "memory_loop" });
             return {
               status: "error",
               summary:
@@ -3279,6 +3281,7 @@ export class CuaRunner {
       }
 
       if (routine) throw new Error("Routine stopped before completion.");
+      log?.({ stage: "automation.limit", reason: "step_limit", step: maxSteps });
       if (task && !failure && task.lastCommand) task.paused = task.submitted ? "uncertain" : "step_limit";
       const summary = `已达步数上限（${maxSteps}），${progressSummary()}`;
       return {
@@ -3303,7 +3306,7 @@ export class CuaRunner {
         const code = error instanceof Error && "code" in error ? error.code : undefined;
         const reason = ["model_empty", "model_incomplete", "model_invalid_json", "model_invalid_tool", "model_request"]
           .find(value => value === code) ?? "execution";
-        log({ stage: "document.error", reason });
+        log({ stage: work ? "document.error" : "automation.error", reason });
       }
       return {
         status: "error",
