@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { DocumentWork } from "./document-work.js";
+import { type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep } from "./document-work.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
@@ -34,7 +34,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { CUA_INPUT_TOOLS } from "./openai-cua.js";
+import { CUA_INPUT_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
 import { annotationTargetDescription, clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export interface CuaFunctionCall {
@@ -62,6 +62,7 @@ export interface CuaTurnRequest {
   regroundAfterPointer?: { goal: string };
   awaitStreamDrain?: boolean;
   promptMetadata?: string;
+  workContext?: string;
   previousInteractionId?: string;
   screenshot?: CuaScreenshot;
   functionResults?: CuaFunctionResult[];
@@ -106,10 +107,10 @@ export type CuaAbortReason =
   | "tool_cancelled"
   | "teardown";
 
-const DEFAULT_CUA_SYSTEM_INSTRUCTION = [
+const DEFAULT_CUA_SYSTEM_INSTRUCTION = (workContext?: string) => [
   "You are SkyPilot's macOS background GUI automation specialist powered by Gemini 4 Hydrogen.",
   "All screen coordinates use integer normalized 0..1000 space (0,0 top-left; 1000,1000 bottom-right).",
-  "Use vfs_memory and manage_task to read or update persistent user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
+  workContext ? WORK_INSTRUCTION : "Use vfs_memory and manage_task to read or update persistent user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
   "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
   "Never interact with password managers, system authentication prompts, or destructive actions without clear intent.",
   "When the user's requested goal is satisfied on screen, stop calling tools and summarize what you completed.",
@@ -171,12 +172,12 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
   public readonly modelName: string;
   private readonly ai: Pick<GoogleGenAI, "interactions">;
   private environment: "desktop" | "browser";
-  private readonly systemInstruction: string;
+  private readonly systemInstruction?: string;
 
   public constructor(options: Gemini4HydrogenCuaAdapterOptions = {}) {
     this.modelName = options.modelName ?? "gemini-4-hydrogen";
     this.environment = options.environment ?? "desktop";
-    this.systemInstruction = options.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION;
+    this.systemInstruction = options.systemInstruction;
     this.ai =
       options.client ??
       new GoogleGenAI({
@@ -185,7 +186,13 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
   }
 
   public async nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse> {
-    const input = this.buildInput(request);
+    const contextTools: Interactions.Tool[] = request.workContext
+      ? [{ type: "function", ...WORK_STEP_TOOL }]
+      : GEMINI_CUA_MEMORY_TOOLS;
+    const instruction = this.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION(request.workContext);
+    const input = this.buildInput(request.workContext
+      ? { ...request, promptMetadata: [request.promptMetadata, request.workContext].filter(Boolean).join("\n") }
+      : request);
     const reqOptions = request.abortSignal ? { signal: request.abortSignal } : undefined;
 
     let interaction: Interactions.Interaction;
@@ -193,7 +200,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
       interaction = await this.ai.interactions.create(
         {
           model: this.modelName,
-          system_instruction: this.systemInstruction,
+          system_instruction: instruction,
           ...(request.previousInteractionId
             ? { previous_interaction_id: request.previousInteractionId }
             : {}),
@@ -207,7 +214,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
                 this.environment,
               ),
             },
-            ...GEMINI_CUA_MEMORY_TOOLS,
+            ...contextTools,
             ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, ...tool })),
           ],
         },
@@ -220,7 +227,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
         interaction = await this.ai.interactions.create(
           {
             model: this.modelName,
-            system_instruction: this.systemInstruction,
+            system_instruction: instruction,
             ...(request.previousInteractionId
               ? { previous_interaction_id: request.previousInteractionId }
               : {}),
@@ -234,7 +241,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
                   "browser",
                 ),
               },
-              ...GEMINI_CUA_MEMORY_TOOLS,
+              ...contextTools,
               ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, ...tool })),
             ],
           },
@@ -1556,6 +1563,7 @@ export class CuaRunner {
     this.streamGeneration = undefined;
     const { signal } = abortController;
     const task = params.progress;
+    const work = task?.work;
     const userGoal = task?.goal ?? params.goal;
     const resuming = task?.paused;
     if (task) task.paused = undefined;
@@ -1831,7 +1839,10 @@ export class CuaRunner {
       let checkStream: (() => void) | undefined;
       let turnLineage: string | undefined;
       let appliedSteering: string | undefined;
-      const steeringChanged = () => task?.steering !== appliedSteering;
+      let awaitingInput: boolean | undefined;
+      const steeringChanged = () => task?.steering !== appliedSteering || work?.awaitingInput !== awaitingInput;
+      let document: WorkObservation | undefined;
+      let verifiedCount = work?.verified.length;
       const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
         if (routine) {
           signal.throwIfAborted();
@@ -1868,6 +1879,24 @@ export class CuaRunner {
             ? this.ax.current(basisFrame)?.lineageId : undefined;
         }
         const revision = this.fence.getLatestNackRevision();
+        if (work && task) {
+          const check = await this.callbacks.dispatchAndAwaitResult({
+            basisFrame, action: { kind: "inspect", localOnly: true }, signal,
+            documentCheck: work.pending?.kind === "write" ? { writeCommandId: work.pending.commandId } : {},
+          });
+          signal.throwIfAborted();
+          document = check.status === "ok" ? check.document : undefined;
+          // A completed item is the only safe boundary for dropping the old tool history.
+          if (verifiedCount !== work.verified.length && !work.pending && !heldFrame) {
+            verifiedCount = work.verified.length;
+            recentConfirmedCommands.length = 0;
+            request = {
+              goal: task.goal, promptMetadata: metadataForTurn({ frame: basisFrame, cursorPosition, recentCommands: [] }),
+              screenshot: { dataBase64: basisFrame.jpegBase64, mimeType: "image/jpeg" }, abortSignal: signal,
+            };
+          }
+          request.workContext = workContext(work, task.goal, document, task.openedApp);
+        }
         if (task) task.target = {
           bundleId: basisFrame.frontmostBundleId, displayGeneration: basisFrame.displayGeneration,
           displayId: basisFrame.activeDisplayId, lineageId: this.ax.current(basisFrame)?.lineageId,
@@ -1877,6 +1906,7 @@ export class CuaRunner {
         const expired = () => accepted || this.activeAbortController !== abortController;
         let guard: (() => void) | undefined;
         let candidate: PreparedFirst | null | undefined;
+        awaitingInput = work?.awaitingInput;
         appliedSteering = task?.steering;
         params.onModelRequest?.();
         const pending = this.adapter.nextTurn({
@@ -2165,8 +2195,21 @@ export class CuaRunner {
             continue;
           }
 
+          if (work && call.name === "work_step") {
+            onlyMemoryCallsThisTurn = false;
+            const step = WorkStepSchema.safeParse(call.args);
+            if (step.success && document && !work.awaitingInput) {
+              recordWorkStep(work, step.data, document);
+              functionResults.push({ callId: call.id, name: call.name, result: { next: nextWorkStep(work) } });
+            } else {
+              functionResults.push({ callId: call.id, name: call.name, isError: true,
+                result: { error: work.awaitingInput ? "Wait for the full instruction." :
+                  step.success ? "Inspect the intended document first." : "Missing work step fields." } });
+            }
+            continue;
+          }
           if (call.name === "vfs_memory" || call.name === "manage_task") {
-            if (!this.taskStore) {
+            if (work || !this.taskStore) {
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({

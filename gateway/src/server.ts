@@ -19,6 +19,7 @@ import {
   type TaskReceipt,
   type UserReference,
 } from "./cua-runner.js";
+import { createDocumentWork } from "./document-work.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
@@ -42,6 +43,7 @@ import { localizedApplications, supportsAuthorizeOpen } from "./macos-open.js";
 import {
   Gemini4LiveAdapter,
   LiveSessionSupervisor,
+  documentDeliverable,
   SKYPILOT_DEFAULT_IDLE_WATCHDOG_MS,
   type LiveFrameBasis,
   type LiveModelAdapter,
@@ -1137,11 +1139,19 @@ class GatewaySessionConnection {
   private handleLiveTranscript(text: string, afterDesktopTool?: boolean): void {
     this.lastSpeculativeHoverKey = undefined;
     // Qwen has already delivered the tool for this utterance, even if it paraphrased the goal.
-    if (afterDesktopTool && !isAbortOrCorrectionSpeech(text)) {
+    const turn = this.liveTurn;
+    const waiting = turn?.progress?.work?.awaitingInput && this.automationTurn === this.inputTurn;
+    if ((afterDesktopTool || waiting) && !isAbortOrCorrectionSpeech(text)) {
       this.interimText = undefined;
       this.interimReference = undefined;
-      const turn = this.liveTurn;
-      if (turn?.toolFirst) {
+      if (waiting && turn?.progress?.work) {
+        turn.goal = turn.progress.goal = text;
+        turn.toolFirst = false;
+        delete turn.progress.work.awaitingInput;
+      } else if (turn && turn === this.earlyClauseTurn) {
+        turn.goal = text;
+        turn.toolFirst = false;
+      } else if (turn?.toolFirst) {
         turn.toolFirst = false;
         if (turn.progress && isFillWithoutEnter(text)) turn.progress.goal = text;
       }
@@ -1221,7 +1231,7 @@ class GatewaySessionConnection {
   }
 
   // A Live tool and its input transcription can arrive in either order.
-  private matchLiveTool(call: LiveToolCall, signal: AbortSignal, timing?: ExecutionTiming): Promise<InstantResult> | undefined {
+  private matchLiveTool(call: LiveToolCall, signal: AbortSignal, document: boolean, timing?: ExecutionTiming): Promise<InstantResult> | undefined {
     const url = call.name === "open_application_or_url" && typeof call.args.url === "string" && call.args.url.trim();
     const text = call.name === "run_desktop_automation" ? call.args.goal
       : url || (call.name === "open_application_or_url" && !call.args.url && typeof call.args.appName === "string"
@@ -1252,6 +1262,10 @@ class GatewaySessionConnection {
       return Promise.resolve({ status: "cancelled_by_user" });
     }
     if (url) return;
+    if (document) {
+      if (turn && turn === this.earlyClauseTurn) this.pendingContinuationSteering = turn;
+      return;
+    }
     if (!action && turn?.result && this.continuesTurn(text)) this.pendingContinuationSteering = turn;
     if (this.pendingContinuationSteering) return;
     if (action?.kind === "authorize_open") {
@@ -1826,7 +1840,12 @@ class GatewaySessionConnection {
           onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools, afterDesktopTool, notice }) => {
             if (role === "user") {
               // Some providers only signal an interruption when a response is playing.
-              if (!this.speechPending) this.beginInput("speech");
+              if (!this.speechPending) {
+                // Some providers deliver a tool and then the first transcript without a speech-start event.
+                const toolFirst = this.liveTurn?.progress?.work?.awaitingInput && this.automationTurn === this.inputTurn;
+                this.beginInput("speech");
+                if (toolFirst) this.automationTurn = this.inputTurn;
+              }
               if (final) this.speechPending = false;
             }
             if (final) this.onOperation?.({
@@ -2002,7 +2021,8 @@ class GatewaySessionConnection {
       !this.closed && !toolEntry.cancelledByServer;
 
     try {
-      const instant = this.matchLiveTool(call, toolEntry.controller.signal, toolEntry.timing);
+      const delivery = documentDeliverable(call);
+      const instant = this.matchLiveTool(call, toolEntry.controller.signal, !!delivery, toolEntry.timing);
       if (instant) {
         const response = desktopToolResponse(await instant);
         if (canSendToolResponse()) {
@@ -2074,19 +2094,27 @@ class GatewaySessionConnection {
             ? call.args.maxSteps
             : undefined;
 
+        let turn = this.liveTurn;
+        const original = delivery && !this.speechPending && turn && !turn.toolFirst &&
+          (!turn.result || turn === this.earlyClauseTurn) ? turn.goal : undefined;
         const key = this.turnKey(goal);
-        if (prior || this.liveTurn?.key !== key || this.liveTurn.result) {
+        if (prior || turn?.key !== key || turn.result) {
           // A tool can start before the last interim and final transcript of this same utterance.
           const interim = this.interimReference;
           const request = this.interimText ?? (prior && prior === this.earlyClauseTurn ? prior.goal
             : !this.liveTurn?.result ? this.liveTurn?.goal : undefined);
-          const turn = this.newTurn(goal, key, true, prior);
+          turn = this.newTurn(original ?? goal, key, !original, prior);
           turn.reference = token;
           if (request && isFillWithoutEnter(request)) turn.progress = { ...turn.progress, goal: request };
           this.interimReference = interim;
         }
+        if (delivery) {
+          const work = createDocumentWork(delivery);
+          if (!original) work.awaitingInput = true;
+          turn.progress = { ...turn.progress, goal: original ?? goal, work };
+        }
         const outcome = await this.runDesktopTask(call.id, {
-          goal,
+          goal: original ?? goal,
           userReference: reference ?? null,
           maxSteps,
           allowPointerRecovery: this.execution?.recoverPointer,

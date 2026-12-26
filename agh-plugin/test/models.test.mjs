@@ -988,3 +988,20 @@ for (const mode of ['aliyun', 'openai', 'revoked', 'same catalog']) {
     }
   })
 }
+
+test('reuse offers work_step only with the current document context', async () => {
+  const requests = []
+  const { models, input } = fixture({ async *infer(request) {
+    requests.push(request)
+    yield { type: 'text_delta', delta: 'ok' }
+  } })
+  assert.equal(models.save(input).action, 'saved')
+  const adapter = models.snapshot().cuaFactory()
+  await adapter.nextTurn({ goal: 'Create a briefing', workContext: 'current item from section 2' })
+  await adapter.nextTurn({ goal: 'Click' })
+  assert.ok(requests[0].tools.some(t => t.name === 'work_step' && t.parameters.properties.endEvidence))
+  assert.ok(!requests[0].tools.some(t => ['manage_task', 'vfs_memory'].includes(t.name)))
+  assert.match(JSON.stringify(requests[0].messages), /current item from section 2/)
+  assert.doesNotMatch(JSON.stringify(requests[1]), /work_step|current item from section 2/)
+  assert.deepEqual(requests[1].tools.map(t => t.name).filter(n => n === 'manage_task'), ['manage_task'])
+})

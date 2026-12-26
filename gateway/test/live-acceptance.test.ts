@@ -2,6 +2,8 @@ import { randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Type } from "@google/genai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DOCUMENT_DELIVERABLE, LIVE_COPILOT_TOOLS } from "../src/tools.js";
+import { buildQwenRealtimeTools } from "../src/qwen-omni-live.js";
 import { Gemini4LiveAdapter, type LiveToolCall } from "../src/live-session.js";
 import { OpenAIRealtimeLiveAdapter } from "../src/openai-realtime-live.js";
 import { SeedRealtimeLiveAdapter } from "../src/seed-realtime-live.js";
@@ -43,6 +45,35 @@ class Peer extends EventEmitter {
     return item.content[0].image_url.replace(/^data:image\/jpeg;base64,/, "");
   }
 }
+
+it.each(["aliyun", "gemini", "volcengine", "openai"])("keeps the %s document request optional and structured", async provider => {
+  const tool = LIVE_COPILOT_TOOLS.find(t => t.name === "run_desktop_automation")!;
+  const tools = [{ ...tool, parameters: { ...tool.parameters, properties: {
+    ...tool.parameters?.properties, deliverable: DOCUMENT_DELIVERABLE,
+  } } }];
+  const check = (declarations: any[]) => {
+    const params = declarations[0].parameters;
+    expect(params.required).toEqual(["goal"]);
+    expect(params.properties.deliverable).toMatchObject({ required: ["source", "destination"],
+      properties: { source: { type: expect.any(String) }, destination: { type: expect.any(String) } } });
+  };
+  if (provider === "aliyun") return check(buildQwenRealtimeTools(tools));
+  const peer = new Peer();
+  const config = { apiKey: "synthetic", webSocketFactory: () => peer };
+  const adapter = provider === "gemini" ? new Gemini4LiveAdapter({ ...config, managed: true })
+    : provider === "openai" ? new OpenAIRealtimeLiveAdapter(config) : new SeedRealtimeLiveAdapter(config);
+  const connecting = adapter.connect({ callbacks: {}, tools });
+  try {
+    peer.emit("open");
+    peer.receive(provider === "gemini" ? { setupComplete: {} } : { type: "session.created" });
+    if (provider === "openai") peer.receive({ type: "session.updated" });
+    await connecting;
+    const setup = peer.sent[0]!;
+    check(setup.setup?.tools[0].functionDeclarations ?? setup.session.tools);
+  } finally {
+    await adapter.close();
+  }
+});
 
 async function challenge(provider: "gemini" | "volcengine" | "openai", fault?: string) {
   vi.useFakeTimers();

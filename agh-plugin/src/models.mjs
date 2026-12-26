@@ -3,7 +3,7 @@ import { Gemini4HydrogenCuaAdapter } from '../../gateway/src/cua-runner.ts'
 import { Gemini4LiveAdapter } from '../../gateway/src/live-session.ts'
 import { OpenAIRealtimeLiveAdapter } from '../../gateway/src/openai-realtime-live.ts'
 import { SeedRealtimeLiveAdapter } from '../../gateway/src/seed-realtime-live.ts'
-import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from '../../gateway/src/openai-cua.ts'
+import { Gpt62SolCuaAdapter } from '../../gateway/src/openai-cua.ts'
 import { DEFAULT_ALIYUN_TRANSCRIPTION_MODEL, QwenOmniLiveAdapter } from '../../gateway/src/qwen-omni-live.ts'
 import { manualOffWire, modelSettings } from './model-settings.mjs'
 
@@ -26,11 +26,11 @@ function hostMessage({ role, content, tool_call_id, hostCalls, isError }) {
 function reuseAdapter(models, reuse, available) {
   return new Gpt62SolCuaAdapter({
     modelName: reuse.model, requireCompleteResponse: true,
-    async infer([system, ...history], { abortSignal, onStreamStart, onTiming }) {
+    async infer([system, ...history], { abortSignal, onStreamStart, onTiming }, tools) {
       if (!available(reuse)) throw new Error('SkyPilot model unavailable')
       const request = {
         ...reuse, system: system.content, messages: history.map(hostMessage),
-        tools: OPENAI_CUA_TOOLS.map(tool => tool.function),
+        tools: tools.map(tool => tool.function),
       }
       let content = ''
       const calls = []

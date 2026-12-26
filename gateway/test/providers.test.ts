@@ -2011,3 +2011,53 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(customCaptured).toBe("CUSTOM_CALLER_SYSTEM_PROMPT");
   });
 });
+
+it("sends only current document progress and the same work tool on manual and Gemini requests", async () => {
+  const requests: { tools: typeof OPENAI_CUA_TOOLS; messages: unknown[] }[] = [];
+  const manual = new Gpt62SolCuaAdapter({
+    apiKey: "demo", fetchImpl: async (_, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({ choices: [{ message: { tool_calls: [{
+        id: "entry", function: { name: "work_step", arguments: '{"op":"source","location":"intro"}' },
+      }] } }] });
+    },
+  });
+  const first = { goal: "Build an action list", workContext: "inspect minutes", promptMetadata: "window-A" };
+  const turn = await manual.nextTurn(first);
+  expect(turn.calls[0]?.name).toBe("work_step");
+  const next = {
+    previousInteractionId: turn.interactionId, workContext: "owner: Lin", promptMetadata: "window-B",
+    functionResults: [{ callId: "entry", name: "work_step", result: { status: "ok" } }],
+  };
+  await manual.nextTurn(next);
+  await manual.nextTurn({ goal: "Click" });
+  const workTool = requests[0]!.tools.find(t => t.function.name === "work_step")?.function;
+  expect(workTool?.parameters.properties).toHaveProperty("selectedIds");
+  expect(requests[0]!.tools.some(t => ["vfs_memory", "manage_task"].includes(t.function.name))).toBe(false);
+  expect(JSON.stringify(requests[0]!.messages)).toContain("inspect minutes");
+  expect(JSON.stringify(requests[0]!.messages)).not.toContain("optional x and y");
+  expect(JSON.stringify(requests[2]!.messages)).toContain("optional x and y");
+  expect(JSON.stringify(requests[1]!.messages)).not.toContain("inspect minutes");
+  expect(JSON.stringify(requests[1]!.messages)).toContain("owner: Lin");
+  expect(JSON.stringify(requests[1]!.messages)).toContain("window-B");
+  expect(requests[2]!.tools).toEqual(OPENAI_CUA_TOOLS);
+  expect(JSON.stringify(requests[2])).not.toContain("work_step");
+
+  const attempts: { tools: { name?: string }[]; input: unknown }[] = [];
+  const gemini = new Gemini4HydrogenCuaAdapter({ client: { interactions: {
+    async create(body: typeof attempts[number]) {
+      attempts.push(body);
+      if (attempts.length === 1) throw new Error("Invalid environment");
+      return { id: "item", steps: [] };
+    },
+  } } as never });
+  await gemini.nextTurn(first);
+  await gemini.nextTurn({ ...next, previousInteractionId: "item" });
+  expect(attempts).toHaveLength(3);
+  for (const [i, body] of attempts.entries()) {
+    expect(body.tools.find(tool => tool.name === "work_step")).toEqual({ type: "function", ...workTool });
+    expect(body.tools.some(t => t.name === "manage_task")).toBe(false);
+    expect(JSON.stringify(body.input)).toContain(i < 2 ? first.workContext : next.workContext);
+    expect(JSON.stringify(body.input)).toContain(i < 2 ? first.promptMetadata : next.promptMetadata);
+  }
+});

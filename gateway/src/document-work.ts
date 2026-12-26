@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { TaskReceipt } from "./cua-runner.js";
 
 type Evidence = "native" | "visual" | "partial";
@@ -5,6 +6,7 @@ type Item = { item: string; location: string };
 type Reading = Item & { facts: string; missing?: string; draft?: string };
 
 export interface DocumentWork {
+  awaitingInput?: boolean;
   source: { description: string; ref?: string; location?: string };
   destination: { description: string; ref?: string; tail?: string };
   scope: { items: string[]; selectedIds?: string[]; pages: number[]; pageCount?: number; endEvidence?: string };
@@ -14,12 +16,24 @@ export interface DocumentWork {
   verified: (Item & { evidence: Evidence })[];
 }
 
-export type WorkStep =
-  | { op: "source"; location: string; items?: string[]; selectedIds?: string[];
-      page?: number; pageCount?: number; pageComplete?: boolean; endEvidence?: string }
-  | { op: "create" }
-  | ({ op: "read" } & Reading)
-  | { op: "observe"; blank?: boolean; item?: string; visibleText?: string; visibleStart?: string; visibleEnd?: string };
+const label = z.string().trim().min(1);
+export const WorkStepSchema = z.discriminatedUnion("op", [
+  z.object({
+    op: z.literal("source"), location: label, items: z.array(label).optional(), selectedIds: z.array(label).optional(),
+    page: z.number().int().positive().optional(), pageCount: z.number().int().positive().optional(),
+    pageComplete: z.boolean().optional(), endEvidence: label.optional(),
+  }),
+  z.object({ op: z.literal("create") }),
+  z.object({
+    op: z.literal("read"), item: label, location: label, facts: label, missing: z.string().optional(),
+    draft: z.string().optional(),
+  }),
+  z.object({
+    op: z.literal("observe"), blank: z.boolean().optional(), item: label.optional(),
+    visibleText: z.string().optional(), visibleStart: z.string().optional(), visibleEnd: z.string().optional(),
+  }),
+]);
+export type WorkStep = z.infer<typeof WorkStepSchema>;
 
 // Supplied by the runner from the actual document and the post-action frame, never by the model.
 export interface WorkObservation {
@@ -151,4 +165,17 @@ export function workReceipt(work: DocumentWork): TaskReceipt {
     return { kind: "info", text: `共 ${count} 项，部分内容仅核对首尾，未逐字核验` };
   }
   return { kind: "success", text: `已将 ${count} 项写入新文档，未保存` };
+}
+
+export function workContext(work: DocumentWork, goal: string, observed?: WorkObservation, openedApp?: string): string {
+  const { source, destination, scope, current, pending, verified } = work;
+  const ref = observed?.ref;
+  return JSON.stringify({
+    goal, openedApp, source: source.description, location: source.location, destination: destination.description,
+    created: !!destination.ref, tail: destination.tail, scope, current,
+    verified: verified.map(v => v.item), pending: pending?.kind,
+    active: !ref ? "unknown" : ref === source.ref ? "source" : ref === destination.ref ? "destination" : "other",
+    bodyFocused: observed?.bodyFocused, empty: observed?.empty,
+    next: work.awaitingInput ? "等待完整用户指令，仅查看" : nextWorkStep(work) || "已完成",
+  });
 }

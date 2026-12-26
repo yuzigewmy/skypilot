@@ -2151,6 +2151,83 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       return status;
     };
 
+    const deliverable = { source: "会议纪要", destination: "新空白文档" };
+    const deliver = () => live.callbacks!.onToolCall!([{
+      id: "deliver", name: "run_desktop_automation", args: { goal: "整理纪要", deliverable },
+    }]);
+    const original = "把会议纪要的第 1、3 项写入新文档，不保存";
+    const observeRun = () => vi.spyOn(CuaRunner.prototype, "run").mockResolvedValue({
+      status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
+    });
+
+    it.each(["text", "speech"])("preserves the original document request before a paraphrased tool (%s)", async source => {
+      const called = observeRun();
+      if (source === "text") {
+        client.send({ type: "input.text", text: original });
+        await waitForCondition(() => live.textInputs.length === 1);
+      } else say(original);
+      deliver();
+      const request = called.mock.calls[0]![0];
+      expect(request.goal).toBe(original);
+      expect(request.progress?.work).toMatchObject({
+        source: { description: deliverable.source }, destination: { description: deliverable.destination },
+      });
+      expect(request.progress?.work?.awaitingInput).toBeFalsy();
+    });
+
+    it.each([true, false])("uses the final document transcript on a running tool-first request (afterDesktopTool=%s)", afterDesktopTool => {
+      const called = observeRun();
+      live.callbacks!.onInterrupted!();
+      say("把会议纪要的第", false);
+      deliver();
+      const progress = called.mock.calls[0]![0].progress!;
+      expect(progress.work?.awaitingInput).toBe(true);
+      live.callbacks!.onTranscript!({ role: "user", text: original, final: true, afterDesktopTool: afterDesktopTool || undefined });
+      expect(progress.goal).toBe(original);
+      expect(progress.work?.awaitingInput).toBeFalsy();
+      expect(called).toHaveBeenCalledTimes(1);
+    });
+
+    it("associates the first document transcript without a speech-start event", () => {
+      const called = observeRun();
+      deliver();
+      const progress = called.mock.calls[0]![0].progress!;
+      expect(progress.work?.awaitingInput).toBe(true);
+      say(original);
+      expect(progress.goal).toBe(original);
+      expect(progress.work?.awaitingInput).toBeFalsy();
+    });
+
+    it("keeps a replacement separate from an unfinished document transcript", () => {
+      const called = observeRun();
+      deliver();
+      const progress = called.mock.calls[0]![0].progress!;
+      live.callbacks!.onInterrupted!();
+      say("点击第三项");
+      run("next", "点击第三项");
+      expect(progress.goal).toBe("整理纪要");
+      expect(called.mock.calls[1]![0].progress?.work).toBeUndefined();
+    });
+
+    it.each(["before", "during"])("shares the early launch when the final document request arrives %s the tool", async order => {
+      const called = observeRun();
+      const goal = "打开备忘录，然后" + original;
+      say("打开备忘录，然后整理纪要", false);
+      const open = await client.waitFor("command.dispatch");
+      if (order === "before") say(goal);
+      deliver();
+      if (order === "during") live.callbacks!.onTranscript!({ role: "user", text: goal, final: true, afterDesktopTool: true });
+      expect(called).not.toHaveBeenCalled();
+      client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+      client.send({ ...frame, frameId: 2, frontmostBundleId: "com.apple.Notes" });
+      await waitForCondition(() => called.mock.calls.length > 0);
+      const request = called.mock.calls[0]![0];
+      expect(request.goal).toBe(goal);
+      expect(request.progress?.work?.awaitingInput).toBeFalsy();
+      expect(request.progress?.openedApp).toBe("Notes");
+      expect(macOpen.launchMacApplication).toHaveBeenCalledTimes(1);
+    });
+
     it.each(["text", "speech", "tool", "CUA", "lookup", "early", "escape", "cancel", "URL"])(
       "makes a pending open stoppable before authorizing it (%s)", async source => {
         const goal = "打开地图";

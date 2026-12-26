@@ -224,6 +224,16 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
   },
 ];
 
+export const DOCUMENT_DELIVERABLE: Schema = {
+  type: Type.OBJECT,
+  description: "Include when the user asks to turn source material into a new document. Preserve the requested scope in goal. Omit maxSteps unless explicitly requested.",
+  properties: {
+    source: { type: Type.STRING },
+    destination: { type: Type.STRING },
+  },
+  required: ["source", "destination"],
+};
+
 export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
   ...LIVE_DRAWING_TOOLS,
   {

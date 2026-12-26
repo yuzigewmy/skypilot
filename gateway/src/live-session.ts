@@ -48,6 +48,15 @@ export interface LiveToolCall {
   args: Record<string, unknown>;
 }
 
+export function documentDeliverable(call: LiveToolCall) {
+  const value = call.args.deliverable;
+  if (call.name === "run_desktop_automation" && value && typeof value === "object" &&
+      "source" in value && typeof value.source === "string" && value.source.trim() &&
+      "destination" in value && typeof value.destination === "string" && value.destination.trim()) {
+    return { source: value.source, destination: value.destination };
+  }
+}
+
 // Managed providers can only dispatch calls for tools offered on this connection.
 export function validatedLiveCall(
   id: unknown, name: unknown, args: unknown, tools = LIVE_COPILOT_TOOLS,
