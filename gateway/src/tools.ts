@@ -9,6 +9,8 @@ import {
   DesktopActionSchema,
   InkToolSchema,
   LABEL_STYLES,
+  NormalizedPointSchema,
+  NormalizedRectSchema,
   ShapeKindSchema,
   type DesktopAction,
   type NormalizedPoint,
@@ -61,7 +63,7 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
         canvasId: CANVAS_ID,
         targetDescription: {
           type: Type.STRING,
-          description: "Original on-screen control label for a desktop shape (not ink or arc). A unique enabled match supplies the exact rectangle, so omit coordinates. Add a visual ordinal such as 第二个 to disambiguate.",
+          description: "Original on-screen control label for a desktop shape (not ink or arc). Include rect or points from the current picture when known. A unique enabled match takes precedence. Add a visual ordinal such as 第二个 to disambiguate.",
         },
         kind: {
           type: Type.STRING,
@@ -503,6 +505,21 @@ export function annotationTargetDescription(name: string, args: Record<string, u
   }
 }
 
+function annotationFallback(kind: string, args: Record<string, unknown>) {
+  const directed = ["line", "arrow", "polyline"].includes(kind);
+  const drawable = (r: NormalizedRect) => directed
+    ? r.x1 !== r.x2 || r.y1 !== r.y2
+    : r.x1 < r.x2 && r.y1 < r.y2;
+  const rect = NormalizedRectSchema.safeParse(args.rect ?? args).data;
+  const explicit = rect && drawable(rect) ? { rect } : undefined;
+  if (explicit && !directed) return explicit;
+  const points = NormalizedPointSchema.array().safeParse(args.points).data;
+  if (!points?.length || (points.length === 1 && kind !== "box" && kind !== "circle")) return explicit;
+  const bounds = synthesizeRectFromPoints(points);
+  if (kind === "polyline" && points.some(p => p.x !== bounds.x1 || p.y !== bounds.y1)) return { points };
+  return drawable(bounds) ? { rect: bounds, points } : explicit;
+}
+
 export function mapLiveToolCallToDesktopActions(
   name: string,
   args: Record<string, unknown>,
@@ -521,12 +538,14 @@ export function mapLiveToolCallToDesktopActions(
       return [DesktopActionSchema.parse({ ...args, kind: name })];
 
     case "draw_screen_annotation": {
-      if (args.targetDescription !== undefined) {
-        if (!axBounds) throw new Error("No unique enabled desktop control matched targetDescription.");
-        const { points, windowTarget, ...style } = args;
-        args = { ...style, rect: axBounds };
-      }
       const rawKind = typeof args.kind === "string" ? args.kind.trim() : "circle";
+      if (args.targetDescription !== undefined) {
+        const geometry = axBounds ? { rect: axBounds }
+          : annotationTargetDescription(name, args) && annotationFallback(rawKind, args);
+        if (!geometry) throw new Error("No unique enabled desktop control matched targetDescription. Supply rect or points from the current picture.");
+        const { points, rect, windowTarget, ...style } = args;
+        args = { ...style, ...geometry };
+      }
       const id = optionalNonEmptyString(args.id);
       const colorHex = optionalNonEmptyString(args.colorHex);
       const caption = optionalNonEmptyString(args.label);

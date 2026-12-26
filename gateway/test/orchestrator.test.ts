@@ -233,6 +233,32 @@ async function waitForCondition(
 }
 
 describe("Task 2: LIVE_COPILOT_TOOLS & Action Mappers", () => {
+  it("uses explicit screen coordinates for unmatched annotation targets without inventing geometry", () => {
+    const name = "draw_screen_annotation";
+    const args = { kind: "box", targetDescription: "结果", id: "mark", colorHex: "#4DA3FF" };
+    const rect = { x1: 100, y1: 200, x2: 400, y2: 300 };
+    const points = [{ x: 100, y: 200 }, { x: 400, y: 200 }];
+    expect(mapLiveToolCallToDesktopActions(name, { ...args, rect, label: "已完成" })).toEqual([
+      { kind: "shape", shape: "box", id: "mark", colorHex: args.colorHex, rect },
+      { kind: "label", id: "mark_label", colorHex: args.colorHex, text: "已完成", point: { x: 100, y: 176 } },
+    ]);
+    expect(mapCuaCallToDesktopActions(name, { ...args, kind: "arrow", points }).actions).toEqual([
+      { kind: "shape", shape: "arrow", id: "mark", colorHex: args.colorHex, points, rect: { ...rect, y2: 200 } },
+    ]);
+    const loop = [...points, { x: 100, y: 300 }, points[0]];
+    expect(mapLiveToolCallToDesktopActions(name, { ...args, kind: "polyline", points: loop })[0])
+      .toMatchObject({ shape: "polyline", points: loop });
+    expect(mapLiveToolCallToDesktopActions(name, { ...args, points: [points[0]] })[0])
+      .toMatchObject({ shape: "box", rect: { x1: 70, y1: 170, x2: 130, y2: 230 } });
+    for (const geometry of [
+      {}, { rect: { x1: 1 } }, { rect: { ...rect, x2: 1001 } }, { rect: { ...rect, y2: 200 } },
+      { points: [] }, { points: [{ x: 100 }, { y: 200 }] }, { points: [points[0], points[0]] },
+      { canvasId: "board", rect }, { kind: "ink", points }, { kind: "arc", rect },
+    ]) {
+      expect(() => mapLiveToolCallToDesktopActions(name, { ...args, ...geometry })).toThrow(/targetDescription/);
+    }
+  });
+
   it("declares every tool in LIVE_COPILOT_TOOLS with behavior === 'NON_BLOCKING'", () => {
     const names = LIVE_COPILOT_TOOLS.map((t) => t.name);
     expect(names).toEqual([
@@ -1810,11 +1836,15 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     client.send({ ...frame, frameId: 2 });
     await waitForCondition(() => live.videoFrames.length === 2);
-    live.callbacks?.onToolCall?.([{ name, id: "negative", args: { ...args, rect: guess } }]);
+    live.callbacks?.onToolCall?.([{ name, id: "negative", args }]);
     await inspect(2, "Don't Save");
     await waitForCondition(() => live.toolResponses.length === 5);
     expect(live.toolResponses[4]?.[0]?.response.status).toBe("error");
     expect(client.drainReceived().some(m => m.type === "command.dispatch")).toBe(false);
+    live.callbacks?.onToolCall?.([{ name, id: "fallback", args: { ...args, rect: guess } }]);
+    await draw(guess);
+    await waitForCondition(() => live.toolResponses.length === 6);
+    expect(live.toolResponses[5]?.[0]?.response.status).toBe("ok");
     expect(JSON.stringify([cua.requests, live.toolResponses])).not.toContain("local-only-window");
     await client.close();
   });
