@@ -2253,6 +2253,29 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(live.toolResponses.flat().map(r => r.response.status)).toEqual(["paused", "paused"]);
     });
 
+    it.each(["error", "paused"])("marks only a settled document result as replayed for this input (%s)", async status => {
+      const called = vi.spyOn(CuaRunner.prototype, "run").mockResolvedValue({
+        status: status === "error" ? "error" : "ok", summary: "private", stepsExecuted: 4, skippedStaleCount: 0,
+        ...(status === "paused" && { receipt: { kind: "paused" as const, text: "private" } }),
+      });
+      say(original);
+      deliver();
+      await waitForCondition(() => live.toolResponses.length === 1);
+      run("echo", "改写过的目标");
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(called).toHaveBeenCalledTimes(1);
+      expect(live.toolResponses.flat().map(r => r.response.status)).toEqual([status, status]);
+      expect(live.toolResponses.flat().map(r => r.replayed)).toEqual([undefined, true]);
+      expect(operations).toContainEqual({ stage: "live.replay", turn: 1, tool: "run_desktop_automation", status });
+      expect(JSON.stringify(operations)).not.toContain("private");
+
+      say("点击第一个结果");
+      run("new", "点击第一个结果");
+      await waitForCondition(() => live.toolResponses.length === 3);
+      expect(called).toHaveBeenCalledTimes(2);
+      expect(live.toolResponses.flat()[2]!.replayed).toBeUndefined();
+    });
+
     it("reports a document takeover through the same pause on both channels", async () => {
       vi.spyOn(CuaRunner.prototype, "run").mockImplementationOnce(async ({ progress }) => {
         progress!.paused = "takeover";
@@ -3079,7 +3102,12 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         client.send({ type: "command.result", commandId: press.commandId, status: "error" });
         await waitForCondition(() => live.toolResponses.length === 1);
         say(source === "repeat tool" ? "再来一次" : "继续");
-        run("retry", source === "repeat tool" ? "再来一次" : source === "paraphrase" ? "完成刚才的提交" : "按回车提交");
+        const goal = source === "repeat tool" ? "再来一次" : source === "paraphrase" ? "完成刚才的提交" : "按回车提交";
+        run("retry", goal);
+        await waitForCondition(() => live.toolResponses.length === 2);
+        run("echo", goal);
+        await waitForCondition(() => live.toolResponses.length === 3);
+        expect(live.toolResponses.flat().map(r => r.replayed)).toEqual([undefined, undefined, true]);
       }
       await flush();
       expect(calls).toHaveBeenCalledTimes(1);

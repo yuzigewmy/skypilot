@@ -261,6 +261,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private pendingAssistantTranscriptOpen = false;
   private readonly pendingFunctionCalls = new Map<string, LiveToolCall>();
   private readonly activeServerToolCallIds = new Set<string>();
+  private toolBatchNeedsResponse = false;
   private activeCallbacks: LiveAdapterCallbacks | null = null;
 
   public constructor(options: QwenOmniLiveAdapterOptions = {}) {
@@ -705,6 +706,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       return;
     }
     for (const item of validResponses) {
+      if (!item.replayed) this.toolBatchNeedsResponse = true;
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("fco"),
         type: "conversation.item.create",
@@ -715,7 +717,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         },
       });
     }
-    if (this.activeServerToolCallIds.size === 0) {
+    // Always acknowledge each call, but a batch of old results must not prompt another retry.
+    if (this.activeServerToolCallIds.size === 0 && (this.toolBatchNeedsResponse || this.pendingResponseCreate)) {
       this.requestResponseCreate();
     }
   }
@@ -1080,6 +1083,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
               speech.pendingDesktop = undefined;
             }
             if (speech && !speech.final && automation) speech.lateTranscript = { afterDesktopTool: true };
+            if (!this.activeServerToolCallIds.size) this.toolBatchNeedsResponse = false;
             for (const call of calls) this.activeServerToolCallIds.add(call.id);
             callbacks.onToolCall?.(calls);
           };

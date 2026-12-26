@@ -75,6 +75,7 @@ export function validatedLiveCall(
 }
 
 export interface LiveToolResponseItem {
+  replayed?: boolean;
   id: string;
   name: string;
   response: Record<string, unknown>;

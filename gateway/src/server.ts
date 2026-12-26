@@ -424,6 +424,7 @@ type LiveTurn = {
   reference?: TurnReference;
   toolFirst: boolean;
   joinedInput?: number;
+  repliedInput?: number;
   ended?: boolean;
   browser?: string;
   leadingKey?: string;
@@ -2034,12 +2035,19 @@ class GatewaySessionConnection {
       !this.closed && !toolEntry.cancelledByServer;
 
     try {
+      const inputTurn = this.inputTurn;
       const delivery = documentDeliverable(call);
       const instant = this.matchLiveTool(call, toolEntry.controller.signal, !!delivery, toolEntry.timing);
       if (instant) {
+        const turn = this.liveTurn;
+        // The uncertain-submission guard returns a fresh promise for the same pending decision.
+        const owner = turn && (instant === turn.result || turn.progress?.paused === "uncertain") ? turn : undefined;
+        const replayed = owner?.repliedInput === inputTurn;
         const response = desktopToolResponse(await instant);
         if (canSendToolResponse()) {
-          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
+          if (owner) owner.repliedInput = inputTurn;
+          if (replayed) this.onOperation?.({ stage: "live.replay", turn: inputTurn, tool: call.name, status: response.status });
+          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response, ...(replayed && { replayed }) }]);
         }
         return;
       }
@@ -2089,6 +2097,7 @@ class GatewaySessionConnection {
         const { receipt: _receipt, searchStopped: _searchStopped, ...result } = outcome;
         if (result.status === "ok") await new Promise((r) => setTimeout(r, 450));
         if (canSendToolResponse()) {
+          turn.repliedInput = inputTurn;
           const response = result.status === "error" ? { status: "error", error: result.detail } : result;
           await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
         }
@@ -2136,6 +2145,7 @@ class GatewaySessionConnection {
         }, toolEntry.timing);
 
         if (canSendToolResponse()) {
+          turn.repliedInput = inputTurn;
           await this.supervisor.sendToolResponse([
             {
               id: call.id,

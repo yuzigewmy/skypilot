@@ -366,6 +366,27 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     return { adapter, ws, start, commit, final, create, done, transcripts, calls, idle, inspections };
   }
 
+  it.each(["replay", "fresh-first", "fresh-last"])("acknowledges Qwen tool echoes without looping (%s)", async order => {
+    const q = await qwenTurn();
+    const echo = { id: "echo", name: "run_desktop_automation", response: { status: "error" }, replayed: true };
+    const read = { id: "read", name: "inspect_active_window", response: { status: "ok" } };
+    const batch = order === "replay" ? [echo] : order === "fresh-first" ? [read, echo] : [echo, read];
+    q.create("tools");
+    q.done("tools", "completed", batch.map(r => ({ type: "function_call", call_id: r.id, name: r.name })));
+    const before = q.ws.sentPayloads.length;
+    for (const result of batch) q.adapter.sendToolResponse([result]);
+    const sent = q.ws.sentPayloads.slice(before);
+    expect(sent.map(v => v.type)).toEqual([
+      ...batch.map(() => "conversation.item.create"), ...(order === "replay" ? [] : ["response.create"]),
+    ]);
+    expect(JSON.stringify(sent)).not.toContain("replayed");
+    if (order === "replay") {
+      q.adapter.sendText("换一个任务");
+      expect(q.ws.sentPayloads.at(-1)?.type).toBe("response.create");
+    }
+    q.adapter.close();
+  });
+
   it.each(["可以的呀", "在谷歌里，对对对", "继续", "打开另一个应用", "停一下", "不对，点击第二项"])(
     "routes new Qwen speech before its tool echo during a desktop task (%s)", async text => {
       const q = await qwenTurn(true, value => {
