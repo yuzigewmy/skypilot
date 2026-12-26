@@ -71,6 +71,25 @@ export function isContinuationSpeech(raw: string): boolean {
     /^(?:continue|and then|then|after that|next|also)\b/iu.test(text);
 }
 
+// A new destination alone (e.g. create a blank document and type a literal) is ordinary automation.
+export function isDocumentRequest(raw: string): boolean {
+  const text = raw.trim().replace(/[“「"][^”」"]*[”」"]/gu, "…");
+  // Require creation or movement into a new document. “更新文档” edits an existing one.
+  const target = /(?:(?:新建|创建|另建)(?:一?[份个])?新?|(?:入|到|进|成|在|向|至|往|生成)(?:一?[份个])?新)的?\s*(?:空白)?\s*(?:word|wps)?\s*文档/iu.exec(text)
+    ?? /\b(?:create|make|start|into|in|to)\s+(?:a\s+)?(?:new|blank)\s+(?:(?:blank|word|wps)\s+)*doc(?:ument)?\b/iu.exec(text);
+  if (!target || isAbortOrCorrectionSpeech(text)) return false;
+  if (/[?？]|怎么|如何|[吗呢么][。！!]*$|只告诉我|不要操作|(?:框|栏).{0,3}(?:输入|键入)|\bhow (?:to|do i)\b/iu.test(text)) return false;
+  const before = text.slice(0, target.index);
+  if (/(?:刚才|之前|已经|昨天)\s*$/u.test(before)) return false;
+  if (/(?:不(?:要|用|需要)?|无需|别|禁止)(?:再|另|在[^，,。]*?[中里]|(?:把|将)[^，,。]*)?(?:写|整理|汇总|复制|放|保存)?\s*$/u.test(before) ||
+      /\b(?:do not|don['’]t|never)(?:\s+(?:write|copy|put|save|turn)\b[^,.;]*)?\s*$/iu.test(before)) return false;
+  // A transformation implies material. A plain write needs a separate reference to its source.
+  if (/根据|基于|依据|参考|整理成|汇总[成到]|复制[到进至]|提炼|摘录|提取|总结|摘要|翻译|分析结果|解答|写(?:出|入)?答案|\b(?:based on|summari[sz]e|translat\w*|extract)\b/iu.test(text)) return true;
+  const material = /从|这份|这张|这些|当前|选中|附件|桌面上|第.+项|资料|材料|记录|原文|纪要|中的|里的|\b(?:from|this|these|selected|attached)\b/iu.test(text);
+  return material &&
+    /写|整理|概括|汇总|复制|放进|放到|生成|\b(?:write|copy|turn|compile)\b/iu.test(text);
+}
+
 export function isDesktopActionRequest(raw: string): boolean {
   const text = raw.trim();
   if (text.length < 2 || text.length > 160 || /[\r\n]/.test(text)) return false;

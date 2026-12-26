@@ -7,6 +7,7 @@ import {
   isAbortOrCorrectionSpeech,
   isContinuationSpeech,
   isDesktopActionRequest,
+  isDocumentRequest,
   isFieldEntryRequest,
 } from "../src/instant-router.js";
 import { DesktopActionSchema, getActionFenceCategory } from "../src/protocol.js";
@@ -14,6 +15,49 @@ import { resolveMacOpen } from "../src/macos-open.js";
 
 describe("InstantRouter", () => {
   const router = new InstantRouter(() => false);
+
+  it.each([
+    "打开桌面上的一份资料并且在编辑器中新建一个空白文档写解答",
+    "根据当前合同提取双方义务，新建文档写入风险分析",
+    "把会议纪要的第 1、3 项写入新文档，不保存",
+    "把会议纪要整理成新文档", "把会议记录写入一个新文档",
+    "根据附件创建一个新的空白文档写上结论",
+    "把会议记录复制到一个新文档",
+    "不要修改原文件直接把不同材料汇总到新文档里",
+    "打开文稿，在编辑器里新建一份空白文档写答案",
+    "打开项目周报，并在编辑器中新建文档撰写摘要",
+    "新建文档并写入项目风险分析结果",
+    "根据项目周报新建一份文档",
+    "Summarize meeting notes in a new document.",
+    "从当前页面摘录要点，放进一份新的 Word 文档",
+    "请将这张截图的内容整理成一个新文档",
+    "把这份 PDF 翻译成英文，放到新建的文档里",
+    "总结这份调研报告，在 WPS 创建一个空白文档写入摘要",
+    "Summarize this report and write the findings into a new document.",
+    "Create a blank Word document with a translation of the attached memo.",
+    "Turn the selected notes into a new doc.",
+  ])("recognizes source-based work in a new document: %s", text => {
+    expect(isDocumentRequest(text)).toBe(true);
+  });
+
+  it.each([
+    "帮我打开桌面上的考研试卷", "打开新文档", "在当前文档末尾写入这份材料的摘要",
+    "在 WPS 新建一个空白文档", "打开 WPS 新建文档写你好", "在新文档中输入上海",
+    "打开编辑器，新建文档写你好", "把你好写入新文档", "把这份报告总结一下", "在地图输入框里输入上海，不要按回车",
+    "在输入框输入“根据这份材料新建文档写入摘要”", "怎么把这份材料的摘要写进新文档？",
+    "根据这份材料写摘要，别新建文档", "不要新建文档，直接把这份材料的摘要写在最后",
+    "打开昨天新建的文档，修改里面的摘要", "把新文档里的要点整理到原文最后",
+    "根据这份材料写摘要，不要在 WPS 中新建文档",
+    "总结这份文件但不要写入新文档", "请不要把资料写入新文档",
+    "Summarize this report but do not write it into a new document.",
+    "从新文档中摘录要点写进邮件", "在搜索框输入根据这份材料新建文档写摘要",
+    "把这份材料整理成新文档需要哪些步骤呢", "新建文档，写一首诗",
+    "更新文档中的摘要", "总结新文档的内容", "Summarize the new document.",
+    "Summarize the file in the current document.", "Create a new document and type hello.",
+    "Do not create a new document. Summarize this report here.",
+  ])("leaves ordinary requests outside document work: %s", text => {
+    expect(isDocumentRequest(text)).toBe(false);
+  });
 
   it("recognizes brief acknowledgments and app context during a task", () => {
     for (const text of ["可以的呀。", "对对对", "嗯，嗯。", "好的", "可以继续", "好，继续吧"]) {
