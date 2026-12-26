@@ -197,6 +197,55 @@ describe("document work scoped to a single request", () => {
     expect(workReceipt(w).kind).toBe("success");
   });
 
+  it.each(["full", "prefix", "visual"])("tracks the actual paragraph separator before a later draft (%s)", mode => {
+    const w = fixture([first, third]);
+    deliver(w, first);
+    read(w, third, "复核 −2");
+    expect(canWriteDocument(w, "\n复核 2", target)).toBe(false);
+    write(w, "\n复核 −2");
+    const after = { ...target, commandId: "input", changed: true };
+    if (mode === "visual") {
+      recordWorkStep(w, { op: "observe", item: third, visibleText: "复核 −2" }, after);
+      w.destination.recheck = true;
+      recordWorkStep(w, { op: "observe", visibleEnd: "复核 −2" }, target);
+      expect(w.destination.recheck).toBe(false);
+    } else if (mode === "prefix") {
+      verifyDocumentAction(w, { ...after, writeMatch: "prefix", prefixLength: 3 });
+      write(w, " −2", "suffix");
+      verifyDocumentAction(w, { ...target, commandId: "suffix", writeMatch: "full" });
+    } else verifyDocumentAction(w, { ...after, writeMatch: "full" });
+    expect(workReceipt(w).kind).toBe("success");
+  });
+
+  it("keeps significant whitespace and symbols in visual checks and advances by the actual input length", () => {
+    const w = fixture([first]);
+    const text = "\r\n库存 −2 \r\n\r\n";
+    read(w, first, text + "余文");
+    write(w, text);
+    const after = { ...target, commandId: "input", changed: true };
+    for (const visibleText of ["\n库存 −2", "\n库存 2 ", "\n库存 -2 ", "库存 −2 "]) {
+      recordWorkStep(w, { op: "observe", item: first, visibleText }, after);
+      expect(w.current?.offset).toBe(0);
+    }
+    recordWorkStep(w, { op: "observe", item: first, visibleText: "\n库存 −2 " }, after);
+    expect(w.current?.offset).toBe(text.length);
+    expect(canWriteDocument(w, "余文", target)).toBe(true);
+  });
+
+  it.each(["2", "长段文字".repeat(10) + "2"])("matches the last visible characters without dropping a leading sign (%s)", text => {
+    const w = fixture([first, third]);
+    read(w, first);
+    write(w, text + "\n\n");
+    recordWorkStep(w, { op: "observe", item: first, visibleText: text },
+      { ...target, commandId: "input", changed: true });
+    w.destination.recheck = true;
+    const end = text.slice(-32);
+    recordWorkStep(w, { op: "observe", visibleEnd: "−" + text.slice(-31) }, target);
+    expect(w.destination.recheck).toBe(true);
+    recordWorkStep(w, { op: "observe", visibleEnd: end }, target);
+    expect(w.destination.recheck).toBe(false);
+  });
+
   it("never completes an empty range or treats a previously open document as new", () => {
     const w = createDocumentWork({ source: "报告", destination: "新文档" });
     recordWorkStep(w, { op: "source", location: "末页", pageComplete: true, endEvidence: "结束" }, source);

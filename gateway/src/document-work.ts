@@ -73,12 +73,23 @@ function remaining(work: DocumentWork): string | undefined {
   return (work.scope.selectedIds ?? work.scope.items).find(id => !work.verified.some(v => v.item === id));
 }
 
+function withoutItemBreak(work: DocumentWork, text: string): string {
+  return work.verified.length && !work.current?.offset ? text.replace(/^\n+/, "") : text;
+}
+
+function visualText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+}
+
 export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: WorkObservation): void {
   const { scope, source, destination, current } = work;
   const { ref, commandId } = observation;
   if (destination.recheck && ref !== source.ref) {
+    const tail = destination.tail && visualText(destination.tail);
     if (step.op === "observe" && ref === destination.ref && observation.bodyFocused &&
-        step.visibleEnd === destination.tail) destination.recheck = false;
+        (tail ? step.visibleEnd && visualText(step.visibleEnd).slice(-32) === tail : step.blank && observation.empty !== false)) {
+      destination.recheck = false;
+    }
     return;
   }
   if (step.op === "observe") {
@@ -140,7 +151,8 @@ export function canWriteDocument(work: DocumentWork, text: string, target: WorkO
   const { current, destination } = work;
   return !!current && !work.scope.reselect && !current.revise && !current.missing && !work.pending && !!text && !!destination.ref &&
     !destination.recheck && target.ref === destination.ref && target.bodyFocused === true &&
-    (current.draft === undefined || current.draft.startsWith(text, current.offset) &&
+    (current.draft === undefined || !current.offset && withoutItemBreak(work, text) === current.draft ||
+      current.draft.startsWith(text, current.offset) &&
       (current.offset + text.length === current.draft.length || text.endsWith("\n")));
 }
 
@@ -165,18 +177,21 @@ export function verifyDocumentAction(
   let evidence: Evidence = "native";
   if (writeMatch === "prefix") {
     if (!prefixLength || prefixLength >= text.length || !bodyFocused) return;
-    current.draft ??= text;
+    if (!current.draft || withoutItemBreak(work, text) === current.draft) current.draft = text;
   } else if (!writeMatch && !pending.mismatch && changed && bodyFocused && !observation.empty && visible?.item === current.item) {
-    if (visible.visibleText === text) evidence = "visual";
-    else if (!visible.visibleText && visible.visibleStart && visible.visibleEnd &&
-      text.startsWith(visible.visibleStart) && text.endsWith(visible.visibleEnd)) evidence = "partial";
+    const expected = visualText(text);
+    const end = visible.visibleEnd && visualText(visible.visibleEnd);
+    const actual = visible.visibleText && visualText(visible.visibleText);
+    if (actual && (actual === expected || actual === withoutItemBreak(work, expected))) evidence = "visual";
+    else if (!visible.visibleText && visible.visibleStart && end &&
+      (text.startsWith(visible.visibleStart) || withoutItemBreak(work, text).startsWith(visible.visibleStart)) && expected.endsWith(end)) evidence = "partial";
     else return;
   } else if (writeMatch !== "full") return;
 
   const written = writeMatch === "prefix" ? text.slice(0, prefixLength) : text;
+  destination.tail = (evidence === "native" ? written : withoutItemBreak(work, visualText(written))).slice(-32);
   current.offset += written.length;
   if (!current.evidence || current.evidence === "native" || evidence === "partial") current.evidence = evidence;
-  destination.tail = written.slice(-32);
   destination.lastWrite = { commandId, prefixLength };
   work.pending = undefined;
   if (current.draft && current.offset < current.draft.length) return;
@@ -188,7 +203,7 @@ export function nextWorkStep(work: DocumentWork): string {
   const { pending, source, destination, scope, current } = work;
   if (pending?.kind === "create") return "请先核对新建的空白文档";
   if (pending) return "请先核对刚输入的段落，不要重复写入";
-  if (destination.recheck) return "请切回目标文档核对上一段末尾";
+  if (destination.recheck) return destination.tail ? "请切回目标文档核对上一段末尾" : "请确认目标文档仍为空白";
   if (!source.ref) return "尚未确认来源";
   if (scope.reselect) return "请按最新要求重新确认资料范围";
   if (!destination.ref) return "尚未建立目标文档";
@@ -221,11 +236,11 @@ export function workContext(work: DocumentWork, goal: string, observed?: WorkObs
   const ref = observed?.ref;
   return JSON.stringify({
     goal, openedApp, source: source.description, location: source.location, destination: destination.description,
-    created: !!destination.ref, tail: destination.tail, scope, current,
+    created: !!destination.ref, scope, current,
     verified: verified.map(v => v.item), pending: pending?.kind,
     active: !ref ? "unknown" : ref === source.ref ? "source" : ref === destination.ref ? "destination" : "other",
     bodyFocused: observed?.bodyFocused, empty: observed?.empty,
-    next: work.awaitingInput ? "等待完整用户指令，仅查看" : destination.recheck
-      ? "请在目标文档用 observe 的 visibleEnd 记录上一段末尾" : nextWorkStep(work) || "已完成",
+    next: work.awaitingInput ? "等待完整用户指令，仅查看" : destination.recheck && destination.tail
+      ? "确认正文无选区且光标在文末，用 observe 的 visibleEnd 完整抄录上次新增内容（较长时至少抄录最后 32 字），看不清则暂停" : nextWorkStep(work) || "已完成",
   });
 }

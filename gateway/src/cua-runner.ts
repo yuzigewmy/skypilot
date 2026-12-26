@@ -1890,15 +1890,20 @@ export class CuaRunner {
             documentPause = "请切回原来的资料或目标文档后继续";
             return;
           }
-          if (document.ref === source.ref) destination.recheck = !!resuming && !!destination.lastWrite && !pending;
-          else if (lastWrite) {
+          if (document.ref === source.ref) {
+            destination.recheck = false;
+            if (!nextWorkStep(work)) destination.recheck = true;
+          } else if (!destination.lastWrite && !pending) {
+            if (document.empty === false) documentPause = "新建文档已有内容，请核对后继续";
+            if (returning) destination.recheck = document.empty === undefined;
+          } else if (lastWrite) {
             if (document.empty || document.writeMatch && (lastWrite.prefixLength
                 ? document.writeMatch !== "prefix" || document.prefixLength !== lastWrite.prefixLength
                 : document.writeMatch !== "full")) {
               documentPause = "上一段内容已变化，请核对目标文档后继续";
               return;
             }
-            destination.recheck = !!resuming && !document.writeMatch;
+            destination.recheck = !document.writeMatch;
           }
         }
         if (document && pending?.frameId !== undefined && basisFrame.frameId > pending.frameId) {
@@ -2271,8 +2276,12 @@ export class CuaRunner {
                 else sawStaleThisTurn = true;
               } else {
                 recordWorkStep(work, step.data, document);
+                // The last coverage marker may arrive on the source after all items were written.
+                if (document.ref === work.source.ref && !nextWorkStep(work)) work.destination.recheck = true;
               }
-              functionResults.push({ callId: call.id, name: call.name, result: { next: nextWorkStep(work) } });
+              const next = nextWorkStep(work);
+              if (!next) return finish();
+              functionResults.push({ callId: call.id, name: call.name, result: { next } });
             } else {
               functionResults.push({ callId: call.id, name: call.name, isError: true,
                 result: { error: work.awaitingInput ? "Wait for the full instruction." :
@@ -2528,6 +2537,7 @@ export class CuaRunner {
               const invalidInput = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter ||
                 action.text.includes("\t") || !document || !canWriteDocument(work, action.text, document));
               if (invalidInput || action.kind === "hold" ||
+                  creating && !work.pending && action.kind !== "hotkey" ||
                   action.kind === "hotkey" && !documentShortcut(action.keys, !!creating) ||
                   action.kind !== "move" && (work.awaitingInput ||
                     work.pending?.kind === "create" && !(creating && action.kind === "click"))) {
@@ -2800,7 +2810,7 @@ export class CuaRunner {
                 action: dispatchAction,
                 ...(work && action.kind === "type" && { documentCheck: { expectedRef: work.destination.ref } }),
                 ...(work && (action.kind === "type" || creating &&
-                  (action.kind === "click" || action.kind === "double_click" || action.kind === "hotkey")) && {
+                  (action.kind === "click" || action.kind === "hotkey")) && {
                   onDispatched: (commandId: string) => {
                     beforeDocumentAction = this.fence.latestFrame() ?? turnBasis;
                     const frameId = beforeDocumentAction.frameId;
@@ -2908,6 +2918,9 @@ export class CuaRunner {
                 }
                 if (isMutatingAction(action) && action.kind !== "move") {
                   performedMutatingGuiAction = true;
+                  if (work?.destination.lastWrite && document?.ref === work.destination.ref && !work.pending) {
+                    work.destination.recheck = true;
+                  }
                 }
                 recentConfirmedCommands.push(
                   `${summarizeExecutedAction(action, mapped.intent)} [ok]`,

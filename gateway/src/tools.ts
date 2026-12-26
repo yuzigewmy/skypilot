@@ -226,7 +226,7 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
 
 export const DOCUMENT_DELIVERABLE: Schema = {
   type: Type.OBJECT,
-  description: "Include when the user asks to turn source material into a new document. Preserve the requested scope in goal. Omit maxSteps unless explicitly requested.",
+  description: "Describe the source material and the new document requested. Preserve the requested scope, exclusions and format in goal.",
   properties: {
     source: { type: Type.STRING },
     destination: { type: Type.STRING },
@@ -269,7 +269,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     name: "run_desktop_automation",
     behavior: Behavior.NON_BLOCKING,
     description:
-      "Execute a single click, typing into a field, a search or a multi-step GUI task. Call this tool in the same turn as the request, including a requested retry.",
+      "Execute a single click, typing into a field, a search or a multi-step GUI task. Call in the same turn, including retries. For producing a NEW document from material, always include deliverable={source: material, destination: new document} alongside goal. Omit deliverable otherwise.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -278,9 +278,10 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
           description:
             "Clear description of the desktop GUI task to execute (e.g. 'Click Export and choose PDF').",
         },
+        deliverable: DOCUMENT_DELIVERABLE,
         maxSteps: {
           type: Type.INTEGER,
-          description: "Optional maximum number of GUI grounding turns (default 12).",
+          description: "Omit unless the user specifies a turn limit. The default budget starts at 12 turns.",
         },
       },
       required: ["goal"],

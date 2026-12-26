@@ -1008,7 +1008,7 @@ it("binds a visually confirmed new target to its actual application on the first
   d.progress.paused = undefined;
   const started = d.run(2);
   await tick();
-  d.turns[0]!.resolve(reply(call("work_step", { op: "create" }), click(400)));
+  d.turns[0]!.resolve(reply(call("work_step", { op: "create" }), call("hotkey", { keys: "Command+N" })));
   await tick();
   d.focus(11, { ...destination, empty: undefined }, { changedRect: { x1: 0, y1: 0, x2: 400, y2: 400 } });
   await tick();

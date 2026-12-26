@@ -328,6 +328,15 @@ describe("verified document delivery", () => {
     expect(d.documents.A).toBe(first);
   });
 
+  it("never adopts an existing blank tab clicked after an initial create marker", async () => {
+    const d = workDesktop();
+    const result = await d.run([open, [materials, readItem("A", first), step({ op: "create" }), toTarget], append(first)]);
+    expect(d.actions.filter(a => a.kind === "click")).toEqual([]);
+    expect(d.documents.A).toBe("");
+    expect(d.progress.work?.destination.ref).toBeUndefined();
+    expect(result.receipt?.kind).toBe("paused");
+  });
+
   it.each(["noCreate", "staleCreate"] as const)("never adopts an old blank tab after %s", async fault => {
     const d = workDesktop(fault);
     const result = await d.run([...prepare, ...(fault === "noCreate" ? [toTarget] : []), append(first)]);
@@ -407,6 +416,26 @@ describe("verified document delivery", () => {
     expect(d.documents.A).toBe(first);
   });
 
+  it.each(["native", "visual", "blank"])("rechecks the new document before the first write on resume (%s)", async mode => {
+    const d = workDesktop(mode === "native" ? undefined : "visual");
+    await d.run([...prepare, step({ op: "observe", blank: true })], 3);
+    expect(d.progress.work?.destination.ref).toBe("A");
+    if (mode !== "blank") d.documents.A = unrelated;
+    d.capture();
+    await d.run(mode === "blank" ? [step({ op: "observe", blank: true }), append(first)] : [append(first)]);
+    expect(d.documents.A).toBe(mode === "blank" ? first : unrelated);
+    expect(d.expectedRefs).toEqual(mode === "blank" ? ["A"] : []);
+  });
+
+  it("returns to the output after confirming a selection on the source", async () => {
+    const d = workDesktop();
+    const select = step({ op: "source", location: "纪要", selectedIds: ["A"] });
+    const result = await d.run([...prepare, append(first), toSource, select, toTarget]);
+    expect(result.receipt?.kind).toBe("success");
+    expect(d.actions.filter(a => a.kind === "click")).toHaveLength(2);
+    expect(d.documents.A).toBe(first);
+  });
+
   it("uses the visible text of a custom editor without claiming native verification", async () => {
     const d = workDesktop("visual");
     await d.run([...prepare, step({ op: "observe", blank: true }), append(first),
@@ -415,11 +444,56 @@ describe("verified document delivery", () => {
     expect(d.progress.work?.verified).toMatchObject([{ item: "A", evidence: "visual" }]);
   });
 
+  const backOnTarget = [...prepare, step({ op: "observe", blank: true }), append(first),
+    step({ op: "observe", item: "A", visibleText: first }), toSource, [readItem("B", second), toTarget]];
+
+  it("prompts for the next reading on the source and checks the insertion point on return", async () => {
+    const d = workDesktop("visual");
+    await d.run(backOnTarget);
+    const source = JSON.parse(d.requests[backOnTarget.length - 1]!.workContext!);
+    expect(source.active).toBe("source");
+    expect(source.next).toContain("读取B");
+    const target = JSON.parse(d.requests[backOnTarget.length]!.workContext!);
+    expect(target.next).toContain("visibleEnd");
+  });
+
+  it.each(["missing", "wrong", "moved"])("requires a fresh visual check of the insertion point after returning (%s)", async reason => {
+    const d = workDesktop("visual");
+    const check = reason === "missing" ? [] :
+      [step({ op: "observe", visibleEnd: reason === "wrong" ? "别的段落" : first })];
+    const result = await d.run([...backOnTarget, ...(reason === "moved" ? [[...check, toTarget]] : check), append(second)]);
+    expect(d.documents.A).toBe(first);
+    expect(d.expectedRefs).toEqual(["A"]);
+    expect(result.receipt?.kind).toBe("paused");
+    const context = JSON.parse(d.requests[backOnTarget.length]!.workContext!);
+    expect(context.tail).toBeUndefined();
+    expect(context.next).toContain("visibleEnd");
+    expect(context.next).toContain("完整");
+    expect(context.next).not.toContain(first);
+  });
+
+  it("compares visible additions and the previous tail without trailing line breaks", async () => {
+    const d = workDesktop("visual");
+    const result = await d.run([...prepare, step({ op: "observe", blank: true }), append(first + "\n\n"),
+      step({ op: "observe", item: "A", visibleText: first }), toSource, [readItem("B", second), toTarget],
+      [step({ op: "observe", visibleEnd: first }), append(second)],
+      step({ op: "observe", item: "B", visibleText: second })]);
+    expect(d.documents.A).toBe(first + "\n\n" + second);
+    expect(result.receipt?.kind).toBe("success");
+  });
+
+  it("skips remaining desktop actions once a visual observation completes the delivery", async () => {
+    const d = workDesktop("visual");
+    const result = await d.run([...backOnTarget, [step({ op: "observe", visibleEnd: first }), append(second)],
+      [step({ op: "observe", item: "B", visibleText: second }), toSource]]);
+    expect(result.receipt?.kind).toBe("success");
+    expect(d.actions.filter(a => a.kind === "click")).toHaveLength(2);
+  });
+
   it("reports limited coverage when the last entry is only visible at the edges", async () => {
     const d = workDesktop("visual");
-    const result = await d.run([...prepare, step({ op: "observe", blank: true }), append(first),
-      step({ op: "observe", item: "A", visibleText: first }), toSource, [readItem("B", second), toTarget],
-      append(second), step({ op: "observe", item: "B", visibleStart: "许宁", visibleEnd: "未定。" })]);
+    const result = await d.run([...backOnTarget, [step({ op: "observe", visibleEnd: first }), append(second)],
+      step({ op: "observe", item: "B", visibleStart: "许宁", visibleEnd: "未定。" })]);
     expect(d.documents.A).toBe(first + second);
     expect(d.progress.completed).toBe(true);
     expect(result.receipt).toMatchObject({ kind: "info", text: expect.stringContaining("仅核对首尾") });

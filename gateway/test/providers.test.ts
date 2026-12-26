@@ -2033,6 +2033,9 @@ it("sends only current document progress and the same work tool on manual and Ge
   await manual.nextTurn({ goal: "Click" });
   const workTool = requests[0]!.tools.find(t => t.function.name === "work_step")?.function;
   expect(workTool?.parameters.properties).toHaveProperty("selectedIds");
+  expect(workTool?.description).toContain("Command+N");
+  expect(workTool?.description).toContain("no placeholders");
+  expect(workTool?.description).toContain("visibleEnd");
   expect(requests[0]!.tools.some(t => ["vfs_memory", "manage_task"].includes(t.function.name))).toBe(false);
   expect(JSON.stringify(requests[0]!.messages)).toContain("inspect minutes");
   expect(JSON.stringify(requests[0]!.messages)).not.toContain("optional x and y");

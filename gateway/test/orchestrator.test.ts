@@ -2160,6 +2160,36 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
     });
 
+    it.each(["before", "after", "separate"])("isolates Live memory calls from document work (%s)", async order => {
+      observeRun();
+      const tools = live.callbacks!.onToolCall!;
+      const memory = live.connectCalls[0]!.getMemoryContext!;
+      const write = (id: string, contents: string) => ({ id, name: "vfs_memory", args: { action: "write", path: "notes.md", contents } });
+      tools([write("seed", "Existing note")]);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      const before = memory();
+      expect(before).toContain("Existing note");
+
+      say(original);
+      const doc = { id: "deliver", name: "run_desktop_automation", args: { goal: "整理纪要", deliverable } };
+      const calls = [write("write", "PrivateDoc"), { id: "finish", name: "manage_task", args: { action: "finish" } }];
+      if (order === "separate") {
+        tools([doc]);
+        await waitForCondition(() => live.toolResponses.length === 2);
+        tools(calls);
+      } else tools(order === "before" ? [...calls, doc] : [doc, ...calls]);
+      await waitForCondition(() => live.toolResponses.length === 4);
+      expect(memory()).toBe(before);
+      for (const { id, name } of calls) {
+        expect(live.toolResponses.flat().find(r => r.id === id)).toMatchObject({ name, response: { status: "error" } });
+      }
+
+      say("更新原任务的笔记");
+      tools([write("next", "Updated note")]);
+      await waitForCondition(() => live.toolResponses.length === 5);
+      expect(memory()).toContain("Updated note");
+    });
+
     it.each(["只做第三项", "后面只要结论", "再加上单位"])(
       "keeps document steering and repeated continue on a single execution (%s)", async edit => {
         let settle!: (turn: CuaTurnResponse) => void;

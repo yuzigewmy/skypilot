@@ -2,8 +2,7 @@ import { randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Type } from "@google/genai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DOCUMENT_DELIVERABLE, LIVE_COPILOT_TOOLS } from "../src/tools.js";
-import { buildQwenRealtimeTools } from "../src/qwen-omni-live.js";
+import { QwenOmniLiveAdapter } from "../src/qwen-omni-live.js";
 import { Gemini4LiveAdapter, type LiveToolCall } from "../src/live-session.js";
 import { OpenAIRealtimeLiveAdapter } from "../src/openai-realtime-live.js";
 import { SeedRealtimeLiveAdapter } from "../src/seed-realtime-live.js";
@@ -47,29 +46,33 @@ class Peer extends EventEmitter {
 }
 
 it.each(["aliyun", "gemini", "volcengine", "openai"])("keeps the %s document request optional and structured", async provider => {
-  const tool = LIVE_COPILOT_TOOLS.find(t => t.name === "run_desktop_automation")!;
-  const tools = [{ ...tool, parameters: { ...tool.parameters, properties: {
-    ...tool.parameters?.properties, deliverable: DOCUMENT_DELIVERABLE,
-  } } }];
-  const check = (declarations: any[]) => {
-    const params = declarations[0].parameters;
-    expect(params.required).toEqual(["goal"]);
-    expect(params.properties.deliverable).toMatchObject({ required: ["source", "destination"],
-      properties: { source: { type: expect.any(String) }, destination: { type: expect.any(String) } } });
-  };
-  if (provider === "aliyun") return check(buildQwenRealtimeTools(tools));
   const peer = new Peer();
   const config = { apiKey: "synthetic", webSocketFactory: () => peer };
-  const adapter = provider === "gemini" ? new Gemini4LiveAdapter({ ...config, managed: true })
+  const adapter = provider === "aliyun" ? new QwenOmniLiveAdapter(config)
+    : provider === "gemini" ? new Gemini4LiveAdapter({ ...config, managed: true })
     : provider === "openai" ? new OpenAIRealtimeLiveAdapter(config) : new SeedRealtimeLiveAdapter(config);
-  const connecting = adapter.connect({ callbacks: {}, tools });
+  const connecting = adapter.connect({ callbacks: {} });
   try {
     peer.emit("open");
     peer.receive(provider === "gemini" ? { setupComplete: {} } : { type: "session.created" });
-    if (provider === "openai") peer.receive({ type: "session.updated" });
+    if (provider === "openai" || provider === "aliyun") peer.receive({ type: "session.updated" });
     await connecting;
     const setup = peer.sent[0]!;
-    check(setup.setup?.tools[0].functionDeclarations ?? setup.session.tools);
+    const tools = setup.setup?.tools[0].functionDeclarations ?? setup.session.tools;
+    const desktop = tools.find((tool: { name: string }) => tool.name === "run_desktop_automation");
+    expect(desktop.description).toMatch(/deliverable.*source.*destination/);
+    const params = desktop.parameters;
+    expect(params.required).toEqual(["goal"]);
+    const type = provider === "gemini" ? Type.STRING : "string";
+    expect(params.properties.goal.type).toBe(type);
+    expect(params.properties.deliverable).toMatchObject({
+      type: provider === "gemini" ? Type.OBJECT : "object",
+      required: ["source", "destination"],
+      properties: { source: { type }, destination: { type } },
+    });
+    expect(params.properties.maxSteps.description).toMatch(/omit.*user.*12/i);
+    const instructions = setup.setup?.systemInstruction.parts[0].text ?? setup.session.instructions;
+    expect(instructions).toMatch(/new document.*source material.*run_desktop_automation.*deliverable.*do not use.*manage_task.*vfs_memory/i);
   } finally {
     await adapter.close();
   }

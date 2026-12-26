@@ -1964,7 +1964,7 @@ class GatewaySessionConnection {
                 cancelledByServer: false,
               };
               this.activeToolCalls.set(call.id, entry);
-              const run = () => this.handleLiveToolCall(call, entry);
+              const run = () => this.handleLiveToolCall(call, entry, calls);
               if (call.name === "hold" || call.name === "release") {
                 input = input ? input.then(run) : run();
               } else if (annotationTargetDescription(call.name, call.args)) {
@@ -2023,6 +2023,7 @@ class GatewaySessionConnection {
   private async handleLiveToolCall(
     call: LiveToolCall,
     toolEntry: ActiveToolCallEntry,
+    batch: LiveToolCall[],
   ): Promise<void> {
     if (!this.isActive(true) || toolEntry.cancelledByServer) {
       this.activeToolCalls.delete(call.id);
@@ -2147,6 +2148,9 @@ class GatewaySessionConnection {
       }
 
       if (call.name === "vfs_memory" || call.name === "manage_task") {
+        if ((this.liveTurn?.progress?.work && this.liveTurn.joinedInput === this.inputTurn) || batch.some(documentDeliverable)) {
+          throw new Error("Persistent memory is unavailable for document work.");
+        }
         this.pushTrace({
           kind: call.name,
           action: call.args.action,

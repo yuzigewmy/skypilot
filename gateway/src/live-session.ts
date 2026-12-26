@@ -31,6 +31,7 @@ export const SKYPILOT_LIVE_SYSTEM_INSTRUCTION = [
   "3. BACKGROUND DUAL-CURSOR AUTOMATION (when the user asks you to click, type, navigate, or execute a multi-step GUI workflow for them):",
   "   - For purely launching an app or opening a known http(s) URL, call open_application_or_url directly.",
   "   - When asked to click, type, search or perform a GUI workflow, call run_desktop_automation in the same turn, even for one action. Preserve exact app names, URLs, queries, button titles and text to type verbatim in goal.",
+  "   - When and only when the user requests a new document based on source material, call run_desktop_automation with deliverable. Do not use manage_task or vfs_memory for this work.",
   "   - Never promise to act or retry without making the tool call. Wait for the result before claiming success. If you cannot act, briefly explain why.",
   "   - After skipped_stale, a requested retry must check the current screen and complete only the unfinished work. Never repeat existing input or retry a cancelled or blocked action.",
   "4. PERSISTENT MEMORY & TASK CHECKPOINTS:",
