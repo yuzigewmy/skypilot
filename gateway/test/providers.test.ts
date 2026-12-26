@@ -342,7 +342,7 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       onTranscript: ev => {
         if (ev.role !== "user") return;
         transcripts.push(ev);
-        if (ev.final) onUser?.(ev.text);
+        onUser?.(ev.text);
       },
       onInteractionStatus: (status, noTools, _id, inspectOnly) => {
         if (status === "IDLE") {
@@ -382,6 +382,77 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       expect(q.calls).toEqual(text === "停一下" ? [] : ["echo"]);
       q.adapter.close();
     });
+
+  it.each(["stop", "speaking", "escape", "tool arguments", "correction", "typed escape"])(
+    "drops unissued Qwen tools for the stopped input only (%s)", async mode => {
+      const q = await qwenTurn(true, value => {
+        if (value === "停一下") q.adapter.cancelActiveToolCalls();
+        if (value === "不对，点击第二项") q.adapter.cancelActiveToolCalls(true);
+      });
+      const tool = { type: "function_call", call_id: "old", name: "run_desktop_automation" };
+      if (mode === "typed escape") q.adapter.sendText("点击第一项");
+      else {
+        q.start("first");
+        if (mode === "speaking") q.adapter.cancelActiveToolCalls();
+        q.commit("first");
+      }
+      if (mode === "stop" || mode === "correction") {
+        q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.completed", item_id: "first",
+          transcript: mode === "stop" ? "停一下" : "不对，点击第二项" });
+      }
+      q.create("old");
+      if (mode === "tool arguments") q.ws.serverEmit({ ...tool, type: "response.function_call_arguments.done" });
+      if (mode.includes("escape") || mode === "tool arguments") q.adapter.cancelActiveToolCalls();
+      q.done("old", "completed", mode === "tool arguments" ? [] : [tool]);
+      q.final("first");
+      q.start("new");
+      q.commit("new");
+      q.final("new");
+      q.create("new");
+      q.done("new", "completed", [{ ...tool, call_id: "new" }]);
+      expect(q.calls).toEqual(mode === "correction" ? ["old", "new"] : ["new"]);
+      expect(q.transcripts).toHaveLength(mode === "stop" || mode === "correction" ? 2 : 1);
+      q.adapter.close();
+    });
+
+  it.each(["ASR first", "tool first", "escape", "stop"])(
+    "allows a completed Qwen correction after an interrupted partial transcript (%s)", async mode => {
+      const q = await qwenTurn(false, text => {
+        if (text === "不对" || text === "停一下") q.adapter.cancelActiveToolCalls();
+      });
+      q.start("input");
+      q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.text", item_id: "input",
+        text: mode === "stop" ? "停一下" : "不对" });
+      if (mode === "escape") q.adapter.cancelActiveToolCalls();
+      q.commit("input");
+      q.create("correction");
+      const done = () => q.done("correction", "completed", [
+        { type: "function_call", call_id: "change", name: "run_desktop_automation" },
+      ]);
+      if (mode !== "ASR first") done();
+      expect(q.calls).toEqual([]);
+      q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.completed", item_id: "input",
+        transcript: mode === "stop" ? "停一下。" : "不对，点击第二项" });
+      expect(q.transcripts).toHaveLength(mode === "escape" ? 1 : 2);
+      if (mode === "ASR first") done();
+      expect(q.calls).toEqual(mode.endsWith("first") ? ["change"] : []);
+      q.adapter.close();
+    });
+
+  it("accepts a fresh manual Qwen input with no VAD start after stopping an unnumbered turn", async () => {
+    const q = await qwenTurn();
+    q.start();
+    q.commit();
+    q.adapter.cancelActiveToolCalls();
+    q.create();
+    q.done();
+    q.adapter.sendAudio(Buffer.alloc(4000).toString("base64"));
+    q.adapter.sendAudioEnd();
+    q.ws.serverEmit({ type: "input_audio_buffer.committed", item_id: "manual" });
+    q.final("manual");
+    expect(q.transcripts).toHaveLength(1);
+    q.adapter.close();
+  });
 
   it.each(["empty", "failed", "missing", "cancel", "replace", "close"])(
     "settles Qwen desktop tools once when speech is unavailable or retired (%s)", async mode => {

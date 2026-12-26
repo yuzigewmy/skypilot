@@ -28,6 +28,7 @@ import {
   classifyTaskInterjection,
   extractCompletedLeadingClause,
   extractTargetLabelHint,
+  correction,
   isAbortOrCorrectionSpeech,
   isBareContinuation,
   isContinuationSpeech,
@@ -412,7 +413,6 @@ interface ActiveToolCallEntry {
 }
 
 type InstantResult = Awaited<ReturnType<CuaRunner["openApplicationOrUrl"]>>;
-const correction = /^(?:不对|不是这个|改成|换一?个|wrong one)\s*[，,。！!\s]+\S/iu;
 type FieldRequest = { text: string; check?: AbortController };
 type TurnReference = { kind: UserReference; ended?: boolean };
 type LiveTurn = {

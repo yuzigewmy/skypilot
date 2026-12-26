@@ -9,6 +9,7 @@ import {
   type LiveToolCall,
   type LiveToolResponseItem,
 } from "./live-session.js";
+import { correction, isAbortOrCorrectionSpeech } from "./instant-router.js";
 import { LIVE_COPILOT_TOOLS } from "./tools.js";
 
 export const DEFAULT_ALIYUN_BASE_URL =
@@ -251,6 +252,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private speech?: {
     itemId?: string;
     interruptedResponse: boolean;
+    stopped?: true | "interim";
     final?: boolean;
     lateTranscript?: { completedWithoutTools: true } | { afterDesktopTool: true };
     pendingDesktop?: { dispatch: () => void; timer: ReturnType<typeof setTimeout> };
@@ -491,7 +493,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.hasAudioForNextImage = false;
     // In `server_vad` mode, committing an empty or <100ms buffer throws an upstream error.
     if (this.uncommittedAudioBytes >= MIN_COMMITTABLE_AUDIO_BYTES) {
-      if (this.speech === null) this.speech = undefined;
+      if (this.speech === null || (this.speech?.stopped && !this.userSpeaking && !this.vadCommitPending)) this.speech = undefined;
       this.uncommittedAudioBytes = 0;
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("aud_commit"),
@@ -720,8 +722,9 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
   public cancelActiveToolCalls(preserveResponse = false): void {
     this.awaitingUserResponse = false;
-    if (this.speech?.lateTranscript || (this.speech?.pendingDesktop && !(preserveResponse && this.speech.final))) {
-      this.speech = null;
+    if (!preserveResponse && (this.speech || this.responseInProgress)) {
+      this.speech ??= { interruptedResponse: false };
+      this.speech.stopped = true;
     }
     this.cancelOutstandingToolCalls();
   }
@@ -769,7 +772,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (type !== "response.created" && responseId && this.responseId && responseId !== this.responseId) return;
     const itemId = typeof msg.item_id === "string" ? msg.item_id : undefined;
     if (type.startsWith("conversation.item.input_audio_transcription.") &&
-        (this.speech === null || this.speech?.final || (itemId && this.speech?.itemId && itemId !== this.speech.itemId))) return;
+        (this.speech === null || this.speech?.stopped === true || this.speech?.final ||
+          (itemId && this.speech?.itemId && itemId !== this.speech.itemId))) return;
 
     switch (type) {
       case "input_audio_buffer.speech_started": {
@@ -849,13 +853,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         const stash = typeof msg.stash === "string" ? msg.stash : "";
         const delta = typeof msg.delta === "string" ? msg.delta : "";
         const interim = `${prefix}${stash}` || delta;
-        if (interim.length > 0) {
+        if (interim.length > 0 && !this.speech?.stopped) {
           callbacks.onTranscript?.({
             role: "user",
             text: interim,
             final: false,
             ...(prefix.length > 0 ? { stabilizedText: prefix } : {}),
           });
+          // “不对” may still become a correction. An explicit Escape stays final.
+          if (this.speech?.stopped) this.speech.stopped = "interim";
         }
         break;
       }
@@ -865,6 +871,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         const transcript =
           typeof msg.transcript === "string" ? msg.transcript : "";
         if (this.speech) this.speech.final = true;
+        if (this.speech?.stopped === "interim") {
+          if (!isAbortOrCorrectionSpeech(transcript)) return;
+          this.speech.stopped = correction.test(transcript) ? undefined : true;
+        }
         if (transcript.length > 0) {
           callbacks.onTranscript?.({
             role: "user",
@@ -1013,7 +1023,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         const isCompletedResponse =
           type === "response.done" &&
           (respObj?.status === undefined || respObj.status === "completed") &&
-          !discardedByNewerPrompt;
+          !discardedByNewerPrompt && this.speech?.stopped !== true;
 
         if (isCompletedResponse && respObj && Array.isArray(respObj.output)) {
           for (const outItem of respObj.output) {
@@ -1063,7 +1073,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           const speech = this.speech;
           const automation = calls.some(call => call.name === "run_desktop_automation");
           const dispatch = () => {
-            if (speech !== this.speech) return;
+            if (speech !== this.speech || speech?.stopped) return;
             if (speech?.pendingDesktop) {
               clearTimeout(speech.pendingDesktop.timer);
               speech.pendingDesktop = undefined;
@@ -1074,7 +1084,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           };
           // During a task the new speech may be steering, not a replacement. Never wait on a missing ASR event.
           if (speech && !speech.final && (automation || calls.some(call => call.name === "open_application_or_url")) &&
-              callbacks.hasActiveDesktopTask?.()) {
+              (speech.stopped || callbacks.hasActiveDesktopTask?.())) {
             speech.pendingDesktop = { dispatch, timer: setTimeout(dispatch, 500) };
           } else {
             dispatch();
