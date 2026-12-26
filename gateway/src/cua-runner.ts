@@ -2435,19 +2435,28 @@ export class CuaRunner {
             const positioned = visual && isMutatingAction(action) &&
               (action.kind === "drag" || ("point" in action && action.point));
 
+            const expectedApp = openedApp && isMutatingAction(action) && localizedApplications.get(openedApp.name);
+            const fillAfterClick = expectedApp && action.kind === "type" && clicks.length && needsNewFrame && this.afterAction;
+            if (fillAfterClick) {
+              const stale = await observeAfterAction();
+              checkStream?.();
+              if (stale) return stale;
+            }
             // The model saw the original turn basis, even if an in-batch observation advanced the frame.
             const fenceCheck = this.fence.validateDispatch(
               turnBasis.frameId,
               turnBasis.displayGeneration,
               action,
             );
-            const expectedApp = openedApp && isMutatingAction(action) && localizedApplications.get(openedApp.name);
             const requiredBundleId = expectedApp ? turnBasis.frontmostBundleId : original?.bundleId;
+            const latest = expectedApp ? this.getValidLatestFrame() : null;
             const changedApp = expectedApp && (turnBasis.isPeekingDisplay ||
               requiredBundleId?.toLowerCase() !== expectedApp.bundleId.toLowerCase() ||
-              this.getValidLatestFrame()?.frontmostBundleId !== requiredBundleId);
+              latest?.frontmostBundleId !== requiredBundleId ||
+              fillAfterClick && (latest?.isPeekingDisplay || latest?.activeDisplayId !== turnBasis.activeDisplayId));
             if (!fenceCheck.allowed || changedApp || (positioned && checkLayout && changedLayout())) {
               skippedStaleCount += 1;
+              if (fillAfterClick) return clarify("未能确认原窗口，未输入");
               sawStaleThisTurn = true;
               callStatus = "skipped_stale";
               callDetail = changedApp
