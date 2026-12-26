@@ -3068,6 +3068,25 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       });
     });
 
+    it.each(["action", "field", "escape", "pointer", "replacement"])(
+      "checks a late user transcript after a tool-free response exactly once unless superseded (%s)", async mode => {
+        live.callbacks!.onInterrupted!();
+        live.callbacks!.onInteractionStatus!("IDLE", false);
+        if (mode === "escape" || mode === "pointer") {
+          client.send({ type: "input.nack", scope: mode, revision: 1, latestValidFrameId: 1, observedAtNtpMs: 2010 });
+        }
+        if (mode === "replacement") client.send({ type: "input.text", text: "解释这个词" });
+        await flush();
+        const text = mode === "field" ? "在搜索框输入上海" : "点击第一个结果";
+        live.callbacks!.onTranscript!({ role: "user", final: true, text, completedWithoutTools: true });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 2020 });
+        await flush();
+        if (mode === "action" || mode === "field") {
+          await waitForCondition(() => cua.requests.length === 1, 300);
+          expect(cua.requests[0]?.goal).toContain(text);
+        } else expect(cua.requests).toHaveLength(0);
+      });
+
     it.each(["text", "speech"])("checks a missed explicit field request once on a new frame (%s)", async source => {
       const goal = "在地图输入框中输入上海";
       if (source === "text") {

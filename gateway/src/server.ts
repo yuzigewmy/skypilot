@@ -461,6 +461,7 @@ class GatewaySessionConnection {
   private interimText?: string;
   private interimReference?: TurnReference;
   private interimAborted = false;
+  private speechInvalidated = false;
   private interruptedTurn?: Pick<LiveTurn, "key" | "goal" | "toolFirst">;
   private liveInputHeld = false;
   private fieldRequest?: FieldRequest;
@@ -845,6 +846,25 @@ class GatewaySessionConnection {
         : undefined;
   }
 
+  private checkMissedRequest(completedWithoutTools?: boolean): boolean {
+    if (this.fieldRequest && !this.fieldRequest.check) {
+      if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
+        this.trackActionRequest();
+        void this.checkMissedFieldRequest(this.fieldRequest);
+        return true;
+      }
+      this.trackFieldRequest();
+    }
+    if (this.actionRequest && !this.actionRequest.check) {
+      if (completedWithoutTools && (this.pendingContinuationSteering || !this.activeAutomationToken && !this.activeToolCalls.size)) {
+        void this.checkMissedActionRequest(this.actionRequest);
+        return true;
+      }
+      this.trackActionRequest();
+    }
+    return false;
+  }
+
   private async checkMissedActionRequest(request: FieldRequest): Promise<void> {
     const check = new AbortController();
     request.check = check;
@@ -924,6 +944,7 @@ class GatewaySessionConnection {
   }
 
   private abortActiveLiveAndCuaTasks(text: string): void {
+    this.speechInvalidated = true;
     const reason: CuaAbortReason = "tool_cancelled";
     this.clearTurn(!correction.test(text));
     this.speculativeHoverController?.abort();
@@ -1441,6 +1462,7 @@ class GatewaySessionConnection {
       }
 
       case "input.text": {
+        this.speechInvalidated = true;
         const routine = parseRoutineCommand(msg.text);
         const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
         if (routine) {
@@ -1465,6 +1487,7 @@ class GatewaySessionConnection {
       }
 
       case "input.nack": {
+        this.speechInvalidated = true;
         this.liveInputHeld = false;
         if (msg.scope === "escape") this.clearTurn(true);
         this.pendingContinuationSteering = undefined;
@@ -1700,7 +1723,7 @@ class GatewaySessionConnection {
               ...(playbackId ? { playbackId } : {}),
             });
           },
-          onTranscript: ({ role, text, final, stabilizedText }) => {
+          onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools }) => {
             if (role === "user" && final && this.interrupted(this.turnKey(text))) return;
             this.sendEnvelope({
               type: "voice.transcript",
@@ -1709,11 +1732,15 @@ class GatewaySessionConnection {
               final,
             });
             if (role === "user") {
-              if (final) this.handleLiveTranscript(text);
-              else this.handleInterimLiveTranscript(text, stabilizedText);
+              if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
+              else if (!completedWithoutTools || !this.speechInvalidated) {
+                this.handleLiveTranscript(text);
+                if (completedWithoutTools) this.checkMissedRequest(true);
+              }
             }
           },
           onInterrupted: (replacementText) => {
+            this.speechInvalidated = replacementText !== undefined;
             this.speculativeHoverController?.abort();
             if (this.earlyClauseTurn?.finishOpen) this.clearTurn();
             this.interimReference = undefined;
@@ -1745,21 +1772,7 @@ class GatewaySessionConnection {
               // Qwen delivers this turn's tools immediately after IDLE.
               const reference = this.currentReference();
               if (reference) queueMicrotask(() => { reference.ended = true; });
-              if (this.fieldRequest && !this.fieldRequest.check) {
-                if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
-                  this.trackActionRequest();
-                  void this.checkMissedFieldRequest(this.fieldRequest);
-                  return;
-                }
-                this.trackFieldRequest();
-              }
-              if (this.actionRequest && !this.actionRequest.check) {
-                if (completedWithoutTools && (this.pendingContinuationSteering || !this.activeAutomationToken && !this.activeToolCalls.size)) {
-                  void this.checkMissedActionRequest(this.actionRequest);
-                  return;
-                }
-                this.trackActionRequest();
-              }
+              if (this.checkMissedRequest(completedWithoutTools)) return;
               if (early && this.pendingContinuationSteering === early) {
                 if (toolQuestionId) early.toolQuestionId = toolQuestionId;
                 // Qwen emits IDLE immediately before dispatching this response's tool calls.

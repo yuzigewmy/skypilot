@@ -247,6 +247,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private discardCurrentResponseTools = false;
   private pendingResponseCreate = false;
   private awaitingUserResponse = false;
+  private responseId?: string;
+  private speech?: {
+    itemId?: string;
+    interruptedResponse: boolean;
+    final?: boolean;
+    completedWithoutTools?: true;
+  } | null;
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
   private readonly pendingFunctionCalls = new Map<string, LiveToolCall>();
@@ -483,6 +490,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.hasAudioForNextImage = false;
     // In `server_vad` mode, committing an empty or <100ms buffer throws an upstream error.
     if (this.uncommittedAudioBytes >= MIN_COMMITTABLE_AUDIO_BYTES) {
+      if (this.speech === null) this.speech = undefined;
       this.uncommittedAudioBytes = 0;
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("aud_commit"),
@@ -582,6 +590,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws || trimmed.length === 0) {
       return;
     }
+    // A text replacement invalidates any outstanding transcription until the next audio turn.
+    this.speech = null;
     const wasUserSpeaking = this.userSpeaking;
     const hadImageInActiveSpeech = this.hasImageInActiveSpeech;
     this.userSpeaking = false;
@@ -708,6 +718,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   }
 
   public cancelActiveToolCalls(): void {
+    this.awaitingUserResponse = false;
+    if (this.speech?.completedWithoutTools) this.speech = null;
     this.cancelOutstandingToolCalls();
   }
 
@@ -749,8 +761,16 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   ): void {
     const type = typeof msg.type === "string" ? msg.type : "";
 
+    const respObj = msg.response as Record<string, unknown> | undefined;
+    const responseId = respObj?.id ?? msg.response_id;
+    if (type !== "response.created" && responseId && this.responseId && responseId !== this.responseId) return;
+    const itemId = typeof msg.item_id === "string" ? msg.item_id : undefined;
+    if (type.startsWith("conversation.item.input_audio_transcription.") &&
+        (this.speech === null || this.speech?.final || (itemId && this.speech?.itemId && itemId !== this.speech.itemId))) return;
+
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        this.speech = { itemId, interruptedResponse: this.responseInProgress };
         this.userSpeaking = true;
         this.hasImageInActiveSpeech = false;
         this.lastSpeechImageBase64 = null;
@@ -782,6 +802,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           this.uncommittedAudioBytes = 0;
           this.hasAudioForNextImage = false;
           break;
+        }
+        // sendAudioEnd can commit an input without a preceding server VAD start.
+        const newItem = itemId && this.speech?.itemId && this.speech.itemId !== itemId;
+        if (newItem || this.speech === undefined || (!this.awaitingUserResponse && this.speech?.final)) {
+          this.speech = { itemId, interruptedResponse: this.responseInProgress };
+          this.awaitingUserResponse = true;
+          callbacks.onInterrupted?.();
+        } else if (this.speech) {
+          this.speech.itemId ??= itemId;
         }
         // Committing a new user audio turn invalidates earlier unanswered function_call IDs
         // on DashScope; drop upstream ID tracking without cancelling in-flight local CUA work.
@@ -831,17 +860,21 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       case "conversation.item.input_audio_transcription.completed": {
         const transcript =
           typeof msg.transcript === "string" ? msg.transcript : "";
+        if (this.speech) this.speech.final = true;
         if (transcript.length > 0) {
           callbacks.onTranscript?.({
             role: "user",
             text: transcript,
             final: true,
+            ...(this.speech?.completedWithoutTools && { completedWithoutTools: true as const }),
           });
         }
         break;
       }
 
       case "response.created": {
+        this.responseId = typeof responseId === "string" ? responseId : undefined;
+        if (this.speech && !this.userSpeaking && !this.vadCommitPending) this.speech.interruptedResponse = false;
         this.vadCommitPending = false;
         this.responseInProgress = true;
         this.responseCreated = true;
@@ -952,6 +985,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         this.pendingResponseCancel = false;
         const discardedByNewerPrompt = this.discardCurrentResponseTools;
         this.discardCurrentResponseTools = false;
+        // A barge-in can start before the previous response finishes. It owns the next response.
+        if (this.speech?.interruptedResponse) {
+          this.pendingFunctionCalls.clear();
+          this.appendSpeechFrameIfNeeded();
+          break;
+        }
 
         if (this.pendingAssistantTranscriptOpen) {
           const flushed = this.assistantTurnTranscriptBuffer;
@@ -966,10 +1005,6 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           }
         }
 
-        const respObj =
-          msg.response && typeof msg.response === "object"
-            ? (msg.response as Record<string, unknown>)
-            : null;
         const isCompletedResponse =
           type === "response.done" &&
           (respObj?.status === undefined || respObj.status === "completed") &&
@@ -1011,7 +1046,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           !this.pendingResponseCreate &&
           calls.length === 0;
         if (!this.pendingResponseCreate) this.awaitingUserResponse = false;
-        callbacks.onInteractionStatus?.("IDLE", completedWithoutTools);
+        // A late transcript must trigger the missing-tool check exactly once, without a second IDLE.
+        if (completedWithoutTools && this.speech && !this.speech.final) {
+          this.speech.completedWithoutTools = true;
+          callbacks.onInteractionStatus?.("IDLE", false);
+        } else {
+          callbacks.onInteractionStatus?.("IDLE", completedWithoutTools);
+        }
 
         if (calls.length > 0) {
           for (const call of calls) {
@@ -1167,6 +1208,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.discardCurrentResponseTools = false;
     this.pendingResponseCreate = false;
     this.awaitingUserResponse = false;
+    this.responseId = undefined;
+    this.speech = undefined;
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     this.pendingFunctionCalls.clear();

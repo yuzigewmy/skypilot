@@ -78,6 +78,7 @@ export interface LiveAdapterCallbacks {
     text: string;
     final: boolean;
     stabilizedText?: string;
+    completedWithoutTools?: true;
   }) => void;
   onInterrupted?: (replacementText?: string) => void;
   // A provider can correlate a tool-bearing response's IDLE with the next response's start.

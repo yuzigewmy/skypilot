@@ -323,6 +323,188 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(adapter.isOpen()).toBe(false);
   });
 
+  async function qwenTurn() {
+    const ws = new FakeRealtimeSocket();
+    const adapter = new QwenOmniLiveAdapter({
+      apiKey: "synthetic", deferToolCancelOnSpeechStart: true,
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          ws.emit("open");
+          ws.serverEmit({ type: "session.created" });
+          ws.serverEmit({ type: "session.updated" });
+        });
+        return ws;
+      },
+    });
+    const idle: boolean[] = [], transcripts: object[] = [], calls: string[] = [];
+    await adapter.connect({ callbacks: {
+      onTranscript: ev => { if (ev.role === "user") transcripts.push(ev); },
+      onInteractionStatus: (status, noTools) => { if (status === "IDLE") idle.push(noTools === true); },
+      onToolCall: items => calls.push(...items.map(item => item.id)),
+    } });
+    const start = (item_id?: string) => ws.serverEmit({ type: "input_audio_buffer.speech_started", item_id });
+    const commit = (item_id?: string) => {
+      ws.serverEmit({ type: "input_audio_buffer.speech_stopped", item_id });
+      ws.serverEmit({ type: "input_audio_buffer.committed", item_id });
+    };
+    const final = (item_id?: string) => ws.serverEmit({
+      type: "conversation.item.input_audio_transcription.completed", item_id, transcript: "点击第一个结果",
+    });
+    const create = (id?: string) => ws.serverEmit({ type: "response.created", response: { id } });
+    const done = (id?: string, status = "completed", output: object[] = []) =>
+      ws.serverEmit({ type: "response.done", response: { id, status, output } });
+    return { adapter, ws, start, commit, final, create, done, transcripts, calls, idle };
+  }
+
+  it("retains ordinary Qwen transcripts and manual audio commits without speech_started", async () => {
+    const q = await qwenTurn();
+    q.final("ordinary");
+    q.adapter.sendAudio(Buffer.alloc(4000).toString("base64"));
+    q.adapter.sendAudioEnd();
+    q.ws.serverEmit({ type: "input_audio_buffer.committed", item_id: "manual" });
+    q.create("reply");
+    q.done("reply");
+    q.final("manual");
+    const final = { role: "user", text: "点击第一个结果", final: true };
+    expect(q.transcripts).toEqual([final, { ...final, completedWithoutTools: true }]);
+    q.adapter.close();
+  });
+
+  it("accepts a manual speech commit while Qwen is replying to typed input", async () => {
+    const q = await qwenTurn();
+    q.adapter.sendText("点击第一个结果");
+    q.create("text");
+    q.adapter.sendAudio(Buffer.alloc(4000).toString("base64"));
+    q.adapter.sendAudioEnd();
+    q.ws.serverEmit({ type: "input_audio_buffer.committed", item_id: "manual" });
+    q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.completed", item_id: "manual", transcript: "停止" });
+    q.done("text", "completed", [{ type: "function_call", call_id: "stale", name: "run_desktop_automation" }]);
+    expect(q.transcripts.at(-1)).toMatchObject({ text: "停止" });
+    expect(q.calls).toEqual([]);
+    q.adapter.close();
+  });
+
+  it("replaces the previous Qwen transcript when a new item commits without a VAD start", async () => {
+    const q = await qwenTurn();
+    q.start("first");
+    q.commit("first");
+    q.create("old");
+    q.done("old");
+    q.ws.serverEmit({ type: "input_audio_buffer.committed", item_id: "second" });
+    q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.completed", item_id: "second", transcript: "停止" });
+    q.create("new");
+    q.done("new");
+    q.final("first");
+    expect(q.transcripts).toEqual([{ role: "user", text: "停止", final: true }]);
+    q.adapter.close();
+  });
+
+  it("discards old Qwen tools even when the old response is created during the next speech", async () => {
+    const q = await qwenTurn();
+    q.start("first");
+    q.commit("first");
+    q.start("second");
+    q.create("old");
+    q.done("old", "completed", [{ type: "function_call", call_id: "stale", name: "run_desktop_automation" }]);
+    q.commit("second");
+    q.final("second");
+    q.create("new");
+    q.done("new");
+    expect(q.calls).toEqual([]);
+    expect(q.transcripts).toEqual([{ role: "user", text: "点击第一个结果", final: true }]);
+    expect(q.idle).toEqual([true]);
+    q.adapter.close();
+  });
+
+  it("keeps the new manual audio commit while the previous Qwen response is active", async () => {
+    const q = await qwenTurn();
+    q.start("first");
+    q.commit("first");
+    q.final("first");
+    q.create("old");
+    q.commit("second");
+    q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.completed", item_id: "second", transcript: "停一下" });
+    q.done("old", "completed", [{ type: "function_call", call_id: "stale", name: "run_desktop_automation" }]);
+    expect(q.transcripts.at(-1)).toMatchObject({ text: "停一下" });
+    expect(q.calls).toEqual([]);
+    q.adapter.close();
+  });
+
+  it("does not resume a cancelled Qwen action on a late transcript", async () => {
+    const q = await qwenTurn();
+    q.start("first");
+    q.commit("first");
+    q.create("old");
+    q.done("old");
+    q.adapter.cancelActiveToolCalls();
+    q.final("first");
+    expect(q.transcripts).toEqual([]);
+    expect(q.idle).toEqual([false]);
+    q.adapter.close();
+  });
+
+  it.each(["completed", "cancelled"])("keeps a new Qwen speech turn when an old response finishes (%s)", async status => {
+    const q = await qwenTurn();
+    q.create();
+    q.start();
+    q.done(undefined, status);
+    q.commit();
+    q.final();
+    q.create();
+    q.done();
+    expect(q.idle.filter(Boolean)).toEqual([true]);
+    expect(q.idle.at(-1)).toBe(true);
+    q.adapter.close();
+  });
+
+  it("delivers the missing-tool signal on a late Qwen transcript once, without another IDLE", async () => {
+    const q = await qwenTurn();
+    q.start("voice");
+    q.commit("voice");
+    q.create("answer");
+    q.done("answer");
+    q.final("voice");
+    q.final("voice");
+    expect(q.transcripts).toEqual([
+      { role: "user", text: "点击第一个结果", final: true, completedWithoutTools: true },
+    ]);
+    expect(q.idle).toEqual([false]);
+    q.adapter.close();
+  });
+
+  it("ignores stale Qwen item and response IDs without finishing the new request", async () => {
+    const q = await qwenTurn();
+    q.start("first");
+    q.commit("first");
+    q.create("old");
+    q.start("second");
+    q.commit("second");
+    q.create("new");
+    q.final("first");
+    q.done("old", "completed", [{ type: "function_call", call_id: "stale", name: "run_desktop_automation" }]);
+    q.final("second");
+    q.done("new");
+    expect(q.calls).toEqual([]);
+    expect(q.transcripts).toEqual([{ role: "user", text: "点击第一个结果", final: true }]);
+    expect(q.idle).toEqual([true]);
+    q.adapter.close();
+  });
+
+  it("does not resume old Qwen speech after a typed replacement", async () => {
+    const q = await qwenTurn();
+    q.start("first");
+    q.commit("first");
+    q.create("old");
+    q.done("old");
+    q.adapter.sendText("只解释一下");
+    q.final("first");
+    q.create("new");
+    q.done("new");
+    expect(q.transcripts).toEqual([]);
+    expect(q.idle).toEqual([false, true]);
+    q.adapter.close();
+  });
+
   it("delivers a Qwen desktop request once and ignores its late result after barge-in and reconnect", async () => {
     const sockets: FakeRealtimeSocket[] = [];
     const adapter = new QwenOmniLiveAdapter({
