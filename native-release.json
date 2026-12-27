@@ -1,0 +1,6 @@
+{
+  "version":"0.1.2","platform":"darwin","arch":"arm64",
+  "url":"https://github.com/yuzigewmy/skypilot/releases/download/v0.1.2/SkyPilot-companion-0.1.2-darwin-arm64.tar.gz",
+  "size":2568240,"sha256":"a94be3060e5d1a5ff794add523e684dbfd7046fa2c963bee0ac197b27f636d25",
+  "signing":"adhoc-owner","cdHash":"0d39a779e82207014300138b0c816e3ca237604e","hostPolicy":"device-owner-v1"
+}
