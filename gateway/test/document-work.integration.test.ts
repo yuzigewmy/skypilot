@@ -705,6 +705,31 @@ describe("verified document delivery", () => {
     expect(context.next).not.toContain(first);
   });
 
+  const compact = "记录本：采购数量12本，小计金额96元。";
+  const spaced = "记录本：采购数量 12 本，小计金额 96 元。";
+  it.each([[compact, spaced], [spaced, compact]] as const)(
+    "distinguishes automatic spacing from actual spaces without revealing the expected text (%s)", async (text, wrong) => {
+      const d = workDesktop("visual");
+      const result = await d.run([...prepare, step({ op: "observe", blank: true }), append(text),
+        step({ op: "observe", item: "A", visibleText: text }), toSource, [readItem("B", second), toTarget],
+        [step({ op: "observe", visibleEnd: wrong }), append("错误写入")],
+        [step({ op: "observe", visibleEnd: text }), append(second)],
+        step({ op: "observe", item: "B", visibleText: second })]);
+      expect(d.documents.A).toBe(text + second);
+      expect(d.expectedRefs).toEqual(["A", "A"]);
+      expect(d.requests).toHaveLength(10);
+      expect(result.receipt?.kind).toBe("success");
+      for (const index of [7, 8, 4]) {
+        const context = d.requests[index]!.workContext!;
+        expect(context).not.toContain(text);
+        const { next } = JSON.parse(context);
+        expect(next).toContain(index === 4 ? "visibleText" : "visibleEnd");
+        expect(next).toMatch(/自动排版间距.*空格/);
+        expect(next).toContain("保留实际空格和符号");
+      }
+    },
+  );
+
   it("compares visible additions and the previous tail without trailing line breaks", async () => {
     const d = workDesktop("visual");
     const result = await d.run([...prepare, step({ op: "observe", blank: true }), append(first + "\n\n"),

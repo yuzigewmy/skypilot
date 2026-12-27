@@ -296,8 +296,13 @@ export function workContext(work: DocumentWork, goal: string, observed?: WorkObs
   const { stage, target: active } = documentProgress(work, observed);
   const switchTo = active === "destination" && source.ref && (stage === "document.read" || stage === "document.source")
     ? "来源文档" : active === "source" && stage === "document.write" ? "已创建的目标文档" : undefined;
-  const next = work.awaitingInput ? "等待完整用户指令，仅查看" : destination.recheck && destination.tail
-    ? "确认正文无选区且光标在文末，用 observe 的 visibleEnd 完整抄录上次新增内容（较长时至少抄录最后 32 字），看不清则暂停" : nextWorkStep(work) || "已完成";
+  const spacing = "保留实际空格和符号，不要把汉字与数字或字母之间的自动排版间距抄成空格。看不清则暂停。";
+  const next = work.awaitingInput ? "等待完整用户指令，仅查看"
+    : destination.recheck && destination.tail
+      ? "确认正文无选区且光标在文末后，直接用 observe 的 visibleEnd 完整抄录上次新增内容（较长时至少抄录最后 32 字）。" + spacing
+    : pending?.kind === "write" && active === "destination" && !pending.mismatch && !observed?.writeMatch
+      ? "用 observe 的 visibleText 逐字抄录刚输入的段落，不要重复写入。" + spacing
+    : nextWorkStep(work) || "已完成";
   return JSON.stringify({
     goal, openedApp, source: source.description, location: source.location, destination: destination.description,
     created: !!destination.ref, scope, current,
