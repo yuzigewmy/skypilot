@@ -1929,6 +1929,7 @@ export class CuaRunner {
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
       let lastAXText = localSnapshot;
+      let observedTree: string | undefined;
       let observedAX = false;
       const rememberPartial = (text: string) => {
         // Keep the legacy fallback only when no initial inspection was requested.
@@ -1938,6 +1939,7 @@ export class CuaRunner {
       let checkBrowser = false;
       const observeAX = (inspection?: CommandResultEnvelope) => {
         const text = inspection?.axSnapshot;
+        observedTree = text?.startsWith("TREE:") ? text : undefined;
         if (!text) return;
         observedAX = true;
         if (text === "[unchanged]") return;
@@ -2336,7 +2338,9 @@ export class CuaRunner {
 
         const functionResults: CuaFunctionResult[] = [];
         const turnBasis = basisFrame;
-        const beforeAX = lastAXText;
+        let beforeAX = lastAXText;
+        const turnAXRevision = this.ax.currentRevision;
+        let submissionAX: string | undefined;
         let sawStaleThisTurn = false;
         let requiredNextDisplayGeneration: number | undefined;
         let allCallsSucceeded = true;
@@ -3133,6 +3137,35 @@ export class CuaRunner {
             if (action.kind === "type" && task?.lastEdit?.ref && task.lastEdit.ref !== expectedRef) {
               return pause("请切回原文档后继续");
             }
+            const addressed = /(?:向|给)([^，,。；;\s]{1,24}?)发送/u;
+            const recipient = task && !work && (action.kind === "click" || pressesEnter(action))
+              ? addressed.exec(mapped.intent ?? task.goal)?.[1] : undefined;
+            const expected = task && !work ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
+            const submitting = userConfirmedCall || pressesEnter(action) || !!expected;
+            // A selection or hover in this batch may already have produced the expected result.
+            if (submitting && task?.target?.lineageId && tracking() && beforeAX?.startsWith("TREE:") &&
+                (mutationCount || turnAXRevision !== this.ax.currentRevision)) {
+              if (!observedAX || !observedTree) {
+                this.observation = abortController;
+                const stale = await observeAfterAction(this.postActionFrameWaitMs);
+                if (stale) return stale;
+                observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
+                signal.throwIfAborted();
+                this.observation = undefined;
+                checkStream?.();
+                checkVisual?.();
+              }
+              const latest = this.getValidLatestFrame();
+              if (!observedTree || !latest || latest.busyAnimation || this.callbacks.isActive?.() === false ||
+                  !sameTaskSurface(latest, turnBasis) || visualChange(basisFrame, latest) ||
+                  this.ax.current(basisFrame)?.lineageId !== task.target.lineageId) return pause("请先核对提交前的窗口");
+              // Compare control growth at submission, but reject evidence seen earlier in the batch.
+              submissionAX = observedTree;
+              const earlier = new Set([beforeAX, submissionAX]);
+              for (const { result } of functionResults) if (typeof result.axSnapshot === "string") earlier.add(result.axSnapshot);
+              beforeAX = [...earlier].join("\n");
+              mutationCount = 0;
+            }
             if (steeringChanged() && !preview && action.kind !== "release") {
               skippedStaleCount++;
               callStatus = "skipped_stale";
@@ -3141,15 +3174,10 @@ export class CuaRunner {
               break;
             }
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
-            const addressed = /(?:向|给)([^，,。；;\s]{1,24}?)发送/u;
-            const recipient = task && !work && (action.kind === "click" || pressesEnter(action))
-              ? addressed.exec(mapped.intent ?? task.goal)?.[1] : undefined;
-            const expected = task && !work ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
-            const submitting = userConfirmedCall || pressesEnter(action) || !!expected;
             if (task && submitting) task.submitted = true;
             const pendingEffect = task && !work && (expected || tracking() && submitting) ? (commandId: string) => {
               task.pendingEffect = {
-                commandId, frameId: turnBasis.frameId, target: task.target, expected,
+                commandId, frameId: basisFrame.frameId, target: task.target, expected,
                 recipient: recipient ?? addressed.exec(task.goal)?.[1],
               };
             } : undefined;
@@ -3309,7 +3337,7 @@ export class CuaRunner {
                   performedMutatingGuiAction = action.kind;
                   if (task?.pendingEffect?.commandId === execResult.commandId && typeof call.args.expected_result === "string") {
                     const label = call.args.expected_result.trim();
-                    if (!lastAXText?.includes(label)) expectedLabel = label;
+                    if (!beforeAX?.includes(label) && !lastAXText?.includes(label)) expectedLabel = label;
                   }
                   if (work?.destination.lastWrite && document?.ref === work.destination.ref && !work.pending) {
                     work.destination.recheck = true;
@@ -3598,10 +3626,9 @@ export class CuaRunner {
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
           if (sameWindow && task.pendingEffect) {
             goalView.commandId = task.pendingEffect.commandId;
-            // beforeAX predates the entire turn. An earlier action could have produced the same label.
             if (stalls === 2 && mutationCount === 1 && expectedLabel && allCallsSucceeded && beforeAX && after && task.target?.lineageId &&
                 !nextFrame.busyAnimation && !task.facts!.has(goalFact(expectedLabel)) &&
-                newGoalResults(task, beforeAX, after, previousAX).includes(expectedLabel)) resultLabels = [expectedLabel];
+                newGoalResults(task, submissionAX ?? beforeAX, after, previousAX).includes(expectedLabel)) resultLabels = [expectedLabel];
           }
           if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after) {
             // Count the two complementary opening views together only once the first ordinary click succeeds.

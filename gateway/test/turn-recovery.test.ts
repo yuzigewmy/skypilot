@@ -457,6 +457,10 @@ it.each([
       mode.endsWith("inspect") ? call("inspect_active_window") : mode === "after goal_step" ? call("goal_step", { evidence: "目录" }) : undefined;
     d.turns[3]!.resolve(before ? reply(before, submit) : reply(submit));
     d.show(12);
+    if (mode.startsWith("earlier")) {
+      await tick();
+      d.show(13);
+    }
     await tick(10);
     expect(progress.lastVerified).toBeUndefined();
     expect(progress.facts?.size).toBe(mode === "seen" ? 1 : 0);
@@ -485,13 +489,61 @@ it.each([
     }
     const result = await done;
     expect(d.turns).toHaveLength(verified ? 6 : check ? 5 : 4);
-    expect(d.writes).toEqual(mode === "earlier click" ? [[10, 100], [11, 150], [11, 200]] : [[10, 100], [11, 200]]);
+    expect(d.writes).toEqual([[10, 100], ...mode === "earlier click" ? [[11, 150]] : [], [mode.startsWith("earlier") ? 12 : 11, 200]]);
     if (mode === "cancel" || mode === "takeover") expect(result.status).toBe("cancelled_by_user");
     else if (!verified) expect(progress.paused).toBe("uncertain");
   } finally {
     taskStore.close();
   }
 });
+
+it.each(["stop", "takeover", "steer", "window", "app", "inactive", "changed", "unavailable", "unchanged", "heartbeat", "visual", "ordinary",
+  "explicit diff", "explicit unchanged"])(
+  "rechecks ownership after the local observation before a batched submission (%s)", async mode => {
+    const progress: DesktopTaskProgress = { goal: "选择报表，再提交到资料夹" };
+    const explicit = mode.startsWith("explicit");
+    const localReads: boolean[] = [];
+    const d = desktop({ stream: false, callbacks: {
+      isActive: () => mode !== "inactive" || !localReads.length,
+      async dispatchAndAwaitResult({ action, basisFrame }) {
+        if (action.kind !== "inspect") {
+          d.show(10 + d.writes.length + Number(mode === "heartbeat" && d.writes.length === 2));
+          return receipt({ actionCompletedAtNtpMs: basisFrame.captureNtpMs + 1 });
+        }
+        if (d.writes.length === 1) {
+          localReads.push(!!action.localOnly);
+          if (explicit && !action.localOnly) return receipt({
+            axControls: { ...ax(basisFrame), lineageId: "list" }, axSnapshot: mode === "explicit diff" ? "DIFF: selected" : "[unchanged]",
+          });
+          if (mode === "stop") d.controller.abort("tool_cancelled");
+          if (mode === "takeover") d.nack(1, "click", 12, 115);
+          if (mode === "steer") progress.steering = "先别提交";
+          if (mode === "unavailable") return receipt({ status: "error" });
+          if (mode === "heartbeat") d.show(12);
+          if (mode === "changed") d.show(12, { changedRect: { x1: 100, x2: 350, y1: 210, y2: 320 } });
+          if (mode === "app") d.show(12, { frontmostBundleId: "other" });
+        }
+        if (mode === "visual") return receipt();
+        return receipt({ axSnapshot: mode === "unchanged" && d.writes.length === 1 ? "[unchanged]" : 'TREE:\nAXButton "报表"', axControls: {
+          ...ax(basisFrame), lineageId: mode === "window" && d.writes.length ? "other" : "list",
+        } });
+      },
+    } });
+    const done = d.runner.run({ goal: progress.goal, progress, signal: d.controller.signal, maxSteps: 2 });
+    await tick();
+    const second = mode === "ordinary" ? click(200, false) : call("click", { x: 200, y: 300, expected_result: "已提交" });
+    d.turns[0]!.resolve(reply(click(100, false), ...(explicit ? [call("inspect_active_window")] : []), second));
+    await tick(10);
+    const submitted = mode === "visual" || mode === "heartbeat" || explicit;
+    expect(d.writes.map(w => w[1])).toEqual(submitted || mode === "ordinary" ? [100, 200] : [100]);
+    expect(localReads).toEqual(mode === "visual" || mode === "ordinary" ? [] : explicit ? [false, true] : [true]);
+    expect(progress.pendingEffect?.expected).toBe(submitted ? "已提交" : undefined);
+    if (mode === "steer") expect(d.turns[1]!.promptMetadata).toContain("先别提交");
+    d.turns[1]?.resolve(reply());
+    const result = await done;
+    if (mode === "stop" || mode === "takeover") expect(result.status).toBe("cancelled_by_user");
+    else expect(result.receipt?.kind).toBe("paused");
+  });
 
 it("counts active model time, checks the last effect and asks before continuing a costly task", async () => {
   const d = checkList(30);

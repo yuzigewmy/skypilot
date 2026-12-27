@@ -201,6 +201,61 @@ describe("continuous desktop tasks", () => {
     expect(game.moves).toHaveLength(11);
   });
 
+  it.each(["single", "select", "hover", "inspect", "select + inspect", "middle inspect", "submit", "submit + inspect", "other receipt", "window",
+    "boundary select", "boundary submit", "boundary submit + inspect", "boundary other receipt", "boundary old receipt"])(
+    "attributes a new receipt to the submitting command inside a batch (%s)", async mode => {
+      const label = "Receipt 251";
+      const boundary = mode.startsWith("boundary");
+      const labels = mode === "boundary old receipt" ? ["Choose", label] : ["Choose"];
+      const click = (x: number) => call("click", { x, y: 240 });
+      let window = "list", reads = 0, round = boundary ? -1 : 0;
+      const d = replay({ goal: "选择报表，导出到资料夹，查看 Receipt 251" }, {
+        view: () => ({ app: "offline.catalog", window, labels }),
+        tree() {
+          reads++;
+          return "TREE:\n" + labels.map(text => 'AXButton "' + text + '"').join("\n");
+        },
+        decide() {
+          round++;
+          if (!round) return [call("take_screenshot", {})];
+          if (round === 1) return [click(100)];
+          if (round === 2) {
+            const batch = [];
+            if (mode === "inspect") labels.push(label);
+            else if (mode === "hover") batch.push(call("move", { x: 150, y: 240 }));
+            else if (mode !== "single") batch.push(click(150));
+            if (mode.includes("inspect")) batch.push(call("inspect_active_window", {}));
+            if (mode === "middle inspect") batch.push(click(175));
+            return [...batch, call("click", { x: 200, y: 240, expected_result: label })];
+          }
+          return round === 3 ? [verify(label, true)] : [];
+        },
+        apply(action) {
+          if (action.kind !== "move" && action.kind !== "click") throw new Error("Unexpected dispatch");
+          if (action.point.x === 150) {
+            if (mode === "window") window = "another";
+            if (mode === "boundary old receipt") labels.pop();
+            if (mode.endsWith("other receipt")) labels.push("Receipt 252");
+            if (mode.includes("select") || mode === "hover" || mode === "middle inspect") labels.push(label);
+          }
+          if (action.point.x === 175) labels.pop();
+          if (action.point.x === 200 && !labels.includes(label)) labels.push(label);
+        },
+      });
+      const done = d.run(4);
+      await tick(100);
+      const verified = mode === "single" || mode.includes("submit") || mode.endsWith("other receipt");
+      expect((await done).receipt?.kind).toBe(verified ? "success" : "paused");
+      expect(d.progress.lastVerified).toBe(verified ? label : undefined);
+      if (mode === "window") expect(d.actions).toHaveLength(2);
+      else {
+        expect(d.requests).toHaveLength(boundary && verified ? 4 : 3);
+        expect(reads).toBe(mode === "single" ? 3 : mode === "middle inspect" ? 5 : 4);
+        expect(d.progress.pendingEffect?.expected).toBe(verified ? undefined : label);
+        if (mode.endsWith("other receipt")) expect(JSON.stringify(d.requests.at(-1))).not.toContain("Receipt 252");
+      }
+    });
+
   const transientLabels = ["倒计时 59秒", "+2", "2", "２", "٢", "00:04.9", "4.0", "1,000", "倒计时 ４.９ 秒",
     "处理中", "请稍候", "Processing", "Please wait"];
   function buildList(mode: string, check?: ReturnType<typeof verify>) {
