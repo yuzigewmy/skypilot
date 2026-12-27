@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import {
   type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep,
-  canWriteDocument, verifyDocumentAction, workReceipt, documentShortcut, documentProgress,
+  canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  canFinishGoal, goalContext, readSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
+  applyGoalScope, canFinishGoal, goalContext, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
@@ -1336,6 +1336,7 @@ export interface DesktopTaskProgress {
   activeMs?: number;
   budgetStartMs?: number;
   steering?: string;
+  scope?: { instruction: string; total: number; keys?: string[] };
   completed?: boolean;
   paused?: "takeover" | "step_limit" | "uncertain" | "document_check" | "goal_check" | "stalled" | "active_time" | "waiting";
   openedApp?: string;
@@ -1344,6 +1345,8 @@ export interface DesktopTaskProgress {
   confirmedCommands?: string[];
   scrollDeltaY?: number;
   submitted?: boolean;
+  lastEdit?: { text: string; field?: string; ref?: string; expected: string; point?: NormalizedPoint; frameId: number;
+    target?: DesktopTaskProgress["target"] };
   pendingEffect?: { commandId: string; frameId: number; expected?: string; recipient?: string; target?: DesktopTaskProgress["target"] };
   target?: { bundleId?: string; displayGeneration: number; displayId?: number; lineageId?: string };
 }
@@ -1797,7 +1800,7 @@ export class CuaRunner {
       let documentPause: string | undefined;
       let goalView: GoalObservation | undefined;
       let waiting: { start: number; notified: boolean } | undefined;
-      let previousEdit: { text: string; field?: string; target?: DesktopTaskProgress["target"]; point?: NormalizedPoint } | undefined;
+      let resumedEdit = resuming && !work ? task?.lastEdit : undefined;
       let appliedGoal = currentGoal();
       const finish = (reply?: string): CuaRunOutcome => {
         const counts = { stepsExecuted, skippedStaleCount };
@@ -1806,6 +1809,12 @@ export class CuaRunner {
         if (failure) return { status: "error", summary: progressSummary(), receipt: failure, ...counts };
         if (work && task) {
           if (documentPause) return pause(documentPause);
+          if (task.steering && !nextWorkStep(work)) {
+            task.completed = false;
+            task.paused = "step_limit";
+            const summary = "已核对写入内容，补充要求还待处理";
+            return { status: "ok", summary, receipt: { kind: "paused", text: summary }, ...counts };
+          }
           const receipt = workReceipt(work);
           task.completed = receipt.kind !== "paused";
           if (!task.completed) task.paused = task.submitted ? "uncertain" : "document_check";
@@ -1847,9 +1856,18 @@ export class CuaRunner {
         return clarify("请说明要拖到哪里");
       }
       const partial = !work && resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText : undefined;
-      const prefix = partial?.text;
+      let prefix = partial?.text;
+      let localSnapshot: string | undefined;
+      const readDocument = async (writeCommandId?: string) => {
+        const check = await this.callbacks.dispatchAndAwaitResult({
+          basisFrame, action: { kind: "inspect", localOnly: true }, signal,
+          documentCheck: writeCommandId ? { writeCommandId } : {},
+        });
+        signal.throwIfAborted();
+        return check.status === "ok" ? check.document : undefined;
+      };
       let edit: { requested: string; remaining: string; commandId: string } | undefined;
-      if (prefix) {
+      if (prefix && partial) {
         // A takeover may have finished the edit. This local read is never sent to the model.
         const inspection = await this.tryFastInspectSnapshot(basisFrame, signal, 550, true, timing);
         signal.throwIfAborted();
@@ -1861,6 +1879,7 @@ export class CuaRunner {
             !value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
           return pause("请确认原输入框和已有内容后继续");
         }
+        localSnapshot = inspection.axSnapshot;
         edit = { requested, remaining: requested.slice(value.length), commandId: inspection.commandId };
       } else if (!routine && (reference || this.autoInspectOnStart) && !signal.aborted) {
         if (!reference || params.referenceIsCurrent?.() !== false) {
@@ -1876,15 +1895,37 @@ export class CuaRunner {
           this.ax.current(basisFrame)?.lineageId !== original.lineageId) {
         return pause("请切回原来的窗口后继续");
       }
+      if (resuming && task && initialAxSnapshot) recheckSelection(task, initialAxSnapshot);
+      if (resumedEdit && !prefix && task) {
+        const field = focusedField(initialAxSnapshot ?? "");
+        if (!resumedEdit.field || field?.identity !== resumedEdit.field || field.value !== resumedEdit.expected ||
+            basisFrame.frameId <= resumedEdit.frameId || resumedEdit.target?.bundleId !== basisFrame.frontmostBundleId ||
+            resumedEdit.target?.lineageId !== this.ax.current(basisFrame)?.lineageId) {
+          return pause("请确认原输入框和已有内容后继续");
+        }
+        if (resumedEdit.ref && (await readDocument())?.ref !== resumedEdit.ref) return pause("请切回原文档后继续");
+        if (!tracking() && !task.steering) {
+          task.lastVerified = "已核对上次输入";
+          task.completed = true;
+          return { status: "ok", summary: task.lastVerified, receipt: { kind: "info", text: task.lastVerified }, stepsExecuted, skippedStaleCount };
+        }
+      }
       if (edit?.remaining === "") {
         this.partialTypedText = undefined;
-        task!.completed = true;
-        const summary = "已有内容，尚未提交";
-        return { status: "ok", summary, receipt: { kind: "info", text: summary, commandId: edit.commandId }, stepsExecuted, skippedStaleCount };
+        if (!tracking() && !task!.steering) {
+          task!.completed = true;
+          const summary = "已有内容，尚未提交";
+          return { status: "ok", summary, receipt: { kind: "info", text: summary, commandId: edit.commandId }, stepsExecuted, skippedStaleCount };
+        }
+        prefix = edit.requested;
+        resumedEdit = task!.lastEdit = { text: prefix, expected: prefix, field: partial?.field ?? undefined,
+          target: task!.target, frameId: basisFrame.frameId };
+        edit = undefined;
       }
+      let previousEdit = resumedEdit;
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
-      let lastAXText: string | undefined;
+      let lastAXText = localSnapshot;
       let observedAX = false;
       const rememberPartial = (text: string) => {
         // Keep the legacy fallback only when no initial inspection was requested.
@@ -1962,20 +2003,20 @@ export class CuaRunner {
       const inspectDocument = async (work: DocumentWork) => {
         const { pending, destination, source } = work;
         const returning = document ? document.ref === source.ref : resuming;
-        const lastWrite = !pending && (returning || destination.recheck) && destination.lastWrite;
-        const writeCommandId = pending?.kind === "write" ? pending.commandId : lastWrite && lastWrite.commandId;
+        const lastWrite = !pending && (returning || destination.recheck) ? destination.lastWrite : undefined;
+        const writeCommandId = pending?.kind === "write" ? pending.commandId : lastWrite?.commandId;
         const changed = beforeDocumentAction ? visualChange(beforeDocumentAction, basisFrame)
           : pending?.frameId !== undefined && this.fence.changedSince(pending.frameId);
-        const check = await this.callbacks.dispatchAndAwaitResult({
-          basisFrame, action: { kind: "inspect", localOnly: true }, signal,
-          documentCheck: writeCommandId ? { writeCommandId } : {},
-        });
-        signal.throwIfAborted();
-        document = check.status === "ok" && check.document
-          ? { ...check.document, bundleId: basisFrame.frontmostBundleId } : undefined;
+        const current = await readDocument(writeCommandId);
+        document = current && { ...current, bundleId: basisFrame.frontmostBundleId };
         // A blank tab first seen after a takeover cannot be attributed to our create command.
         if (pending?.kind === "create" && pending.revision !== this.fence.getLatestNackRevision()) {
           documentPause = "无法确认本次新建的空白文档，请检查已打开的文档";
+          return;
+        }
+        if (resuming && basisFrame === initialFrame && source.ref && !destination.ref && !pending &&
+            (document?.ref !== source.ref || source.bundleId !== document?.bundleId)) {
+          documentPause = "请切回原来的资料后继续";
           return;
         }
         if (destination.ref) {
@@ -1992,14 +2033,9 @@ export class CuaRunner {
           } else if (!destination.lastWrite && !pending) {
             if (document.empty === false) documentPause = "新建文档已有内容，请核对后继续";
             if (returning) destination.recheck = document.empty === undefined;
-          } else if (lastWrite) {
-            if (document.empty || document.writeMatch && (lastWrite.prefixLength
-                ? document.writeMatch !== "prefix" || document.prefixLength !== lastWrite.prefixLength
-                : document.writeMatch !== "full")) {
-              documentPause = "上一段内容已变化，请核对目标文档后继续";
-              return;
-            }
-            destination.recheck = !document.writeMatch;
+          } else if (lastWrite && !recheckDocumentWrite(work, document)) {
+            documentPause = "上一段内容已变化，请核对目标文档后继续";
+            return;
           }
         }
         if (document && pending?.frameId !== undefined && basisFrame.frameId > pending.frameId) {
@@ -2048,7 +2084,7 @@ export class CuaRunner {
             await inspectDocument(work);
             log?.(documentProgress(work, document));
           }
-          if (documentPause || !nextWorkStep(work)) return;
+          if (documentPause || !nextWorkStep(work) && !task.steering) return;
           // A completed item is the only safe boundary for dropping the old tool history.
           if (verifiedCount !== work.verified.length && !work.pending && !heldFrame) {
             verifiedCount = work.verified.length;
@@ -2125,7 +2161,7 @@ export class CuaRunner {
           onToolPreview: ({ op, action, intent }) => {
             if (inspecting || task?.pendingEffect || previousEdit && action.kind === "type" || signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             // Only a ready command checks requiredBundleId on the client.
-            if (action.kind === "type" && (work || resuming || openedApp && localizedApplications.has(openedApp.name))) return;
+            if (action.kind === "type" && (work || resuming || tracking() && focusedField(lastAXText ?? "")?.identity?.startsWith("AXTextArea") || openedApp && localizedApplications.has(openedApp.name))) return;
             guard?.();
             checkVisual?.();
             if (op === "begin") {
@@ -2281,6 +2317,15 @@ export class CuaRunner {
             stepsExecuted,
             skippedStaleCount,
           };
+        }
+        // Clear only the clarification actually incorporated by this accepted decision.
+        if (task && appliedSteering && !refused && !steeringChanged()) {
+          const satisfied = !work && applyGoalScope(task, appliedSteering, observedAX ? lastAXText : undefined);
+          task.steering = appliedSteering = undefined;
+          if (satisfied) {
+            task.completed = true;
+            return finish();
+          }
         }
         if (!refused && !steeringChanged() && turn.calls.length === 0) {
           return finish(turn.outputText);
@@ -2810,11 +2855,16 @@ export class CuaRunner {
 
           for (const [index, action] of mapped.actions.entries()) {
             const actionIndex = localRoutineStep ?? index;
-            if (action.kind === "type" && previousEdit?.text === action.text &&
+            if (!edit && action.kind === "type" && previousEdit?.text === action.text &&
                 previousEdit.target?.bundleId === task?.target?.bundleId && previousEdit.target?.lineageId === task?.target?.lineageId &&
                 previousEdit.field === focusedField(lastAXText ?? "")?.identity &&
-                previousEdit.point?.x === action.point?.x && previousEdit.point?.y === action.point?.y) {
+                (!action.point || previousEdit.field?.endsWith("@(" + action.point.x + "," + action.point.y + ")") ||
+                  previousEdit.point?.x === action.point.x && previousEdit.point?.y === action.point.y)) {
               skipped("duplicate_input");
+              if (previousEdit === resumedEdit && !action.pressEnter) {
+                callDetail = "Already present in the original field. Continue with the remaining steps.";
+                continue;
+              }
               return pause("请核对刚才的输入，避免重复写入");
             }
             if (work && isMutatingAction(action)) {
@@ -3054,6 +3104,15 @@ export class CuaRunner {
             recovery?.checkActive();
             checkStream?.();
             checkVisual?.();
+            if (resuming && creating && this.fence.latestFrame()?.frameId !== basisFrame.frameId &&
+                (await readDocument())?.ref !== creating) return pause("请切回原来的资料后继续");
+            const field = action.kind === "type" && !work ? focusedField(lastAXText ?? "") : undefined;
+            const body = action.kind === "type" && !action.point && tracking() && field?.identity?.startsWith("AXTextArea")
+              ? await readDocument() : undefined;
+            const expectedRef = work?.destination.ref ?? (body?.bodyFocused ? body.ref : undefined);
+            if (action.kind === "type" && task?.lastEdit?.ref && task.lastEdit.ref !== expectedRef) {
+              return pause("请切回原文档后继续");
+            }
             if (steeringChanged() && !preview && action.kind !== "release") {
               skippedStaleCount++;
               callStatus = "skipped_stale";
@@ -3073,6 +3132,10 @@ export class CuaRunner {
                 commandId, frameId: turnBasis.frameId, target: task.target, expected,
                 recipient: recipient ?? addressed.exec(task.goal)?.[1],
               };
+            } : undefined;
+            const fieldEdit = task && !work && action.kind === "type" && !submitting ? {
+              text: edit?.requested ?? action.text, field: field?.identity, ref: expectedRef, target: task.target, point: action.point, frameId: basisFrame.frameId,
+              expected: action.clearFirst ? action.text : (field?.value ?? "") + action.text,
             } : undefined;
             if (writing) recovery?.dispatchedWrite();
             const observe = visual && isMutatingAction(action) && action.kind !== "hold" &&
@@ -3108,8 +3171,9 @@ export class CuaRunner {
                 ...(writing && (uncertain || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
                 basisFrame: matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
-                ...(work && action.kind === "type" && { documentCheck: { expectedRef: work.destination.ref } }),
+                ...(expectedRef && action.kind === "type" && { documentCheck: { expectedRef } }),
                 ...(pendingEffect && { onDispatched: pendingEffect }),
+                ...(fieldEdit && { onDispatched: () => { task!.lastEdit = fieldEdit; } }),
                 ...(work && (action.kind === "type" || creating &&
                   (action.kind === "click" || action.kind === "hotkey")) && {
                   onDispatched: (commandId: string) => {
@@ -3218,9 +3282,8 @@ export class CuaRunner {
                   if (allCallsSucceeded) failure = undefined;
                   if (userConfirmedCall || action.kind === "hotkey" || action.kind === "type") reportActionOnly = true;
                 }
-                if (task && action.kind === "type" && !work && !action.pressEnter) {
-                  previousEdit = { text: action.text, field: focusedField(lastAXText ?? "")?.identity, target: task.target, point: action.point };
-                }
+                if (task && fieldEdit) previousEdit = task.lastEdit = fieldEdit;
+                else if (task?.lastEdit && isMutatingAction(action) && action.kind !== "move") task.lastEdit = undefined;
                 if (isMutatingAction(action) && action.kind !== "move") {
                   performedMutatingGuiAction = action.kind;
                   if (work?.destination.lastWrite && document?.ref === work.destination.ref && !work.pending) {
@@ -3236,7 +3299,9 @@ export class CuaRunner {
                 }
                 if (edit && action.kind === "type") {
                   this.partialTypedText = undefined;
-                  return finish();
+                  edit = undefined;
+                  prefix = undefined;
+                  if (!tracking() && !task?.steering) return finish();
                 }
               }
             } else if (execResult.status === "skipped_stale" ||
@@ -3502,10 +3567,10 @@ export class CuaRunner {
           const sameWindow = sameTaskSurface(nextFrame, turnBasis) &&
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
           if (sameWindow && task.pendingEffect) goalView.commandId = task.pendingEffect.commandId;
-          if (sameWindow && !task.pendingEffect && allCallsSucceeded && !steeringChanged() && beforeAX && after) {
+          if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after) {
             const selection = readSelection(task, beforeAX, after);
             if (selection !== undefined) goalView = undefined;
-            if (selection && canFinishGoal(task, "verified")) {
+            if (selection && !steeringChanged() && canFinishGoal(task, "verified")) {
               task.completed = true;
               return finish();
             }
@@ -3529,7 +3594,7 @@ export class CuaRunner {
           progressCount = count;
           const round = stepIdx + 1;
           const decision = decideContinuation({
-            round, limit: maxSteps(), complete: !!work && !nextWorkStep(work), advanced: count > checkpoint, stalls,
+            round, limit: maxSteps(), complete: !!work && !nextWorkStep(work) && !steeringChanged(), advanced: count > checkpoint, stalls,
             inspecting, pending: !!task.submitted, documentPending: !!work?.pending,
             timeSpent: timeSpent(),
           });
@@ -3642,6 +3707,7 @@ export class CuaRunner {
       if (task?.pendingEffect && !task.completed && !signal.aborted) task.paused = "uncertain";
       if (task && (["pointer", "keyboard", "click", "pointer_timeout", "target_changed", "unverified_target"].includes(signal.reason) ||
           work && ["uncertain_effect", "stale_stream", "stale_observation", "display_changed"].includes(signal.reason) ||
+          signal.reason === "uncertain_effect" && task.lastEdit ||
           signal.reason === "preview_rejected" && this.partialTypedText)) {
         task.paused = task.submitted ? "uncertain" : "takeover";
       }

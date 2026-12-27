@@ -81,6 +81,30 @@ function call(ordinal = 1, task: "click" | "type" | "confirm" | "delete" = "clic
 
 const hold = { ordinal: 1, id: "hold", name: "hold", args: { x: 100, y: 100, keys: ["shift"] } };
 
+it("consumes only the clarification read by the accepted decision", async () => {
+  const d = new DuplexCua();
+  d.capture();
+  const progress = { goal: "点击按钮", steering: "左边那个" };
+  const dispatch = vi.fn(async () => ({ type: "command.result", commandId: "click", status: "ok" } as const));
+  const nextTurn = vi.fn(async (request: CuaTurnRequest) => {
+    const first = !request.previousInteractionId;
+    expect(request.promptMetadata).toContain(first ? "左边那个" : "右边那个");
+    if (first) progress.steering = "右边那个";
+    return { interactionId: first ? "left" : "right", calls: [
+      { id: "click", name: "click", args: { x: first ? 100 : 900, y: 300, done: true } },
+    ] };
+  });
+  const runner = new CuaRunner({ fence: d.desktop.fence, adapter: { modelName: "offline", nextTurn },
+    callbacks: { dispatchAndAwaitResult: dispatch, dispatchConfirmAndAwaitDecision: vi.fn() } });
+  const outcome = await runner.run({ goal: progress.goal, progress });
+  expect(outcome.status).toBe("ok");
+  expect(nextTurn).toHaveBeenCalledTimes(2);
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    action: expect.objectContaining({ point: { x: 900, y: 300 } }),
+  }));
+  expect(progress.steering).toBeUndefined();
+});
+
 function deliver(d: DuplexCua, frame = d.capture()) {
   expect(d.offerFrame(frame, d.attempt)).toBe(true);
   expect(d.receive(frame.frameId, d.attempt)).toBe(true);

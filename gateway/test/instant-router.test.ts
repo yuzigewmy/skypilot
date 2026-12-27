@@ -153,6 +153,30 @@ describe("InstantRouter", () => {
     }
   });
 
+  it.each([
+    "只做第一项", "改成只做第一项", "只处理前两项", "只保留第 1、3 项，不要发送",
+    "左边那个", "右上角那个。", "按日期排", "格式改成表格", "后面只要结论", "再加上单位",
+    "剩下的按日期排，每项一行", "后面每项单独一行，再加上日期", "only include item 1", "also include the date",
+    "只做第三题", "只保留第 1、3 题", "只做 1、3", "只选第一项", "只勾选前两项",
+  ])("binds a standalone refinement to the current task: %s", text => {
+    expect(classifyTaskInterjection(text)).toBe("steer");
+  });
+
+  it.each([
+    "只做第一项可以吗？", "只做第一项，然后打开浏览器", "按日期排序后打开文稿", "左边那个是什么",
+    "左边那个，点击它", "格式改成表格会怎样", "再加上单位吗", "后面只要结论还是全文", "算了，换成查天气",
+    "后面每项单独一行，打开地图", "only include item 1?", "also include the date and open Maps",
+    "格式改成表格会不会更好", "后面每项单独一行好不好", "格式改成了表格", "再加上单位，点击提交", "只写一封新的邮件",
+  ])("keeps questions and separate commands out of task refinements: %s", text => {
+    expect(classifyTaskInterjection(text)).toBeUndefined();
+  });
+
+  it("distinguishes a switch from a stop and preserves a standalone sort", () => {
+    expect(resolveInputDisposition("算了，换成查天气")).toBe("steer");
+    expect(resolveInputDisposition("算了")).toBe("stop");
+    expect(isDesktopActionRequest("按日期排序")).toBe(true);
+  });
+
   it("leaves stops, corrections, new instructions, questions and continuations on their existing paths", () => {
     for (const text of [
       "好，先停一下", "对对对，等等", "别用谷歌浏览器", "不用了", "可以了", "不对，改成 Safari",

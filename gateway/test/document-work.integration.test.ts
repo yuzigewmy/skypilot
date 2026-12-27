@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CuaRunner, type CuaFunctionCall, type CuaTurnRequest, type DesktopTaskProgress } from "../src/cua-runner.js";
-import { createDocumentWork } from "../src/document-work.js";
+import { createDocumentWork, reviseDocumentWork } from "../src/document-work.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import type { DesktopAction } from "../src/protocol.js";
 
@@ -13,7 +13,7 @@ const open = { id: "open", name: "double_click", args: { x: 200, y: 300 } };
 const create = { id: "create", name: "hotkey", args: { keys: ["Command", "N"] } };
 const write = (text: string) => ({ id: "write", name: "type", args: { text, press_enter: false } });
 
-type Fault = "drop" | "visual" | "prefix" | "late" | "noCreate" | "staleCreate" | "template" | "timeout";
+type Fault = "drop" | "visual" | "prefix" | "late" | "noCreate" | "staleCreate" | "template" | "timeout" | "takeover" | "unreadable";
 
 function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   const fence = new CausalFrameFence();
@@ -23,6 +23,8 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   const actions: DesktopAction[] = [];
   const documents = { home: "", source: notes, A: "", B: unrelated, template: "选择模板" };
   let tab: keyof typeof documents = "home";
+  const apps = { source: "demo.editor", destination: "demo.editor" };
+  const bundleId = () => tab === "source" ? apps.source : apps.destination;
   let insert: { id: string; ref: string; text: string; offset: number } | undefined;
   const expectedRefs: (string | undefined)[] = [];
   const pendingAtDispatch: boolean[] = [];
@@ -70,9 +72,10 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
           return { ...result, document: { ...document, empty: !documents[tab] } };
         }
         if (action.kind === "inspect") return {
-          ...result, axSnapshot: 'TREE:\nAXWindow "Editor"',
+          ...result, axSnapshot: 'TREE:\nAXWindow "Editor"' + (fault !== "unreadable" && (tab === "A" || tab === "B")
+            ? `\nAXTextArea "正文" value="${documents[tab]}" [focused] @(300,400)` : ""),
           axControls: { frameId, displayGeneration: 1, activeDisplayId: 1,
-            bundleId: "demo.editor", lineageId: "one-window", controls: [] },
+            bundleId: bundleId(), lineageId: "one-window", controls: [] },
         };
         if (action.kind === "double_click") {
           tab = "source";
@@ -97,6 +100,12 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
           insert = { id: result.commandId, ref: tab, text: action.text, offset: documents[tab].length };
           if (fault !== "drop") documents[tab] += fault === "prefix" && !insert.offset
             ? action.text.slice(0, 2) : action.text;
+          if (fault === "takeover" && !insert.offset) {
+            const nack = { type: "input.nack", revision: 1, scope: "click", latestValidFrameId: frameId + 1,
+              observedAtNtpMs: frameId * 50 + 5 } as const;
+            fence.recordNack(nack);
+            runner.notifyNack(nack);
+          }
         }
         const actionCompletedAtNtpMs = frameId * 50 + 10;
         if (fault !== "late" || action.kind !== "type") capture();
@@ -108,7 +117,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   function capture() {
     const frame = {
       frameId: ++frameId, captureNtpMs: frameId * 50, displayGeneration: 1, activeDisplayId: 1,
-      frontmostBundleId: "demo.editor", widthPx: 1440, heightPx: 900,
+      frontmostBundleId: bundleId(), widthPx: 1440, heightPx: 900,
       jpegBase64: Buffer.from(tab + "/" + documents[tab]).toString("base64"),
     };
     fence.recordFrame(frame);
@@ -116,9 +125,9 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   }
   capture();
   return {
-    progress, requests, onOperation, actions, documents, expectedRefs, pendingAtDispatch, capture, updatePreview,
+    progress, requests, onOperation, actions, documents, apps, expectedRefs, pendingAtDispatch, capture, updatePreview,
     onRequest(fn: (request: CuaTurnRequest) => void) { whileThinking = fn; },
-    switchTab() { tab = "B"; capture(); },
+    switchTab(next: keyof typeof documents = "B") { tab = next; capture(); },
     run(plan: (CuaFunctionCall | CuaFunctionCall[])[], maxSteps?: number) {
       script = [...plan];
       return runner.run({ goal: progress.goal, progress, maxSteps, onOperation, allowPointerRecovery: !!pointerAt });
@@ -150,15 +159,40 @@ describe("document delivery baseline without a work context", () => {
     expect(result.receipt?.kind).toBe("paused");
   });
 
-  it("observes where a resumed write goes after a tab change in the same window", async () => {
+  it("pauses before a resumed write when the focused field changed in the same window", async () => {
     const d = desktop();
     const pause = await d.run([open, create, write(first)], 3);
     expect(pause.receipt?.kind).toBe("paused");
     d.switchTab();
     const resumed = await d.run([write(second)]);
-    expect(resumed.status).toBe("ok");
+    expect(resumed.receipt?.kind).toBe("paused");
     expect(d.documents.A).toBe(first);
-    expect(d.documents.B).toBe(unrelated + second);
+    expect(d.documents.B).toBe(unrelated);
+    expect(d.expectedRefs).toEqual(["A"]);
+  });
+
+  it("does not replay an ordinary edit when the original field cannot be read back", async () => {
+    const d = desktop("unreadable");
+    await d.run([open, create, write(first)], 3);
+    const resumed = await d.run([write(first)]);
+    expect(resumed.receipt?.kind).toBe("paused");
+    expect(d.documents.A).toBe(first);
+    expect(d.expectedRefs).toEqual([undefined]);
+  });
+
+  it.each(["before", "during"])("pauses an ordinary edit on a same-title tab switch %s the resumed decision", async when => {
+    const d = desktop();
+    d.progress.goal = "输入第一项，然后输入第二项";
+    await d.run([open, create, write(first)], 3);
+    d.documents.B = first;
+    if (when === "before") d.switchTab("B");
+    else d.onRequest(() => d.switchTab("B"));
+    const resumed = await d.run([write(second)]);
+    expect(d.documents.B).toBe(first);
+    expect(d.documents.A).toBe(first);
+    expect(resumed.receipt?.kind).toBe("paused");
+    expect(d.expectedRefs).toEqual(["A"]);
+    expect(d.actions.filter(a => a.kind === "type")).toHaveLength(1);
   });
 
   it("resumes in the original tab without duplicating or changing unrelated text", async () => {
@@ -166,6 +200,7 @@ describe("document delivery baseline without a work context", () => {
     await d.run([open, create, write(first)], 3);
     const result = await d.run([write(second)]);
     expect(result.status).toBe("ok");
+    expect(d.expectedRefs).toEqual(["A", "A"]);
     expect(d.documents).toEqual({ home: "", source: notes, A: first + second, B: unrelated, template: "选择模板" });
   });
 });
@@ -198,11 +233,14 @@ it("verifies the overall goal without using document probes when no deliverable 
 
 it("keeps ordinary field entry on its single non-submitting turn", async () => {
   const d = desktop();
+  d.switchTab("A");
   d.progress.goal = "只填上海，不敲回车";
   await d.run([{ id: "type", name: "type", args: { text: "上海", press_enter: false, done: true } }]);
   expect(d.actions.filter(a => a.kind !== "inspect")).toMatchObject([{ kind: "type", text: "上海", pressEnter: false }]);
   expect(d.requests).toHaveLength(1);
   expect(d.requests[0]?.workContext).toBeUndefined();
+  expect(d.expectedRefs).toEqual([undefined]);
+  expect(d.actions.some(a => a.kind === "inspect" && a.localOnly)).toBe(false);
 });
 
 it("keeps informational questions out of document mode", async () => {
@@ -473,6 +511,58 @@ describe("verified document delivery", () => {
     expect(d.expectedRefs).toEqual([]);
   });
 
+  it.each(["before", "during"])("checks the source ref after a same-title switch %s the resumed creation", async when => {
+    const d = workDesktop();
+    await d.run([open, [materials, readItem("A", first)]], 2);
+    d.documents.B = notes;
+    if (when === "before") d.switchTab();
+    else d.onRequest(() => d.switchTab());
+    const resumed = await d.run([[step({ op: "create" }), create], append(first)]);
+    expect(resumed.receipt?.kind).toBe("paused");
+    expect(d.progress.work?.source.ref).toBe("source");
+    expect(d.actions.filter(a => a.kind === "hotkey" || a.kind === "type")).toEqual([]);
+    expect(d.documents.B).toBe(notes);
+  });
+
+  it("resumeAfterUncertainWrite checks the original document after takeover, even when another tab has identical text", async () => {
+    const d = workDesktop("takeover");
+    await d.run([...prepare, append(first)]);
+    const pending = d.progress.work?.pending;
+    expect(d.progress.paused).toBe("takeover");
+    expect(pending?.kind).toBe("write");
+    d.documents.B = first;
+    d.switchTab();
+    const wrong = await d.run([append(first)]);
+    expect(wrong.receipt?.kind).toBe("paused");
+    expect(d.progress.work?.pending).toBe(pending);
+    expect(d.progress.work?.verified).toEqual([]);
+    d.switchTab("A");
+    const result = await d.run([toSource, [readItem("B", second), toTarget], append(second)]);
+    expect(result.receipt?.kind).toBe("success");
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A", "B"]);
+    expect(d.actions.filter(a => a.kind === "hotkey")).toHaveLength(1);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(d.documents.A).toBe(first + second);
+    expect(d.documents.B).toBe(first);
+  });
+
+  it.each(["item", "paragraph", "prefix"])("resumes at the verified end after the editor finishes a delayed %s", async mode => {
+    const d = workDesktop("prefix");
+    const paragraph = first + "\n";
+    const draft = mode === "paragraph" ? paragraph + second : first;
+    const select = step({ ...materials.args, selectedIds: ["A"] });
+    const read = step({ ...readItem("A", draft).args, draft });
+    await d.run([open, [select, read, step({ op: "create" }), create], append(mode === "paragraph" ? paragraph : first)], 3);
+    expect(d.progress.work?.current?.offset).toBe(2);
+    d.documents.A = mode === "paragraph" ? paragraph : mode === "prefix" ? first.slice(0, 4) : first;
+    d.capture();
+    const resumed = await d.run([append(draft.slice(d.documents.A.length) || draft)]);
+    expect(resumed.receipt?.kind).toBe("success");
+    expect(d.documents.A).toBe(draft);
+    expect(d.expectedRefs).toEqual(mode === "item" ? ["A"] : ["A", "A"]);
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A"]);
+  });
+
   it("accepts only the untyped suffix after reading back a partial insert", async () => {
     const d = workDesktop("prefix");
     await d.run([...prepare, append(first), append(first.slice(2))]);
@@ -521,11 +611,61 @@ describe("verified document delivery", () => {
 
   it("returns to the output after confirming a selection on the source", async () => {
     const d = workDesktop();
+    await d.run([...prepare, append(first)], 3);
+    reviseDocumentWork(d.progress.work!, "只做第一项");
     const select = step({ op: "source", location: "纪要", selectedIds: ["A"] });
-    const result = await d.run([...prepare, append(first), toSource, select, toTarget]);
+    const result = await d.run([toSource, select, toTarget]);
     expect(result.receipt?.kind).toBe("success");
     expect(d.actions.filter(a => a.kind === "click")).toHaveLength(2);
     expect(d.documents.A).toBe(first);
+  });
+
+  it("keeps verified entries when the user narrows the first three items to one across applications", async () => {
+    const d = workDesktop();
+    d.apps.source = "demo.reader";
+    const items = ["东区", "南区", "西区"];
+    d.documents.source = "东区 18，南区 21，西区 15";
+    d.progress.goal = "把统计资料整理到新文档，先做前三项";
+    d.progress.work = createDocumentWork({ source: "统计资料", destination: "分区统计" });
+    const inventory = step({ op: "source", location: "统计表", items, selectedIds: items });
+    const read = step({ op: "read", location: "统计表", item: "东区", facts: "18" });
+    await d.run([open, [inventory, read, step({ op: "create" }), create], append("东区 18")], 3);
+    expect(d.progress.work.verified.map(v => v.item)).toEqual(["东区"]);
+    const correction = "只做第一项";
+    d.onRequest(() => {
+      reviseDocumentWork(d.progress.work!, correction);
+      d.progress.steering = correction;
+    });
+    const select = step({ ...inventory.args, selectedIds: ["东区"] });
+    const resumed = await d.run([append("南区 21"), toSource, select, toTarget, append("西区 15")]);
+    expect(resumed.receipt?.kind).toBe("success");
+    expect(d.requests.at(-1)?.workContext).toContain("东区");
+    expect(d.progress.work.scope.selectedIds).toEqual(["东区"]);
+    expect(d.progress.work.verified.map(v => v.item)).toEqual(["东区"]);
+    expect(d.actions.filter(a => a.kind === "hotkey")).toHaveLength(1);
+    expect(d.expectedRefs).toEqual(["A"]);
+    expect(d.documents.A).toBe("东区 18");
+    expect(d.documents.source).toBe("东区 18，南区 21，西区 15");
+  });
+
+  it("keeps a format correction on the next meeting item after the old response and a pause", async () => {
+    const d = workDesktop();
+    const edit = "后面每项单独一行，再加上日期";
+    await d.run([...prepare, append(first), toSource, [readItem("B", second), toTarget]], 5);
+    d.onRequest(() => {
+      reviseDocumentWork(d.progress.work!, edit);
+      d.progress.steering = edit;
+    });
+    await d.run([append(second)], 2);
+    expect(d.documents.A).toBe(first);
+    expect(d.progress.steering).toBeUndefined();
+    const revised = "\n许宁  复核  日期未定";
+    const resumed = await d.run([append(revised)]);
+    expect(d.requests.at(-1)?.workContext).toContain(edit);
+    expect(resumed.receipt?.kind).toBe("success");
+    expect(d.documents.A).toBe(first + revised);
+    expect(d.documents.source).toBe(notes);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
   });
 
   it("uses the visible text of a custom editor without claiming native verification", async () => {

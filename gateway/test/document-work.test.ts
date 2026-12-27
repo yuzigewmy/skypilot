@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  canWriteDocument, createDocumentWork, nextWorkStep, recordWorkStep, verifyDocumentAction,
-  workReceipt, reviseDocumentWork, type DocumentWork,
+  canWriteDocument, createDocumentWork, nextWorkStep, recordWorkStep, recheckDocumentWrite, verifyDocumentAction,
+  workContext, workReceipt, reviseDocumentWork, type DocumentWork,
 } from "../src/document-work.js";
 
 const source = { ref: "materials" };
@@ -35,6 +35,109 @@ function deliver(work: DocumentWork, item: string) {
 }
 
 describe("document work scoped to a single request", () => {
+  it("keeps the outstanding source items until the user changes the scope", () => {
+    const w = fixture();
+    const items = [first, "甲/2", third];
+    recordWorkStep(w, { op: "source", location: "甲", items, page: 3, pageComplete: true, endEvidence: "结束" }, source);
+    deliver(w, first);
+    recordWorkStep(w, { op: "source", location: "甲", selectedIds: [first] }, source);
+    expect(w.scope.selectedIds).toBeUndefined();
+    expect(workReceipt(w)).toMatchObject({ kind: "paused", text: expect.stringContaining("甲/2") });
+    expect(workReceipt(w).text).toContain(third);
+    expect(reviseDocumentWork(w, "只做第一项")).toBe(true);
+    recordWorkStep(w, { op: "source", location: "甲", selectedIds: [first] }, source);
+    recordWorkStep(w, { op: "source", location: "甲", selectedIds: items }, source);
+    expect(w.scope.selectedIds).toEqual([first]);
+    expect(workReceipt(w).kind).toBe("success");
+  });
+
+  it("accepts a user selection after an initial inventory and before writing", () => {
+    const w = fixture();
+    recordWorkStep(w, { op: "source", location: "乙", items: [third], selectedIds: [third] }, source);
+    expect(nextWorkStep(w)).toContain(third);
+  });
+
+  it.each([
+    ["只做第一项", [first]],
+    ["只做前两项", [first, "甲/2"]],
+    ["只保留第 1、3 项", [first, third]],
+    ["只做第三题", [third]],
+    ["只做后两项", ["甲/2", third]],
+    ["只做 1、3", [first, third]],
+    ["only do item 3", [third]],
+  ] as const)("rejects stale or misidentified selections after %s", (edit, selected) => {
+    const items = [first, "甲/2", third];
+    const w = fixture(items);
+    recordWorkStep(w, { op: "source", location: "甲", items }, source);
+    deliver(w, first);
+    expect(reviseDocumentWork(w, edit)).toBe(true);
+    const others = selected[0] === first ? items.slice(1) : items;
+    for (const selectedIds of [items, others.slice(0, selected.length)]) {
+      recordWorkStep(w, { op: "source", location: "甲", selectedIds }, source);
+      expect(w.scope.reselect).toBe(edit);
+      expect(workReceipt(w).kind).toBe("paused");
+    }
+    recordWorkStep(w, { op: "source", location: "甲", selectedIds: [...selected] }, source);
+    expect(w.scope.reselect).toBeUndefined();
+    expect(w.scope.selectedIds).toEqual(selected);
+    expect(w.verified.map(v => v.item)).toEqual([first]);
+  });
+
+  it("checks the original ordered selection without a complete inventory", () => {
+    const w = createDocumentWork({ source: "资料", destination: "摘要" });
+    const select = (selectedIds: string[]) => recordWorkStep(w, { op: "source", location: "页一", selectedIds }, source);
+    select([first, "甲/2", third]);
+    reviseDocumentWork(w, "只做第一项");
+    select(["甲/2"]);
+    expect(w.scope.reselect).toBe("只做第一项");
+    select([first]);
+    expect(w.scope.selectedIds).toEqual([first]);
+    reviseDocumentWork(w, "只做前两项");
+    select([first, first]);
+    expect(w.scope.reselect).toBe("只做前两项");
+  });
+
+  it("preserves additive format requirements after the model has consumed both corrections", () => {
+    const w = fixture([first, third]);
+    reviseDocumentWork(w, "格式改成表格");
+    reviseDocumentWork(w, "再加上单位");
+    deliver(w, first);
+    const context = workContext(w, "汇总各项数量", source);
+    expect(context).toContain("格式改成表格");
+    expect(context).toContain("再加上单位");
+  });
+
+  it("never credits a late suffix from an excluded item to a new item with the same text", () => {
+    const w = fixture([first, third]);
+    read(w, first, "甲 周三");
+    write(w, "甲 周三");
+    verifyDocumentAction(w, { ...target, commandId: "input", writeMatch: "prefix", prefixLength: 2 });
+    reviseDocumentWork(w, "只做第三项");
+    recordWorkStep(w, { op: "source", location: "乙", selectedIds: [third] }, source);
+    read(w, third, "周三");
+    expect(recheckDocumentWrite(w, { ...target, writeMatch: "full" })).toBe(false);
+    expect(w.current).toMatchObject({ item: third, offset: 0 });
+    expect(w.verified).toEqual([]);
+  });
+
+  it("retains a later format instruction while verifying a prefix and reading the next item", () => {
+    const w = fixture([first, third]);
+    read(w, first);
+    write(w, "林青，周三");
+    const format = "剩下的按日期排，每项一行";
+    expect(reviseDocumentWork(w, format)).toBe(true);
+    verifyDocumentAction(w, { ...target, commandId: "input", writeMatch: "prefix", prefixLength: 2 });
+    expect(canWriteDocument(w, "，周三", target)).toBe(false);
+    read(w, first, "周三 林青");
+    expect(canWriteDocument(w, "周三 林青", target)).toBe(false);
+    read(w, first, "林青 周三\n");
+    write(w, " 周三\n", "rest");
+    verifyDocumentAction(w, { ...target, commandId: "rest", writeMatch: "full" });
+    expect(w.verified.map(v => v.item)).toEqual([first]);
+    expect(workContext(w, "生成行动清单", source)).toContain(format);
+    expect(nextWorkStep(w)).toContain(third);
+  });
+
   it("revises an unwritten draft in place, then accepts a smaller user selection only on the source", () => {
     const w = fixture([first, third]);
     read(w, first, "初稿，周三");
@@ -106,6 +209,8 @@ describe("document work scoped to a single request", () => {
     reviseDocumentWork(w, "只做第三项");
     verifyDocumentAction(w, { ...target, commandId: "input", writeMatch: "full" });
     expect(workReceipt(w).kind).toBe("paused");
+    recordWorkStep(w, { op: "source", location: "甲", selectedIds: [first] }, source);
+    expect(w.scope.reselect).toBe("只做第三项");
     recordWorkStep(w, { op: "source", location: "乙", selectedIds: [third] }, source);
     deliver(w, third);
     expect(w.verified.map(v => v.item)).toEqual([first, third]);
@@ -181,6 +286,7 @@ describe("document work scoped to a single request", () => {
     verifyDocumentAction(w, { ...after, writeMatch: "mismatch" });
     recordWorkStep(w, { op: "observe", item: first, visibleText: "库存 −2" }, after);
     expect(workReceipt(w).kind).toBe("paused");
+    expect(workReceipt(w).text).toContain(first);
     expect(w.pending?.commandId).toBe("input");
   });
 

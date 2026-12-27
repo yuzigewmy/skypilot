@@ -1,7 +1,7 @@
 import type { DesktopTaskProgress } from "./cua-runner.js";
 import type { DesktopAction } from "./protocol.js";
 import type { RecordedFrame } from "./frame-fence.js";
-import { extractCompletedLeadingClause } from "./instant-router.js";
+import { classifyTaskRefinement, extractCompletedLeadingClause } from "./instant-router.js";
 import { canonicalApplicationName } from "./macos-open.js";
 
 const stepLimit = /(?:(?:最多|至多|(?:不要|不能|请勿|别|不)超过|限制在|上限(?:是|为)?)\s*(?:执行|运行|操作|进行|走)?|(?:只|仅)?(?:执行|运行|操作|进行))\s*(\d+|[一二两三四五六七八九十]+)\s*(?:轮|步)|\b(?:at most|no more than|up to|within|(?:a )?max(?:imum)?(?: of)?|limit(?:ed)? to|only)\s+(\d+)\s+(?:turns?|steps?|rounds?)\b/iu;
@@ -61,8 +61,7 @@ export function requiresGoalVerification(goal: string, openedApp?: string | true
 
 export function canFinishGoal(task: DesktopTaskProgress, effect: "action" | "verified" | "unknown", openedApp?: string | true): boolean {
   if (effect === "unknown" || task.remaining?.length) return false;
-  const count = selectionCount(task.goal);
-  if (count && task.verifiedItems?.size !== count) return false;
+  if (selectionCount(task.goal) && !selectionComplete(task)) return false;
   return effect === "verified" || !requiresGoalVerification(task.goal, openedApp);
 }
 
@@ -70,6 +69,7 @@ export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): st
   return [
     includeGoal && "Full goal: " + task.goal,
     task.currentStep && task.currentStep !== task.goal && "Current step: " + task.currentStep,
+    task.scope && "Updated scope: " + task.scope.instruction,
     task.lastVerified && "Last verified: " + task.lastVerified,
     !!task.remaining?.length && "Remaining: " + task.remaining.join(" / "),
     task.pendingEffect && "Confirm the previous commit using goal_step before acting. Expected: " + (task.pendingEffect.expected ?? "visible confirmation"),
@@ -92,24 +92,77 @@ function selectionCount(goal: string): number | undefined {
   return /勾选|点选|选中|选择|选项|\b(?:select|check|options?)\b/iu.test(goal) ? requestedItems(goal) : undefined;
 }
 
+function selectionId(task: DesktopTaskProgress, key: string): string {
+  return (task.target?.lineageId ?? task.target?.bundleId ?? "") + ":" + key;
+}
+
+function selectionComplete(task: DesktopTaskProgress): boolean {
+  const total = task.scope?.total ?? selectionCount(task.goal);
+  const keys = task.scope?.keys;
+  return !!task.verifiedItems && task.verifiedItems.size === total && (!keys || keys.length === total && keys.every(k => task.verifiedItems!.has(k)));
+}
+
+export function requestedScope(input: string) {
+  const change = input.split("\n").reverse().find(line => classifyTaskRefinement(line) === "scope");
+  const match = change?.match(/(第|前|最后|后|item|section)?\s*([\d一二两三四五六七八九十]+(?:\s*[、,，]\s*[\d一二两三四五六七八九十]+)*)/iu);
+  if (!change || !match) return;
+  const numbers = match[2]!.split(/\s*[、,，]\s*/u).map(count);
+  const first = match[1] === "前" || !match[1] && numbers.length === 1;
+  const last = match[1] === "后" || match[1] === "最后";
+  const total = first || last ? numbers[0]! : numbers.length;
+  return { instruction: change, total, numbers, first, last };
+}
+
+export function recheckSelection(task: DesktopTaskProgress, snapshot: string): void {
+  const items = task.verifiedItems;
+  if (!items?.size) return;
+  const previous = items.size;
+  for (const [key, selected] of selectionStates(snapshot)) {
+    if (!selected) items.delete(selectionId(task, key));
+  }
+  if (items.size !== previous) updateSelection(task, task.scope?.total ?? selectionCount(task.goal)!);
+}
+
+// The user alone can narrow an established scope. Keep the original request and verified facts intact.
+export function applyGoalScope(task: DesktopTaskProgress, input: string, snapshot?: string): boolean {
+  const scope = requestedScope(input);
+  if (!scope) return false;
+  const { instruction, total, numbers, first, last } = scope;
+  task.scope = { instruction, total };
+  if (!selectionCount(task.goal) || !snapshot) return false;
+  const keys = [...selectionStates(snapshot).keys()].map(key => selectionId(task, key));
+  task.scope.keys = first ? keys.slice(0, total) : last ? keys.slice(-total) : keys.filter((_, i) => numbers.includes(i + 1));
+  return updateSelection(task, total) && !task.pendingEffect;
+}
+
 export function readSelection(task: DesktopTaskProgress, before: string, after: string): boolean | undefined {
-  const total = selectionCount(task.goal);
-  if (!total) return;
+  const quantity = selectionCount(task.goal);
+  if (!quantity) return;
+  const total = task.scope?.total ?? quantity;
   const prior = selectionStates(before);
   const items = task.verifiedItems ?? new Set<string>();
   let changed = false;
   for (const [key, selected] of selectionStates(after)) {
     if (prior.get(key) !== !selected) continue;
-    const id = (task.target?.lineageId ?? task.target?.bundleId ?? "") + ":" + key;
+    const id = selectionId(task, key);
     if (selected) items.add(id);
     else items.delete(id);
     changed = true;
   }
   if (!changed) return;
   task.verifiedItems = items;
+  return updateSelection(task, total);
+}
+
+function updateSelection(task: DesktopTaskProgress, total: number): boolean {
+  const items = task.verifiedItems ?? new Set<string>();
   task.lastVerified = `已选中 ${items.size}/${total} 项`;
   if (items.size !== total) {
     task.remaining = [items.size < total ? `还需选中 ${total - items.size} 项` : "选中数量超过要求"];
+    return false;
+  }
+  if (!selectionComplete(task)) {
+    task.remaining = ["请核对最新指定的选项"];
     return false;
   }
   const steps = outcomes(task.goal);
@@ -132,8 +185,9 @@ function matchesFinalTarget(task: DesktopTaskProgress, evidence: string, action:
   const steps = outcomes(task.goal);
   const last = steps.at(-1) ?? "";
   if (/滚动|向[上下]滚|\bscroll\b/iu.test(last) && action !== "scroll") return false;
-  const count = requestedItems(last);
-  if (count && requestedItems(evidence) !== count) return false;
+  const requested = requestedItems(last);
+  const total = requested && (task.scope?.total ?? requested);
+  if (total && total > 1 && requestedItems(evidence) !== total) return false;
   if (/导出|\bexport\b/iu.test(last) &&
       !/已导出|导出.{0,12}(?:完成|成功)|\b(?:exported|export complete)\b|\.[a-z0-9]{2,5}\b/iu.test(evidence)) return false;
   const identified = task.lastVerified?.match(/^([^：:]+)[：:]\s*(.+)/u);
@@ -168,8 +222,7 @@ export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, u
   const evidence = typeof args.evidence === "string" && args.evidence.trim();
   if (!evidence || view.matchedLabel !== evidence && view.before?.includes(evidence)) return false;
   if (/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence)) return false;
-  const total = selectionCount(task.goal);
-  if (!task.pendingEffect && total && task.verifiedItems?.size !== total) return false;
+  if (!task.pendingEffect && selectionCount(task.goal) && !selectionComplete(task)) return false;
   if (/^(?:倒计时|countdown|time left)?\s*\d+(?::\d+)*(?:秒|s)?$/iu.test(evidence)) return false;
   if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
   const changed = view.changed;

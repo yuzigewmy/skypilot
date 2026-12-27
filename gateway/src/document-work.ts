@@ -1,5 +1,7 @@
 import { z } from "zod";
 import type { TaskReceipt } from "./cua-runner.js";
+import { requestedScope } from "./goal-progress.js";
+import { classifyTaskRefinement } from "./instant-router.js";
 
 type Evidence = "native" | "visual" | "partial";
 type Item = { item: string; location: string };
@@ -9,8 +11,8 @@ export interface DocumentWork {
   awaitingInput?: boolean;
   source: { description: string; ref?: string; bundleId?: string; location?: string };
   destination: { description: string; ref?: string; bundleId?: string; tail?: string;
-    lastWrite?: { commandId: string; prefixLength?: number }; recheck?: boolean };
-  scope: { reselect?: string; items: string[]; selectedIds?: string[]; pages: number[]; pageCount?: number; endEvidence?: string };
+    lastWrite?: { commandId: string; prefix?: { item: string; text: string; length: number } }; recheck?: boolean };
+  scope: { reselect?: string; format?: string[]; items: string[]; selectedIds?: string[]; pages: number[]; pageCount?: number; endEvidence?: string };
   current?: Reading & { offset: number; revise?: boolean; evidence?: Evidence };
   pending?: { commandId: string; frameId?: number } & (
     { kind: "create"; beforeRef: string; revision?: number } | { kind: "write"; text: string; mismatch?: boolean }
@@ -56,21 +58,34 @@ export function createDocumentWork({ source, destination }: { source: string; de
 
 // Only a user interjection may replace an established selection.
 export function reviseDocumentWork(work: DocumentWork, text: string): boolean {
-  const narrow = /^(?:只(?:做|写|整理|保留|处理|要)\s*(?:第|前|后|最后|[0-9])|only (?:do|include|write) (?:item|section|the |\d))/i.test(text);
-  const format = /^(?:(?:后面|接下来|剩下的)(?:只要|改成|不要|只写)|再加上|格式改成|also include )/i.test(text);
-  if ((!narrow && !format) || /打开|切换到|启动|停止|取消|\b(?:open|launch|stop)\b/i.test(text)) return false;
-  if (narrow) work.scope.reselect = text;
+  const change = classifyTaskRefinement(text);
+  if (!change) return false;
+  if (change === "scope") work.scope.reselect = text;
+  else work.scope.format = /^(?:再加上|also include )/i.test(text)
+    ? [...new Set([...work.scope.format ?? [], text])] : [text];
   if (work.current) {
     if (work.current.offset || work.pending?.kind === "write") {
-      if (format) work.current.revise = true;
-    } else if (narrow) work.current = undefined;
+      if (change === "format") work.current.revise = true;
+    } else if (change === "scope") work.current = undefined;
     else work.current.draft = undefined;
   }
   return true;
 }
 
-function remaining(work: DocumentWork): string | undefined {
-  return (work.scope.selectedIds ?? work.scope.items).find(id => !work.verified.some(v => v.item === id));
+function remaining(work: DocumentWork): string[] {
+  const verified = new Set(work.verified.map(v => v.item));
+  return (work.scope.selectedIds ?? work.scope.items).filter(id => !verified.has(id));
+}
+
+function matchesSelection({ scope, verified, current }: DocumentWork, ids: string[]): boolean {
+  if (!scope.reselect) return !scope.selectedIds && !verified.length && !current?.offset;
+  const request = requestedScope(scope.reselect);
+  if (!request) return true;
+  const known = scope.selectedIds && scope.selectedIds.length > scope.items.length ? scope.selectedIds : scope.items;
+  const expected = request.last ? known.slice(-request.total) : request.first ? known.slice(0, request.total)
+    : request.numbers.map(n => known[n - 1]);
+  return ids.length === request.total && new Set(ids).size === request.total &&
+    ids.every((id, i) => expected[i] ? id === expected[i] : !verified.some(v => v.item === id));
 }
 
 function withoutItemBreak(work: DocumentWork, text: string): string {
@@ -107,7 +122,7 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
     source.bundleId = observation.bundleId;
     source.location = step.location;
     scope.items = [...new Set([...scope.items, ...step.items ?? []])];
-    if (step.selectedIds?.length && (!scope.selectedIds || scope.reselect)) {
+    if (step.selectedIds?.length && matchesSelection(work, step.selectedIds)) {
       if (current && !step.selectedIds.includes(current.item)) work.current = undefined;
       scope.selectedIds = step.selectedIds;
       delete scope.reselect;
@@ -132,7 +147,7 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
     return;
   }
   if (!scope.items.includes(step.item)) scope.items.push(step.item);
-  if (remaining(work) !== step.item) return;
+  if (remaining(work)[0] !== step.item) return;
   source.location = step.location;
   work.current = {
     item: step.item, location: step.location, offset: 0, missing: step.missing, draft: step.draft,
@@ -188,15 +203,39 @@ export function verifyDocumentAction(
     else return;
   } else if (writeMatch !== "full") return;
 
-  const written = writeMatch === "prefix" ? text.slice(0, prefixLength) : text;
+  recordWrite(work, commandId, text, evidence, prefixLength);
+}
+
+function recordWrite(work: DocumentWork, commandId: string, text: string, evidence: Evidence, prefixLength?: number, previous = 0) {
+  const { destination } = work;
+  const current = work.current!;
+  const written = text.slice(0, prefixLength);
   destination.tail = (evidence === "native" ? written : withoutItemBreak(work, visualText(written))).slice(-32);
-  current.offset += written.length;
+  current.offset += written.length - previous;
   if (!current.evidence || current.evidence === "native" || evidence === "partial") current.evidence = evidence;
-  destination.lastWrite = { commandId, prefixLength };
+  destination.lastWrite = { commandId, ...(prefixLength && { prefix: { item: current.item, text, length: prefixLength } }) };
   work.pending = undefined;
   if (current.draft && current.offset < current.draft.length) return;
   work.verified.push({ item: current.item, location: current.location, evidence: current.evidence });
   work.current = undefined;
+}
+
+// A delayed insertion can advance the same command while the user has control.
+export function recheckDocumentWrite(work: DocumentWork, observation: WorkObservation): boolean {
+  const { destination, current } = work;
+  const { writeMatch, prefixLength } = observation;
+  const { commandId, prefix } = destination.lastWrite!;
+  if (observation.ref !== destination.ref || observation.empty || writeMatch === "mismatch") return false;
+  destination.recheck = !writeMatch;
+  if (!writeMatch) return true;
+  if (!prefix) return writeMatch === "full";
+  const end = writeMatch === "full" ? prefix.text.length : prefixLength;
+  if (!end || end < prefix.length) return false;
+  if (end === prefix.length) return true;
+  if (!observation.bodyFocused || current?.item !== prefix.item ||
+      !current.draft?.startsWith(prefix.text.slice(prefix.length, end), current.offset)) return false;
+  recordWrite(work, commandId, prefix.text, "native", prefixLength, prefix.length);
+  return true;
 }
 
 export function nextWorkStep(work: DocumentWork): string {
@@ -210,7 +249,7 @@ export function nextWorkStep(work: DocumentWork): string {
   if (current?.revise) return "请保留已写内容，按新要求重新拟定本项草稿";
   if (current?.missing) return `请补读${current.location}，缺少${current.missing}`;
   if (current) return `继续写入${current.item}`;
-  const next = remaining(work);
+  const [next] = remaining(work);
   if (next) return `请读取${next}`;
   if (!scope.selectedIds) {
     for (let page = 1; page <= (scope.pageCount ?? 0); page++) {
@@ -224,7 +263,11 @@ export function nextWorkStep(work: DocumentWork): string {
 export function workReceipt(work: DocumentWork): TaskReceipt {
   const next = nextWorkStep(work);
   const count = work.verified.length;
-  if (next) return { kind: "paused", text: count ? `已核对 ${count} 项。${next}` : next };
+  if (next) {
+    const pending = work.scope.reselect ? [] : remaining(work);
+    const left = pending.length > 1 || pending.length && work.pending ? `待核对 ${pending.join("、")}。` : "";
+    return { kind: "paused", text: (count ? `已核对 ${count} 项。` : "") + left + next };
+  }
   if (work.verified.some(v => v.evidence === "partial")) {
     return { kind: "info", text: `共 ${count} 项，部分内容仅核对首尾，未逐字核验` };
   }

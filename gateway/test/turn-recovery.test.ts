@@ -4,7 +4,7 @@ import {
   type CuaTurnRequest, type CuaTurnResponse, type DesktopTaskProgress, type DispatchActionCallbacks,
 } from "../src/cua-runner.js";
 import { createDocumentWork, recordWorkStep, verifyDocumentAction } from "../src/document-work.js";
-import { readSelection, requiresGoalVerification, requestedItems, verifyGoalStep } from "../src/goal-progress.js";
+import { applyGoalScope, readSelection, requiresGoalVerification, requestedItems, requestedScope, verifyGoalStep } from "../src/goal-progress.js";
 import { CausalFrameFence, type RecordedFrame } from "../src/frame-fence.js";
 import type { TimingSample } from "../src/execution-timing.js";
 import { launchMacApplication, launchMacUrl } from "../src/macos-open.js";
@@ -1926,4 +1926,261 @@ it.each(["old", "new"])("retains the original submission evidence through an idl
   await tick(10);
   expect((await done).receipt?.kind).toBe(mode === "old" ? "paused" : "success");
   expect(!progress.pendingEffect).toBe(mode === "new");
+});
+
+it.each(["model", "receipt"])("lastSecondCorrectionSurvivesDone during the %s", async moment => {
+  const d = checkList(3);
+  await tick();
+  if (moment === "model") {
+    await d.advance(0);
+    d.progress.steering = "只做第一项";
+    d.turns[1]!.resolve(reply(click(65)));
+  } else {
+    d.turns[0]!.resolve(reply(click(50)));
+    await tick();
+    d.progress.steering = "只做第一项";
+    d.show(11);
+  }
+  await tick(10);
+  const revised = d.turns.at(-1)!;
+  expect(revised.promptMetadata).toContain("只做第一项");
+  expect(d.progress.steering).toBe("只做第一项");
+  expect(d.progress.verifiedItems?.size).toBe(1);
+  revised.resolve(reply());
+  await tick(10);
+  expect(d.progress.steering).toBeUndefined();
+  expect((await d.result).receipt).toMatchObject({ kind: "success", text: "已选中 1/1 项" });
+  expect(d.writes).toEqual([[10, 50]]);
+});
+
+it("applies a revised subset without treating other completed items as the requested ones", async () => {
+  const d = checkList(4);
+  await tick();
+  await d.advance(0);
+  d.progress.steering = "只保留第 1、3 项";
+  d.turns[1]!.resolve(reply(click(65)));
+  await tick(10);
+  expect(d.turns[2]!.promptMetadata).toContain("只保留第 1、3 项");
+  await d.advance(2, true);
+  expect(d.progress.steering).toBeUndefined();
+  expect(d.turns).toHaveLength(3);
+  expect((await d.result).receipt?.kind).toBe("success");
+  expect([...d.selected]).toEqual([0, 2]);
+});
+
+it("retains an unconsumed correction over a failed request and does not resend it after acknowledgement", async () => {
+  const d = desktop();
+  const progress: DesktopTaskProgress = { goal: "导出两个文件", steering: "按日期排" };
+  const run = () => d.runner.run({ goal: progress.goal, progress });
+  const first = run();
+  await tick();
+  d.turns[0]!.reject(new Error("offline"));
+  expect((await first).status).toBe("error");
+  expect(progress.steering).toBe("按日期排");
+  progress.paused = "takeover";
+  const second = run();
+  await tick();
+  expect(d.turns[1]!.promptMetadata).toContain("按日期排");
+  d.turns[1]!.resolve(reply(click(400, false)));
+  d.show(11);
+  await tick(10);
+  expect(progress.steering).toBeUndefined();
+  expect(d.turns[2]!.promptMetadata).not.toContain("User clarification for this task:");
+  d.turns[2]!.resolve(reply());
+  await second;
+});
+
+it("respects a last-second clarification when the previous write completed the document", async () => {
+  const d = documentTask();
+  d.bind();
+  d.work.scope.selectedIds = ["A"];
+  d.focus(11, destination);
+  const run = d.run(4);
+  await tick();
+  d.turns[0]!.resolve(reply(append("初稿")));
+  await tick();
+  d.progress.steering = "后面只要结论";
+  d.focus(12, { ...destination, empty: false, writeMatch: "full" });
+  await tick(10);
+  expect(d.turns[1]?.promptMetadata).toContain("后面只要结论");
+  expect(d.work.verified.map(v => v.item)).toEqual(["A"]);
+  d.turns[1]!.resolve(reply());
+  expect((await run).receipt?.kind).toBe("success");
+  expect(d.progress.steering).toBeUndefined();
+  expect(d.commands.filter(c => c.action.kind === "type")).toHaveLength(1);
+});
+
+it.each(["same", "changed", "unknown", "window", "field", "lost receipt", "point"])(
+  "resumeAfterUncertainWrite reads the field before another edit (%s)", async state => {
+    const progress: DesktopTaskProgress = { goal: "输入蓝图，然后点击下一项" };
+    let resumed = false;
+    const d = desktop({ callbacks: { async dispatchAndAwaitResult({ action, basisFrame, onUncertainEffect, onDispatched }) {
+      if (action.kind === "inspect") {
+        const value = basisFrame.frameId === 10 ? "" : resumed && state === "changed" ? "蓝" : "蓝图";
+        const field = resumed && state === "field" ? "标题" : "内容";
+        const lineageId = resumed && state === "window" ? "second" : "first";
+        return receipt({ axControls: { ...ax(basisFrame), lineageId }, axSnapshot: resumed && state === "unknown" ? "[unchanged]" :
+          'TREE:\nAXTextField "' + field + '" value="' + value + '" [focused] @(200,300)' });
+      }
+      onDispatched?.("edit");
+      if (!resumed && state === "lost receipt") {
+        onUncertainEffect?.();
+        return receipt({ status: "error" });
+      }
+      return receipt({ commandId: "edit", actionCompletedAtNtpMs: basisFrame.captureNtpMs + 1 });
+    } } });
+    const run = (maxSteps: number) => d.runner.run({ goal: progress.goal, progress, maxSteps, allowPointerRecovery: true });
+    const first = run(1);
+    await tick();
+    d.turns[0]!.resolve(reply(append("蓝图")));
+    await tick();
+    d.show(11);
+    await tick(10);
+    await first;
+    expect(progress.paused).toBeDefined();
+    progress.lastVerified = "作者：张三";
+    resumed = true;
+    d.show(12);
+    const second = run(2);
+    await tick();
+    if (d.turns[1]) {
+      expect(progress.lastVerified).toBe("作者：张三");
+      const retry = append("蓝图");
+      if (state === "point") Object.assign(retry.args, { x: 200, y: 300 });
+      d.turns[1].resolve(reply(retry, click(500)));
+      await tick();
+      d.show(13);
+      await tick(10);
+      d.turns[2]?.resolve(reply());
+    }
+    const outcome = await second;
+    expect(d.commands.filter(c => c.action.kind === "type")).toHaveLength(1);
+    if (state === "same" || state === "lost receipt" || state === "point") {
+      expect(d.writes).toEqual([[12, 500]]);
+    } else {
+      expect(d.turns).toHaveLength(1);
+      expect(d.writes).toEqual([]);
+      expect(outcome.receipt?.kind).toBe("paused");
+    }
+  });
+
+it("uses each export only after the corresponding output appears", async () => {
+  const files: string[] = [];
+  const progress: DesktopTaskProgress = { goal: "分别导出两份图表，确认全部导出完成" };
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame, action, onDispatched }) {
+    if (action.kind === "inspect") return receipt({
+      axSnapshot: "TREE:\n" + files.map(f => 'AXStaticText "' + f + '" @(430,460)').join("\n"), axControls: ax(basisFrame),
+    });
+    const id = "export-" + files.length;
+    onDispatched?.(id);
+    return receipt({ commandId: id, actionCompletedAtNtpMs: basisFrame.captureNtpMs + 1 });
+  } } });
+  const exportOne = (x: number, name: string) => [
+    call("click", { x, y: 300, intent: "导出图表", expected_result: name }),
+    waitFor({ ...until, expected: "已导出 " + name, label: name, next: "确认文件" }),
+  ];
+  const done = d.runner.run({ goal: progress.goal, progress });
+  await tick();
+  d.turns[0]!.resolve(reply(...exportOne(100, "overview.png")));
+  await tick();
+  for (const [i, file] of ["overview.png", "details.png"].entries()) {
+    d.show(11 + i * 2, { changedRect: watchRegion });
+    await tick(2500);
+    expect(d.turns).toHaveLength(i + 1);
+    expect(d.writes).toHaveLength(i + 1);
+    files.push(file);
+    d.show(12 + i * 2, { changedRect: watchRegion });
+    await tick(2500);
+    expect(d.turns).toHaveLength(i + 2);
+    d.turns[i + 1]!.resolve(reply(call("goal_step", { evidence: file, complete: i === 1,
+      remaining: i ? [] : ["导出明细"] }), ...(i ? [] : exportOne(400, "details.png"))));
+    await tick();
+  }
+  expect((await done).receipt?.kind).toBe("success");
+  expect(progress.pendingEffect).toBeUndefined();
+  expect(d.writes).toEqual([[10, 100], [12, 400]]);
+});
+
+it("checks the selected value again when a user takes over before narrowing the task", async () => {
+  const d = checkList(3, 1);
+  await tick();
+  await d.advance(0);
+  await d.result;
+  d.selected.clear();
+  d.progress.steering = "只做第一项";
+  d.show(12);
+  const resumed = d.runner.run({ goal: d.progress.goal, progress: d.progress, maxSteps: 1 });
+  await tick();
+  d.turns[1]!.resolve(reply());
+  expect((await resumed).receipt?.kind).toBe("paused");
+  expect(d.progress.verifiedItems?.size).toBe(0);
+});
+
+it.each([
+  ["只做第三题", 1, [3], false], ["只做 1、3", 2, [1, 3], false],
+  ["只保留第 1、3 项，不要发送", 2, [1, 3], false], ["只处理前两项", 2, [2], false],
+  ["只保留最后两项", 2, [2], true], ["只选后两项", 2, [2], true],
+] as const)("keeps only user-selected positions for %s", (text, total, numbers, last) => {
+  expect(requestedScope(text)).toMatchObject({ total, numbers, last });
+});
+
+it("remembers a clarification without certifying a pending effect", () => {
+  const progress: DesktopTaskProgress = { goal: "依次提交三份资料", pendingEffect: { commandId: "first", frameId: 10 } };
+  expect(applyGoalScope(progress, "只做第一项")).toBe(false);
+  expect(progress.pendingEffect?.commandId).toBe("first");
+  expect(progress.scope?.total).toBe(1);
+});
+
+it("keeps an unread format correction on a final write at the user's round limit", async () => {
+  const d = documentTask();
+  d.bind();
+  d.work.scope.selectedIds = ["A"];
+  d.focus(11, destination);
+  const run = d.run(1);
+  await tick();
+  d.turns[0]!.resolve(reply(append("初稿")));
+  await tick();
+  d.progress.steering = "格式改成表格";
+  d.focus(12, { ...destination, empty: false, writeMatch: "full" });
+  await tick();
+  expect((await run).receipt?.kind).toBe("paused");
+  expect(d.progress.steering).toBe("格式改成表格");
+  expect(d.turns).toHaveLength(1);
+});
+
+it.each(["蓝", "蓝图"])("continues the rest of a multi-step goal after a partial edit reads back %s", async value => {
+  const progress: DesktopTaskProgress = { goal: "输入蓝图，然后点击下一项" };
+  const d = desktop({ callbacks: {
+    updatePreview: vi.fn(),
+    async dispatchAndAwaitResult({ action, basisFrame, preview }) {
+      if (action.kind === "inspect") return receipt({ axControls: ax(basisFrame), axSnapshot:
+        'TREE:\nAXTextField "内容" value="' + (basisFrame.frameId === 10 ? "" : value) + '" [focused] @(200,300)' });
+      if (preview) return receipt({ status: "skipped_stale", partialTypedText: "蓝" });
+      return receipt({ actionCompletedAtNtpMs: basisFrame.captureNtpMs + 1 });
+    },
+  } });
+  const run = () => d.runner.run({ goal: progress.goal, progress, maxSteps: 2, allowPointerRecovery: true });
+  const first = run();
+  await tick();
+  const old = d.turns[0]!;
+  old.onToolPreview?.({ op: "begin", action: typed, intent: "Fill" });
+  old.onToolPreview?.({ op: "delta", action: { ...typed, text: "蓝" } });
+  old.resolve(reply(call("type", { clear_before_typing: false, press_enter: false,
+    safety_decision: { decision: "allow" }, intent: "Fill", text: "蓝图", done: true })));
+  await tick(10);
+  await first;
+  expect(progress.paused).toBe("takeover");
+  d.show(11);
+  const second = run();
+  await tick();
+  d.turns[1]?.resolve(reply(append("蓝图"), click(500)));
+  await tick();
+  d.show(12);
+  await tick(10);
+  d.turns[2]?.resolve(reply());
+  await tick();
+  await second;
+  expect(d.commands.filter(c => !c.preview && c.action.kind === "type").map(c => (c.action as { text: string }).text))
+    .toEqual(value === "蓝" ? ["图"] : []);
+  expect(d.writes).toEqual([[11, 500]]);
 });

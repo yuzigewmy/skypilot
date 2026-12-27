@@ -2310,6 +2310,63 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(live.toolResponses.flat()).toHaveLength(2);
       });
 
+      it("switchDropsOldWake even when a replacement gets only a verbal reply", async () => {
+        const model = await start("live", hit(600));
+        changed();
+        await flush();
+        say("算了，换成点击第三项");
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        await vi.advanceTimersByTimeAsync(2000);
+        await flush();
+        expect(model.mock.calls.map(([r]) => r.goal)).toEqual([goal, "点击第三项"]);
+        const commands = client.drainReceived().filter(m => m.type === "command.dispatch");
+        expect(commands).toMatchObject([{ action: { kind: "click", point: { x: 600 } } }]);
+        client.send({ type: "command.result", commandId: commands[0]!.commandId, status: "ok" });
+        await flush();
+        await vi.advanceTimersByTimeAsync(300_000);
+        await flush();
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(live.toolResponses.flat()).toMatchObject([{ id: "task", response: { status: "waiting" } }]);
+        expect(receipts()).toEqual([{ kind: "success", text: "已点击" }]);
+      });
+
+      it("pauses a waiting task until explicit continuation, keeping an unread clarification", async () => {
+        const model = await start();
+        say("暂停");
+        await flush();
+        changed();
+        await flush();
+        say("左边那个");
+        say("好的");
+        await vi.advanceTimersByTimeAsync(2000);
+        await flush();
+        expect(model).toHaveBeenCalledOnce();
+        expect(receipts()).toMatchObject([{ kind: "paused" }]);
+        say("继续");
+        await flush();
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(model.mock.calls[1]![0].promptMetadata).toContain("左边那个");
+        expect(model.mock.calls[1]![0].screenshot?.dataBase64).toBe("ready");
+        expect(live.toolResponses.flat()).toHaveLength(1);
+        say("停");
+      });
+
+      it.each(["continue", "replace"])("settles the old wait before an immediate %s on pause", async mode => {
+        const model = await start();
+        say("暂停");
+        say("继续");
+        if (mode === "replace") {
+          say("点击第三项");
+          run("new", "点击第三项");
+        }
+        await flush();
+        expect(model.mock.calls.map(([r]) => r.goal)).toEqual([goal, mode === "replace" ? "点击第三项" : goal]);
+        if (mode === "continue") expect(operations.filter(e => "stage" in e && e.stage === "task.input"))
+          .toMatchObject([{ status: "pause" }, { status: "resume" }]);
+        expect(live.toolResponses.flat()).toHaveLength(1);
+        say("停");
+      });
+
       it.each(["onClose", "onGoAway"] as const)("does not wake after an upstream %s", async close => {
         const model = await start();
         live.callbacks![close]!();
@@ -2384,7 +2441,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         say("停");
       });
 
-      it("acknowledges a dependent tool while waiting and executes it only after its prerequisite", async () => {
+      it.each(["wake", "resume", "stop", "replace"])("executes an acknowledged dependent tool only after its prerequisite (%s)", async mode => {
         const model = await start();
         model.mockResolvedValueOnce(hit(400));
         const next = "然后点击第二个结果";
@@ -2398,8 +2455,22 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         const response = await fetch(`http://127.0.0.1:${port}/v1/session/status`);
         expect(await response.json()).toMatchObject({ sessions: [{ activeToolCalls: 0, activeTask: goal }] });
         expect(model).toHaveBeenCalledOnce();
+        if (mode !== "wake") {
+          say("暂停");
+          await flush();
+        }
         changed();
         await flush();
+        if (mode === "resume") say("继续");
+        if (mode === "stop" || mode === "replace") {
+          say(mode === "stop" ? "停" : "解释这个词");
+          say("继续");
+          await vi.advanceTimersByTimeAsync(300_000);
+          await flush();
+          expect(model).toHaveBeenCalledOnce();
+          expect(live.toolResponses.flat()).toHaveLength(2);
+          return;
+        }
         await vi.advanceTimersByTimeAsync(2_000);
         await flush();
         const [first] = client.drainReceived().filter(m => m.type === "command.dispatch");
@@ -2695,6 +2766,82 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await client.waitFor("command.dispatch", m => m.op === "cancelled");
     });
 
+    it("lastSecondCorrectionSurvivesDone without losing a second unread format change", async () => {
+      let settle!: (value: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+        .mockResolvedValueOnce(hit(200));
+      const goal = "整理前三项";
+      say(goal);
+      run("first", goal);
+      await waitForCondition(() => !!settle);
+      say("只做第一项");
+      say("格式改成表格");
+      say("好的");
+      run("echo", "按最新格式整理第一项");
+      settle(hit(100));
+      await flush();
+      expect(operations.filter(e => "stage" in e && e.stage === "automation.start")).toHaveLength(1);
+      const revised = calls.mock.calls[1]![0];
+      expect(revised.promptMetadata).toMatch(/只做第一项[\s\S]*格式改成表格/);
+      expect(revised.functionResults?.[0]?.result.status).toBe("skipped_stale");
+      const actions = client.drainReceived().filter(m => m.type === "command.dispatch");
+      expect(actions).toMatchObject([{ action: { kind: "click", point: { x: 200 } } }]);
+      say("停");
+    });
+
+    it.each(["左边那个", "好的", "点击第三项"])("binds a speculative tool to the later transcript during a decision: %s", async text => {
+      let settle!: (value: CuaTurnResponse) => void;
+      const model = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+        .mockResolvedValueOnce(hit(200));
+      const goal = "点击按钮";
+      say(goal);
+      run("task", goal);
+      await waitForCondition(() => !!settle);
+      live.callbacks!.onInterrupted!();
+      run("early", "点击右侧按钮");
+      await flush();
+      expect(model).toHaveBeenCalledOnce();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      lateFinal(text);
+      settle(hit(100));
+      await flush();
+      const expected = text === "好的" ? 100 : 200;
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch"))
+        .toMatchObject([{ action: { kind: "click", point: { x: expected } } }]);
+      if (text === "左边那个") expect(model.mock.calls[1]![0].promptMetadata).toContain(text);
+      if (text === "点击第三项") expect(model.mock.calls[1]![0].goal).toBe(text);
+      say("停");
+    });
+
+    it("keeps the goal when a tool-first transcript turns out to be a refinement", async () => {
+      const called = observeRun();
+      live.callbacks!.onInterrupted!();
+      run("first", "勾选前三项");
+      lateFinal("只做第一项");
+      expect(called.mock.calls[0]![0].progress).toMatchObject({ goal: "勾选前三项", steering: "只做第一项" });
+      expect(called).toHaveBeenCalledOnce();
+    });
+
+    it("carries a completed leading action into a late spoken tail without replay", async () => {
+      const model = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+      live.callbacks!.onInterrupted!();
+      run("first", "点击第一项");
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok", actionCompletedAtNtpMs: 2010 });
+      resultFrame(2, "details");
+      await oneReceipt();
+      lateFinal("然后点击第二项");
+      await flush();
+      expect(model).toHaveBeenCalledTimes(2);
+      const next = model.mock.calls[1]![0];
+      expect(next.goal).toContain("点击第二项");
+      expect(next.screenshot?.dataBase64).toBe("details");
+      expect(next.promptMetadata).toContain("100, 300");
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch"))
+        .toMatchObject([{ action: { kind: "click", point: { x: 200 } } }]);
+      say("停");
+    });
+
     it.each(["automation", "open tool", "early", "pending", "failed", "takeover"])("lateFinalExtendsAlreadyOpenedApp (%s)", async mode => {
       const called = observeRun();
       const goal = "打开地图，然后点击第一个结果";
@@ -2892,14 +3039,14 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(called).toHaveBeenCalledTimes(1);
     });
 
-    it("waits for the final instruction on inferred tool-first document work", () => {
+    it.each([original + "，只写结论", "然后根据会议纪要写入新文档"])("waits for the final instruction on inferred tool-first document work (%s)", text => {
       const called = observeRun();
       live.callbacks!.onInterrupted!();
       run("job", original);
       const progress = called.mock.calls[0]![0].progress!;
       expect(progress.work?.awaitingInput).toBe(true);
-      say(original + "，只写结论");
-      expect(progress.goal).toBe(original + "，只写结论");
+      say(text);
+      expect(progress.goal).toBe(text);
       expect(progress.work?.awaitingInput).toBeFalsy();
     });
 
@@ -3033,6 +3180,29 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await flush();
       expect(client.drainReceived().some(m => m.type === "command.dispatch" && m.documentCheck)).toBe(false);
       expect(cua.requests.some(r => r.workContext)).toBe(false);
+    });
+
+    it("only explicit continue can recheck an uncertain document write", async () => {
+      const called = vi.spyOn(CuaRunner.prototype, "run").mockImplementationOnce(async ({ progress }) => {
+        progress!.paused = "uncertain";
+        progress!.work!.pending = { kind: "write", commandId: "written", text: "第一项" };
+        return { status: "ok", summary: "待核对", receipt: { kind: "paused", text: "待核对" },
+          stepsExecuted: 1, skippedStaleCount: 0 };
+      });
+      say(original);
+      deliver();
+      await oneReceipt();
+      say("好的");
+      run("echo", "再写一次");
+      await flush();
+      expect(called).toHaveBeenCalledOnce();
+      say("继续");
+      await flush();
+      expect(called).toHaveBeenCalledTimes(2);
+      expect(called.mock.calls[1]![0].progress).toBe(called.mock.calls[0]![0].progress);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch"))
+        .toMatchObject([{ action: { kind: "inspect" }, documentCheck: { writeCommandId: "written" } }]);
+      say("停");
     });
 
     it.each(["running", "paused", "tool-first"])("shares a rephrased document tool in the same input while %s", async phase => {
@@ -3829,7 +3999,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(live.callbacks!.hasActiveDesktopTask?.()).toBe(false);
     });
 
-    it.each(["继续", "好，继续吧", "tool echo", "stop", "new task", "context"])(
+    it.each(["继续", "好，继续吧", "tool echo", "stop", "new task", "context", "sort"])(
       "resumes a step-limited task from its confirmed progress only on request (%s)", async mode => {
         const goal = "点击第一项再点第二项，然后点击第三项";
         const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100, false))
@@ -3843,7 +4013,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         }
         expect((await oneReceipt()).receipt?.kind).toBe("paused");
         expect(live.toolResponses[0]![0]!.response.status).toBe("paused");
-        say(mode === "context" ? "在谷歌里面" : "可以的呀");
+        say(mode === "context" ? "在谷歌里面" : mode === "sort" ? "按日期排" : "可以的呀");
         await flush();
         expect(calls).toHaveBeenCalledTimes(2);
         if (mode === "stop" || mode === "new task") {
@@ -3863,6 +4033,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(resumed.screenshot?.dataBase64).toBe("screen1");
         expect(resumed.promptMetadata).toMatch(/100, 300[\s\S]*200, 300/);
         if (mode === "context") expect(resumed.promptMetadata).toContain("在谷歌里面");
+        if (mode === "sort") expect(resumed.promptMetadata).toContain("按日期排");
         client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
         resultFrame(4, "THIRD_SELECTED");
         expect((await oneReceipt()).receipt?.text).toBe("第三项已选中");
@@ -3902,6 +4073,26 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
       client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
       await waitForCondition(() => live.toolResponses.length === (source === "text" ? 1 : 2));
+    });
+
+    it.each(["click", "submit"])("preserves an explicit pause across an in-flight %s", async mode => {
+      const submitted = mode === "submit";
+      const model = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(submitted ? { interactionId: "submit", calls: [
+        { id: "enter", name: "hotkey", args: { keys: ["Return"], done: true } },
+      ] } : hit(100));
+      run("first", submitted ? "按回车提交" : "点击第一项");
+      const first = await client.waitFor("command.dispatch");
+      say("暂停");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId);
+      await flush();
+      expect(live.toolResponses.flat()).toMatchObject([{ id: "first", response: { status: "paused" } }]);
+      expect(receipts()).toMatchObject([{ kind: submitted ? "info" : "paused" }]);
+      if (submitted) {
+        say("继续");
+        run("echo", "按回车提交");
+        await flush();
+        expect(model).toHaveBeenCalledOnce();
+      }
     });
 
     it.each(["text", "repeat tool", "original tool", "paraphrase"])("does not replay an uncertain submission after %s", async source => {

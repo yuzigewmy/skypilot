@@ -39,7 +39,7 @@ export function isFillWithoutEnter(text: string): boolean {
     /(?:(?:别|不要|不用|先不)\s*(?:按下?|敲)?\s*(?:回车|提交|发送|enter|return)(?:键)?|\b(?:do not|don['’]?t|without)\s+(?:(?:press(?:ing)?|hit(?:ting)?)\s+(?:enter|return)|submit(?:ting)?|send(?:ing)?))(?=$|[\s，,。.!！；;])/iu.test(text);
 }
 
-export const correction = /^(?:不对|不是这个|改成|换一?个|wrong one)\s*[，,。！!\s]+\S/iu;
+export const correction = /^(?:(?:不对|不是这个|改成|换一?个|wrong one)\s*[，,。！!\s]+\S|算了[，,。！!\s]+(?:换成|改成)\s*(\S.*))/iu;
 
 export function isAbortOrCorrectionSpeech(raw: string): boolean {
   const text = raw.trim();
@@ -53,10 +53,21 @@ export function isBareContinuation(raw: string): boolean {
   return /^(?:(?:(?:好的?|可以)[，,\s]*)?继续[吧做]?|接着|continue|resume)$/i.test(raw.trim().replace(/^[，。！？,.!\s]+|[，。！？,.!\s]+$/g, ""));
 }
 
+export function classifyTaskRefinement(raw: string): "scope" | "format" | undefined {
+  const text = raw.trim().replace(/[。！!.]+$/u, "");
+  if (/[?？]|[吗呢么]$|怎么|如何|什么|怎样|还是|会不会|好不好|改成了|然后|打开|点击|切换到|启动|停止|取消|\b(?:open|launch|stop|click)\b/iu.test(text)) return;
+  if (/^(?:改成)?只(?:做|写|整理|保留|处理|要|选|勾选)\s*(?:第|前|后|最后)?\s*[\d一二两三四五六七八九十]+(?:\s*[、，,]\s*[\d一二两三四五六七八九十]+)*\s*[个项份张条行页封次题]?(?:[，,]?\s*(?:不要|别)(?:保存|发送|提交))?$/u.test(text) ||
+      /^only (?:do|include|write) (?:item|section|the |\d)/iu.test(text)) return "scope";
+  if (/^(?:后面|接下来|剩下的)?按[\p{L}\d]{1,16}(?:排序?|分组|归类)(?:[，,]每项一行)?$/u.test(text) ||
+      /^(?:(?:后面|接下来|剩下的)(?:每项|只要|改成|不要|只写)|再加上|格式改成|also include )\S+/iu.test(text)) return "format";
+}
+
 export function classifyTaskInterjection(raw: string): "ack" | "steer" | undefined {
   const text = raw.trim().replace(/\s*[，,。！!]\s*/gu, "");
   const context = text.replace(/(?:对{1,4}|嗯{1,4}|好|可以|行|是的|没问题|ok)的?[呀啊]?(?:继续吧?)?$/iu, "").trim();
   if (text && !context) return "ack";
+  if (classifyTaskRefinement(raw) ||
+      /^(?:[左右上下](?:边|面|侧)|[左右][上下]角|中间)的?[这那](?:个|项|条|行)$/u.test(context)) return "steer";
   // An application qualifier must stand alone. A following command starts its own task.
   const app = /^(?:在|用)\s*(.+?)(?:里面|里|中|内|上)?$/u.exec(context)?.[1]?.trim();
   if (app && (isKnownApplication(app) || /^(?:谷歌(?:浏览器)?|浏览器|桌面|Google|GitHub|WPS(?: Office)?)$/iu.test(app))) {
@@ -98,7 +109,7 @@ type InputDisposition = "answer" | "act" | "annotate" | "steer" | "stop" | "clar
 function classifyInput(raw: string): InputDisposition | "guidance" {
   const text = raw.trim();
   if (isAbortOrCorrectionSpeech(text)) return correction.test(text) ? "steer" : "stop";
-  if (isBareContinuation(text) || classifyTaskInterjection(text) === "steer") return "steer";
+  if (isBareContinuation(text)) return "steer";
 
   const request = text.replace(/[“「"][^”」"]*[”」"]/gu, "内容")
     .replace(/^(?:(?:然后|接着|继续|顺便|再|先|then\b|next\b|and then\b)[，,\s]*)?(?:please\s+|请?你?)(?:先|再)?\s*/iu, "")
@@ -129,6 +140,7 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
       /^(?:click|double[- ]click|right[- ]click|tap|press|open|launch|close|quit|switch to|go to|navigate to|visit|search|look up|type|enter|fill|paste|copy|delete|clear|select|scroll|refresh|reload|new tab|save|submit|send|drag|hover)\b/iu.test(command)) return "act";
   if (delegated && /^(?:(?:下|玩|打)[一两三四五六七八九十\d]*(?:盘|局|轮|场)|(?:做完|完成|填完|处理完|整理)(?:这|那|当前|剩下|第|已?选中).+)/u.test(command)) return "act";
   if (delegated && /^(?:处理|弄|搞定|操作)(?:一下)?(?:这个|那个|它)?$/u.test(command)) return "clarify";
+  if (classifyTaskInterjection(text) === "steer") return "steer";
   return restriction.test(intent) || /告诉我/u.test(intent) ? "guidance" : "answer";
 }
 

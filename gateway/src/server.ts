@@ -445,6 +445,9 @@ type LiveTurn = {
   result?: Promise<InstantResult>;
   waitNotice?: Promise<void>;
   waitState?: "waiting" | "resumed" | "disconnected";
+  lastSteering?: string;
+  pausing?: boolean;
+  resumeDependent?: (resume: boolean) => void;
   controller?: AbortController;
   openedApp?: string;
   progress?: DesktopTaskProgress;
@@ -713,6 +716,7 @@ class GatewaySessionConnection {
     for (const check of this.liveFrameChecks) check();
     this.firstFrameWait?.abort();
     this.liveTurn?.controller?.abort();
+    this.liveTurn?.resumeDependent?.(false);
     this.speculativeHoverController?.abort();
     this.earlyClauseTurn?.controller?.abort();
     this.actionRequest?.check?.abort("teardown");
@@ -853,6 +857,7 @@ class GatewaySessionConnection {
     this.interimText = undefined;
     this.interimReference = undefined;
     this.liveTurn?.controller?.abort();
+    this.liveTurn?.resumeDependent?.(false);
     this.liveTurn = undefined;
     this.earlyClauseTurn = undefined;
     this.pendingContinuationSteering = undefined;
@@ -890,13 +895,19 @@ class GatewaySessionConnection {
       ...(openedApp || openedUrl ? { progress: { goal, openedApp, openedUrl } } : {}) };
   }
 
-  private async canContinue(prior: LiveTurn, signal: AbortSignal): Promise<boolean> {
+  private async canContinue(prior: LiveTurn, signal: AbortSignal, callId?: string): Promise<boolean> {
     this.pendingContinuationSteering = undefined;
     const result = await prior.result;
     if (this.liveTurn !== prior) return false;
     if (signal.aborted || result?.status !== "ok") {
       if (prior.earlyReceipt) this.finishEarlyClause(prior);
       return false;
+    }
+    // A waiting acknowledgement has already released the Live tool. Retain just one dependent request across a pause.
+    if (prior.progress?.paused && (!callId || !this.activeToolCalls.has(callId))) {
+      prior.resumeDependent?.(false);
+      const resumed = await new Promise<boolean>(resolve => { prior.resumeDependent = resolve; });
+      return resumed && this.canContinue(prior, signal, callId);
     }
     const app = prior.openedApp && localizedApplications.get(prior.openedApp);
     const frame = this.fence.latestFrame();
@@ -961,7 +972,8 @@ class GatewaySessionConnection {
 
   private checkMissedRequest(completedWithoutTools?: boolean): boolean {
     const request = this.fieldRequest ?? this.actionRequest;
-    const toolsBusy = [...this.activeToolCalls.values()].some(entry => entry.inputTurn === this.inputTurn);
+    const toolsBusy = [...this.activeToolCalls.values()].some(entry => entry.inputTurn === this.inputTurn &&
+      (!entry.desktopTask || entry.desktopTask === this.liveTurn));
     if (completedWithoutTools && request && !request.check && this.inspectedTurn === this.inputTurn && toolsBusy) {
       request.waitingForTools = true;
       return true;
@@ -1007,6 +1019,7 @@ class GatewaySessionConnection {
         const progress: DesktopTaskProgress = extending.progress ??= {
           goal: request.text, openedApp: extending.openedApp, openedUrl: extending.browser !== undefined,
         };
+        extending.goal = progress.goal = request.text;
         progress.completed = false;
         progress.currentStep = extractCompletedLeadingClause(request.text)?.remainder;
         progress.stepLimit = remainingSteps(executionStepLimit(request.text), extending.rounds ?? 0);
@@ -1117,6 +1130,11 @@ class GatewaySessionConnection {
       referenceIsCurrent: () => this.currentReference() === reference,
     }, timing));
     const taskPromise = execute().then(async (outcome): Promise<CuaRunOutcome> => {
+      if (turn.pausing && this.liveTurn === turn) {
+        turn.pausing = false;
+        const summary = progress.paused === "uncertain" ? "请先确认上一步是否已提交" : "已暂停";
+        return { ...outcome, status: "ok", summary, receipt: { kind: "paused", text: summary } };
+      }
       if (!progress.work) return outcome;
       // A late document request changes the runner's inspection and write rules. Drain the old decision first.
       if (!initialWork && this.liveTurn === turn && !params.signal?.aborted && this.takeoverTurn !== this.inputTurn) {
@@ -1134,6 +1152,8 @@ class GatewaySessionConnection {
       return { ...outcome, status: "ok", receipt, summary: receipt.text };
     });
     turn.result = this.activeAutomationPromise = taskPromise;
+    turn.resumeDependent?.(true);
+    turn.resumeDependent = undefined;
     try {
       const outcome = await taskPromise;
       const status = executionStatus(outcome);
@@ -1170,6 +1190,7 @@ class GatewaySessionConnection {
 
   private disconnectTaskWait(): void {
     const turn = this.liveTurn;
+    turn?.resumeDependent?.(false);
     if (!turn || turn.result !== this.activeAutomationPromise) return;
     if (turn.waitState === "waiting" || turn.waitState === "resumed") this.cuaRunner?.abortActive("teardown");
     turn.waitState = "disconnected";
@@ -1345,6 +1366,20 @@ class GatewaySessionConnection {
       }
       this.interimText = undefined;
       this.interimReference = undefined;
+      if (turn.toolFirst && turn.progress && !turn.progress.work) {
+        if ((turn.result === this.activeAutomationPromise || turn.progress.paused) && classifyTaskInterjection(text)) {
+          turn.toolFirst = false;
+          this.acceptRequest(text, true);
+          return;
+        }
+        // A tail on its own depends on the first action's receipt.
+        if (isContinuationSpeech(text) && isDesktopActionRequest(text) && !text.includes(turn.goal)) {
+          turn.toolFirst = false;
+          turn.joinedInput = this.inputTurn;
+          void this.checkMissedActionRequest({ text }, turn);
+          return;
+        }
+      }
       if (turn === this.earlyClauseTurn && turn.hasDependentTool) {
         turn.goal = text;
         turn.toolFirst = false;
@@ -1382,14 +1417,16 @@ class GatewaySessionConnection {
   }
 
   private acceptRequest(text: string, speech: boolean, timing?: ExecutionTiming): boolean {
-    const action = this.routeInstant(text);
-    const key = this.turnKey(text, action);
     const alreadyAborted = speech && this.interimAborted;
     this.interimAborted = false;
     if (isAbortOrCorrectionSpeech(text)) {
       if (!alreadyAborted) this.abortActiveLiveAndCuaTasks(text);
-      return !correction.test(text);
+      const replacement = correction.exec(text);
+      if (!replacement?.[1] || this.liveTurn) return !replacement;
+      text = replacement[1];
     }
+    const action = this.routeInstant(text);
+    const key = this.turnKey(text, action);
     if (ambiguousStepLimit.test(text) && isDesktopActionRequest(text)) {
       const next = this.newTurn(text, key);
       this.trackFieldRequest();
@@ -1407,12 +1444,26 @@ class GatewaySessionConnection {
     const turn = this.liveTurn;
     const resume = isBareContinuation(text);
     if (!resume && turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
-      const work = turn.progress?.work;
-      const input = work && reviseDocumentWork(work, text) ? "steer" : classifyTaskInterjection(text);
-      if (input === "ack" || (input === "steer" && turn.progress)) {
-        if (work) this.pendingContinuationSteering = undefined;
-        if (input === "steer" && turn.progress!.steering !== text) {
-          turn.progress!.steering = text;
+      const progress = turn.progress;
+      if (progress && /^(?:暂停(?:一下)?|pause)[。！!.]?$/iu.test(text.trim())) {
+        this.pendingContinuationSteering = undefined;
+        turn.joinedInput = this.inputTurn;
+        if (turn.result === this.activeAutomationPromise) {
+          turn.pausing = true;
+          progress.paused = progress.submitted ? "uncertain" : "takeover";
+          this.cuaRunner?.abortActive("tool_cancelled");
+        }
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId, status: "pause" });
+        return true;
+      }
+      const work = progress?.work;
+      const input = classifyTaskInterjection(text);
+      if (input === "ack" || (input === "steer" && progress)) {
+        if (work || input === "steer") this.pendingContinuationSteering = undefined;
+        if (input === "steer" && progress && (text !== turn.lastSteering || !progress.steering && !this.cuaRunner?.isWaiting)) {
+          if (work) reviseDocumentWork(work, text);
+          turn.lastSteering = text;
+          progress.steering = progress.steering ? [progress.steering, text].join("\n") : text;
           this.cuaRunner?.interruptWait();
         }
         turn.joinedInput = this.inputTurn;
@@ -1423,13 +1474,20 @@ class GatewaySessionConnection {
     if (turn && (!turn.toolFirst || turn.key !== key || turn.reference !== incoming)) turn.reference = undefined;
     if (resume || this.uncertainRepeat(text, key)) {
       this.supervisor.touchActivity();
+      if (turn?.pausing) {
+        const inputTurn = turn.joinedInput = this.inputTurn;
+        void turn.result!.then(() => {
+          if (this.liveTurn === turn && this.inputTurn === inputTurn) this.acceptRequest(text, speech, timing);
+        });
+        return true;
+      }
       if (resume && turn?.result) {
         if (turn.progress?.work) this.pendingContinuationSteering = undefined;
         turn.joinedInput = this.inputTurn;
         this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId,
           status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
       }
-      if (turn?.progress?.paused === "uncertain") {
+      if (turn?.progress?.paused === "uncertain" && !(resume && turn.progress.work?.pending?.kind === "write")) {
         this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "请先确认上一步是否已提交" });
       } else if (turn?.progress?.paused && !this.activeAutomationPromise) {
         delete turn.progress.stepLimit;
@@ -1479,7 +1537,9 @@ class GatewaySessionConnection {
     const key = this.turnKey(text, action);
     const turn = this.liveTurn;
     // A timed-out Qwen transcript can still turn this tool into an acknowledgement or correction.
-    if (this.speechPending && turn?.waitNotice && this.cuaRunner?.isWaiting) turn.joinedInput = this.inputTurn;
+    if (this.speechPending && turn?.result && (turn.waitNotice && this.cuaRunner?.isWaiting ||
+        turn.inputTurn !== this.inputTurn && (turn.result === this.activeAutomationPromise || turn.progress?.paused) &&
+        (!this.interimText || classifyTaskInterjection(this.interimText)))) turn.joinedInput = this.inputTurn;
     // A Live echo of this input must share the original task, even with a paraphrased goal.
     const joined = turn?.joinedInput === this.inputTurn;
     if (this.uncertainRepeat(text, key) || (joined && turn.progress?.paused === "uncertain")) {
@@ -2320,7 +2380,7 @@ class GatewaySessionConnection {
       if (prior && (call.name === "run_desktop_automation" || call.name === "open_application_or_url")) {
         prior.hasDependentTool = true;
         if (prior.result === this.activeAutomationPromise) joinDesktopTask(prior);
-        const ready = this.canContinue(prior, toolEntry.controller.signal);
+        const ready = this.canContinue(prior, toolEntry.controller.signal, call.id);
         if (prior.waitNotice && await Promise.race([ready, prior.waitNotice]) === undefined && canSendToolResponse()) {
           if (this.inputTurn === inputTurn) prior.joinedInput = inputTurn;
           this.activeToolCalls.delete(call.id);
