@@ -934,6 +934,29 @@ describe("document turn budget", () => {
     expect(result.receipt?.kind).toBe("success");
   });
 
+  it("finishes on turn 13 when the source page and its end were reported on item reads", async () => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    const inventory = step({ op: "source", location: "采购记录", items: ["item1", "item2"] });
+    const page = { op: "read", page: 1, pageCount: 1, pageComplete: true };
+    const notebooks = step({ ...page, item: "item1", location: "第一项", facts: "记录本，12 本，每本 8 元，小计 96 元。",
+      endEvidence: "第一项：记录本 12 本，每本 8 元。" });
+    const boxes = step({ ...page, item: "item2", location: "第二项", facts: "档案盒，7 个，每个 15 元，小计 105 元。",
+      endEvidence: "以上均为虚构测试资料。" });
+    const text = "档案盒：采购数量 7 个，小计金额 105 元。";
+    const result = await d.run([inventory, notebooks, step({ op: "create" }), create, step({ op: "observe", blank: true }),
+      append(spaced), step({ op: "observe", item: "item1", visibleText: spaced }), toSource, boxes, toTarget,
+      step({ op: "observe", visibleEnd: spaced }), append(text), step({ op: "observe", item: "item2", visibleText: text }),
+      inventory, boxes, toSource]);
+    expect(d.requests).toHaveLength(13);
+    const initial = JSON.parse(d.requests[2]!.workContext!).scope;
+    expect(initial.pages).toEqual([1]);
+    expect(initial.endEvidence).toBeUndefined();
+    expect(d.progress.work?.scope).toMatchObject({ pages: [1], pageCount: 1, endEvidence: "以上均为虚构测试资料。" });
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(result.receipt?.kind).toBe("success");
+  });
+
   it.each(["wrong text", "wrong operation", "partial", "replay", "empty"])("ends the single visual check on %s", async mode => {
     const d = workDesktop("visual");
     d.switchTab("source");

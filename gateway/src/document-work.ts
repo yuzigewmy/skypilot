@@ -21,16 +21,19 @@ export interface DocumentWork {
 }
 
 const label = z.string().trim().min(1);
+const pageFields = {
+  page: z.number().int().positive().optional(), pageCount: z.number().int().positive().optional(),
+  pageComplete: z.boolean().optional(), endEvidence: label.optional(),
+};
 export const WorkStepSchema = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("source"), location: label, items: z.array(label).optional(), selectedIds: z.array(label).optional(),
-    page: z.number().int().positive().optional(), pageCount: z.number().int().positive().optional(),
-    pageComplete: z.boolean().optional(), endEvidence: label.optional(),
+    ...pageFields,
   }),
   z.object({ op: z.literal("create") }),
   z.object({
     op: z.literal("read"), item: label, location: label, facts: label, missing: z.string().optional(),
-    draft: z.string().optional(),
+    draft: z.string().optional(), ...pageFields,
   }),
   z.object({
     op: z.literal("observe"), blank: z.boolean().optional(), item: label.optional(),
@@ -96,6 +99,21 @@ function visualText(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
 }
 
+function recordPage(scope: DocumentWork["scope"], step: Extract<WorkStep, { op: "source" | "read" }>, lastItem?: boolean) {
+  const page = step.page ?? (step.op === "source" ? 1 : undefined);
+  if (step.op === "read" && step.pageCount && step.pageCount < Math.max(page ?? 0, scope.pageCount ?? 0)) return;
+  const pageCount = Math.max(page ?? 0, step.pageCount ?? 0);
+  if (pageCount > (scope.pageCount ?? 0)) {
+    scope.pageCount = pageCount;
+    scope.endEvidence = undefined;
+  }
+  if (!page) return;
+  if (step.pageComplete && !scope.pages.includes(page)) scope.pages.push(page);
+  if (step.endEvidence && page === scope.pageCount && (step.op === "source" || lastItem && step.pageComplete)) {
+    scope.endEvidence = step.endEvidence;
+  }
+}
+
 export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: WorkObservation): void {
   const { scope, source, destination, current } = work;
   const { ref, commandId } = observation;
@@ -127,14 +145,7 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
       scope.selectedIds = step.selectedIds;
       delete scope.reselect;
     }
-    const page = step.page ?? 1;
-    const pageCount = Math.max(page, step.pageCount ?? 0);
-    if (pageCount > (scope.pageCount ?? 0)) {
-      scope.pageCount = pageCount;
-      scope.endEvidence = undefined;
-    }
-    if (step.pageComplete && !scope.pages.includes(page)) scope.pages.push(page);
-    if (step.endEvidence && page === scope.pageCount) scope.endEvidence = step.endEvidence;
+    recordPage(scope, step);
     return;
   }
   if (scope.reselect || !source.ref || (current && current.item !== step.item)) return;
@@ -146,8 +157,13 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
     }
     return;
   }
-  if (!scope.items.includes(step.item)) scope.items.push(step.item);
-  if (remaining(work)[0] !== step.item) return;
+  const known = scope.items.includes(step.item);
+  if (!known) scope.items.push(step.item);
+  const remainingItems = remaining(work);
+  if (remainingItems[0] !== step.item) return;
+  if (known && !scope.selectedIds && source.bundleId === observation.bundleId && !step.missing && (!current || current.missing)) {
+    recordPage(scope, step, remainingItems.length === 1);
+  }
   source.location = step.location;
   work.current = {
     item: step.item, location: step.location, offset: 0, missing: step.missing, draft: step.draft,
