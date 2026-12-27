@@ -213,6 +213,10 @@ const pastTense: Record<string, string> = {
   overwrite: "overwritten", "commit move": "move committed",
 };
 
+export function effectKey(label: string): string {
+  return pastTense[label.toLowerCase()] ?? label.replace(/^(?:已)?(发送|提交|支付|删除|覆盖|发布|走子|落子)(?:成功)?$/u, "$1");
+}
+
 function confirmedEffect(expected: string | undefined, evidence: string): boolean {
   if (/尚?未|没有|\bnot\b/iu.test(evidence)) return false;
   if (!expected) return /成功|已完成|\b(?:completed|confirmed)\b/iu.test(evidence);
@@ -275,6 +279,18 @@ function hasResultLabel(snapshot: string | undefined, evidence: string): boolean
     const line = row.replace(/^TREE:\s*/, "").trim();
     return line === evidence || visibleAXTitle(line) === evidence || / value="([^"]+)"/.exec(line)?.[1]?.trim() === evidence;
   }) ?? false;
+}
+
+// A model may move on without citing a receipt. Only accept a new, complete status label.
+export function verifyVisibleEffect(task: DesktopTaskProgress, view: GoalObservation): boolean {
+  const expected = task.pendingEffect?.expected;
+  if (!expected || !view.before || !view.after) return false;
+  const key = effectKey(expected);
+  return view.after.split("\n").some(row => {
+    if (!/^\s*(?:\+ )?\s*AXStaticText /.test(row)) return false;
+    const evidence = visibleAXTitle(row);
+    return !!evidence && effectKey(evidence) === key && verifyGoalStep(task, { evidence }, view);
+  });
 }
 
 export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {

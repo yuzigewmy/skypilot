@@ -10,6 +10,7 @@ import {
   CuaRunner,
   Gemini4HydrogenCuaAdapter,
   isHighRiskIntent,
+  unverifiedAction,
   pressesEnter,
   requestedReference,
   type ConfirmDecisionOutcome,
@@ -507,7 +508,7 @@ function openReceipt(result: InstantResult): TaskReceipt {
 }
 
 function desktopReceipt(outcome: CuaRunOutcome, progress: DesktopTaskProgress): TaskReceipt | undefined {
-  if (progress.paused === "uncertain") return { kind: "info", text: "请先确认上一步是否已提交" };
+  if (progress.paused === "uncertain") return { kind: "info", text: unverifiedAction };
   if (progress.paused) return outcome.receipt ?? { kind: "paused", text: "已暂停" };
   if (outcome.receipt?.kind === "paused") return { kind: "error", text: outcome.receipt.text };
   if (outcome.receipt) return outcome.receipt;
@@ -1027,7 +1028,7 @@ class GatewaySessionConnection {
         progress.stepLimit = remainingSteps(executionStepLimit(request.text), extending.rounds ?? 0);
         if (progress.stepLimit !== undefined && progress.stepLimit <= 0) {
           progress.paused = "step_limit";
-          this.finishAutomation({ kind: "paused", text: "已达步数上限，请确认是否继续" });
+          this.finishAutomation({ kind: "paused", text: "已达指定步数上限" });
           return;
         }
       } else this.newTurn(request.text, this.turnKey(request.text), false, prior);
@@ -1134,7 +1135,7 @@ class GatewaySessionConnection {
     const taskPromise = execute().then(async (outcome): Promise<CuaRunOutcome> => {
       if (turn.pausing && this.liveTurn === turn) {
         turn.pausing = false;
-        const summary = progress.paused === "uncertain" ? "请先确认上一步是否已提交" : "已暂停";
+        const summary = progress.paused === "uncertain" ? unverifiedAction : "已暂停";
         return { ...outcome, status: "ok", summary, receipt: { kind: "paused", text: summary } };
       }
       if (!progress.work) return outcome;
@@ -1143,8 +1144,8 @@ class GatewaySessionConnection {
         const remaining = remainingSteps(params.maxSteps ?? progress.stepLimit, run.round);
         if (remaining !== undefined && remaining <= 0) progress.paused ??= "step_limit";
         if (progress.paused) {
-          const summary = progress.paused === "uncertain" ? "请先确认上一步是否已提交"
-            : progress.paused === "step_limit" ? "已达步数上限，请继续文档任务" : "请先核对上一步，再继续文档任务";
+          const summary = progress.paused === "uncertain" ? unverifiedAction
+            : progress.paused === "step_limit" ? "已达指定步数上限" : "未能核实上一步结果，已停止写入";
           return { ...outcome, status: "ok", summary, receipt: { kind: "paused", text: summary } };
         }
         outcome = await execute(remaining);
@@ -1498,7 +1499,7 @@ class GatewaySessionConnection {
           status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
       }
       if (turn?.progress?.paused === "uncertain" && !(resume && turn.progress.work?.pending?.kind === "write")) {
-        this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "请先确认上一步是否已提交" });
+        this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: unverifiedAction });
       } else if (turn?.progress?.paused && !this.activeAutomationPromise) {
         delete turn.progress.stepLimit;
         void this.checkMissedActionRequest({ text: turn.goal });
@@ -1555,7 +1556,7 @@ class GatewaySessionConnection {
     // A Live echo of this input must share the original task, even with a paraphrased goal.
     const joined = turn?.joinedInput === this.inputTurn;
     if (this.uncertainRepeat(text, key) || (joined && turn.progress?.paused === "uncertain")) {
-      return Promise.resolve({ status: "skipped_stale", detail: "请先确认上一步是否已提交" });
+      return Promise.resolve({ status: "skipped_stale", detail: unverifiedAction });
     }
     if (joined) return turn.result;
     // A rejected, interrupted or stale tool-only attempt may be retried even before IDLE.

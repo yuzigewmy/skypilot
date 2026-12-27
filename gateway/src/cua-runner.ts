@@ -4,7 +4,7 @@ import {
   canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  applyGoalScope, canFinishGoal, citedGoalResult, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, visibleAXTitle, type GoalObservation,
+  applyGoalScope, canFinishGoal, citedGoalResult, effectKey, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, verifyVisibleEffect, visibleAXTitle, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
@@ -1257,6 +1257,8 @@ export interface CuaRunnerOptions {
   autoInspectOnStart?: boolean;
 }
 
+export const unverifiedAction = "未观察到操作结果，未重复执行";
+
 export interface TaskReceipt {
   kind: "success" | "info" | "paused" | "error";
   text: string;
@@ -1700,7 +1702,7 @@ export class CuaRunner {
     let openingViews = !resuming && tracking() ? new Set<string>() : undefined;
     let inspecting = false;
     const timeSpent = () => (task?.activeMs ?? 0) - (task?.budgetStartMs ?? 0);
-    const timeNotice = "模型执行时间已达 10 分钟，请确认是否继续";
+    const timeNotice = "模型执行时间已达 10 分钟";
     const visualChange = (before: RecordedFrame, after: RecordedFrame) =>
       before.displayGeneration !== after.displayGeneration || before.frontmostBundleId !== after.frontmostBundleId ||
       this.fence.changedSince(before.frameId) ||
@@ -1830,6 +1832,7 @@ export class CuaRunner {
         (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
       let documentPause: string | undefined;
       let goalView: GoalObservation | undefined;
+      let lastSubmission: DesktopTaskProgress["pendingEffect"];
       let unobservedSubmission: DesktopTaskProgress["pendingEffect"];
       let resultLabels: string[] | undefined;
       const goalFact = (label?: string) => [task?.target?.bundleId, task?.target?.lineageId, label].join(":");
@@ -1911,7 +1914,7 @@ export class CuaRunner {
           ?.replace(/(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)$/, "").trim();
         if (!inspection || (partial.field !== undefined && partial.field !== field?.identity) ||
             !value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
-          return pause("请确认原输入框和已有内容后继续");
+          return pause("无法核实原输入框或已有内容，已停止输入");
         }
         localSnapshot = inspection.axSnapshot;
         edit = { requested, remaining: requested.slice(value.length), commandId: inspection.commandId };
@@ -1935,7 +1938,7 @@ export class CuaRunner {
         if (!resumedEdit.field || field?.identity !== resumedEdit.field || field.value !== resumedEdit.expected ||
             basisFrame.frameId <= resumedEdit.frameId || resumedEdit.target?.bundleId !== basisFrame.frontmostBundleId ||
             resumedEdit.target?.lineageId !== this.ax.current(basisFrame)?.lineageId) {
-          return pause("请确认原输入框和已有内容后继续");
+          return pause("无法核实原输入框或已有内容，已停止输入");
         }
         if (resumedEdit.ref && (await readDocument())?.ref !== resumedEdit.ref) return pause("请切回原文档后继续");
         if (!tracking() && !task.steering) {
@@ -2067,10 +2070,10 @@ export class CuaRunner {
             destination.recheck = false;
             if (!nextWorkStep(work)) destination.recheck = true;
           } else if (!destination.lastWrite && !pending) {
-            if (document.empty === false) documentPause = "新建文档已有内容，请核对后继续";
+            if (document.empty === false) documentPause = "新建文档已有内容，未继续写入";
             if (returning) destination.recheck = document.empty === undefined;
           } else if (lastWrite && !recheckDocumentWrite(work, document)) {
-            documentPause = "上一段内容已变化，请核对目标文档后继续";
+            documentPause = "上一段内容已变化，未继续写入";
             return;
           }
         }
@@ -2480,6 +2483,28 @@ export class CuaRunner {
           const creating = createFrom;
           createFrom = undefined;
           if (work && (performedMutatingGuiAction || creating && creating !== document?.ref)) sawStaleThisTurn = true;
+          if (task?.pendingEffect && !sawStaleThisTurn && !["goal_step", "inspect_active_window", "take_screenshot", "wait", "release"].includes(call.name)) {
+            const latest = this.getValidLatestFrame();
+            let view = goalView;
+            if (callIndex !== 0 || inspecting || leftTarget || !latest || latest.busyAnimation ||
+                view?.frameId !== basisFrame.frameId || !sameTaskSurface(latest, basisFrame)) return pause(unverifiedAction);
+            // A receipt may arrive while the model plans the next action. Discard coordinates from the old screen.
+            if (changedLayout()) {
+              const fresh = await this.tryFastInspectSnapshot(latest, signal, this.postActionFrameWaitMs, true, timing);
+              signal.throwIfAborted();
+              if (!fresh || !task.target?.lineageId || this.ax.current(latest)?.lineageId !== task.target.lineageId) return pause(unverifiedAction);
+              observeAX(fresh);
+              view = { ...view, frameId: latest.frameId, after: fresh.axSnapshot };
+              sawStaleThisTurn = true;
+            }
+            if (!verifyVisibleEffect(task, view)) {
+              skipped("unconfirmed_effect");
+              return pause(unverifiedAction);
+            }
+            task.facts!.add(goalFact(task.lastVerified));
+            goalView = undefined;
+            log?.({ stage: "goal.check", status: "verified" });
+          }
           if ((sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) && call.name !== "release") {
             skipped("stale_frame");
             if (sawStaleThisTurn) skippedStaleCount += 1;
@@ -2496,10 +2521,6 @@ export class CuaRunner {
             continue;
           }
 
-          if (task?.pendingEffect && !["goal_step", "inspect_active_window", "take_screenshot", "wait", "release"].includes(call.name)) {
-            skipped("unconfirmed_effect");
-            return pause("请先确认上一步是否已提交");
-          }
           if (inspectingWrite
             ? callIndex !== 0 || call.name !== "work_step" || call.args.op !== "observe" || !call.args.visibleText
             : inspectingResult ? callIndex !== 0 || call.name !== "goal_step"
@@ -2627,7 +2648,7 @@ export class CuaRunner {
                 result: { status: "skipped_stale", detail: nextWorkStep(work) } });
               continue;
             }
-            if (edit) return pause("请确认原输入框和已有内容后继续");
+            if (edit) return pause("无法核实原输入框或已有内容，已停止输入");
             const appName =
               typeof call.args.appName === "string" ? canonicalApplicationName(call.args.appName.trim()) : "";
             const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
@@ -2946,7 +2967,7 @@ export class CuaRunner {
                 callDetail = "Already present in the original field. Continue with the remaining steps.";
                 continue;
               }
-              return pause("请核对刚才的输入，避免重复写入");
+              return pause("检测到相同输入，未重复写入");
             }
             if (work && isMutatingAction(action)) {
               const invalidOptions = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter || action.text.includes("\t"));
@@ -2970,7 +2991,7 @@ export class CuaRunner {
             if (edit && isMutatingAction(action)) {
               if (action.kind !== "type" || action.text !== edit.requested && action.text !== edit.remaining ||
                   this.getValidLatestFrame()?.frontmostBundleId !== original?.bundleId) {
-                return pause("请确认原输入框和已有内容后继续");
+                return pause("无法核实原输入框或已有内容，已停止输入");
               }
               action.text = edit.remaining;
               action.clearFirst = false;
@@ -3201,6 +3222,12 @@ export class CuaRunner {
             const expected = task && !work && !search && (action.kind !== "type" || enter)
               ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
             const submitting = userConfirmedCall || !!expected || enter && !search;
+            const targetRecipient = recipient ?? (submitting && task ? addressed.exec(task.goal)?.[1] : undefined);
+            if (expected && lastSubmission?.expected && effectKey(lastSubmission.expected) === effectKey(expected) &&
+                lastSubmission.recipient === targetRecipient) {
+              callDetail = "Already completed. Continue with the remaining steps.";
+              continue;
+            }
             // A selection or hover in this batch may already have produced the expected result.
             if (submitting && task?.target?.lineageId && tracking() && beforeAX?.startsWith("TREE:") &&
                 (mutationCount || turnAXRevision !== this.ax.currentRevision)) {
@@ -3217,7 +3244,7 @@ export class CuaRunner {
               const latest = this.getValidLatestFrame();
               if (!observedTree || !latest || latest.busyAnimation || this.callbacks.isActive?.() === false ||
                   !sameTaskSurface(latest, turnBasis) || visualChange(basisFrame, latest) ||
-                  this.ax.current(basisFrame)?.lineageId !== task.target.lineageId) return pause("请先核对提交前的窗口");
+                  this.ax.current(basisFrame)?.lineageId !== task.target.lineageId) return pause("无法核实原窗口，未提交");
               // Compare control growth at submission, but reject evidence seen earlier in the batch.
               submissionAX = observedTree;
               const earlier = new Set([beforeAX, submissionAX]);
@@ -3235,9 +3262,9 @@ export class CuaRunner {
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
             if (task && submitting) task.submitted = true;
             const pendingEffect = task && !work && (expected || tracking() && submitting) ? (commandId: string) => {
-              task.pendingEffect = {
+              lastSubmission = task.pendingEffect = {
                 commandId, frameId: basisFrame.frameId, target: task.target, expected,
-                recipient: recipient ?? addressed.exec(task.goal)?.[1],
+                recipient: targetRecipient,
               };
             } : undefined;
             const fieldEdit = task && !work && action.kind === "type" && !submitting ? {
@@ -3317,7 +3344,7 @@ export class CuaRunner {
             callDetail = execResult.detail;
             if (task && submitting && (callStatus === "skipped_stale" || callStatus === "error")) {
               task.paused = "uncertain";
-              const summary = "请先确认上一步是否已提交";
+              const summary = unverifiedAction;
               return { status: callStatus, summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
             }
 
@@ -3394,6 +3421,7 @@ export class CuaRunner {
                 if (task && fieldEdit) previousEdit = task.lastEdit = fieldEdit;
                 else if (task?.lastEdit && isMutatingAction(action) && action.kind !== "move") task.lastEdit = undefined;
                 if (isMutatingAction(action) && action.kind !== "move") {
+                  if (!submitting) lastSubmission = undefined;
                   performedMutatingGuiAction = action.kind;
                   if (task?.pendingEffect?.commandId === execResult.commandId && typeof call.args.expected_result === "string") {
                     const label = call.args.expected_result.trim();
@@ -3672,7 +3700,7 @@ export class CuaRunner {
         const soleTool = turn.calls.length === 1 ? turn.calls[0]!.name : "";
         resultLabels = undefined;
         let navigated = false;
-        if (task && tracking() && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
+        if (task && (tracking() || task.pendingEffect) && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
             const result = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
             signal.throwIfAborted();
@@ -3772,7 +3800,7 @@ export class CuaRunner {
             task.paused = decision.reason;
             task.completed = false;
             log?.({ stage: "automation.limit", reason: task.paused, step: round });
-            const summary = task.paused === "uncertain" ? "请先确认上一步是否已提交" :
+            const summary = task.paused === "uncertain" ? unverifiedAction :
               task.paused === "active_time" ? timeNotice :
               (work ? nextWorkStep(work) : task.remaining?.[0] ?? progressSummary()) + "，界面未再变化，已停止重复操作";
             return { status: failure ? "error" : "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };

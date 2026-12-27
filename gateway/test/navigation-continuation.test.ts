@@ -50,6 +50,20 @@ it.each(["tree", "no AX", "sparse", "growing", "unchanged", "bounce"])("keeps wo
   }
 });
 
+it.each(["导出成功", "尚未导出成功", "导出失败", "处理中"])("checks the result before continuing without a manual prompt (%s)", async label => {
+  let step = 0;
+  const plan = [call("click", { x: 100, y: 200, expected_result: "导出成功" }), click(200, "打开预览"), verify("预览已打开", true)];
+  const d = replay({ goal: "导出文件，成功后打开预览" }, {
+    view: () => ({ app: "editor", window: "main", labels: [step === 0 ? "文件" : step === 1 ? label : "预览已打开"] }),
+    decide: () => plan.length ? [plan.shift()!] : [],
+    apply() { step++; },
+  });
+  const result = await d.run(6);
+  expect(step).toBe(label === "导出成功" ? 2 : 1);
+  expect(result.receipt?.kind).toBe(label === "导出成功" ? "success" : "paused");
+  expect(result.summary).not.toContain("请先确认");
+});
+
 it.each(["提交搜索", "点击搜索按钮", "按回车"])("does not track a search action as a one-time effect (%s)", async intent => {
   const search = intent === "按回车" ? call("hotkey", { keys: ["Return"], intent }) :
     call("click", { x: 100, y: 200, intent, expected_result: "搜索结果" });
@@ -81,6 +95,33 @@ it.each(["不要回车", "不要发送", "然后回复他"])("respects the curre
   expect(step).toBe(allowed ? 1 : 0);
 });
 
+it.each(["automatic", "explicit", "late", "late in other window"])("checks the full result once and discards repeated submits (%s)", async mode => {
+  let round = 0, submitted = false, complete = false, late = mode.startsWith("late");
+  const d = replay({ goal: "提交表单，然后打开预览" }, {
+    view: () => ({ app: "editor", window: mode === "late in other window" && !late ? "other" : "main",
+      labels: [complete ? "预览已打开" : !submitted ? "表单" : late ? "处理中" : "已提交"] }),
+    decide() {
+      switch (++round) {
+        case 1: return [click(100, "点击提交")];
+        case 2:
+          if (late) { late = false; d.show(); return [click(304, "旧位置")]; }
+          return [...mode === "explicit" ? [verify("已提交")] : [], click(101, "点击提交"), click(100, "点击提交")];
+        case 3: return [click(100, "打开预览")];
+        case 4: return [verify("预览已打开", true)];
+        default: return [];
+      }
+    },
+    apply() {
+      if (submitted) complete = true;
+      submitted = true;
+    },
+  });
+  const result = await d.run(7);
+  const blocked = mode === "late in other window";
+  expect(d.actions.map(c => c.action.kind === "click" && c.action.point.x)).toEqual(blocked ? [100] : [100, 100]);
+  expect(result.receipt?.kind).toBe(blocked ? "paused" : "success");
+});
+
 it.each(['AXComboBox "Search or jump to…"', 'AXTextField "搜索仓库"', 'AXSearchField "搜索"'])(
   "finishes a search when the model resends the filled query with Return in %s", async field => {
     let step = 0;
@@ -97,3 +138,22 @@ it.each(['AXComboBox "Search or jump to…"', 'AXTextField "搜索仓库"', 'AXS
     expect(d.actions.map(c => c.action.kind)).toEqual(["type", "hotkey", "click"]);
     expect(result.receipt?.kind).toBe("success");
   });
+
+it.each([
+  ["给王明发送消息，然后查看回复", "点击发送", "已发送", "已发送给王明", "已发送"],
+  ["提交表单，然后查看结果", "点击提交", "已提交", "已提交", undefined],
+  ["提交表单，然后查看结果", "点击提交", undefined, "已提交", "提交成功"],
+  ["Submit form, then check results", "Submit", "submitted", "submitted", undefined],
+] as const)("does not repeat a verified effect for %s when model wording changes (%s / %s)", async (goal, intent, first, label, next) => {
+  let step = 0, round = 0;
+  const submit = (expected_result?: string) => call("click", { intent, expected_result, x: 200, y: 200 });
+  const d = replay({ goal }, {
+    confirmActions: false,
+    view: () => ({ app: "offline", window: "main", labels: [step ? label : "准备"] }),
+    decide: () => ++round === 1 ? [submit(first)] : round === 2 ? [verify(label), submit(next)] : [],
+    apply() { step++; },
+  });
+  await d.run(5);
+  expect(d.progress.lastVerified).toBe(label);
+  expect(step).toBe(1);
+});

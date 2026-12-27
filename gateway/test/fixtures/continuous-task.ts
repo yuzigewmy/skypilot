@@ -20,6 +20,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
   apply: (action: Command["action"], id: string) => void | "error" | Promise<void>;
   tree?: () => string;
   controls?: AXControl[];
+  confirmActions?: boolean;
   document?: (id?: string) => CommandResultEnvelope["document"];
 }) {
   const fence = new CausalFrameFence();
@@ -30,7 +31,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
   const reviews: number[] = [];
   let frameId = 0, commands = 0;
   const runner = new CuaRunner({
-    fence, autoInspectOnStart: true, postActionFrameWaitMs: 5,
+    fence, autoInspectOnStart: true, postActionFrameWaitMs: 5, confirmActions: desktop.confirmActions,
     adapter: {
       modelName: "offline",
       async nextTurn(request) {

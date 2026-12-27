@@ -3047,7 +3047,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       const submit = await client.waitFor("command.dispatch");
       lateFinal("按回车提交，然后把这份资料写入新文档，不保存");
       await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === submit.commandId);
-      expect((await oneReceipt()).receipt?.text).toBe("请先确认上一步是否已提交");
+      expect((await oneReceipt()).receipt?.text).toBe("未观察到操作结果，未重复执行");
       say("继续");
       await flush();
       expect(calls).toHaveBeenCalledOnce();
@@ -4214,7 +4214,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       const messages = client.drainReceived();
       expect(messages.filter(m => m.type === "command.dispatch")).toEqual([]);
       expect(messages.flatMap(m => m.type === "session.status" && m.receipt ? [m.receipt] : []))
-        .toEqual([{ kind: "info", text: "请先确认上一步是否已提交" }]);
+        .toEqual([{ kind: "info", text: "未观察到操作结果，未重复执行" }]);
     });
 
     it("releases an acknowledged Live hold on stop", async () => {
@@ -4437,7 +4437,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         await flush();
         expect(calls).toHaveBeenCalledTimes(1);
         const result = await client.waitFor("session.status", m => !!m.receipt, 300);
-        expect(result.receipt).toMatchObject({ kind: "paused", text: "请确认原输入框和已有内容后继续" });
+        expect(result.receipt).toMatchObject({ kind: "paused", text: "无法核实原输入框或已有内容，已停止输入" });
         expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
         return;
       }
