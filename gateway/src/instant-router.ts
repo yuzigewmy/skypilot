@@ -82,17 +82,20 @@ export function isContinuationSpeech(raw: string): boolean {
     /^(?:continue|and then|then|after that|next|also)\b/iu.test(text);
 }
 
+const documentGuidance = /^请?(?:教我|只?说说).*文[档稿]|文[档稿][，,\s]*(?:需要|有)(?:什么|哪些)步骤/u;
+
 // A new destination alone (e.g. create a blank document and type a literal) is ordinary automation.
 export function isDocumentRequest(raw: string): boolean {
   const text = raw.trim().replace(/[“「"][^”」"]*[”」"]/gu, "…");
   // Require creation or movement into a new document. “更新文档” edits an existing one.
   const target = /(?:(?:新建|创建|另建)(?:一?[份个])?新?|(?:入|到|进|成|在|向|至|往|生成)(?:一?[份个])?新)的?\s*(?:空白)?\s*(?:word|wps)?\s*文档/iu.exec(text)
+    ?? /(?:[入进到至成](?:[\p{L}\d ._-]+[中里])?(?:一?[份个])?(?:新建|创建|另建|新)的?|(?:新建|创建|另建))(?:一?[份个])?\s*(?:空白)?\s*(?:word|wps)?\s*文[档稿]/iu.exec(text)
     ?? /\b(?:create|make|start|into|in|to)\s+(?:a\s+)?(?:new|blank)\s+(?:(?:blank|word|wps)\s+)*doc(?:ument)?\b/iu.exec(text);
-  if (!target || isAbortOrCorrectionSpeech(text)) return false;
+  if (!target || isAbortOrCorrectionSpeech(text) || documentGuidance.test(text)) return false;
   if (/[?？]|怎么|如何|[吗呢么][。！!]*$|只告诉我|不要操作|(?:框|栏).{0,3}(?:输入|键入)|\bhow (?:to|do i)\b/iu.test(text)) return false;
   const before = text.slice(0, target.index);
   if (/(?:刚才|之前|已经|昨天)\s*$/u.test(before)) return false;
-  if (/(?:不(?:要|用|需要)?|无需|别|禁止)(?:再|另|在[^，,。]*?[中里]|(?:把|将)[^，,。]*)?(?:写|整理|汇总|复制|放|保存)?\s*$/u.test(before) ||
+  if (/(?:不(?:要|用|需要|能|允许)?|无需|别|禁止|勿)(?:再|另|在[^，,。]*?[中里]|(?:直接)?(?:把|将)[^，,。]*)?(?:写|整理|汇总|复制|放|保存)?\s*$/u.test(before) ||
       /\b(?:do not|don['’]t|never)(?:\s+(?:write|copy|put|save|turn)\b[^,.;]*)?\s*$/iu.test(before)) return false;
   // A transformation implies material. A plain write needs a separate reference to its source.
   if (/根据|基于|依据|参考|整理成|汇总[成到]|复制[到进至]|提炼|摘录|提取|总结|摘要|翻译|分析结果|解答|写(?:出|入)?答案|\b(?:based on|summari[sz]e|translat\w*|extract)\b/iu.test(text)) return true;
@@ -113,12 +116,13 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
 
   const request = text.replace(/[“「"][^”」"]*[”」"]/gu, "内容")
     .replace(/^(?:(?:然后|接着|继续|顺便|再|先|then\b|next\b|and then\b)[，,\s]*)?(?:please\s+|请?你?)(?:先|再)?\s*/iu, "")
-    .replace(/^(?:不要|别|不用|无需)[^，,。；;]*?(?:[，,；;]\s*|(?=直接(?:把|将)))/u, "");
+    .replace(/^(?:不要|别|不用|无需)[^，,。；;]+?(?:[，,；;]\s*|(?=直接(?:把|将)))/u, "");
   const delegated = delegation.test(request);
   // A polite request can end in a question mark. Instructions and reports still require no action.
   if (!delegated && /[?？]$|[吗呢么嘛][。！!.]*$/u.test(text)) return "guidance";
   const intent = request.replace(delegation, "").replace(/^(?:再|先|依次|按顺序|只)?\s*/u, "")
     .replace(/[吗呢嘛]?[。！!.?？]*$/u, "");
+  if (documentGuidance.test(intent)) return "guidance";
   if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|(?:不要|别|不用)(?:帮我)?操作|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(intent)) return "guidance";
   if (/^(?:我?(?:刚才|刚刚|已经|之前|昨天|不需要|不想)|告诉我|解释|口头回复|\b(?:explain|tell me|i (?:already|just))\b)|(?:点击|打开|输入|提交|保存)(?:了|过)|(?:失败|了|等一下|等等)$/iu.test(intent)) return "guidance";
 

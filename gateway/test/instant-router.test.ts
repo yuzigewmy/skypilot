@@ -42,6 +42,7 @@ describe("InstantRouter", () => {
     ["右上角点击设置", "act"], ["在浏览器里点击左侧的搜索按钮", "act"],
     ["点击按钮", "act"], ["帮我点击按钮", "act"], ["点一下按钮", "act"],
     ["输入“怎么打开地图”", "act"], ["先不要保存，打开文稿", "act"],
+    ["搜索新建文稿需要什么权限", "act"],
     ["帮我先点击第一个结果再告诉我作者的名字", "act"], ["点击清除按钮", "act"],
     ["清空所有批注", "annotate"], ["清除刚才的标记", "annotate"], ["删除刚才的批注", "annotate"],
     ["Clear all annotations", "annotate"], ["清空所有批注，然后点击第一项", "act"],
@@ -100,6 +101,46 @@ describe("InstantRouter", () => {
   });
 
   it.each([
+    "请把当前会议记录的两项决议逐项整理成行动清单，写进文本编辑中新建的一份空白文稿。每项一行，列出负责人、事项、截止时间。只写这两项，不要保存。",
+    "把附件的摘要写入编辑器里创建的一个空白文档，别发送",
+    "从这份报告提取结论，放进一份新的文稿，不要保存",
+    "把选中的材料汇总到新的一份空白文稿中",
+    "把会议记录整理成摘要，写入一份新建的文档",
+    "把会议记录整理成摘要，写入一个新建的空白文档",
+    "根据项目周报新建一份文稿，写入摘要",
+  ])("allows source-based work in a newly created destination despite a trailing restriction: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(false);
+    expect(resolveInputDisposition(text)).toBe("act");
+    expect(isDocumentRequest(text)).toBe(true);
+  });
+
+  it.each([
+    "请不要把这份记录的摘要写进新建的一份空白文稿",
+    "把这份资料整理成摘要，不要写进编辑器中新建的一份空白文稿",
+    "请勿将附件摘要写入新建的一份文稿",
+    "根据这份资料，别在编辑器中新建一份文稿",
+    "根据这份会议记录，不能写进新建的文稿",
+    "请不要直接把材料写入新文稿",
+    "把附件写进新建的一份文稿需要什么步骤",
+    "只说说把附件摘要写入新文稿的操作步骤",
+    "把这份会议记录写到新建的一份文稿，有哪些步骤",
+    "教我把当前会议记录的两项决议逐项整理成行动清单，写进文本编辑中新建的一份空白文稿，不要保存",
+    "怎么把附件的摘要写入新建的一个文档？",
+  ])("blocks a document tool when the destination is prohibited or only a question: %s", text => {
+    expect(isDocumentRequest(text)).toBe(false);
+    expect(isGuidanceOnly(text)).toBe(true);
+  });
+
+  it.each([
+    "总结新建的一份文稿的内容",
+    "总结我在文本编辑中新建的一份文稿中的内容",
+    "把新建的一份文稿中的资料写入原文",
+  ])("does not turn a document used as a source into a new destination: %s", text => {
+    expect(isDocumentRequest(text)).toBe(false);
+    expect(resolveInputDisposition(text)).toBe("answer");
+  });
+
+  it.each([
     "打开桌面上的一份资料并且在编辑器中新建一个空白文档写解答",
     "根据当前合同提取双方义务，新建文档写入风险分析",
     "把会议纪要的第 1、3 项写入新文档，不保存",
@@ -125,6 +166,8 @@ describe("InstantRouter", () => {
 
   it.each([
     "帮我打开桌面上的考研试卷", "打开新文档", "在当前文档末尾写入这份材料的摘要",
+    "新建一份空白文稿，写你好", "打开昨天新建的一份文稿，检查摘要", "在当前文稿中整理附件摘要",
+    "从新建的一份文稿中提取摘要，写入原文",
     "在 WPS 新建一个空白文档", "打开 WPS 新建文档写你好", "在新文档中输入上海",
     "打开编辑器，新建文档写你好", "把你好写入新文档", "把这份报告总结一下", "在地图输入框里输入上海，不要按回车",
     "在输入框输入“根据这份材料新建文档写入摘要”", "怎么把这份材料的摘要写进新文档？",
