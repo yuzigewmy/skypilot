@@ -358,6 +358,35 @@ describe("continuous desktop tasks", () => {
     expect(clicks).toBe(2);
   });
 
+  const previews = ['AXImage "摘要"', 'AXImage "明细"'];
+  const reports = ['AXButton "核对完成"', 'AXButton "下载报表"'];
+  it.each([
+    ["added", previews, reports, 4, true],
+    ["fewer controls", previews, ['AXStaticText "核对完成"'], 4, true],
+    ["unverified", previews, reports, 4, false],
+    ["renamed", ['AXButton "摘要"', 'AXButton "明细"'], reports, 3, false],
+    ["reordered", [...reports].reverse(), reports, 3, false],
+    ["counter", ['AXButton "摘要"'], ['AXButton "核对完成"', 'AXStaticText "42"'], 3, false],
+    ["bounce", previews, reports, 3, false],
+  ] as const)("checks only new results in growing control roles (%s)", async (mode, before, after, rounds, complete) => {
+    let clicks = 0, round = 0;
+    const rows = () => clicks === 2 || mode === "bounce" && !clicks ? after : before;
+    const d = replay({ goal: "刷新报表，直到出现核对完成" }, {
+      view: () => ({ app: "offline.reports", window: "list", labels: rows().map(row => row.split('"')[1]!) }),
+      tree: () => 'TREE:\nAXButton "刷新"\n' + rows().join("\n"),
+      decide() {
+        if (++round === 1) return [call("inspect_active_window", {})];
+        if (round < 4) return [call("click", { x: round * 100, y: 240 })];
+        return [verify(mode === "unverified" ? "不存在的报表" : "核对完成", true)];
+      },
+      apply() { clicks++; },
+    });
+    expect((await d.run()).receipt?.kind).toBe(complete ? "success" : "paused");
+    expect(d.requests).toHaveLength(rounds);
+    expect(d.progress.lastVerified).toBe(complete ? "核对完成" : undefined);
+    expect(clicks).toBe(2);
+  });
+
   it("matches each queued export to its own output before starting the next", async () => {
     const names = Array.from({ length: 14 }, (_, i) => "chart-" + (i + 1) + ".png");
     const queued: string[] = [], files: string[] = [];
