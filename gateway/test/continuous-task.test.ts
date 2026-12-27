@@ -203,7 +203,7 @@ describe("continuous desktop tasks", () => {
 
   const transientLabels = ["倒计时 59秒", "+2", "2", "２", "٢", "00:04.9", "4.0", "1,000", "倒计时 ４.９ 秒",
     "处理中", "请稍候", "Processing", "Please wait"];
-  function buildList(mode: string) {
+  function buildList(mode: string, check?: ReturnType<typeof verify>) {
     const click = (x: number) => call("click", { x, y: 240 });
     const items = ["清单甲", "清单乙"];
     let round = 0, stage = 0;
@@ -223,6 +223,7 @@ describe("continuous desktop tasks", () => {
           case 2: return [click(100)];
           case 3: return [mode === "pending" ? call("click", { x: 200, y: 240, expected_result: items[0] }) : click(200)];
           case 4:
+            if (check) return [check];
             if (mode === "stop") d.controller.abort("escape");
             if (mode === "takeover") d.takeover();
             if (mode === "switch") d.show({ frontmostBundleId: "other" });
@@ -258,6 +259,42 @@ describe("continuous desktop tasks", () => {
       { name: "goal_step", result: { status: "ok" } }, { name: "click", result: { status: "skipped_stale" } },
     ]);
     expect(d.actions).toHaveLength(3);
+  });
+
+  it.each([
+    ["右侧列表新增第3组：“清单甲”“清单乙”。后台已回应，可以继续。", "清单乙"],
+    ['New results: "清单乙", "清单甲". Ready for review.', "清单甲"],
+    ["出现了「清单乙」，任务未完成。", "清单乙"],
+    ["新增“清单甲”。尚未结束。", "清单甲"],
+    ["新结果：清单甲、清单乙。", "清单乙"],
+  ])("keeps only the last complete new label quoted in %s", async (evidence, label) => {
+    const d = buildList("complete", verify(evidence));
+    const done = d.run();
+    await tick(100);
+    expect((await done).receipt?.kind).toBe("success");
+    expect(d.requests[4]!.promptMetadata).toContain("Last verified: " + label);
+    expect([...d.progress.facts!].filter(fact => fact.includes("清单"))).toEqual(["offline.catalog:list:" + label]);
+  });
+
+  it.each([
+    "新增“清单”", "新增“清单甲乙”", "并未出现“清单甲”", 'No "清单乙" appeared.', "“清单甲”不存在。",
+    "看不到“清单乙”", "找不到“清单乙”", "并无“清单乙”", "列表无“清单乙”", "列表新增：清单甲、清单丙。",
+    "新增“清单甲”“清单丙”", "已看到“目录”", "新结果：清单乙副本。",
+  ])("rejects incomplete, stale or contradicted citations in %s", async evidence => {
+    const d = buildList("complete", verify(evidence));
+    const done = d.run();
+    await tick(100);
+    expect((await done).receipt?.kind).toBe("paused");
+    expect(d.requests).toHaveLength(4);
+    expect(d.progress.lastVerified).toBeUndefined();
+  });
+
+  it("does not use a cited intermediate result to certify completion", async () => {
+    const d = buildList("complete", verify("已打开预览，列表中显示“清单甲”。", true));
+    const done = d.run();
+    await tick(100);
+    expect((await done).receipt?.kind).toBe("paused");
+    expect(d.progress.lastVerified).toBeUndefined();
   });
 
   it.each(["replay", "wrong", "partial", "stop", "takeover", "switch"])("ends the read-only result check on %s", async mode => {

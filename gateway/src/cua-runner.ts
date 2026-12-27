@@ -4,7 +4,7 @@ import {
   canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  applyGoalScope, canFinishGoal, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
+  applyGoalScope, canFinishGoal, citedGoalResult, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
@@ -2472,10 +2472,12 @@ export class CuaRunner {
           }
           if (call.name === "goal_step" && task && tracking()) {
             onlyMemoryCallsThisTurn = false;
+            const labels = resultLabels?.length && !leftTarget && !changedLayout() ? resultLabels : undefined;
+            const evidence = typeof call.args.evidence === "string" ? call.args.evidence.trim() : "";
+            const cited = labels && !task.pendingEffect && call.args.complete === false ? citedGoalResult(evidence, labels) : undefined;
             const verified = !performedMutatingGuiAction && goalView?.frameId === basisFrame.frameId &&
-              (!inspectingResult || !leftTarget && !changedLayout() &&
-                typeof call.args.evidence === "string" && inspectingResult.includes(call.args.evidence.trim())) &&
-              verifyGoalStep(task, call.args, goalView);
+              (!inspectingResult || labels?.includes(cited ?? evidence)) &&
+              verifyGoalStep(task, cited ? { ...call.args, evidence: cited } : call.args, goalView);
             log?.({ stage: "goal.check", status: verified ? "verified" : "unconfirmed" });
             if (verified) {
               task.facts!.add(goalFact(task.lastVerified));
@@ -3569,7 +3571,7 @@ export class CuaRunner {
         }
         basisFrame = nextFrame;
         let inspected = false;
-        let hasNewResult = false;
+        let added: string[] | undefined;
         resultLabels = undefined;
         if (task && tracking() && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
@@ -3589,8 +3591,7 @@ export class CuaRunner {
             const selection = readSelection(task, beforeAX, after);
             if (selection !== undefined) goalView = undefined;
             else if (task.target?.lineageId && !nextFrame.busyAnimation) {
-              const added = newGoalResults(task, beforeAX, after, previousAX).filter(label => !task.facts!.has(goalFact(label)));
-              hasNewResult = added.length > 0;
+              added = newGoalResults(task, beforeAX, after, previousAX).filter(label => !task.facts!.has(goalFact(label)));
               if (stalls === 2) resultLabels = added;
             }
             if (selection && !steeringChanged() && canFinishGoal(task, "verified")) {
@@ -3656,10 +3657,12 @@ export class CuaRunner {
           }
           if (inspecting) feedback.push(work?.pending
             ? "Use only work_step(op=observe) once. Read the actual addition from the new screenshot into visibleText for the current item. Do not act."
-            : resultLabels?.length ? "Use goal_step once. Quote one newly added result label verbatim from the screenshot. Do not act."
+            : resultLabels?.length ? "Use goal_step once. In evidence copy only one newly added result label verbatim from the screenshot. Do not act."
             : "Check the current result once using read-only observation. Do not act.");
-          else if (hasNewResult && !steeringChanged()) feedback.push(
-            "Call goal_step first. Quote a new result label verbatim from the screenshot in evidence. If unfinished, set complete=false and list pending steps in remaining. The next action may follow in the same batch.");
+          else if (added?.length && !steeringChanged()) {
+            resultLabels = added;
+            feedback.push("Call goal_step first. In evidence copy only one new result label verbatim from the screenshot. If unfinished, set complete=false and list pending steps in remaining. The next action may follow in the same batch.");
+          }
           else if (stalls === 2) feedback.push("No new result twice. Use a different method, or stop and explain the blocker.");
           else if (stalls === 1) feedback.push("Check the new screen against the goal before continuing. Do not repeat an unverified action.");
         }

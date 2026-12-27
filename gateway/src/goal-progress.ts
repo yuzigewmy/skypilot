@@ -238,6 +238,23 @@ export function newGoalResults(task: DesktopTaskProgress, before: string, after:
   return visible.filter(label => !transient.test(label) && usableResult(label) && !before.includes(label) && !previous?.includes(label));
 }
 
+export function citedGoalResult(text: string, labels: string[]): string | undefined {
+  if (labels.includes(text)) return text;
+  const clauses = text.split(/[，。！？；,;!?\n]|\.(?=\s|$)/u);
+  const quotes = [...text.matchAll(/“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|'[^']*'/gu)].map(m => m[0].slice(1, -1));
+  const cited = quotes.length ? quotes : clauses.flatMap(part => part.split(/[：:|]/u)).flatMap(part => {
+    const group = part.split("、").map(label => label.trim());
+    return group.some(label => labels.includes(label)) ? group : [];
+  });
+  if (!usableResult(text) || !cited.every(label => labels.includes(label))) return;
+  const denied = /未|没|不是|并非|不存在|不到|无|否认|\b(?:no|not|never|missing|wrong|without)\b|n['’]t\b/iu;
+  if (clauses.some(part => {
+    const rest = cited.reduce((s, label) => s.replaceAll(label, " "), part);
+    return rest !== part && denied.test(rest);
+  })) return;
+  return cited.at(-1);
+}
+
 export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
   const evidence = typeof args.evidence === "string" && args.evidence.trim();
   if (!evidence || view.matchedLabel !== evidence && view.before?.includes(evidence)) return false;

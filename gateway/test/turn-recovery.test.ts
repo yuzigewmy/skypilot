@@ -4,7 +4,7 @@ import {
   type CuaTurnRequest, type CuaTurnResponse, type DesktopTaskProgress, type DispatchActionCallbacks,
 } from "../src/cua-runner.js";
 import { createDocumentWork, recordWorkStep, verifyDocumentAction } from "../src/document-work.js";
-import { applyGoalScope, readSelection, requiresGoalVerification, requestedItems, requestedScope, verifyGoalStep } from "../src/goal-progress.js";
+import { applyGoalScope, citedGoalResult, readSelection, requiresGoalVerification, requestedItems, requestedScope, verifyGoalStep } from "../src/goal-progress.js";
 import { CausalFrameFence, type RecordedFrame } from "../src/frame-fence.js";
 import type { TimingSample } from "../src/execution-timing.js";
 import { launchMacApplication, launchMacUrl } from "../src/macos-open.js";
@@ -298,11 +298,18 @@ it.each(["same", "alternate", "errors"] as const)("pauses a stalled batch early 
   expect(d.events).toContainEqual(expect.objectContaining({ stage: "automation.limit", reason: "stalled" }));
 });
 
-it.each(["verified", "ignored", "unconfirmed", "processing", "unchanged", "pending"])(
+it("distinguishes a negated citation from a label or a separate clause containing a negation", () => {
+  const labels = ["清单甲", "未归档清单"];
+  expect(citedGoalResult("尚未结束。新增“清单甲”“未归档清单”。", labels)).toBe("未归档清单");
+  expect(citedGoalResult("列表无“未归档清单”。", labels)).toBeUndefined();
+});
+
+it.each(["verified", "quoted", "ignored", "unconfirmed", "processing", "unchanged", "pending"])(
   "prompts for new results after activating a task and two clicks (%s)", async mode => {
     const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
     try {
       const progress: DesktopTaskProgress = { goal: "选择目录，生成清单，最后打开预览" };
+      const verified = mode === "verified" || mode === "quoted";
       const labels = ["目录"];
       const d = desktop({ taskStore, callbacks: {
         async dispatchAndAwaitResult({ action, basisFrame, onDispatched }) {
@@ -310,9 +317,9 @@ it.each(["verified", "ignored", "unconfirmed", "processing", "unchanged", "pendi
             axSnapshot: "TREE:\n" + labels.map(label => 'AXButton "' + label + '"').join("\n") });
           onDispatched?.("synthetic");
           if (action.kind === "click" && action.point.x === 200 && mode !== "unchanged") {
-            labels.push(...(mode === "processing" ? ["处理中"] : ["清单甲", "清单乙"]));
+            labels.push(...(mode === "processing" ? ["处理中"] : mode === "pending" ? ["已提交"] : ["清单甲", "清单乙"]));
           }
-          if (action.kind === "click" && action.point.x === 300 && mode === "verified") labels.push("预览已打开");
+          if (action.kind === "click" && action.point.x === 300 && verified) labels.push("预览已打开");
           return receipt({ actionCompletedAtNtpMs: basisFrame.captureNtpMs + 5 });
         },
       } });
@@ -323,6 +330,7 @@ it.each(["verified", "ignored", "unconfirmed", "processing", "unchanged", "pendi
       expect(d.turns[1]!.functionResults?.[0]?.result.status).toBe("ok");
       async function advance(i: number, ...calls: CuaFunctionCall[]) {
         d.turns[i]!.resolve(reply(...calls));
+        await tick();
         d.show(10 + i, { changedRect: { x1: 10, x2: 900, y1: 30, y2: 800 } });
         await tick(10);
       }
@@ -331,21 +339,24 @@ it.each(["verified", "ignored", "unconfirmed", "processing", "unchanged", "pendi
       const prompt = d.turns[3]!.promptMetadata!;
       expect(progress.lastVerified).toBeUndefined();
       expect(prompt).not.toMatch(/AXButton|清单甲|清单乙/);
-      if (mode === "verified" || mode === "ignored" || mode === "unconfirmed") {
+      if (verified || mode === "ignored" || mode === "unconfirmed") {
         expect(prompt).toMatch(/goal_step first.*verbatim.*remaining.*same batch/i);
         expect(prompt).not.toContain("No new result twice");
       } else expect(prompt).toContain("No new result twice");
-      if (mode === "verified") {
-        await advance(3, call("goal_step", { evidence: "清单甲", complete: false, remaining: ["核对预览"] }), click(300, false));
+      if (verified) {
+        const evidence = mode === "quoted" ? "新增“清单甲”“清单乙”，可以继续。" : "清单甲";
+        await advance(3, call("goal_step", { evidence, complete: false, remaining: ["核对预览"] }), click(300, false));
+        expect(progress.lastVerified).toBe(mode === "quoted" ? "清单乙" : "清单甲");
         expect(d.turns[4]!.promptMetadata).toContain("核对预览");
         expect(d.turns[4]!.promptMetadata).toContain("goal_step first");
         d.turns[4]!.resolve(reply(call("goal_step", { evidence: "预览已打开", complete: true, remaining: [] })));
-      } else if (mode === "unconfirmed") {
-        await advance(3, call("goal_step", { evidence: "未出现的条目", complete: false }), click(300, false));
+      } else if (mode === "unconfirmed" || mode === "pending") {
+        const evidence = mode === "pending" ? "新增“已提交”。" : "未出现的条目";
+        await advance(3, call("goal_step", { evidence, complete: false }), click(300, false));
         expect(progress.lastVerified).toBeUndefined();
       } else await advance(3, click(300, false));
-      expect((await done).receipt?.kind).toBe(mode === "verified" ? "success" : "paused");
-      expect(d.turns).toHaveLength(mode === "verified" ? 5 : 4);
+      expect((await done).receipt?.kind).toBe(verified ? "success" : "paused");
+      expect(d.turns).toHaveLength(verified ? 5 : 4);
       expect(d.writes).toHaveLength(mode === "pending" ? 2 : 3);
     } finally {
       taskStore.close();
