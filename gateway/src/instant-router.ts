@@ -44,7 +44,7 @@ export const correction = /^(?:(?:不对|不是这个|改成|换一?个|wrong on
 export function isAbortOrCorrectionSpeech(raw: string): boolean {
   const text = raw.trim();
   if (!text) return false;
-  return /^(?:停|停下|停止|停一?下|别动|别点|别操作|不要了?|不对|不是这个|算了|取消|等一?下|等等|慢着|重来|换一?个|改成)(?:[，,。！!\s]|$)/u.test(text) ||
+  return /^(?:停|停下|(?:请)?停止(?:当前)?(?:操作|任务)?|停一?下|别动|别点|别操作|不要了?|不对|不是这个|算了|取消|等一?下|等等|慢着|重来|换一?个|改成)(?:[，,。！!\s]|$)/u.test(text) ||
     /(?:先别点|不要点了|点错了|停一?下|马上停止)/u.test(text) ||
     /^(?:stop|halt|wait|hold on|cancel|abort|never mind|no,? don'?t|wrong one)\b/iu.test(text);
 }

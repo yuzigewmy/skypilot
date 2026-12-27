@@ -363,6 +363,9 @@ describe("InstantRouter", () => {
     }
 
     expect(isAbortOrCorrectionSpeech("停一下")).toBe(true);
+    expect(isAbortOrCorrectionSpeech("请停止操作吗？")).toBe(false);
+    expect(isAbortOrCorrectionSpeech("请停止操作按钮在哪里？")).toBe(false);
+    expect(isAbortOrCorrectionSpeech("不要停止当前任务")).toBe(false);
     expect(isAbortOrCorrectionSpeech("不对，别点那个")).toBe(true);
     expect(isAbortOrCorrectionSpeech("stop")).toBe(true);
     expect(isAbortOrCorrectionSpeech("然后再点一下搜索")).toBe(false);

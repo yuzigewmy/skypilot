@@ -2294,7 +2294,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(live.closeCount).toBe(1);
       });
 
-      it("stopBeforeWake drops a pending change and releases waiting tool echoes", async () => {
+      it.each(["停", "请停止操作", "停止当前任务。"])("stopBeforeWake drops a pending change and releases waiting tool echoes (%s)", async stop => {
         const model = await start();
         run("echo", "点击结果列表第一项");
         changed();
@@ -2302,7 +2302,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(live.toolResponses.flat()).toMatchObject([
           { id: "task", response: { status: "waiting" } }, { id: "echo", response: { status: "waiting" } },
         ]);
-        say("停");
+        say(stop);
         await vi.advanceTimersByTimeAsync(300_000);
         await flush();
         expect(model).toHaveBeenCalledOnce();
