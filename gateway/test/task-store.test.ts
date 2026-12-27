@@ -823,6 +823,7 @@ describe("Milestone 1: SQLite WAL TaskCheckpointStore & VFS Memory", () => {
 
     activeGateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       dbPath,
       liveFactory: () => liveAdapter,
       cuaAdapter,
@@ -962,6 +963,7 @@ describe("Milestone 1: SQLite WAL TaskCheckpointStore & VFS Memory", () => {
     await activeGateway.close();
     activeGateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       dbPath,
       liveFactory: () => liveAdapter2,
       cuaAdapter: new ScriptedCuaAdapter([]),

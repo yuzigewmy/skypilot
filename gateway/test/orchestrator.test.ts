@@ -5347,7 +5347,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         }), { headers: { "content-type": "text/event-stream" } });
       } });
       gateway = createGatewayServer({
-        port: 0, liveFactory: () => live, cuaAdapter: adapter, cuaPostActionFrameWaitMs: 5,
+        port: 0, host: "127.0.0.1", liveFactory: () => live, cuaAdapter: adapter, cuaPostActionFrameWaitMs: 5,
         commandTimeoutMs: end.endsWith("Timeout") ? 120 : undefined,
       });
       await gateway.ready;
@@ -5431,7 +5431,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       const live = new MockLiveAdapter();
       const cuaAdapter = new ScriptedCuaAdapter([]);
       gateway = createGatewayServer({
-        port: 0, dbPath: ":memory:", liveFactory: () => live, cuaAdapter, liveFrameMinIntervalMs,
+        port: 0, host: "127.0.0.1", dbPath: ":memory:", liveFactory: () => live, cuaAdapter, liveFrameMinIntervalMs,
       });
       const port = await gateway.ready;
       const client = await WsTestClient.connect(`ws://127.0.0.1:${port}/v1/session`);
@@ -5475,6 +5475,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       liveFrameMinIntervalMs: 1000,
@@ -5749,6 +5750,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       cuaFreshFrameTimeoutMs: 1000,
@@ -5910,7 +5912,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       },
     ]);
     gateway = createGatewayServer({
-      port: 0, liveFactory: () => liveAdapter, cuaAdapter, cuaPostActionFrameWaitMs: 20,
+      port: 0, host: "127.0.0.1", liveFactory: () => liveAdapter, cuaAdapter, cuaPostActionFrameWaitMs: 20,
     });
     await gateway.ready;
     const port = (gateway.server.address() as AddressInfo).port;
@@ -6008,6 +6010,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       cuaPostActionFrameWaitMs: 20,
@@ -6125,6 +6128,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const createdAdapters: MockLiveAdapter[] = [];
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       idleTimeoutMs: 70,
       liveFactory: () => {
         const adapter = new MockLiveAdapter();
@@ -6377,6 +6381,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       cuaFreshFrameTimeoutMs: 200,
@@ -6491,6 +6496,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
   it("handles malformed req.url (//foo:bar) on HTTP and WS upgrade with 400 Bad Request without crashing, and enforces maxPayloadBytes", async () => {
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       maxPayloadBytes: 1024,
       liveFactory: () => new MockLiveAdapter(),
       cuaAdapter: new ScriptedCuaAdapter([]),
@@ -6817,6 +6823,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       cuaPostActionFrameWaitMs: 15,
@@ -6950,6 +6957,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       cuaFreshFrameTimeoutMs: 1000,
@@ -7085,6 +7093,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       cuaPostActionFrameWaitMs: 15,
@@ -7199,6 +7208,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const createdAdapters: MockLiveAdapter[] = [];
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       idleTimeoutMs: 80,
       liveFrameMinIntervalMs: 10,
       liveFactory: () => {
@@ -7297,7 +7307,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     delete process.env.GOOGLE_API_KEY;
 
     try {
-      gateway = createGatewayServer({ port: 0 });
+      gateway = createGatewayServer({ port: 0, host: "127.0.0.1" });
       await gateway.ready;
       const port = (gateway.server.address() as AddressInfo).port;
 
@@ -7337,6 +7347,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     // 2. Custom liveFactory throwing on connect -> LIVE_CONNECT_FAILED + WS close 1011
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => {
         const broken = new MockLiveAdapter();
         broken.connect = async () => {
@@ -7371,6 +7382,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const liveAdapter3 = new MockLiveAdapter();
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       commandTimeoutMs: 60,
       liveFactory: () => liveAdapter3,
       cuaAdapter: new ScriptedCuaAdapter([]),
@@ -7507,6 +7519,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       // Deliberately short postActionFrameWaitMs (10ms) to prove CuaRunner specifically awaits newDisplayGeneration!
@@ -7689,6 +7702,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     gateway = createGatewayServer({
       port: 0,
+      host: "127.0.0.1",
       liveFactory: () => liveAdapter,
       cuaAdapter,
       cuaPostActionFrameWaitMs: 10,
