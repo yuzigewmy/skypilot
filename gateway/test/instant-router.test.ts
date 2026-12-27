@@ -35,6 +35,16 @@ describe("InstantRouter", () => {
   });
 
   it.each([
+    "点击提交，别点，我来操作", "点击第一个结果，算了，取消", "点击第一个结果，算了，别动",
+    "点击第一个结果，停", "点击第一个结果，我自己来，不要点击", "打开地图，先别动",
+  ])("blocks both the early action and any tool or fallback after withdrawal: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(true);
+    expect(isDesktopActionRequest(text)).toBe(false);
+    expect(extractCompletedLeadingClause(text)).toBeUndefined();
+    expect(extractTargetLabelHint(text)).toBeUndefined();
+  });
+
+  it.each([
     ["可以帮我打开报告吗？", "act"], ["请帮我完成这份表格", "act"],
     ["帮我把选中的图片按大小分组", "act"], ["帮我下一局围棋", "act"],
     ["你帮我打开微信", "act"], ["你先点击第一个结果", "act"], ["打开文件但不要保存", "act"],

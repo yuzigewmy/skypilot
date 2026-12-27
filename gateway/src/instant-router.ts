@@ -122,6 +122,9 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
   if (!delegated && /[?？]$|[吗呢么嘛][。！!.]*$/u.test(text)) return "guidance";
   const intent = request.replace(delegation, "").replace(/^(?:再|先|依次|按顺序|只)?\s*/u, "")
     .replace(/[吗呢嘛]?[。！!.?？]*$/u, "");
+  // A later clause can withdraw the whole request before we route its positive part.
+  if (intent.split(/[，,。；;！!]\s*/u).some(part =>
+    /^我(?:自己)?来(?:操作|接手|吧?$)/u.test(part) || isAbortOrCorrectionSpeech(part.replace(/^先/u, "")))) return "guidance";
   if (documentGuidance.test(intent)) return "guidance";
   if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|(?:不要|别|不用)(?:[帮替]我)?(?:实际|做?任何)?操作|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(intent)) return "guidance";
   if (/^(?:我?(?:刚才|刚刚|已经|之前|昨天|不需要|不想)|告诉我|解释|口头回复|\b(?:explain|tell me|i (?:already|just))\b)|(?:点击|打开|输入|提交|保存)(?:了|过)|(?:失败|了|等一下|等等)$/iu.test(intent)) return "guidance";
@@ -137,8 +140,7 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
 
   const continued = command.startsWith("继续") && (delegated || /^(?:请你?|你)继续/u.test(text));
   if (continued) {
-    if (/[?？]|[吗呢么嘛][，,。；;]/u.test(intent) || intent.split(/[，,。；;]\s*/u).some(part =>
-      /^我(?:自己)?来(?:操作|接手|吧?$)/u.test(part) || isAbortOrCorrectionSpeech(part.replace(/^先/u, "")))) return "guidance";
+    if (/[?？]|[吗呢么嘛][，,。；;]/u.test(intent)) return "guidance";
     command = command.replace(/^继续[，,\s]*/u, "").replace(delegation, "");
   }
 
