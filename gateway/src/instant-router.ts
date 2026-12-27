@@ -106,6 +106,7 @@ export function isDocumentRequest(raw: string): boolean {
 
 const delegation = /^(?:(?:能不能|可不可以|能|可以)?(?:帮我|替我|给我)|麻烦你?(?:帮我)?|(?:can|could|would|will) you (?:please )?(?:help me )?)/iu;
 const restriction = /不要|别|不用|无需|禁止|勿|不能|不允许|不需要|没有|\b(?:do not|don['’]?t|never)\b/iu;
+const inlineCorrection = /[，,。；;！!]\s*(?:不对|不是这个|改成|换一?个|wrong one)[，,。；;！!\s]+/iu;
 
 type InputDisposition = "answer" | "act" | "annotate" | "steer" | "stop" | "clarify";
 
@@ -114,19 +115,27 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
   if (isAbortOrCorrectionSpeech(text)) return correction.test(text) ? "steer" : "stop";
   if (isBareContinuation(text)) return "steer";
 
-  const request = text.replace(/[“「"][^”」"]*[”」"]/gu, "内容")
+  const unquoted = text.replace(/[“「"][^”」"]*[”」"]/gu, "内容");
+  const replacement = unquoted.split(inlineCorrection).at(-1)!;
+  if (replacement !== unquoted) return classifyInput(replacement) === "act" ? "act" : "guidance";
+  const request = unquoted
     .replace(/^(?:(?:然后|接着|继续|顺便|再|先|then\b|next\b|and then\b)[，,\s]*)?(?:please\s+|请?你?)(?:先|再)?\s*/iu, "")
     .replace(/^(?:不要|别|不用|无需)[^，,。；;]+?(?:[，,；;]\s*|(?=直接(?:把|将)))/u, "");
   const delegated = delegation.test(request);
   // A polite request can end in a question mark. Instructions and reports still require no action.
   if (!delegated && /[?？]$|[吗呢么嘛][。！!.]*$/u.test(text)) return "guidance";
-  const intent = request.replace(delegation, "").replace(/^(?:再|先|依次|按顺序|只)?\s*/u, "")
-    .replace(/[吗呢嘛]?[。！!.?？]*$/u, "");
+  const phrase = request.replace(delegation, "").replace(/^(?:再|先|依次|按顺序|只)?\s*/u, "")
+    .replace(/[。！!.?？]*$/u, "");
+  const intent = (delegated || text.startsWith("请")) && /^(?:把|将).+了$/u.test(phrase)
+    ? phrase.slice(0, -1).replace(/关$/u, "关闭") : phrase.replace(/[吗呢嘛]$/u, "");
   // A later clause can withdraw the whole request before we route its positive part.
   if (intent.split(/[，,。；;！!]\s*/u).some(part =>
     /^我(?:自己)?来(?:操作|接手|吧?$)/u.test(part) || isAbortOrCorrectionSpeech(part.replace(/^先/u, "")))) return "guidance";
-  if (documentGuidance.test(intent)) return "guidance";
-  if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|(?:不要|别|不用)(?:[帮替]我)?(?:实际|做?任何)?操作|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(intent)) return "guidance";
+  if (documentGuidance.test(intent) || /(?:不要|别|不用)(?:[帮替]我)?(?:实际|做?任何)?操作/u.test(intent)) return "guidance";
+  // A question can be the search text or the follow-up to an explicit action.
+  const instruction = intent.split(/(?:然后|再|[，,。；;])\s*(?:告诉我|看看|看一下)/u, 1)[0]!
+    .replace(/^((?:继续)?(?:(?:在|往|向|用|去)[^，,。；;]*?[，,]?\s*)?(?:搜索|搜一下|查一下|查找|输入|键入|填入|填写|粘贴)\s*)(?:怎么|如何|为什么|为啥)[^，,。；;]+/u, "$1内容");
+  if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(instruction)) return "guidance";
   if (/^(?:我?(?:刚才|刚刚|已经|之前|昨天|不需要|不想)|告诉我|解释|口头回复|\b(?:explain|tell me|i (?:already|just))\b)|(?:点击|打开|输入|提交|保存)(?:了|过)|(?:失败|了|等一下|等等)$/iu.test(intent)) return "guidance";
 
   // Use the positive instruction for routing only. The executor still receives the complete request.
@@ -177,7 +186,7 @@ export function extractCompletedLeadingClause(
   stabilizedText: string,
 ): { firstClause: string; remainder: string } | undefined {
   const trimmed = stabilizedText.trim();
-  if (!trimmed || isAbortOrCorrectionSpeech(trimmed) || isGuidanceOnly(trimmed)) return undefined;
+  if (!trimmed || inlineCorrection.test(trimmed) || isAbortOrCorrectionSpeech(trimmed) || isGuidanceOnly(trimmed)) return undefined;
   const text = trimmed
     .replace(/^(?:先|首先)?(?:请)?(?:帮我|麻烦你?|替我)?\s*/u, "")
     .replace(/^(?:first\s+)?(?:please\s+)?/iu, "")
@@ -195,7 +204,7 @@ const GENERIC_TARGET_STOPWORDS = new Set([
 ]);
 
 export function extractTargetLabelHint(stabilizedText: string): string | undefined {
-  if (resolveInputDisposition(stabilizedText) !== "act") return undefined;
+  if (inlineCorrection.test(stabilizedText) || resolveInputDisposition(stabilizedText) !== "act") return undefined;
   const text = stabilizedText.split(restriction, 1)[0]!.trim();
   const zhMatch = /(?:点击|点一下|点开|双击|右键|移到|悬停在?)(?:一下)?\s*(?:屏幕|窗口|页面|左上角|右上角|左下角|右下角|左边|右边|顶部|底部|中间|侧边栏|工具栏|菜单栏)*(?:里|上|中|内|的)*\s*[“「"']?([\p{L}\d][\p{L}\d _-]{0,18}?)[”」"']?(?:按钮|图标|选项|菜单|标签)?(?:[，,。；;！!\s]|然后|接着|之后|$)/u.exec(text);
   const enMatch = zhMatch ? null : /\b(?:click|double[- ]click|right[- ]click|hover)(?: on)?\s+(?:the\s+)?(?:(?:top|bottom)[ -](?:left|right)\s+|left\s+|right\s+)?["']?([a-z0-9][a-z0-9 _-]{1,24}?)["']?(?:\s+(?:button|icon|tab|menu))?(?:[,.;!]|(?:\s+(?:then|and)\b)|$)/iu.exec(text);

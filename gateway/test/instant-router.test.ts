@@ -45,6 +45,34 @@ describe("InstantRouter", () => {
   });
 
   it.each([
+    "打开地图，不对，打开微信", "点击第一个，不对，点击第二个", "点击第一项，不是这个，点击第二项",
+  ])("allows the corrected instruction without acting on its superseded prefix: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(false);
+    expect(resolveInputDisposition(text)).toBe("act");
+    expect(extractCompletedLeadingClause(text)).toBeUndefined();
+    expect(extractTargetLabelHint(text)).toBeUndefined();
+  });
+
+  it.each([
+    "帮我搜索如何申请护照", "在搜索框里输入如何申请护照", "帮我用地图搜索怎么去外滩",
+    "搜索怎么去外滩", "你能帮我搜一下怎么给猫洗澡吗？", "请帮我把窗口关了", "帮我把这个文件删除了",
+    "帮我打开今天的报告，看看有什么问题", "帮我打开刚才那个文件然后告诉我里面有什么",
+    "点击第一个结果，不要提交", "输入“别点，我来操作”", "在搜索框里输入如何申请护照，不要提交",
+  ])("accepts an instruction with a literal question, follow-up or scoped restriction: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(false);
+    expect(isDesktopActionRequest(text)).toBe(true);
+  });
+
+  it.each([
+    "怎么搜索上海天气", "搜索结果怎么打开", "输入法如何切换", "帮我搜索什么？",
+    "请问搜索怎么用", "我想知道搜索怎么用", "点击第一个，不对，别点", "打开地图，不对，算了",
+    "我把窗口关了", "刚才把这个文件删除了", "打开报告会怎样", "帮我搜索如何申请护照，别操作",
+  ])("still rejects guidance, reports and withdrawn searches: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(true);
+    expect(isDesktopActionRequest(text)).toBe(false);
+  });
+
+  it.each([
     ["可以帮我打开报告吗？", "act"], ["请帮我完成这份表格", "act"],
     ["帮我把选中的图片按大小分组", "act"], ["帮我下一局围棋", "act"],
     ["你帮我打开微信", "act"], ["你先点击第一个结果", "act"], ["打开文件但不要保存", "act"],
