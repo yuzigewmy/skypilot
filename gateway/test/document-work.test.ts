@@ -35,6 +35,35 @@ function deliver(work: DocumentWork, item: string) {
 }
 
 describe("document work scoped to a single request", () => {
+  it("directs a switch on the interface before reading or writing in the other bound document", () => {
+    const w = fixture([first, third]);
+    const next = (active?: typeof source) => JSON.parse(workContext(w, "整理项目纪要", active)).next;
+    deliver(w, first);
+    expect(next(target)).toMatch(/先通过界面切回来源文档.*work_step 不会切换界面.*新画面.*请读取乙\/1/);
+    expect(next(source)).toBe(nextWorkStep(w));
+    expect(next({ ref: "other" })).toBe(nextWorkStep(w));
+    expect(next()).toBe(nextWorkStep(w));
+    read(w, third);
+    expect(next(source)).toMatch(/先通过界面切回已创建的目标文档.*新画面.*继续写入乙\/1/);
+    expect(next(target)).toBe(nextWorkStep(w));
+    write(w, "待核实");
+    expect(next(source)).toBe(nextWorkStep(w));
+  });
+
+  it("keeps a missing field on the source and prioritizes a tail check or pending instruction", () => {
+    const w = fixture([first, third]);
+    const next = (active: typeof source) => JSON.parse(workContext(w, "整理项目纪要", active)).next;
+    deliver(w, first);
+    recordWorkStep(w, { op: "read", item: third, location: "附件", facts: "初稿", missing: "日期" }, source);
+    expect(next(source)).toBe("请补读附件，缺少日期");
+    expect(next(target)).toMatch(/切回来源文档.*请补读附件，缺少日期/);
+    w.destination.recheck = true;
+    expect(next(target)).toContain("visibleEnd");
+    expect(next(target)).not.toContain("切回来源文档");
+    w.awaitingInput = true;
+    expect(next(target)).toBe("等待完整用户指令，仅查看");
+  });
+
   it("keeps the outstanding source items until the user changes the scope", () => {
     const w = fixture();
     const items = [first, "甲/2", third];
