@@ -3569,6 +3569,7 @@ export class CuaRunner {
         }
         basisFrame = nextFrame;
         let inspected = false;
+        let hasNewResult = false;
         resultLabels = undefined;
         if (task && tracking() && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
@@ -3587,8 +3588,10 @@ export class CuaRunner {
           if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after) {
             const selection = readSelection(task, beforeAX, after);
             if (selection !== undefined) goalView = undefined;
-            else if (stalls === 2 && task.target?.lineageId && !nextFrame.busyAnimation) {
-              resultLabels = newGoalResults(task, beforeAX, after, previousAX).filter(label => !task.facts!.has(goalFact(label)));
+            else if (task.target?.lineageId && !nextFrame.busyAnimation) {
+              const added = newGoalResults(task, beforeAX, after, previousAX).filter(label => !task.facts!.has(goalFact(label)));
+              hasNewResult = added.length > 0;
+              if (stalls === 2) resultLabels = added;
             }
             if (selection && !steeringChanged() && canFinishGoal(task, "verified")) {
               task.completed = true;
@@ -3655,6 +3658,8 @@ export class CuaRunner {
             ? "Use only work_step(op=observe) once. Read the actual addition from the new screenshot into visibleText for the current item. Do not act."
             : resultLabels?.length ? "Use goal_step once. Quote one newly added result label verbatim from the screenshot. Do not act."
             : "Check the current result once using read-only observation. Do not act.");
+          else if (hasNewResult && !steeringChanged()) feedback.push(
+            "Call goal_step first. Quote a new result label verbatim from the screenshot in evidence. If unfinished, set complete=false and list pending steps in remaining. The next action may follow in the same batch.");
           else if (stalls === 2) feedback.push("No new result twice. Use a different method, or stop and explain the blocker.");
           else if (stalls === 1) feedback.push("Check the new screen against the goal before continuing. Do not repeat an unverified action.");
         }

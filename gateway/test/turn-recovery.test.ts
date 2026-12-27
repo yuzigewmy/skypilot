@@ -298,6 +298,60 @@ it.each(["same", "alternate", "errors"] as const)("pauses a stalled batch early 
   expect(d.events).toContainEqual(expect.objectContaining({ stage: "automation.limit", reason: "stalled" }));
 });
 
+it.each(["verified", "ignored", "unconfirmed", "processing", "unchanged", "pending"])(
+  "prompts for new results after activating a task and two clicks (%s)", async mode => {
+    const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+    try {
+      const progress: DesktopTaskProgress = { goal: "选择目录，生成清单，最后打开预览" };
+      const labels = ["目录"];
+      const d = desktop({ taskStore, callbacks: {
+        async dispatchAndAwaitResult({ action, basisFrame, onDispatched }) {
+          if (action.kind === "inspect") return receipt({ axControls: ax(basisFrame),
+            axSnapshot: "TREE:\n" + labels.map(label => 'AXButton "' + label + '"').join("\n") });
+          onDispatched?.("synthetic");
+          if (action.kind === "click" && action.point.x === 200 && mode !== "unchanged") {
+            labels.push(...(mode === "processing" ? ["处理中"] : ["清单甲", "清单乙"]));
+          }
+          if (action.kind === "click" && action.point.x === 300 && mode === "verified") labels.push("预览已打开");
+          return receipt({ actionCompletedAtNtpMs: basisFrame.captureNtpMs + 5 });
+        },
+      } });
+      const done = d.runner.run({ goal: progress.goal, progress });
+      await tick();
+      d.turns[0]!.resolve(reply(call("manage_task", { action: "activate", title: "整理目录" })));
+      await tick(10);
+      expect(d.turns[1]!.functionResults?.[0]?.result.status).toBe("ok");
+      async function advance(i: number, ...calls: CuaFunctionCall[]) {
+        d.turns[i]!.resolve(reply(...calls));
+        d.show(10 + i, { changedRect: { x1: 10, x2: 900, y1: 30, y2: 800 } });
+        await tick(10);
+      }
+      await advance(1, click(100, false));
+      await advance(2, mode === "pending" ? call("click", { x: 200, y: 300, expected_result: "已提交" }) : click(200, false));
+      const prompt = d.turns[3]!.promptMetadata!;
+      expect(progress.lastVerified).toBeUndefined();
+      expect(prompt).not.toMatch(/AXButton|清单甲|清单乙/);
+      if (mode === "verified" || mode === "ignored" || mode === "unconfirmed") {
+        expect(prompt).toMatch(/goal_step first.*verbatim.*remaining.*same batch/i);
+        expect(prompt).not.toContain("No new result twice");
+      } else expect(prompt).toContain("No new result twice");
+      if (mode === "verified") {
+        await advance(3, call("goal_step", { evidence: "清单甲", complete: false, remaining: ["核对预览"] }), click(300, false));
+        expect(d.turns[4]!.promptMetadata).toContain("核对预览");
+        expect(d.turns[4]!.promptMetadata).toContain("goal_step first");
+        d.turns[4]!.resolve(reply(call("goal_step", { evidence: "预览已打开", complete: true, remaining: [] })));
+      } else if (mode === "unconfirmed") {
+        await advance(3, call("goal_step", { evidence: "未出现的条目", complete: false }), click(300, false));
+        expect(progress.lastVerified).toBeUndefined();
+      } else await advance(3, click(300, false));
+      expect((await done).receipt?.kind).toBe(mode === "verified" ? "success" : "paused");
+      expect(d.turns).toHaveLength(mode === "verified" ? 5 : 4);
+      expect(d.writes).toHaveLength(mode === "pending" ? 2 : 3);
+    } finally {
+      taskStore.close();
+    }
+  });
+
 it("counts active model time, checks the last effect and asks before continuing a costly task", async () => {
   const d = checkList(30);
   await tick(600_001);
