@@ -2018,6 +2018,48 @@ it("can verify a requested label present on the same initial frame without repea
   expect(d.writes).toEqual([]);
 });
 
+it.each(["unattributed", "single", "visual", "wrong receipt", "new after wait", "old after wait", "wrong receipt after wait",
+  "inline", "single inline", "first tree after wait", "other window after wait", "visual after wait"])(
+  "does not credit an entire batch to its last command when the first tree arrives after submission (%s)", async mode => {
+    const progress: DesktopTaskProgress = { goal: "选择报表，等待导出完成" };
+    const wrong = mode.startsWith("wrong");
+    const label = "导出完成";
+    const d = desktop({ callbacks: { async dispatchAndAwaitResult({ action, basisFrame, onDispatched }) {
+      if (action.kind === "inspect") {
+        if (basisFrame.frameId === 10 || mode.startsWith("visual") || mode === "first tree after wait" && basisFrame.frameId === 11) return receipt();
+        const delayed = mode.endsWith("wait") && mode !== "old after wait" && basisFrame.frameId === 11;
+        const controls = ax(basisFrame);
+        if (mode === "other window after wait" && basisFrame.frameId === 12) controls.lineageId = "another";
+        return receipt({ axControls: controls, axSnapshot: 'TREE:\nAXButton "' + (delayed ? "处理中" : label) + '" @(400,500)' });
+      }
+      const submit = action.kind === "click" && action.point.x === 200;
+      onDispatched?.(submit ? "submit" : "select");
+      return receipt({ commandId: submit && !wrong ? "submit" : "select", actionCompletedAtNtpMs: 105 });
+    } } });
+    const done = d.runner.run({ goal: progress.goal, progress, maxSteps: 3 });
+    await tick();
+    const submit = call("click", { x: 200, y: 300, expected_result: label });
+    const single = mode.startsWith("single") || wrong;
+    const batch = single ? [submit] : [click(150, false), submit];
+    if (mode.endsWith("inline")) batch.push(waitFor({ ...until, label }));
+    d.turns[0]!.resolve(reply(...batch));
+    d.show(11, { changedRect: watchRegion });
+    await tick(2000);
+    expect(d.commands.map(c => c.action.kind)).toEqual(single ? ["inspect", "click", "inspect"] : ["inspect", "click", "click", "inspect"]);
+    if (mode.endsWith("wait")) {
+      d.show(12, { changedRect: watchRegion });
+      d.turns[1]!.resolve(reply(waitFor({ ...until, label })));
+      await tick(2000);
+    }
+    d.turns.at(-1)!.resolve(reply(call("goal_step", { evidence: label, complete: true, x: 400, y: 500 })));
+    await tick(10);
+    d.turns[2]?.resolve(reply());
+    const verified = mode.startsWith("single") || mode.startsWith("visual") || mode === "new after wait";
+    expect((await done).receipt?.kind).toBe(verified ? "success" : "paused");
+    expect(progress.lastVerified).toBe(verified ? label : undefined);
+    expect(progress.pendingEffect?.commandId).toBe(verified ? undefined : "submit");
+  });
+
 it("keeps the change evidence after a click and wait in one batch", async () => {
   const d = desktop({ callbacks: { async dispatchAndAwaitResult({ action, onDispatched }) {
     if (action.kind === "click") onDispatched?.("export");

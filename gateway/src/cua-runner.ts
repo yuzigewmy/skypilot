@@ -1800,6 +1800,7 @@ export class CuaRunner {
         (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
       let documentPause: string | undefined;
       let goalView: GoalObservation | undefined;
+      let unobservedSubmission: DesktopTaskProgress["pendingEffect"];
       let resultLabels: string[] | undefined;
       const goalFact = (label?: string) => [task?.target?.bundleId, task?.target?.lineageId, label].join(":");
       let waiting: { start: number; notified: boolean } | undefined;
@@ -2341,6 +2342,7 @@ export class CuaRunner {
         let beforeAX = lastAXText;
         const turnAXRevision = this.ax.currentRevision;
         let submissionAX: string | undefined;
+        let submissionId: string | undefined;
         let sawStaleThisTurn = false;
         let requiredNextDisplayGeneration: number | undefined;
         let allCallsSucceeded = true;
@@ -2788,7 +2790,7 @@ export class CuaRunner {
                     changed: change.changed, action: performedMutatingGuiAction ?? goalView?.action,
                     matchedLabel: label && observedAX && hasWaitLabel(lastAXText, label, region) && !hasWaitLabel(before, label, region)
                       ? label : undefined,
-                    commandId: task.pendingEffect?.commandId };
+                    commandId: submissionId ?? goalView?.commandId };
                 }
               }
             }
@@ -3263,6 +3265,7 @@ export class CuaRunner {
             }
 
             if (execResult.status === "ok") {
+              if (pendingEffect) submissionId = execResult.commandId;
               needsNewFrame = true;
               if (isMutatingAction(action)) {
                 mutationCount++;
@@ -3625,7 +3628,8 @@ export class CuaRunner {
           const sameWindow = sameTaskSurface(nextFrame, turnBasis) &&
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
           if (sameWindow && task.pendingEffect) {
-            goalView.commandId = task.pendingEffect.commandId;
+            goalView.commandId = submissionId;
+            unobservedSubmission = mutationCount > 1 ? task.pendingEffect : undefined;
             if (stalls === 2 && mutationCount === 1 && expectedLabel && allCallsSucceeded && beforeAX && after && task.target?.lineageId &&
                 !nextFrame.busyAnimation && !task.facts!.has(goalFact(expectedLabel)) &&
                 newGoalResults(task, submissionAX ?? beforeAX, after, previousAX).includes(expectedLabel)) resultLabels = [expectedLabel];
@@ -3644,6 +3648,13 @@ export class CuaRunner {
               return finish();
             }
           }
+        }
+        // Without an intermediate snapshot, the first readable result (even after a wait) only establishes the baseline.
+        if (unobservedSubmission && goalView?.after && goalView.commandId === unobservedSubmission.commandId) {
+          goalView.before = goalView.after;
+          goalView.matchedLabel = undefined;
+          if (unobservedSubmission.target) unobservedSubmission.target.lineageId ??= this.ax.current(nextFrame)?.lineageId;
+          unobservedSubmission = undefined;
         }
         if (task && !routine && params.afterFrameId === undefined) {
           if (openingViews && !onlyMemoryCallsThisTurn) {
