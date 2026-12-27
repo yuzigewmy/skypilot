@@ -83,14 +83,14 @@ export const CUA_INPUT_TOOLS: OpenAiToolDefinition["function"][] = [
   },
   {
     name: "hold",
-    description: "Hold a button and/or keys at normalized (x, y). Call release before typing, shortcuts or finishing.",
+    description: "Hold at (x, y). You must supply button or non-empty keys, or both. Call release before typing, shortcuts or finishing.",
     parameters: {
       type: "object",
       properties: {
         x: { type: "integer" },
         y: { type: "integer" },
         button: { type: "string", enum: ["left", "right", "middle"] },
-        keys: { type: "array", items: { type: "string" } },
+        keys: { type: "array", items: { type: "string" }, description: "Required if button is omitted." },
         intent: { type: "string" },
         safety_decision: SAFETY_DECISION_SCHEMA,
       },

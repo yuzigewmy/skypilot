@@ -207,6 +207,23 @@ describe("IncrementalToolArgStreamer", () => {
     expect(posted).toEqual([]);
   });
 
+  it("requires a button or non-empty keys for hold while allowing keyboard-only holds", () => {
+    const tool = OPENAI_CUA_TOOLS.find(t => t.function.name === "hold")!.function;
+    expect(tool.description).toMatch(/must supply.*button.*or.*non-empty keys/i);
+    expect(tool.parameters.required).toEqual(["x", "y", "intent"]);
+    const at = { x: 100, y: 200, intent: "Select" };
+    for (const input of [{ button: "left" }, { keys: ["Shift"] }, { button: "left", keys: ["Shift"] }]) {
+      expect(mapCuaCallToDesktopActions("hold", { ...at, ...input }).actions).toEqual([
+        { kind: "hold", point: { x: 100, y: 200 }, ...input },
+      ]);
+    }
+    for (const input of [at, { ...at, keys: [] }]) {
+      expect(mapCuaCallToDesktopActions("hold", input)).toMatchObject({
+        actions: [], unsupportedReason: expect.stringMatching(/button or non-empty keys/),
+      });
+    }
+  });
+
   it("preserves ordinary typing with omitted controls and valid coordinate and flag aliases", () => {
     expect(mapCuaCallToDesktopActions("type", { text: "a" }).actions).toEqual([{ kind: "type", text: "a" }]);
     for (const location of [{ point: { x: 2, y: 4 } }, { point: [2, 4] }, { x: [2, 4] }, { x: 2, y: 4 }]) {

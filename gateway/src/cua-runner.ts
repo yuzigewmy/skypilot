@@ -776,7 +776,9 @@ function mapCuaCallToDesktopActionsInner(
         actions,
         intent,
         safetyDecision,
-        ...(actions.length === 0 ? { unsupportedReason: "Invalid " + name + " arguments" } : {}),
+        ...(actions.length === 0 ? { unsupportedReason: name === "hold"
+          ? "Invalid hold arguments. Supply x, y and a button or non-empty keys."
+          : "Invalid " + name + " arguments" } : {}),
       };
     }
 
