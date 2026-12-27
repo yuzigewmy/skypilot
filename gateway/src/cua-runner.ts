@@ -2498,6 +2498,9 @@ export class CuaRunner {
             }
             functionResults.push({ callId: call.id, name: call.name,
               result: { status: verified ? "ok" : "unconfirmed" } });
+            if (!verified && /成功(?:后|再|才)|\b(?:after|if|once)\b.*\bsucce(?:ss|eds?)\b/iu.test(currentGoal())) {
+              return pause("未能核实上一步结果，已停止后续操作");
+            }
             continue;
           }
 

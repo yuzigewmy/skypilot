@@ -214,17 +214,18 @@ const pastTense: Record<string, string> = {
 };
 
 function confirmedEffect(expected: string | undefined, evidence: string): boolean {
-  if (/尚?未|没有|正在|处理中|发送中|\b(?:pending|not|cancelled|processing)\b/iu.test(evidence)) return false;
+  if (/尚?未|没有|\bnot\b/iu.test(evidence)) return false;
   if (!expected) return /成功|已完成|\b(?:completed|confirmed)\b/iu.test(evidence);
   if (/^(?:发送|提交|支付|删除|覆盖|发布|走子|落子)$/u.test(expected)) {
     return evidence.includes("已" + expected) || evidence.includes(expected + "成功");
   }
+  if (expected.match(/\d+/g)?.some(n => !evidence.match(/\d+/g)?.includes(n))) return false;
   const label = expected.toLowerCase();
   return evidence.toLowerCase().includes(pastTense[label] ?? label);
 }
 
 function usableResult(evidence: string): boolean {
-  return !/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence) &&
+  return !/失败|错误|断开|未成功|无法|正在|处理中|发送中|加载中|(?:成功|完成)之?后|\b(?:failed|failure|error|unavailable|loading|pending|cancelled|processing)\b/iu.test(evidence) &&
     !/^(?:倒计时|countdown|time left)?\s*\d+(?::\d+)*\s*(?:秒|s)?$/iu.test(evidence);
 }
 
@@ -258,16 +259,34 @@ export function citedGoalResult(text: string, labels: string[]): string | undefi
   return cited.at(-1);
 }
 
+// AXTreePruner emits [title](url#N) for links and [title] for a URL-less AXLink.
+export function visibleAXTitle(row: string): string | undefined {
+  const line = row.trimStart().replace(/^\+\s*/, "");
+  const title = /^AX\w+ "([^"]+)"/.exec(line)?.[1] ??
+    /^AX\w+ \[(.+)\]\(url#\d+\)/.exec(line)?.[1] ??
+    /^AXLink \[(.+?)\](?=$| (?:value=|\[(?:focused|selected|disabled)\]|@\(|\(actions:))/.exec(line)?.[1];
+  return title?.trim();
+}
+
+// Compare whole visible labels on both frames. "尚未导出成功" must not match "导出成功" on either side.
+function hasResultLabel(snapshot: string | undefined, evidence: string): boolean {
+  return snapshot?.split("\n").some(row => {
+    if (/^\s*- /.test(row) || !usableResult(row)) return false;
+    const line = row.replace(/^TREE:\s*/, "").trim();
+    return line === evidence || visibleAXTitle(line) === evidence || / value="([^"]+)"/.exec(line)?.[1]?.trim() === evidence;
+  }) ?? false;
+}
+
 export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
   const evidence = typeof args.evidence === "string" && args.evidence.trim();
-  if (!evidence || view.matchedLabel !== evidence && view.before?.includes(evidence)) return false;
+  if (!evidence || view.matchedLabel !== evidence && hasResultLabel(view.before, evidence)) return false;
   if (!usableResult(evidence)) return false;
   if (!task.pendingEffect && selectionCount(task.goal) && !selectionComplete(task)) return false;
   if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
   const changed = view.changed;
   const anchored = changed && typeof args.x === "number" && typeof args.y === "number" &&
     args.x >= changed.x1 && args.x <= changed.x2 && args.y >= changed.y1 && args.y <= changed.y2;
-  if (!view.after?.includes(evidence) && (view.after?.startsWith("TREE:") || !anchored)) return false;
+  if (!hasResultLabel(view.after, evidence) && (view.after?.startsWith("TREE:") || view.after?.startsWith("DIFF:") || !anchored)) return false;
   const pending = task.pendingEffect;
   if (pending) {
     if (view.commandId !== pending.commandId || view.frameId <= pending.frameId) return false;
