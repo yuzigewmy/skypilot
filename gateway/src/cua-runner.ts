@@ -4,7 +4,7 @@ import {
   canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  applyGoalScope, canFinishGoal, citedGoalResult, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
+  applyGoalScope, canFinishGoal, citedGoalResult, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, visibleAXTitle, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
@@ -1312,6 +1312,20 @@ function focusedField(tree: string) {
   return { identity: label + position, value };
 }
 
+function navigationChanged(before: string, after: string, visited: Set<string>): boolean {
+  const states = (tree: string) => tree.split("\n").flatMap(row => {
+    const title = visibleAXTitle(row);
+    if (!title) return [];
+    const field = row.match(/ value="[^"]*"/)?.[0] ?? "";
+    return [(title + field + (row.includes("[focused]") ? " [focused]" : "")).replace(/\d+/g, "#")];
+  });
+  for (const state of states(before)) visited.add(state);
+  const current = states(after);
+  const changed = current.some(state => !visited.has(state));
+  for (const state of current) visited.add(state);
+  return changed;
+}
+
 export interface CuaRunOutcome extends Record<string, unknown> {
   executed?: boolean;
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
@@ -1670,6 +1684,8 @@ export class CuaRunner {
     let progressCount = task ? recordProgress(task) : 0;
     let checkpoint = progressCount;
     let stalls = 0;
+    const visited = new Set<string>();
+    let transitions = 0;
     let openingViews = !resuming && tracking() ? new Set<string>() : undefined;
     let inspecting = false;
     const timeSpent = () => (task?.activeMs ?? 0) - (task?.budgetStartMs ?? 0);
@@ -3634,6 +3650,7 @@ export class CuaRunner {
         let added: string[] | undefined;
         const soleTool = turn.calls.length === 1 ? turn.calls[0]!.name : "";
         resultLabels = undefined;
+        let navigated = false;
         if (task && tracking() && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
             const result = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
@@ -3653,6 +3670,9 @@ export class CuaRunner {
             if (stalls === 2 && mutationCount === 1 && expectedLabel && allCallsSucceeded && beforeAX && after && task.target?.lineageId &&
                 !nextFrame.busyAnimation && !task.facts!.has(goalFact(expectedLabel)) &&
                 newGoalResults(task, submissionAX ?? beforeAX, after, previousAX).includes(expectedLabel)) resultLabels = [expectedLabel];
+          }
+          if (sameWindow && !task.pendingEffect && allCallsSucceeded && !nextFrame.busyAnimation && beforeAX && after && beforeAX !== after) {
+            navigated = navigationChanged(beforeAX, after, visited);
           }
           if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after) {
             // Count the two complementary opening views together only once the first ordinary click succeeds.
@@ -3677,6 +3697,12 @@ export class CuaRunner {
           unobservedSubmission = undefined;
         }
         if (task && !routine && params.afterFrameId === undefined) {
+          if (!work && !task.submitted && allCallsSucceeded && performedMutatingGuiAction && visualChanged &&
+              !nextFrame.busyAnimation && (!observedAX || !/AX(?!Window)\w+ /.test(lastAXText ?? "")) && task.lastCommand && sameTaskSurface(nextFrame, turnBasis)) {
+            const action = task.lastCommand.split(" — ", 1)[0]!;
+            navigated = !visited.has(action);
+            visited.add(action);
+          }
           if (openingViews && !onlyMemoryCallsThisTurn) {
             if (allCallsSucceeded && (soleTool === "take_screenshot" || soleTool === "inspect_active_window")) openingViews.add(soleTool);
             else openingViews = undefined;
@@ -3695,7 +3721,9 @@ export class CuaRunner {
           const recheckedRef = recheckedTail && !performedMutatingGuiAction && document?.bodyFocused && !document.empty
             ? document.ref : undefined;
           const count = recordProgress(task, returnedRef, recheckedRef);
-          if (count > progressCount || steeringChanged()) {
+          // One isolated rename can be a transient status. A second distinct change establishes navigation.
+          if (navigated) transitions++;
+          if (count > progressCount || steeringChanged() || navigated && transitions > 1) {
             stalls = 0;
             waiting = undefined;
           }
@@ -3725,7 +3753,7 @@ export class CuaRunner {
             log?.({ stage: "automation.limit", reason: task.paused, step: round });
             const summary = task.paused === "uncertain" ? "请先确认上一步是否已提交" :
               task.paused === "active_time" ? timeNotice :
-              (work ? nextWorkStep(work) : task.remaining?.[0] ?? progressSummary()) + "，未看到新进展，请检查目标后继续";
+              (work ? nextWorkStep(work) : task.remaining?.[0] ?? progressSummary()) + "，界面未再变化，已停止重复操作";
             return { status: failure ? "error" : "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
           }
           inspecting = decision.action === "inspect";
