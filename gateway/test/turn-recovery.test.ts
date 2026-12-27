@@ -298,6 +298,58 @@ it.each(["same", "alternate", "errors"] as const)("pauses a stalled batch early 
   expect(d.events).toContainEqual(expect.objectContaining({ stage: "automation.limit", reason: "stalled" }));
 });
 
+it.each([
+  ["screenshot first", 5, 2], ["inspect first", 5, 2], ["manage", 6, 2],
+  ["three reads", 3, 0], ["repeated read", 3, 1], ["failed read", 3, 1],
+  ["no result", 4, 2], ["failed click", 3, 1], ["window", 3, 1],
+  ["pending", 3, 1], ["limit", 3, 1], ["time", 3, 1],
+] as const)("counts complementary opening views once before selecting a source and destination (%s)", async (mode, rounds, clicks) => {
+  const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+  try {
+    const progress: DesktopTaskProgress = { goal: "选择素材，放入目录，然后打开预览" };
+    let selected = false, placed = false;
+    const d = desktop({ taskStore, callbacks: {
+      async dispatchAndAwaitResult({ action, basisFrame, onDispatched }) {
+        if (action.kind === "inspect") return receipt({
+          status: mode === "failed read" && d.turns.length === 2 ? "error" : "ok",
+          axControls: { ...ax(basisFrame), lineageId: mode === "window" && selected ? "other" : "list" },
+          axSnapshot: 'TREE:\nAXButton "素材"' + (placed ? '\nAXButton "预览已打开"' : ""),
+        });
+        onDispatched?.("synthetic");
+        if (action.kind === "click" && action.point.x === 100) selected = true;
+        if (action.kind === "click" && action.point.x === 200 && selected && mode !== "no result") placed = true;
+        return receipt({ status: mode === "failed click" ? "error" : "ok", actionCompletedAtNtpMs: basisFrame.captureNtpMs + 5 });
+      },
+    } });
+    const shot = call("take_screenshot"), inspect = call("inspect_active_window");
+    const plan = mode === "inspect first" ? [inspect, shot] : [shot, mode === "repeated read" ? shot : inspect];
+    if (mode === "manage") plan.push(call("manage_task", { action: "activate", title: "整理素材" }));
+    if (mode === "three reads") plan.push(shot);
+    plan.push(mode === "pending" ? call("click", { x: 100, y: 300, expected_result: "已提交" }) : click(100, false),
+      click(200, false), call("goal_step", { evidence: "预览已打开", complete: true }));
+    const done = d.runner.run({ goal: progress.goal, progress, maxSteps: mode === "limit" ? 3 : undefined });
+    await tick();
+    for (const [i, step] of plan.entries()) {
+      if (!d.turns[i]) break;
+      if (i === 2 && mode === "time") await tick(600_001);
+      if (step.name === "click") expect(progress.facts?.size).toBe(0);
+      d.turns[i]!.resolve(reply(step));
+      await tick();
+      if (step.name === "click") d.show(11 + i);
+      await tick(10);
+    }
+    const result = await done;
+    expect(d.turns).toHaveLength(rounds);
+    expect(progress.requests).toBe(rounds);
+    expect(d.writes).toHaveLength(clicks);
+    if (rounds >= 5) expect(result.receipt?.kind).toBe("success");
+    else expect(progress.paused).toBe(mode === "pending" ? "uncertain" :
+      mode === "limit" ? "step_limit" : mode === "time" ? "active_time" : "stalled");
+  } finally {
+    taskStore.close();
+  }
+});
+
 it("distinguishes a negated citation from a label or a separate clause containing a negation", () => {
   const labels = ["清单甲", "未归档清单"];
   expect(citedGoalResult("尚未结束。新增“清单甲”“未归档清单”。", labels)).toBe("未归档清单");

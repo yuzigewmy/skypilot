@@ -1667,6 +1667,7 @@ export class CuaRunner {
     let progressCount = task ? recordProgress(task) : 0;
     let checkpoint = progressCount;
     let stalls = 0;
+    let openingViews = !resuming && tracking() ? new Set<string>() : undefined;
     let inspecting = false;
     const timeSpent = () => (task?.activeMs ?? 0) - (task?.budgetStartMs ?? 0);
     const timeNotice = "模型执行时间已达 10 分钟，请确认是否继续";
@@ -3572,6 +3573,7 @@ export class CuaRunner {
         basisFrame = nextFrame;
         let inspected = false;
         let added: string[] | undefined;
+        const soleTool = turn.calls.length === 1 ? turn.calls[0]!.name : "";
         resultLabels = undefined;
         if (task && tracking() && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
@@ -3588,6 +3590,8 @@ export class CuaRunner {
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
           if (sameWindow && task.pendingEffect) goalView.commandId = task.pendingEffect.commandId;
           if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after) {
+            // Count the two complementary opening views together only once the first ordinary click succeeds.
+            if (openingViews?.size === 2 && stalls === 2 && !task.submitted && ["click", "click_at", "left_click"].includes(soleTool)) stalls--;
             const selection = readSelection(task, beforeAX, after);
             if (selection !== undefined) goalView = undefined;
             else if (task.target?.lineageId && !nextFrame.busyAnimation) {
@@ -3601,6 +3605,10 @@ export class CuaRunner {
           }
         }
         if (task && !routine && params.afterFrameId === undefined) {
+          if (openingViews && !onlyMemoryCallsThisTurn) {
+            if (allCallsSucceeded && (soleTool === "take_screenshot" || soleTool === "inspect_active_window")) openingViews.add(soleTool);
+            else openingViews = undefined;
+          }
           let returnedRef: string | undefined;
           if (work) {
             const previousRef = performedMutatingGuiAction && work.destination.ref && document?.ref;
