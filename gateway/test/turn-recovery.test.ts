@@ -109,6 +109,7 @@ afterEach(() => {
 });
 
 it.each([
+  ["点击所有蓝色按钮", true], ["按顺序点击列表中的项目，最多执行12步", true], ["勾选这些选项", true],
   ["不要保存，先勾选14个选项", true], ["不要发送，把这些文件按月份归类", true],
   ["选中一个目录里的14个文件", true], ["然后再点一下第一个结果", false],
   ["点击第一个结果，告诉我作者是谁", true], ["点击第一个结果，向下滚动", true],
@@ -237,6 +238,302 @@ it.each(["伪造完成", "后续操作", "目标切换"])("will not finish on an
   } else d.turns[1]!.resolve(reply());
   expect((await result).receipt?.kind).toBe("paused");
   expect(progress.completed).toBe(false);
+});
+
+function checkList(total: number, maxSteps?: number, fault?: "same" | "alternate" | "errors") {
+  const progress: DesktopTaskProgress = { goal: "依次勾选前 " + total + " 个选项" };
+  const selected = new Set<number>();
+  const events: { stage: string; reason?: string }[] = [];
+  const d = desktop({ callbacks: {
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      if (action.kind === "inspect") {
+        const rows = Array.from({ length: total }, (_, i) =>
+          'AXCheckBox "item-' + i + '" value="' + (selected.has(i) ? "1" : "0") + '" @(100,' + (i * 10 + 10) + ')');
+        return receipt({ axControls: ax(basisFrame), axSnapshot: "TREE:\n" + rows.join("\n") });
+      }
+      if (action.kind === "click" && !fault) {
+        if (action.point.x === 950) for (let i = 0; i < total; i++) selected.add(i);
+        else selected.add((action.point.x - 50) / 15);
+      }
+      return receipt({ status: fault === "errors" ? "error" : "ok", actionCompletedAtNtpMs: basisFrame.captureNtpMs + 5 });
+    },
+  } });
+  const result = d.runner.run({ goal: progress.goal, maxSteps, progress, allowPointerRecovery: true,
+    signal: d.controller.signal, onOperation: e => events.push(e) });
+  async function advance(i: number, last = false) {
+    const callIndex = fault === "same" ? 0 : fault === "alternate" ? i % 2 : i;
+    const turn = d.turns.at(-1)!;
+    turn.resolve(reply(click(50 + 15 * callIndex, last)));
+    d.show(11 + i);
+    await tick(10);
+  }
+  return { ...d, result, selected, progress, events, advance };
+}
+
+it.each([[12, undefined, 12], [14, undefined, 14], [30, undefined, 30], [54, undefined, 54],
+  [14, 12, 12], [12, 12, 12], [54, 72, 50]] as const)(
+  "checks every result in a batch of %s with explicit limit %s", async (total, limit, expected) => {
+    const d = checkList(total, limit);
+    await tick();
+    for (let i = 0; i < expected && d.turns[i]; i++) await d.advance(i);
+    expect(d.turns).toHaveLength(expected);
+    const result = await d.result;
+    expect(result.receipt?.kind).toBe(total === expected ? "success" : "paused");
+    expect(d.progress.paused).toBe(total === expected ? undefined : "step_limit");
+    expect(d.progress.verifiedItems?.size).toBe(expected);
+    expect(d.selected.size).toBe(expected);
+    expect(d.writes).toHaveLength(expected);
+    expect(d.progress.requests).toBe(expected);
+  },
+);
+
+it.each(["same", "alternate", "errors"] as const)("pauses a stalled batch early (%s)", async fault => {
+  const d = checkList(30, undefined, fault);
+  await tick();
+  for (let i = 0; i < 3 && d.turns[i]; i++) await d.advance(i);
+  expect(d.turns.length).toBeLessThanOrEqual(3);
+  expect(d.turns[2]?.promptMetadata).toMatch(/different|another|换/u);
+  expect((await d.result).receipt?.kind).toBe("paused");
+  expect(d.progress.paused).toBe("stalled");
+  expect(d.events).toContainEqual(expect.objectContaining({ stage: "automation.limit", reason: "stalled" }));
+});
+
+it("counts active model time, checks the last effect and asks before continuing a costly task", async () => {
+  const d = checkList(30);
+  await tick(600_001);
+  await d.advance(0);
+  expect(d.turns).toHaveLength(1);
+  expect(d.progress.verifiedItems?.size).toBe(1);
+  expect((await d.result).receipt?.kind).toBe("paused");
+  expect(d.progress.paused).toBe("active_time");
+  expect(d.progress.activeMs).toBeGreaterThanOrEqual(600_000);
+});
+
+it.each([11, 12, 13, 49, 50, 51])("keeps interruption and correction ownership at round %s", async boundary => {
+  for (const change of ["stop", "correct", "pointer"]) {
+    const d = checkList(60);
+    await tick();
+    for (let i = 0; i < boundary - 1 && d.turns[i]; i++) await d.advance(i);
+    expect(d.turns).toHaveLength(boundary);
+    if (change === "stop") d.controller.abort("tool_cancelled");
+    else if (change === "correct") d.progress.steering = "改成左边那一组";
+    else d.nack(1, "pointer", 9 + boundary, 96 + 10 * boundary);
+    d.turns.at(-1)!.resolve(reply(click(970)));
+    await tick(10);
+    if (change === "correct") {
+      expect(d.turns.at(-1)!.promptMetadata).toContain(d.progress.steering);
+      d.turns.at(-1)!.resolve(reply());
+    }
+    const result = await d.result;
+    expect(result.receipt?.kind).not.toBe("success");
+    expect(d.writes).toHaveLength(boundary - 1);
+  }
+});
+
+it.each(["sent", "unrelated", "other window", "same batch", "opponent", "navigation", "navigation then count", "lost reply"])(
+  "binds a one-time effect to the original target before the next action (%s)", async mode => {
+    const navigation = mode.startsWith("navigation");
+    const progress: DesktopTaskProgress = { goal: navigation
+      ? mode === "navigation" ? "搜索蓝图，然后点击第一项" : "搜索蓝图，然后勾选前2个选项" : "提交当前操作，然后点击第一项" };
+    const expected = navigation ? "蓝图" : mode === "opponent" ? "等待对方" : "已发送";
+    const label = mode === "unrelated" || mode === "opponent" ? "其他消息" : navigation ? "蓝图搜索结果" : expected;
+    const d = desktop({ callbacks: {
+      async dispatchAndAwaitResult({ action, basisFrame, onDispatched }) {
+        if (action.kind !== "inspect") {
+          onDispatched?.("command-1");
+          return receipt({ commandId: "command-1", status: mode === "lost reply" ? "error" : "ok", actionCompletedAtNtpMs: 105 });
+        }
+        return receipt({
+          axControls: { ...ax(basisFrame), lineageId: mode === "other window" && basisFrame.frameId > 10 ? "unrelated" : "primary" },
+          axSnapshot: 'TREE:\nAXStaticText "' + (basisFrame.frameId === 10 ? "ready" : label) + '"',
+        });
+      },
+    } });
+    const result = d.runner.run({ goal: progress.goal, progress, maxSteps: 3 });
+    await tick();
+    const submit = navigation ? call("type", { text: "蓝图", press_enter: true, intent: "搜索蓝图" }) :
+      call("click", { x: 50, y: 300, intent: mode === "opponent" ? "完成这一步落子" : "确认发送", expected_result: expected });
+    d.turns[0]!.resolve(reply(submit, ...mode === "same batch" ? [submit] : []));
+    d.show(11);
+    await tick(8);
+    if (d.turns[1]) {
+      expect(progress.pendingEffect?.commandId).toBe("command-1");
+      d.turns[1].resolve(reply(call("goal_step", { evidence: label, complete: false }), click(400, false)));
+      d.show(12);
+      await tick(8);
+    }
+    d.turns[2]?.resolve(reply());
+    await tick(10);
+    const outcome = await result;
+    const verified = mode === "sent" || navigation;
+    expect(d.commands.filter(c => c.action.kind !== "inspect")).toHaveLength(verified ? 2 : 1);
+    if (verified) {
+      expect(progress.submitted).toBeFalsy();
+      expect(progress.pendingEffect).toBeUndefined();
+    } else {
+      expect(outcome.receipt?.kind).toBe("paused");
+      expect(progress.paused).toBe("uncertain");
+    }
+  },
+);
+
+it.each([
+  ["点击提交", "未提交成功"], ["发送这条消息", "发送中"], ["点击提交", "提交失败"], ["点击提交", "提交按钮"],
+  ["确认支付订单", "未支付"], ["落子到D4", "落子失败"], ["发送", "已发送失败", "已发送"],
+] as const)("does not replay %s on a non-result (%s)", async (intent, evidence, expected_result?: string) => {
+  const progress: DesktopTaskProgress = { goal: "先处理当前项目，然后查看结果" };
+  const d = desktop({ callbacks: {
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      return action.kind === "inspect" ? receipt({
+        axSnapshot: 'TREE:\nAXStaticText "' + (basisFrame.frameId === 10 ? "ready" : evidence) + '"',
+        axControls: ax(basisFrame),
+      }) : receipt({ actionCompletedAtNtpMs: 105 });
+    },
+  } });
+  const result = d.runner.run({ goal: progress.goal, progress, maxSteps: 2 });
+  const send = call("click", { x: 300, y: 300, intent, expected_result });
+  await tick();
+  d.turns[0]!.resolve(reply(send));
+  d.show(11);
+  await tick(10);
+  d.turns[1]?.resolve(reply(call("goal_step", { evidence, complete: false }), send));
+  d.show(12);
+  await tick(30);
+  const outcome = await result;
+  expect(d.writes).toHaveLength(1);
+  expect(outcome.receipt?.kind).toBe("paused");
+  expect(progress.paused).toBe("uncertain");
+  expect(progress.lastVerified).toBeUndefined();
+});
+
+it.each(["single", "timer", "stale", "text", "wrong recipient"])(
+  "does not keep trying an unchanged outcome (%s)", async mode => {
+    const goal = mode === "single" ? "点击第一个结果" : mode === "wrong recipient" ? "向张三发送消息，然后查看结果" :
+      mode === "text" ? "输入测试结果，然后打开预览" : "依次勾选前14个选项";
+    const progress: DesktopTaskProgress = { goal };
+    const d = desktop({ callbacks: {
+      async dispatchAndAwaitResult({ action, basisFrame }) {
+        if (action.kind === "inspect") {
+          const label = mode === "wrong recipient" && basisFrame.frameId > 10 ? "李四：已发送" : "倒计时" + (110 - basisFrame.frameId) + "秒";
+          return receipt({ axControls: ax(basisFrame), axSnapshot: 'TREE:\nAXCheckBox "alpha" value="0"\nAXStaticText "' + label + '"' });
+        }
+        return receipt({ status: mode === "stale" ? "skipped_stale" : mode === "single" ? "error" : "ok" });
+      },
+    } });
+    const result = d.runner.run({ goal, progress });
+    await tick();
+    for (let i = 0; i < 3 && d.turns[i]; i++) {
+      const evidence = mode === "wrong recipient" ? "李四：已发送" : "倒计时" + (100 - i) + "秒";
+      const step = mode === "text" ? call("type", { text: "测试结果", press_enter: false }) :
+        mode === "wrong recipient" ? call("click", { x: 500, y: 300, intent: "向张三发送消息" }) : click(100 + i % 2 * 250, false);
+      d.turns[i]!.resolve(reply(...(i && ["timer", "wrong recipient"].includes(mode)
+        ? [call("goal_step", { evidence, complete: false })] : []), step));
+      d.show(11 + i);
+      await tick(20);
+    }
+    expect(d.turns.length).toBeLessThanOrEqual(3);
+    const outcome = await result;
+    expect(outcome.receipt?.kind).toBe("paused");
+    if (mode === "text" || mode === "wrong recipient") expect(d.commands.filter(c => c.action.kind !== "inspect")).toHaveLength(1);
+    if (mode === "timer") expect(progress.lastVerified).toBeUndefined();
+  },
+);
+
+it("blocks duplicate submission within a single ordinary action batch", async () => {
+  const progress: DesktopTaskProgress = { goal: "提交订单" };
+  const d = desktop();
+  const run = d.runner.run({ goal: progress.goal, progress, maxSteps: 1 });
+  const submit = call("click", { x: 300, y: 300, intent: "点击提交", expected_result: "已提交", done: true });
+  await tick();
+  d.turns[0]!.resolve(reply(submit, submit));
+  await tick(3000);
+  expect(d.writes).toHaveLength(1);
+  expect((await run).receipt?.kind).toBe("paused");
+  expect(progress.paused).toBe("uncertain");
+});
+
+it.each([["send", "sent"], ["pay", "paid"], ["提交", "提交成功"]])(
+  "matches confirmed %s to the current command", (expected, evidence) => {
+    const task: DesktopTaskProgress = { goal: "处理这两项任务", pendingEffect: { commandId: "1", expected, frameId: 1 } };
+    const view = { frameId: 2, after: evidence, commandId: "1" };
+    expect(verifyGoalStep(task, { complete: false, evidence }, view)).toBe(true);
+    expect(task.pendingEffect).toBeUndefined();
+  },
+);
+
+it.each(["last allowed", "time spent"])("checks the original budget after pointer recovery (%s)", async mode => {
+  const d = checkList(2, 2);
+  if (mode === "time spent") d.progress.activeMs = 599_999;
+  await tick(5);
+  d.nack();
+  d.show();
+  d.turns[0]!.resolve(reply(click(150)));
+  await tick(600);
+  if (mode === "time spent") {
+    expect(d.turns).toHaveLength(1);
+    expect((await d.result).receipt?.kind).toBe("paused");
+    expect(d.progress.paused).toBe("active_time");
+    return;
+  }
+  expect(d.turns).toHaveLength(2);
+  d.turns[1]!.resolve(reply(click(950)));
+  d.show(12);
+  await tick(10);
+  expect((await d.result).receipt?.kind).toBe("success");
+  expect(d.progress.requests).toBe(2);
+  expect(d.progress.retries).toBe(1);
+  expect(d.writes).toEqual([[11, 950]]);
+});
+
+it.each(["observation", "new target"])("keeps a %s resumable at the explicit last step", async reason => {
+  const progress: DesktopTaskProgress = { goal: "依次选中全部项目" };
+  const d = desktop();
+  const result = d.runner.run({ goal: progress.goal, progress, maxSteps: 1 });
+  await tick();
+  if (reason === "new target") progress.goal += "，然后查看详情";
+  d.turns[0]!.resolve(reply(reason === "observation" ? call("take_screenshot") : click(50)));
+  await tick(10);
+  const outcome = await result;
+  expect(d.turns).toHaveLength(1);
+  expect(d.writes).toHaveLength(0);
+  expect(outcome).toMatchObject({ status: "ok", receipt: { kind: "paused" } });
+  expect(progress.paused).toBe("step_limit");
+});
+
+it.each(["frame timeout", "model error"])("keeps a submitted effect uncertain after %s", async fault => {
+  const progress: DesktopTaskProgress = { goal: "先提交，然后查看状态" };
+  const d = desktop({ freshFrameTimeoutMs: 10, callbacks: {
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      return action.kind === "inspect" ? receipt({ axControls: ax(basisFrame) }) :
+        receipt({ commandId: "commit", actionCompletedAtNtpMs: 105 });
+    },
+  } });
+  const result = d.runner.run({ goal: progress.goal, progress });
+  await tick();
+  d.turns[0]!.resolve(reply(call("click", { x: 500, y: 300, intent: "点击提交" })));
+  if (fault === "model error") d.show();
+  await tick(30);
+  if (fault === "model error") d.turns[1]!.reject(new Error("model interrupted"));
+  const outcome = await result;
+  expect(outcome.status).toBe(fault === "model error" ? "error" : "skipped_stale");
+  expect(progress.paused).toBe("uncertain");
+  expect(d.writes).toHaveLength(1);
+});
+
+it("does not spend active time on a user's confirmation", async () => {
+  const progress: DesktopTaskProgress = { goal: "删除旧草稿，然后查看回收站" };
+  const confirm = deferred<ConfirmDecisionOutcome>();
+  const d = desktop({ callbacks: { dispatchConfirmAndAwaitDecision: () => confirm.promise } });
+  const result = d.runner.run({ goal: progress.goal, progress });
+  await tick(50);
+  d.turns[0]!.resolve(reply(call("click", { x: 80, y: 300, intent: "Delete" })));
+  await tick(620_000);
+  confirm.resolve("approved");
+  await tick(10);
+  expect(d.turns).toHaveLength(2);
+  d.turns[1]!.resolve(reply());
+  await result;
+  expect(progress.activeMs).toBeLessThan(60);
 });
 
 it("discards a pending decision when the final goal changes and keeps a single action fast", async () => {

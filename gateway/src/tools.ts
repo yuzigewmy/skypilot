@@ -289,7 +289,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
         deliverable: DOCUMENT_DELIVERABLE,
         maxSteps: {
           type: Type.INTEGER,
-          description: "Omit unless the user specifies a turn limit. The default budget starts at 12 turns.",
+          description: "Omit unless the user explicitly limits execution turns (1–50). Never use an item count as a turn limit.",
         },
       },
       required: ["goal"],

@@ -4,8 +4,21 @@ import type { RecordedFrame } from "./frame-fence.js";
 import { extractCompletedLeadingClause } from "./instant-router.js";
 import { canonicalApplicationName } from "./macos-open.js";
 
+const stepLimit = /(?:(?:最多|至多|(?:不要|不能|请勿|别|不)超过|限制在|上限(?:是|为)?)\s*(?:执行|运行|操作|进行|走)?|(?:只|仅)?(?:执行|运行|操作|进行))\s*(\d+|[一二两三四五六七八九十]+)\s*(?:轮|步)|\b(?:at most|no more than|up to|within|(?:a )?max(?:imum)?(?: of)?|limit(?:ed)? to|only)\s+(\d+)\s+(?:turns?|steps?|rounds?)\b/iu;
+
+function count(value: string) {
+  const digits = (part: string) => "零一二三四五六七八九".indexOf(part.replace("两", "二"));
+  const [tens, ones] = value.split("十");
+  return Number(value) || (ones !== undefined ? (tens ? digits(tens) : 1) * 10 + digits(ones) : digits(value));
+}
+
+export function executionStepLimit(goal: string): number | undefined {
+  const match = goal.replace(/[“「"][^”」"]*[”」"]/gu, "").match(stepLimit);
+  if (match) return count(match[1] ?? match[2]!);
+}
+
 function activeRequest(goal: string) {
-  return goal.trim()
+  return goal.replace(stepLimit, "").trim()
     .replace(/^(?:然后|接着|随后|and then\b|then\b|next\b)[，,\s]*(?:再)?/iu, "")
     .replace(/^(?:不要|别|不用|无需|do not\b|don['’]?t\b)[^，,。；;]*[，,；;]\s*/iu, "")
     .split(/(?:不要|别再|不用|无需|(?<=[，,；;])\s*(?:先)?[不别]|\b(?:without|do not|don['’]?t)\b)/iu, 1)[0]!.replace(/[，,。;；.!\s]+$/u, "");
@@ -18,10 +31,8 @@ function outcomes(goal: string) {
 // A quantity is part of the deliverable. An ordinal or an execution limit is not.
 export function requestedItems(goal: string): number | undefined {
   const matches = activeRequest(goal).matchAll(/(?<!第)(?<![\d一二三四五六七八九十])(\d+|[一二两三四五六七八九十]+)\s*(?:个|项|份|张|条|行|页|封|次|files?\b|items?\b|rows?\b|options?\b)/giu);
-  const digits = (part: string) => "零一二三四五六七八九".indexOf(part.replace("两", "二"));
   for (const [, value] of matches) {
-    const [tens, ones] = value!.split("十");
-    const n = Number(value) || (ones !== undefined ? (tens ? digits(tens) : 1) * 10 + digits(ones) : digits(value!));
+    const n = count(value!);
     if (n > 1) return n;
   }
 }
@@ -36,10 +47,10 @@ export function requiresGoalVerification(goal: string, openedApp?: string | true
   const steps = outcomes(text);
   if (steps.length === 2 && /输入|键入|填写?|\b(?:type|enter|fill)\b/iu.test(steps[0]!) &&
       /^(?:按下?|敲|press\s+)?(?:回车|enter|return)(?:键)?$/iu.test(steps[1]!)) return false;
-  if (requestedItems(text) || steps.length > 1) return true;
+  if (requestedItems(text) || steps.length > 1 || /按顺序|所有|这些|全部|每[个项条页]|逐[个一项条页]|\b(?:each|every|all)\b/iu.test(text)) return true;
   if (/^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/iu.test(text) &&
       !/直到|\buntil\b/iu.test(text)) return false;
-  return /依次|逐[个一项条页]|每[个项条页]|批量|全部|直到|循环|完成|做完|分组|归类|整理|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|each|every|all|batch|afterwards|finish|complete|export)\b/iu.test(text);
+  return /依次|批量|直到|循环|完成|做完|分组|归类|整理|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|batch|afterwards|finish|complete|export)\b/iu.test(text);
 }
 
 export function canFinishGoal(task: DesktopTaskProgress, effect: "action" | "verified" | "unknown", openedApp?: string | true): boolean {
@@ -55,6 +66,7 @@ export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): st
     task.currentStep && task.currentStep !== task.goal && "Current step: " + task.currentStep,
     task.lastVerified && "Last verified: " + task.lastVerified,
     !!task.remaining?.length && "Remaining: " + task.remaining.join(" / "),
+    task.pendingEffect && "Confirm the previous commit using goal_step before acting. Expected: " + (task.pendingEffect.expected ?? "visible confirmation"),
     "Continue to the full outcome. Use goal_step with a new visible result, never a click or a plan. Set complete only after verifying the final result.",
   ].filter(Boolean).join("\n");
 }
@@ -101,6 +113,7 @@ export function readSelection(task: DesktopTaskProgress, before: string, after: 
 export interface GoalObservation {
   frameId: number;
   action?: DesktopAction["kind"] | "open";
+  commandId?: string;
   before?: string;
   after?: string;
   changed?: RecordedFrame["changedRect"];
@@ -113,7 +126,6 @@ function matchesFinalTarget(task: DesktopTaskProgress, evidence: string, action:
   if (/滚动|向[上下]滚|\bscroll\b/iu.test(last) && action !== "scroll") return false;
   const count = requestedItems(last);
   if (count && requestedItems(evidence) !== count) return false;
-  if (/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence)) return false;
   if (/导出|\bexport\b/iu.test(last) &&
       !/已导出|导出.{0,12}(?:完成|成功)|\b(?:exported|export complete)\b|\.[a-z0-9]{2,5}\b/iu.test(evidence)) return false;
   const identified = task.lastVerified?.match(/^([^：:]+)[：:]\s*(.+)/u);
@@ -129,14 +141,41 @@ function matchesFinalTarget(task: DesktopTaskProgress, evidence: string, action:
   return !names.length || names.some(name => evidence.toLowerCase().includes(name));
 }
 
+const pastTense: Record<string, string> = {
+  send: "sent", pay: "paid", submit: "submitted", delete: "deleted", publish: "published",
+  overwrite: "overwritten", "commit move": "move committed",
+};
+
+function confirmedEffect(expected: string | undefined, evidence: string): boolean {
+  if (/尚?未|没有|正在|处理中|发送中|\b(?:pending|not|cancelled|processing)\b/iu.test(evidence)) return false;
+  if (!expected) return /成功|已完成|\b(?:completed|confirmed)\b/iu.test(evidence);
+  if (/^(?:发送|提交|支付|删除|覆盖|发布|走子|落子)$/u.test(expected)) {
+    return evidence.includes("已" + expected) || evidence.includes(expected + "成功");
+  }
+  const label = expected.toLowerCase();
+  return evidence.toLowerCase().includes(pastTense[label] ?? label);
+}
+
 export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
   const evidence = typeof args.evidence === "string" && args.evidence.trim();
   if (!evidence || view.before?.includes(evidence)) return false;
+  if (/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence)) return false;
+  const total = selectionCount(task.goal);
+  if (!task.pendingEffect && total && task.verifiedItems?.size !== total) return false;
+  if (/^(?:倒计时|countdown|time left)?\s*\d+(?::\d+)*(?:秒|s)?$/iu.test(evidence)) return false;
   if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
   const changed = view.changed;
   const anchored = changed && typeof args.x === "number" && typeof args.y === "number" &&
     args.x >= changed.x1 && args.x <= changed.x2 && args.y >= changed.y1 && args.y <= changed.y2;
   if (!view.after?.includes(evidence) && (view.after?.startsWith("TREE:") || !anchored)) return false;
+  const pending = task.pendingEffect;
+  if (pending) {
+    if (view.commandId !== pending.commandId || view.frameId <= pending.frameId) return false;
+    if (pending.recipient && !evidence.includes(pending.recipient)) return false;
+    if (!confirmedEffect(pending.expected, evidence)) return false;
+    task.pendingEffect = undefined;
+    task.submitted = false;
+  }
   if (Array.isArray(args.remaining)) task.remaining = args.remaining.filter((item): item is string => typeof item === "string" && !!item.trim());
   task.lastVerified = evidence;
   return true;

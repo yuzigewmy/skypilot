@@ -326,7 +326,7 @@ describe("document operation log", () => {
 
   it("logs a repeated click refusal without its coordinates", async () => {
     const d = workDesktop();
-    const result = await d.run([open, toSource, toSource, toSource]);
+    const result = await d.run([open, [materials, toSource], toSource, toSource]);
     expect(result.status).toBe("error");
     expect(d.actions.filter(a => a.kind === "click")).toHaveLength(2);
     expect(d.onOperation).toHaveBeenCalledWith({ stage: "tool.skipped", reason: "repeated_click" });
@@ -597,25 +597,47 @@ describe("document turn budget", () => {
   const view = { id: "view", name: "take_screenshot", args: {} };
   const views = (count: number) => Array<CuaFunctionCall>(count).fill(view);
   const readSecond = [readItem("B", second), toTarget];
+  const identify = (item: string) => step({ op: "source", location: "会议记录", items: [item] });
+  const deliver = (item: string) => [toSource, [readItem(item, item), toTarget], append(item)];
+
+  function sourceItems(d: ReturnType<typeof desktop>, count: number) {
+    const items = Array.from({ length: count }, (_, i) => `核对第${i + 1}条决议。`);
+    d.documents.source = items.join("\n");
+    d.progress.goal = `打开会议记录，新建一份文档，写入${count}条行动项`;
+    return items;
+  }
+
+  function delivery(d: ReturnType<typeof desktop>, count: number) {
+    const items = sourceItems(d, count);
+    const all = step({ ...materials.args, items });
+    const item = items[0]!;
+    const plan = [open, [all, readItem(item, item), step({ op: "create" }), create],
+      append(item), ...items.slice(1).flatMap(deliver)];
+    return { items, plan };
+  }
 
   it("uses a newly confirmed pair on turn 12 and a newly verified item on turn 24", async () => {
     const d = workDesktop();
-    const result = await d.run([open, ...views(10), start, ...views(11), append(first),
-      toSource, readSecond, append(second)]);
-    expect(d.requests).toHaveLength(27);
+    const items = sourceItems(d, 10);
+    const result = await d.run([open, ...items.slice(0, -1).map(identify), step({ ...materials.args, items }),
+      [step({ op: "create" }), create], ...items.flatMap(deliver)]);
+    expect(d.requests).toHaveLength(42);
+    expect(JSON.parse(d.requests[12]!.workContext!).created).toBe(true);
+    expect(d.requests[12]?.previousInteractionId).toBe("12");
+    expect(JSON.parse(d.requests[24]!.workContext!).verified).toEqual(items.slice(0, 4));
     expect(d.requests[24]?.previousInteractionId).toBeUndefined();
-    expect(d.documents.A).toBe(first + second);
+    expect(d.documents.A).toBe(items.join(""));
     expect(result.receipt?.kind).toBe("success");
   });
 
-  it("uses each segment's progress once, including across explicit continuations", async () => {
+  it("stalls on repeated screenshots without reusing a verified item on resume", async () => {
     const d = workDesktop();
     await d.run([...prepare, append(first), ...views(30)]);
-    expect(d.requests).toHaveLength(24);
-    expect(d.progress.paused).toBe("step_limit");
+    expect(d.requests).toHaveLength(6);
+    expect(d.progress.paused).toBe("stalled");
     await d.run(views(20));
-    expect(d.requests).toHaveLength(36);
-    expect(d.progress.paused).toBe("step_limit");
+    expect(d.requests).toHaveLength(9);
+    expect(d.progress.paused).toBe("stalled");
     const result = await d.run([toSource, readSecond, append(second)]);
     expect(d.documents.A).toBe(first + second);
     expect(result.receipt?.kind).toBe("success");
@@ -624,19 +646,42 @@ describe("document turn budget", () => {
   it.each([[0, 1], [1, 1], [12, 12], [12.6, 13], [100, 50]])(
     "honors explicit maxSteps=%s regardless of confirmed progress", async (maxSteps, turns) => {
       const d = workDesktop();
-      await d.run([...prepare, ...views(70)], maxSteps);
+      const { items, plan } = delivery(d, 18);
+      await d.run(plan, maxSteps);
       expect(d.requests).toHaveLength(turns);
       expect(d.progress.paused).toBe("step_limit");
+      expect(d.progress.work?.verified.map(v => v.item)).toEqual(items.slice(0, Math.floor(turns / 3)));
     });
 
-  it("counts record-only turns and repeated scrolling without extending the run", async () => {
+  it("checks the last insertion before enforcing an explicit 50-turn cap", async () => {
     const d = workDesktop();
-    const records = await d.run(Array(16).fill(materials));
-    expect(d.requests).toHaveLength(12);
-    expect(records.stepsExecuted).toBe(0);
+    const items = sourceItems(d, 17);
+    const all = step({ ...materials.args, items });
+    const result = await d.run([open, [all, step({ op: "create" }), create], ...items.flatMap(deliver)], 50);
+    expect(d.requests).toHaveLength(50);
+    expect(d.documents.A).toBe(items.slice(0, 16).join(""));
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(items.slice(0, 16));
+    expect(result.receipt?.kind).toBe("paused");
+    expect(d.progress.paused).toBe("step_limit");
+  });
+
+  it.each([materials, readItem("A", first)])(
+    "stalls on repeated $id records without counting them as desktop actions", async record => {
+      const d = workDesktop();
+      await d.run([open, [materials, readItem("A", first)]], 2);
+      const records = await d.run(Array(16).fill(record));
+      expect(d.requests).toHaveLength(5);
+      expect(records.stepsExecuted).toBe(0);
+      expect(d.progress.paused).toBe("stalled");
+    });
+
+  it("stalls on repeated scrolling without new source material", async () => {
+    const d = workDesktop();
+    await d.run([open, materials], 2);
     const repeated = await d.run(Array(16).fill([materials, { id: "scroll", name: "scroll", args: { deltaY: -300 } }]));
-    expect(d.requests).toHaveLength(24);
-    expect(repeated.stepsExecuted).toBe(12);
+    expect(d.requests).toHaveLength(5);
+    expect(repeated.stepsExecuted).toBe(3);
+    expect(d.progress.paused).toBe("stalled");
   });
 
   it("does not retry an ordinary stale action beyond the last allowed turn", async () => {
@@ -648,56 +693,72 @@ describe("document turn budget", () => {
 
   it("pauses on an empty source with a confirmed end and no remaining page", async () => {
     const d = workDesktop();
+    d.documents.source = "";
     const empty = step({ ...materials.args, items: [] });
     const result = await d.run([open, [empty, step({ op: "create" }), create], ...views(20)]);
-    expect(d.requests).toHaveLength(12);
+    expect(d.requests).toHaveLength(5);
     expect(result.receipt?.kind).toBe("paused");
-    expect(d.progress.paused).toBe("step_limit");
+    expect(d.progress.paused).toBe("stalled");
   });
 
-  it("does not spend the pair's extension on a write that cannot be verified", async () => {
+  it("pauses on an unverified write at turn 12 and never replays it on resume", async () => {
     const d = workDesktop("drop");
-    const result = await d.run([...prepare, ...views(9), append(first), append(first)]);
+    const items = sourceItems(d, 9);
+    const item = items[0]!;
+    const result = await d.run([open, ...items.map(identify), [readItem(item, item), step({ op: "create" }), create],
+      append(item), append(item)]);
     expect(d.requests).toHaveLength(12);
     expect(d.expectedRefs).toHaveLength(1);
     expect(d.progress.work?.pending).toMatchObject({ kind: "write", mismatch: true });
     expect(result.receipt?.kind).toBe("paused");
+    expect(d.progress.paused).toBe("document_check");
+    await d.run([append(item)]);
+    expect(d.expectedRefs).toEqual(["A"]);
+    expect(d.progress.work?.pending).toMatchObject({ kind: "write", mismatch: true });
   });
 
-  it("clips the last extension at 50 and still checks the final insertion", async () => {
+  it.each([4, 8, 18])("checks the last insertion without a further request for %i items", async count => {
     const d = workDesktop();
-    const items = ["A", "B", "C", "D", "E", "F"];
-    const all = step({ ...materials.args, items });
-    const plan: (CuaFunctionCall | CuaFunctionCall[])[] = [open, [all, ...start.slice(1)], append(first)];
-    for (const item of items.slice(1, 4)) {
-      plan.push(...views(9), toSource, [readItem(item, item), toTarget], append(item));
-    }
-    plan.push(...views(8), toSource, [readItem("E", "E"), toTarget], append("E"), toSource);
+    const { items, plan } = delivery(d, count);
     const result = await d.run(plan);
-    expect(d.requests).toHaveLength(50);
-    expect(d.documents.A).toBe(first + "BCDE");
-    expect(d.progress.work?.verified.map(v => v.item)).toEqual(items.slice(0, 5));
-    expect(result.receipt?.kind).toBe("paused");
+    expect(d.requests).toHaveLength(count * 3);
+    expect(d.documents.A).toBe(items.join(""));
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(items);
+    expect(d.expectedRefs).toEqual(items.map(() => "A"));
+    expect(result.receipt?.kind).toBe("success");
   });
 
-  it.each([23, 24])("counts pointer recovery against the extended segment on turn %i", async pointerAt => {
+  async function interruptRead(pointerAt: number, maxSteps?: number) {
     vi.useFakeTimers();
     try {
-      const d = desktop("late", undefined, 3 + pointerAt);
+      const d = desktop(undefined, undefined, 1 + pointerAt);
       d.progress.work = createDocumentWork(deliverable);
-      const delayed = d.run([...prepare, append(first)], 3);
-      await vi.advanceTimersByTimeAsync(1100);
-      await delayed;
-      d.capture();
-      const run = d.run(views(26));
+      const items = sourceItems(d, maxSteps ?? pointerAt);
+      await d.run([open], 1);
+      const reads = items.map(identify);
+      reads.splice(pointerAt, 0, reads[pointerAt - 1]!);
+      const run = d.run(reads, maxSteps);
       await vi.advanceTimersByTimeAsync(600);
       await run;
-      expect(d.requests).toHaveLength(3 + 24);
-      expect(d.requests.at(-1)?.regroundAfterPointer).toEqual(pointerAt === 23 ? { goal } : undefined);
-      expect(d.progress.paused).toBe(pointerAt === 23 ? "step_limit" : "takeover");
       expect(vi.getTimerCount()).toBe(0);
+      return { d, items };
     } finally {
       vi.useRealTimers();
     }
+  }
+
+  it.each([23, 24])("counts pointer recovery against the explicit limit on turn %i", async pointerAt => {
+    const { d } = await interruptRead(pointerAt, 24);
+    expect(d.requests).toHaveLength(1 + 24);
+    expect(d.requests.at(-1)?.regroundAfterPointer).toEqual(pointerAt === 23 ? { goal: d.progress.goal } : undefined);
+    expect(d.progress.paused).toBe(pointerAt === 23 ? "step_limit" : "takeover");
+  });
+
+  it.each([11, 12, 13, 49, 50, 51])("recovers a read on turn %i without a default cap", async pointerAt => {
+    const { d, items } = await interruptRead(pointerAt);
+    expect(d.requests).toHaveLength(1 + pointerAt + 2);
+    expect(d.requests.at(-2)?.regroundAfterPointer).toEqual({ goal: d.progress.goal });
+    expect(d.progress.work?.scope.items).toEqual(items);
+    expect(d.progress.paused).toBe("document_check");
   });
 });

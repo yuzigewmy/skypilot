@@ -23,7 +23,7 @@ import {
 import { createDocumentWork, reviseDocumentWork } from "./document-work.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
-import { requiresGoalVerification } from "./goal-progress.js";
+import { executionStepLimit, requiresGoalVerification } from "./goal-progress.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, type CommandTiming, type RouteKind } from "./execution-timing.js";
 import {
@@ -95,6 +95,7 @@ interface GatewaySessionModels {
 export interface GatewayServerOptions {
   onOperation?: (event: {
     requestId?: number; runId?: number; round?: number;
+    activeMs?: number; requests?: number; retries?: number;
     stage: string; turn: number; source?: string; tool?: string; action?: string;
     status?: string; reason?: string; step?: number; target?: string; bodyFocused?: boolean;
   }) => void;
@@ -434,6 +435,7 @@ type LiveTurn = {
   joinedInput?: number;
   recoveredInput?: number;
   runId?: number;
+  rounds?: number;
   repliedInput?: number;
   ended?: boolean;
   browser?: string;
@@ -447,6 +449,22 @@ type LiveTurn = {
   finishOpen?: (receipt?: TaskReceipt) => void;
   toolQuestionId?: string;
 };
+
+const ambiguousStepLimit = /(?:(?:最多|至多|不超过)\s*(?:执行|操作|进行)?\s*[\d一二两三四五六七八九十]+|\b(?:at most|no more than|up to)\s+\d+)\s*[。.!！]?$/iu;
+
+function applyProvisionalStepLimit(turn: LiveTurn, text: string, hint?: number) {
+  const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
+  const limits = [progress.stepLimit, hint, executionStepLimit(turn.goal), executionStepLimit(text)]
+    .filter(limit => limit !== undefined);
+  if (limits.length) {
+    progress.stepLimit = Math.min(...limits);
+    turn.joinedInput = turn.inputTurn;
+  }
+}
+
+function remainingSteps(limit: number | undefined, used: number) {
+  return limit === undefined ? undefined : Math.max(1, Math.min(50, Math.round(limit))) - used;
+}
 
 function documentRoute(request?: string, call?: LiveToolCall) {
   const delivery = call && documentDeliverable(call);
@@ -985,6 +1003,12 @@ class GatewaySessionConnection {
         };
         progress.completed = false;
         progress.currentStep = extractCompletedLeadingClause(request.text)?.remainder;
+        progress.stepLimit = remainingSteps(executionStepLimit(request.text), extending.rounds ?? 0);
+        if (progress.stepLimit !== undefined && progress.stepLimit <= 0) {
+          progress.paused = "step_limit";
+          this.finishAutomation({ kind: "paused", text: "已达步数上限，请确认是否继续" });
+          return;
+        }
       } else this.newTurn(request.text, this.turnKey(request.text), false, prior);
     } else if (this.liveTurn?.goal !== request.text) {
       this.newTurn(request.text, this.turnKey(request.text));
@@ -994,7 +1018,7 @@ class GatewaySessionConnection {
         goal: request.text,
         allowPointerRecovery: this.execution?.recoverPointer,
         signal: check.signal,
-      }, undefined, extending && documentRoute(request.text));
+      });
     } finally {
       if (this.actionRequest === request) this.actionRequest = undefined;
     }
@@ -1032,7 +1056,11 @@ class GatewaySessionConnection {
     if (source !== "live") turn.recoveredInput = inputTurn;
     let receipt: TaskReceipt | undefined;
     const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
-    if (source === "action_check" && !turn.result) route = documentRoute(params.goal);
+    if (!turn.result && !turn.toolFirst) {
+      progress.stepLimit = executionStepLimit(turn.goal);
+      if (progress.stepLimit !== undefined) turn.joinedInput = inputTurn;
+    }
+    if (source === "action_check" && !progress.work) route = documentRoute(params.goal);
     if (route) {
       progress.work = createDocumentWork(route.delivery);
       if (turn.toolFirst) progress.work.awaitingInput = true;
@@ -1047,7 +1075,7 @@ class GatewaySessionConnection {
     const initialWork = progress.work;
     const execute = (maxSteps = params.maxSteps) => this.executionContext.run(run, () => this.ensureCuaRunner().runner.run({
       onModelRequest: () => {
-        run.round++;
+        turn.rounds = ++run.round;
         this.onOperation?.({ stage: "model.request", turn: inputTurn, ...run });
       },
       onOperation: this.onOperation && (event => this.onOperation?.({ ...event, turn: inputTurn, ...run })),
@@ -1058,7 +1086,7 @@ class GatewaySessionConnection {
       if (!progress.work) return outcome;
       // A late document request changes the runner's inspection and write rules. Drain the old decision first.
       if (!initialWork && this.liveTurn === turn && !params.signal?.aborted && this.takeoverTurn !== this.inputTurn) {
-        const remaining = params.maxSteps === undefined ? undefined : Math.min(50, Math.round(params.maxSteps)) - run.round;
+        const remaining = remainingSteps(params.maxSteps ?? progress.stepLimit, run.round);
         if (remaining !== undefined && remaining <= 0) progress.paused ??= "step_limit";
         if (progress.paused) {
           const summary = progress.paused === "uncertain" ? "请先确认上一步是否已提交"
@@ -1077,6 +1105,7 @@ class GatewaySessionConnection {
       const status = executionStatus(outcome);
       this.onOperation?.({
         stage: "automation.result", turn: inputTurn, ...run, step: outcome.stepsExecuted, status, reason: outcome.reason,
+        activeMs: Math.round(progress.activeMs ?? 0), requests: progress.requests ?? 0, retries: progress.retries ?? 0,
       });
       if (this.liveTurn === turn && !params.signal?.aborted) {
         receipt = desktopReceipt(outcome, progress);
@@ -1143,6 +1172,10 @@ class GatewaySessionConnection {
     const kind = requestedReference(text);
     if (kind !== this.interimReference?.kind) this.interimReference = kind && { kind };
     if (this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+      const turn = this.liveTurn;
+      if (turn?.toolFirst && turn.inputTurn === this.inputTurn && turn.progress) {
+        applyProvisionalStepLimit(turn, text);
+      }
       if (isContinuationSpeech(text)) this.pendingContinuationSteering = this.liveTurn;
       return;
     }
@@ -1242,6 +1275,18 @@ class GatewaySessionConnection {
     if (!this.acceptRequest(text, false, timing)) await this.supervisor.sendText(text);
   }
 
+  private applyFinalStepLimit(turn: LiveTurn, text: string): void {
+    const progress = turn.progress!;
+    const limited = progress.paused === "step_limit" && progress.stepLimit !== undefined;
+    progress.stepLimit = remainingSteps(executionStepLimit(text), limited ? turn.rounds ?? 0 : 0);
+    if (progress.stepLimit !== undefined || limited) turn.joinedInput = this.inputTurn;
+    // The tool may have already stopped at its provisional limit before its transcript arrived.
+    if (limited && (progress.stepLimit === undefined || progress.stepLimit > 0) &&
+        isDesktopActionRequest(text) && requiresGoalVerification(text)) {
+      void this.checkMissedActionRequest({ text: turn.goal });
+    }
+  }
+
   private handleLiveTranscript(text: string, afterDesktopTool?: boolean): void {
     this.lastSpeculativeHoverKey = undefined;
     const turn = this.liveTurn;
@@ -1252,7 +1297,7 @@ class GatewaySessionConnection {
     if ((afterDesktopTool || sameInput && turn.progress?.work?.awaitingInput ||
         leading && (leading === turn.key || leading === turn.leadingKey)) && !isAbortOrCorrectionSpeech(text)) {
       if (!sameInput) return;
-      if (isGuidanceOnly(text)) {
+      if (isGuidanceOnly(text) || ambiguousStepLimit.test(text)) {
         this.acceptRequest(text, true);
         return;
       }
@@ -1280,6 +1325,7 @@ class GatewaySessionConnection {
               this.cuaRunner?.abortActive("superseded");
             } else if (previous !== text) progress.currentStep = previous;
           }
+          this.applyFinalStepLimit(turn, text);
         }
         if ((!progress || progress.completed && !progress.work) && (previous !== text || turn === this.earlyClauseTurn) &&
             isDesktopActionRequest(text) && requiresGoalVerification(text)) {
@@ -1300,6 +1346,16 @@ class GatewaySessionConnection {
     if (isAbortOrCorrectionSpeech(text)) {
       if (!alreadyAborted) this.abortActiveLiveAndCuaTasks(text);
       return !correction.test(text);
+    }
+    if (ambiguousStepLimit.test(text) && isDesktopActionRequest(text)) {
+      const next = this.newTurn(text, key);
+      this.trackFieldRequest();
+      this.trackActionRequest();
+      const detail = "请确认限制的是执行轮数还是处理的项目数量";
+      next.joinedInput = this.inputTurn;
+      next.result = Promise.resolve({ status: "skipped_stale", detail });
+      this.finishAutomation({ kind: "info", text: detail });
+      return true;
     }
     const kind = requestedReference(text);
     const incoming = speech && this.interimReference?.kind === kind ? this.interimReference : undefined;
@@ -1330,6 +1386,7 @@ class GatewaySessionConnection {
       if (turn?.progress?.paused === "uncertain") {
         this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "请先确认上一步是否已提交" });
       } else if (turn?.progress?.paused && !this.activeAutomationPromise) {
+        delete turn.progress.stepLimit;
         void this.checkMissedActionRequest({ text: turn.goal });
       } else if (action && !this.activeAutomationPromise && !this.activeToolCalls.size) {
         this.startInstant(action, this.newTurn(text, key), timing);
@@ -1338,6 +1395,7 @@ class GatewaySessionConnection {
     }
     if (speech && turn?.key === key && (turn.toolFirst || turn === this.earlyClauseTurn)) {
       turn.toolFirst = false;
+      if (turn.progress && turn.inputTurn === this.inputTurn && this.takeoverTurn !== this.inputTurn) this.applyFinalStepLimit(turn, text);
       if (turn === this.earlyClauseTurn) this.finishEarlyClause(turn, true);
       return true;
     }
@@ -2256,11 +2314,6 @@ class GatewaySessionConnection {
           typeof call.args.goal === "string" && call.args.goal.trim().length > 0
             ? call.args.goal.trim()
             : "Execute requested desktop task";
-        const maxSteps =
-          typeof call.args.maxSteps === "number" && Number.isFinite(call.args.maxSteps)
-            ? call.args.maxSteps
-            : undefined;
-
         let turn = this.liveTurn;
         const finalInstruction = this.currentInstruction() ?? instruction;
         const document = prior ? documentRoute(finalInstruction, call) : route;
@@ -2280,10 +2333,14 @@ class GatewaySessionConnection {
           turn.progress = { ...turn.progress, goal: original, currentStep: goal };
           if (requiresGoalVerification(original)) turn.joinedInput = inputTurn;
         }
+        // A Live limit is provisional until the user's own transcript arrives.
+        if (!original) {
+          const hint = typeof call.args.maxSteps === "number" && Number.isFinite(call.args.maxSteps) ? call.args.maxSteps : undefined;
+          applyProvisionalStepLimit(turn, finalInstruction ?? "", hint);
+        }
         const outcome = await this.runDesktopTask(call.id, {
           goal: original ?? goal,
           userReference: reference ?? null,
-          maxSteps,
           allowPointerRecovery: this.execution?.recoverPointer,
           signal: toolEntry.controller.signal,
         }, toolEntry.timing, document);

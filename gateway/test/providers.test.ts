@@ -1243,11 +1243,14 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
       }) as typeof fetch,
     });
 
+    let retries = 0;
     const t1 = await cua.nextTurn({
+      onRetry: () => retries++,
       goal: "Open the Export dialog",
       screenshot: { dataBase64: "FRAME_1", mimeType: "image/jpeg" },
     });
     expect(capturedBodies).toHaveLength(2);
+    expect(retries).toBe(1);
     expect(capturedBodies[0]?.reasoning_effort).toBe("low");
     expect(capturedBodies[1]?.reasoning_effort).toBeUndefined();
     expect(t1.calls).toEqual([

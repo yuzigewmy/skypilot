@@ -1056,6 +1056,57 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await expect(WsTestClient.connect(url, headers)).rejects.toThrow("403");
     });
 
+    it.each([
+      ["依次勾选 14 个选项，最多执行 12 轮", 20, 12, "paused"],
+      ["依次勾选 14 个选项", 12, 14, "ok"],
+      ["依次勾选 14 个选项，最多执行十四轮", 12, 14, "ok"],
+    ] as const)("uses the requested turn limit across the tool, card and log for %s", async (text, maxSteps, rounds, status) => {
+      const live = new MockLiveAdapter();
+      const operations: object[] = [];
+      const cua = new ScriptedCuaAdapter(Array.from({ length: 14 }, (_, i) => () => ({
+        interactionId: "row" + i, calls: [{ id: "hit", name: "click", args: { x: 100 + i * 50, y: 300, done: true } }],
+      })));
+      gateway = createGatewayServer({
+        ...options, dbPath: ":memory:", liveFactory: () => live, cuaFactory: () => cua,
+        onOperation: event => operations.push(event),
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      const frame = { type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+        widthPx: 1440, heightPx: 900, jpegBase64: "before", frontmostBundleId: "test.app" } as const;
+      const inspect = async (selected: number) => {
+        const check = await client.waitFor("command.dispatch");
+        expect(check).toMatchObject({ basisFrameId: selected + 1, action: { kind: "inspect" } });
+        const rows = Array.from({ length: 14 }, (_, i) => `AXCheckBox "选项${i}" value="${Number(i < selected)}" @(${100 + i * 50},300)`);
+        client.send({ type: "command.result", commandId: check.commandId, status: "ok", axSnapshot: "TREE:\n" + rows.join("\n") });
+      };
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        client.send(frame);
+        await waitForCondition(() => live.videoFrames.length === 1);
+        live.callbacks!.onTranscript!({ role: "user", text, final: true });
+        live.callbacks!.onToolCall!([{ id: "limit", name: "run_desktop_automation", args: { goal: "勾选第一个选项", maxSteps } }]);
+        await inspect(0);
+        for (let i = 1; i <= rounds; i++) {
+          const click = await client.waitFor("command.dispatch");
+          expect(click.action).toMatchObject({ kind: "click", point: { x: 50 + i * 50 } });
+          client.send({ type: "command.result", commandId: click.commandId, status: "ok", actionCompletedAtNtpMs: 2000 + 20 * i });
+          client.send({ ...frame, frameId: i + 1, captureNtpMs: 2010 + 20 * i, jpegBase64: "row" + i });
+          await inspect(i);
+        }
+        const card = await client.waitFor("session.status", m => !!m.receipt);
+        expect(card.receipt?.kind).toBe(status === "paused" ? "paused" : "success");
+        expect(live.toolResponses.flat()).toMatchObject([{ response: { status } }]);
+        expect(cua.requests).toHaveLength(rounds);
+        expect(operations).toContainEqual(expect.objectContaining({
+          stage: "automation.result", status, step: rounds, requestId: 1, runId: 1, round: rounds,
+          activeMs: expect.any(Number), requests: rounds, retries: 0,
+        }));
+      } finally {
+        await client.close();
+      }
+    });
+
     it.each(["retry", "layout", "earlier text", "replacement", "interruption", "revocation", "unknown write"])(
       "isolates a pointer interruption in a managed SSE task with %s", async mode => {
         const replans = mode === "retry" || mode === "layout";
@@ -2199,6 +2250,163 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
 
     const fullGoal = "点击第一个结果，找到作者，再查看作品列表，不要发送";
     const lateFinal = (text: string) => live.callbacks!.onTranscript!({ role: "user", text, final: true, afterDesktopTool: true });
+
+    it.each([
+      ["选中前 14 项，最多执行十二步", 12],
+      ["点击第一项，最多 1 轮", 1],
+      ["勾选 14 个选项，不超过五十轮", 50],
+      ["Select 14 items in at most 3 steps", 3],
+      ["处理 12 个文件", undefined],
+      ["输入“最多执行 12 轮”", undefined],
+      ["点击第 12 步的说明", undefined],
+    ] as const)("takes the step limit from the user's final instruction: %s", (text, limit) => {
+      const called = observeRun();
+      say(text);
+      run("job", "点击第一项", 2);
+      const request = called.mock.calls[0]![0];
+      expect(request.maxSteps).toBeUndefined();
+      expect(request.progress?.stepLimit).toBe(limit);
+    });
+
+    it("honors a user step limit when recovering a missing Live tool", () => {
+      const called = observeRun();
+      say("点击第一项再点第二项，最多执行 1 轮");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      expect(called.mock.calls[0]![0].progress?.stepLimit).toBe(1);
+    });
+
+    it("does not let a rephrased tool restart the user's step budget", async () => {
+      const called = observeRun();
+      const goal = "勾选 14 个选项，最多执行 1 轮";
+      say(goal);
+      run("first", goal);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      run("echo", "勾选下一项");
+      expect(called).toHaveBeenCalledOnce();
+    });
+
+    it.each(["goal", "argument"])("keeps the provisional limit in the tool %s across a repeated call", async source => {
+      const goal = "依次勾选14个选项" + (source === "goal" ? "，最多执行1轮" : "");
+      const invoke = (id: string) => run(id, goal, source === "goal" ? undefined : 1);
+      const called = vi.spyOn(CuaRunner.prototype, "run");
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100, false)).mockResolvedValueOnce(hit(200));
+      live.callbacks!.onInterrupted!();
+      invoke("first");
+      expect(called.mock.calls[0]![0].progress?.stepLimit).toBe(1);
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok", actionCompletedAtNtpMs: 2010 });
+      resultFrame(2, "first");
+      expect((await oneReceipt()).receipt?.kind).toBe("paused");
+      invoke("echo");
+      expect(called).toHaveBeenCalledOnce();
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(live.toolResponses.flat().map(item => item.response.status)).toEqual(["paused", "paused"]);
+      lateFinal("依次勾选14个选项");
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toMatchObject({ kind: "click", point: { x: 200 } });
+      say("停一下");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+    });
+
+    it.each([["，最多执行 1 轮", 1], ["", undefined]] as const)(
+      "updates a provisional tool limit when the final instruction arrives: %s", (suffix, limit) => {
+        const called = observeRun();
+        live.callbacks!.onInterrupted!();
+        run("job", "点击第一项", 2);
+        const request = called.mock.calls[0]![0];
+        expect(request.progress?.stepLimit).toBe(2);
+        lateFinal("点击第一项再点第二项" + suffix);
+        expect(request.maxSteps).toBeUndefined();
+        expect(request.progress?.stepLimit).toBe(limit);
+      });
+
+    it("removes the provisional tool limit when a matching final transcript has no cap", () => {
+      const called = observeRun();
+      live.callbacks!.onInterrupted!();
+      run("job", "勾选 14 个选项", 12);
+      say("勾选 14 个选项");
+      const request = called.mock.calls[0]![0];
+      expect(request.maxSteps ?? request.progress?.stepLimit).toBeUndefined();
+    });
+
+    it.each([[1, 4, false], [4, 1, false], [1, 4, true]] as const)(
+      "honors both possible limits until the transcript is final (%i, %i, tool first %s)", (spoken, tool, toolFirst) => {
+        const called = observeRun();
+        live.callbacks!.onInterrupted!();
+        if (toolFirst) run("job", "点击第一项", tool);
+        live.callbacks!.onTranscript!({ role: "user", text: "点击第一项，最多执行 " + spoken + " 轮", final: false });
+        if (!toolFirst) run("job", "点击第一项", tool);
+        const progress = called.mock.calls[0]![0].progress!;
+        expect(progress.stepLimit).toBe(1);
+        lateFinal("点击第一项，最多执行 3 轮");
+        expect(progress.stepLimit).toBe(3);
+      });
+
+    it.each(["same", "longer", "limited"])("rechecks an exhausted provisional limit on a %s final instruction", async mode => {
+      const goal = "点击第一项，然后点击第二项";
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100, false)).mockResolvedValueOnce(hit(200));
+      live.callbacks!.onInterrupted!();
+      run("first", mode === "same" ? goal : "点击第一项", 1);
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok", actionCompletedAtNtpMs: 2010 });
+      resultFrame(2, "first");
+      expect((await oneReceipt()).receipt?.kind).toBe("paused");
+      if (mode === "same") say(goal);
+      else lateFinal(goal + (mode === "limited" ? "，最多执行一轮" : ""));
+      await flush();
+      if (mode === "limited") {
+        expect(calls).toHaveBeenCalledOnce();
+        expect(receipts()).toEqual([]);
+        return;
+      }
+      expect(calls).toHaveBeenCalledTimes(2);
+      expect(calls.mock.calls[1]![0].promptMetadata).toContain("100, 300");
+      say("停一下");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+    });
+
+    it("counts completed work against a late limit, then clears it on explicit continuation", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+      const runner = vi.spyOn(CuaRunner.prototype, "run");
+      live.callbacks!.onInterrupted!();
+      run("first", "点击第一个结果");
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok", actionCompletedAtNtpMs: 2010 });
+      resultFrame(2, "detail");
+      await oneReceipt();
+      lateFinal("点击第一个结果，然后点击第二项，最多执行 1 轮");
+      expect((await oneReceipt()).receipt?.kind).toBe("paused");
+      expect(calls).toHaveBeenCalledOnce();
+      say("继续");
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toMatchObject({ kind: "click", point: { x: 200 } });
+      expect(runner.mock.calls[1]![0].progress?.stepLimit).toBeUndefined();
+      say("停一下");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+    });
+
+    it("asks which quantity the user capped before running an ambiguous request", async () => {
+      const called = observeRun();
+      say("点击第一项");
+      say("勾选这些选项，最多执行 3");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      run("job", "勾选这些选项", 3);
+      expect(called).not.toHaveBeenCalled();
+      expect((await oneReceipt()).receipt?.text).toMatch(/轮.*数量|数量.*轮/);
+    });
+
+    it("counts the first request against a late document limit", async () => {
+      let settle!: (value: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }));
+      live.callbacks!.onInterrupted!();
+      run("job", "点击第一个结果", 5);
+      await waitForCondition(() => !!settle);
+      lateFinal("点击第一个结果，然后把这份资料写入新文档，最多执行 1 轮");
+      settle(hit(100));
+      expect((await oneReceipt()).receipt?.kind).toBe("paused");
+      expect(calls).toHaveBeenCalledOnce();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
 
     it.each(["speech", "text"])("shortToolGoalKeepsFullInstruction (%s)", async source => {
       const called = observeRun();
@@ -4207,23 +4415,6 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         await flush();
         expect(cua.requests).toHaveLength(mode === "ok" ? 1 : 0);
       });
-
-    it("reports a paused ordinary task at the requested limit across the tool, card and log", async () => {
-      let round = 0;
-      vi.spyOn(cua, "nextTurn").mockImplementation(async () => hit(50 + 40 * ++round, false));
-      say("按顺序点击列表中的项目，最多执行12步");
-      run("limit", "按顺序点击列表中的项目，最多执行12步", 12);
-      for (let i = 1; i <= 12; i++) {
-        const click = await client.waitFor("command.dispatch");
-        client.send({ type: "command.result", commandId: click.commandId, status: "ok", actionCompletedAtNtpMs: 2000 + 20 * i });
-        client.send({ ...frame, frameId: i + 1, captureNtpMs: 2010 + 20 * i, jpegBase64: "row" + i });
-      }
-      expect((await oneReceipt()).receipt?.kind).toBe("paused");
-      expect(live.toolResponses.flat()[0]?.response.status).toBe("paused");
-      expect(operations).toContainEqual(expect.objectContaining({
-        stage: "automation.result", status: "paused", step: 12, requestId: 1, runId: 1, round: 12,
-      }));
-    });
 
     it.each(["error", "blocked_safety", "cancelled_by_user"] as const)("preserves a real %s despite an unexecuted result", async status => {
       vi.spyOn(CuaRunner.prototype, "run").mockResolvedValue({

@@ -70,7 +70,7 @@ it.each(["aliyun", "gemini", "volcengine", "openai"])("keeps the %s document req
       required: ["source", "destination"],
       properties: { source: { type }, destination: { type } },
     });
-    expect(params.properties.maxSteps.description).toMatch(/omit.*user.*12/i);
+    expect(params.properties.maxSteps.description).toMatch(/omit.*user.*turns.*item count/i);
     const instructions = setup.setup?.systemInstruction.parts[0].text ?? setup.session.instructions;
     expect(instructions).toMatch(/new document.*source material.*run_desktop_automation.*deliverable.*do not use.*manage_task.*vfs_memory/i);
   } finally {

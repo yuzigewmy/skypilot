@@ -6,6 +6,7 @@ import {
 import {
   canFinishGoal, goalContext, readSelection, requiresGoalVerification, verifyGoalStep, type GoalObservation,
 } from "./goal-progress.js";
+import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
@@ -75,6 +76,7 @@ export interface CuaTurnRequest {
   functionResults?: CuaFunctionResult[];
   abortSignal?: AbortSignal;
   onStreamStart?: () => void;
+  onRetry?: () => void;
   onFirstCandidate?: (call: CuaFunctionCall) => void;
   onTiming?: (stage: ModelStage, ordinal?: number) => void;
   onToolPreview?: (preview: ToolPreview) => void;
@@ -230,6 +232,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
     } catch (error) {
       // Graceful fallback to "browser" environment if the caller's API tier restricts "desktop".
       if (this.environment === "desktop" && isUnsupportedEnvironmentError(error)) {
+        request.onRetry?.();
         this.environment = "browser";
         interaction = await this.ai.interactions.create(
           {
@@ -1324,15 +1327,22 @@ export interface DesktopTaskProgress {
   remaining?: string[];
   lastVerified?: string;
   verifiedItems?: Set<string>;
+  facts?: Set<string>;
+  stepLimit?: number;
+  requests?: number;
+  retries?: number;
+  activeMs?: number;
+  budgetStartMs?: number;
   steering?: string;
   completed?: boolean;
-  paused?: "takeover" | "step_limit" | "uncertain" | "document_check" | "goal_check";
+  paused?: "takeover" | "step_limit" | "uncertain" | "document_check" | "goal_check" | "stalled" | "active_time";
   openedApp?: string;
   openedUrl?: boolean;
   lastCommand?: string;
   confirmedCommands?: string[];
   scrollDeltaY?: number;
   submitted?: boolean;
+  pendingEffect?: { commandId: string; frameId: number; expected?: string; recipient?: string; target?: DesktopTaskProgress["target"] };
   target?: { bundleId?: string; displayGeneration: number; displayId?: number; lineageId?: string };
 }
 
@@ -1588,6 +1598,7 @@ export class CuaRunner {
     const priorApp = task?.openedUrl || task?.openedApp;
     const tracking = () => !!task && !work && params.afterFrameId === undefined && requiresGoalVerification(task.goal, priorApp);
     const resuming = task?.paused;
+    if (task && resuming === "active_time") task.budgetStartMs = task.activeMs;
     if (task) task.paused = undefined;
     let preview: {
       id: string;
@@ -1613,16 +1624,24 @@ export class CuaRunner {
       }
     }
 
-    let maxSteps = Math.max(1, Math.min(50, Math.round(params.maxSteps ?? 12)));
-    // The first confirmed source/destination pair counts even before the first verified item.
-    let segmentVerified = work?.source.ref && work.destination.ref ? work.verified.length : undefined;
+    const sustained = () => !!work || tracking();
+    const maxSteps = () => {
+      const explicit = params.maxSteps ?? task?.stepLimit;
+      return explicit === undefined ? sustained() ? Infinity : reviewInterval : Math.max(1, Math.min(50, Math.round(explicit)));
+    };
+    let progressCount = task ? recordProgress(task) : 0;
+    let checkpoint = progressCount;
+    let stalls = 0;
+    let inspecting = false;
+    const timeSpent = () => (task?.activeMs ?? 0) - (task?.budgetStartMs ?? 0);
+    const timeNotice = "模型执行时间已达 10 分钟，请确认是否继续";
     const visualChange = (before: RecordedFrame, after: RecordedFrame) =>
       before.displayGeneration !== after.displayGeneration || before.frontmostBundleId !== after.frontmostBundleId ||
       this.fence.changedSince(before.frameId) ||
       (after.sentAtNtpMs === undefined && hasMeaningfulFrameChange(before.jpegBase64, after.jpegBase64));
     const recovery = this.execution?.recoverPointer && params.allowPointerRecovery && !params.routine &&
       params.afterFrameId === undefined && (this.adapter.routeKind ?? "manual") === "manual"
-      ? new PointerRecovery(abortController, () => maxSteps, this.freshFrameTimeoutMs, visualChange, this.callbacks.isActive)
+      ? new PointerRecovery(abortController, maxSteps, this.freshFrameTimeoutMs, visualChange, this.callbacks.isActive)
       : undefined;
     const visual = this.execution?.visualOverlap && !params.routine && params.afterFrameId === undefined &&
       this.adapter.routeKind !== "live";
@@ -1745,9 +1764,11 @@ export class CuaRunner {
         (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
       let documentPause: string | undefined;
       let goalView: GoalObservation | undefined;
+      let previousEdit: { text: string; field?: string; target?: DesktopTaskProgress["target"]; point?: NormalizedPoint } | undefined;
       let appliedGoal = currentGoal();
       const finish = (reply?: string): CuaRunOutcome => {
         const counts = { stepsExecuted, skippedStaleCount };
+        if (task?.paused === "active_time") return { status: "ok", summary: timeNotice, receipt: { kind: "paused", text: timeNotice }, ...counts };
         if (routine) return { status: "ok", summary: routine.finish(), ...counts };
         if (failure) return { status: "error", summary: progressSummary(), receipt: failure, ...counts };
         if (work && task) {
@@ -2014,9 +2035,20 @@ export class CuaRunner {
           request.promptMetadata = [tracking() ? goalContext(task, !request.goal) : "Updated goal: " + appliedGoal, request.promptMetadata].join("\n");
           request.verifyGoal = tracking();
         }
+        const retry = () => {
+          if (task) task.retries = (task.retries ?? 0) + 1;
+          log?.({ stage: "model.retry" });
+        };
+        if (request.regroundAfterPointer) retry();
+        if (task) task.requests = (task.requests ?? 0) + 1;
         params.onModelRequest?.();
+        const startedAt = performance.now();
         const pending = this.adapter.nextTurn({
           ...request,
+          onRetry: () => {
+            if (task) task.requests = (task.requests ?? 0) + 1;
+            retry();
+          },
           ...(appliedSteering && { promptMetadata: `User clarification for this task: ${appliedSteering}\n${request.promptMetadata ?? ""}` }),
           ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
           ...(timing && { onTiming: timing.beginAttempt() }),
@@ -2048,7 +2080,7 @@ export class CuaRunner {
             }
           },
           onToolPreview: ({ op, action, intent }) => {
-            if (signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
+            if (inspecting || task?.pendingEffect || previousEdit && action.kind === "type" || signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             // Only a ready command checks requiredBundleId on the client.
             if (action.kind === "type" && (work || resuming || openedApp && localizedApplications.has(openedApp.name))) return;
             guard?.();
@@ -2090,10 +2122,13 @@ export class CuaRunner {
             }
           },
         });
+        const timed = (attempt && recovery ? recovery.wait(pending) : pending).finally(() => {
+          if (task) task.activeMs = (task.activeMs ?? 0) + performance.now() - startedAt;
+        });
         let turn: CuaTurnResponse | undefined;
         if (attempt && recovery) {
           try {
-            turn = await recovery.wait(pending);
+            turn = await timed;
           } catch (error) {
             // A plugin can redact the provider error. Only our own pointer cancellation permits a retry.
             if (!attempt.movement) throw error;
@@ -2101,6 +2136,11 @@ export class CuaRunner {
           attempt.closed = true;
           recovery.checkActive();
           if (attempt.movement) {
+            if (task && timeSpent() >= activeTimeBudget) {
+              task.paused = "active_time";
+              log?.({ stage: "automation.limit", reason: "active_time", step: stepIdx + 1 });
+              return;
+            }
             basisFrame = await recovery.verify(
               attempt, () => this.getValidLatestFrame(),
               after => this.waitForNewerValidFrame(after, this.freshFrameTimeoutMs, signal),
@@ -2109,6 +2149,10 @@ export class CuaRunner {
               }),
             );
             recovery.checkActive();
+            if (stepIdx + 1 >= maxSteps()) {
+              abortController.abort("pointer");
+              signal.throwIfAborted();
+            }
             stepIdx += 1;
             // verify matched the recovery frame's local window against this exact target.
             if (visual) turnLineage = attempt.target?.lineageId;
@@ -2132,7 +2176,7 @@ export class CuaRunner {
             });
           }
         } else {
-          turn = await pending;
+          turn = await timed;
         }
         accepted = true;
         if (prepare) {
@@ -2168,7 +2212,7 @@ export class CuaRunner {
         abortSignal: signal,
       });
 
-      for (; stepIdx < maxSteps; stepIdx += 1) {
+      for (; stepIdx < maxSteps(); stepIdx += 1) {
         if (signal.aborted) {
           return {
             status: "cancelled_by_user",
@@ -2181,7 +2225,7 @@ export class CuaRunner {
         if (!turn) return finish();
         const refused = turn.calls.length === 0 && MODEL_REFUSAL.test(turn.outputText ?? "");
         consecutiveRefusals = refused ? consecutiveRefusals + 1 : 0;
-        if (refused && (consecutiveRefusals === 3 || stepIdx + 1 >= maxSteps)) {
+        if (refused && (consecutiveRefusals === 3 || stepIdx + 1 >= maxSteps())) {
           return {
             status: "blocked_safety",
             summary: consecutiveRefusals === 3
@@ -2315,12 +2359,21 @@ export class CuaRunner {
             continue;
           }
 
+          if (task?.pendingEffect && !["goal_step", "inspect_active_window", "take_screenshot", "wait", "release"].includes(call.name)) {
+            skipped("unconfirmed_effect");
+            return pause("请先确认上一步是否已提交");
+          }
+          if (inspecting && !["goal_step", "inspect_active_window", "take_screenshot", "release"].includes(call.name)) {
+            skipped("observation_only");
+            continue;
+          }
           if (call.name === "goal_step" && task && tracking()) {
             onlyMemoryCallsThisTurn = false;
             const verified = !performedMutatingGuiAction && goalView?.frameId === basisFrame.frameId &&
               verifyGoalStep(task, call.args, goalView);
             log?.({ stage: "goal.check", status: verified ? "verified" : "unconfirmed" });
             if (verified) {
+              task.facts!.add([task.target?.bundleId, task.target?.lineageId, task.lastVerified].join(":"));
               goalView = undefined;
               if (call.args.complete === true && canFinishGoal(task, "verified")) {
                 task.completed = true;
@@ -2611,6 +2664,13 @@ export class CuaRunner {
 
           for (const [index, action] of mapped.actions.entries()) {
             const actionIndex = localRoutineStep ?? index;
+            if (action.kind === "type" && previousEdit?.text === action.text &&
+                previousEdit.target?.bundleId === task?.target?.bundleId && previousEdit.target?.lineageId === task?.target?.lineageId &&
+                previousEdit.field === focusedField(lastAXText ?? "")?.identity &&
+                previousEdit.point?.x === action.point?.x && previousEdit.point?.y === action.point?.y) {
+              skipped("duplicate_input");
+              return pause("请核对刚才的输入，避免重复写入");
+            }
             if (work && isMutatingAction(action)) {
               const invalidOptions = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter || action.text.includes("\t"));
               const invalidInput = action.kind === "type" && (invalidOptions || !document || !canWriteDocument(work, action.text, document));
@@ -2856,8 +2916,18 @@ export class CuaRunner {
               break;
             }
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
-            const submitting = userConfirmedCall || pressesEnter(action);
+            const addressed = /(?:向|给)([^，,。；;\s]{1,24}?)发送/u;
+            const recipient = task && !work && (action.kind === "click" || pressesEnter(action))
+              ? addressed.exec(mapped.intent ?? task.goal)?.[1] : undefined;
+            const expected = task && !work ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
+            const submitting = userConfirmedCall || pressesEnter(action) || !!expected;
             if (task && submitting) task.submitted = true;
+            const pendingEffect = task && !work && (expected || tracking() && submitting) ? (commandId: string) => {
+              task.pendingEffect = {
+                commandId, frameId: turnBasis.frameId, target: task.target, expected,
+                recipient: recipient ?? addressed.exec(task.goal)?.[1],
+              };
+            } : undefined;
             if (writing) recovery?.dispatchedWrite();
             const observe = visual && isMutatingAction(action) && action.kind !== "hold" &&
               !preview && !basisFrame.busyAnimation && !basisFrame.isPeekingDisplay;
@@ -2893,6 +2963,7 @@ export class CuaRunner {
                 basisFrame: matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
                 ...(work && action.kind === "type" && { documentCheck: { expectedRef: work.destination.ref } }),
+                ...(pendingEffect && { onDispatched: pendingEffect }),
                 ...(work && (action.kind === "type" || creating &&
                   (action.kind === "click" || action.kind === "hotkey")) && {
                   onDispatched: (commandId: string) => {
@@ -2915,6 +2986,7 @@ export class CuaRunner {
               }
             }
 
+            if (pendingEffect && !task?.pendingEffect) pendingEffect(execResult.commandId);
             // A late receipt can still require cleanup, but cannot replace the new owner's frame fence.
             if (execResult.status === "ok" && action.kind === "hold") heldFrame = basisFrame;
             if (execResult.status === "ok" && action.kind === "release") heldFrame = undefined;
@@ -2999,6 +3071,9 @@ export class CuaRunner {
                   progress = result;
                   if (allCallsSucceeded) failure = undefined;
                   if (userConfirmedCall || action.kind === "hotkey" || action.kind === "type") reportActionOnly = true;
+                }
+                if (task && action.kind === "type" && !work && !action.pressEnter) {
+                  previousEdit = { text: action.text, field: focusedField(lastAXText ?? "")?.identity, target: task.target, point: action.point };
                 }
                 if (isMutatingAction(action) && action.kind !== "move") {
                   performedMutatingGuiAction = action.kind;
@@ -3115,13 +3190,13 @@ export class CuaRunner {
         }
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
-        if (!work && visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+        if (!work && visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {
           return { status: "skipped_stale", summary: "No steps remain to refresh a stale target.", stepsExecuted, skippedStaleCount };
         }
-        if (!work && recovery?.recovered && stepIdx + 1 >= maxSteps) {
+        if (!sustained() && recovery?.recovered && stepIdx + 1 >= maxSteps()) {
           return { status: "skipped_stale", summary: "Recovery exhausted the remaining automation steps.", stepsExecuted, skippedStaleCount };
         }
-        if (!work && !sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+        if (!sustained() && !sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {
           break;
         }
 
@@ -3159,7 +3234,7 @@ export class CuaRunner {
               skippedStaleCount,
             };
           }
-          if (!work && stepIdx + 1 >= maxSteps) break;
+          if (!work && stepIdx + 1 >= maxSteps()) break;
         } else if (requiredNextDisplayGeneration !== undefined) {
           nextFrame = await this.waitForDisplayGenerationFrame(
             requiredNextDisplayGeneration,
@@ -3279,7 +3354,8 @@ export class CuaRunner {
             changed: nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
           const sameWindow = turnBasis.frontmostBundleId === nextFrame.frontmostBundleId &&
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
-          if (sameWindow && allCallsSucceeded && !steeringChanged() && beforeAX && after) {
+          if (sameWindow && task.pendingEffect) goalView.commandId = task.pendingEffect.commandId;
+          if (sameWindow && !task.pendingEffect && allCallsSucceeded && !steeringChanged() && beforeAX && after) {
             const selection = readSelection(task, beforeAX, after);
             if (selection !== undefined) goalView = undefined;
             if (selection && canFinishGoal(task, "verified")) {
@@ -3288,25 +3364,51 @@ export class CuaRunner {
             }
           }
         }
-        if (work && stepIdx + 1 >= maxSteps) {
-          if (work.pending) {
+        if (task && !routine && params.afterFrameId === undefined) {
+          if (work) {
             await inspectDocument(work);
+            signal.throwIfAborted();
             log?.(documentProgress(work, document));
             inspected = true;
+            if (documentPause) return finish();
           }
-          const advanced = work.source.ref && work.destination.ref &&
-            (segmentVerified === undefined || work.verified.length > segmentVerified);
-          const { scope } = work;
-          const hasMaterial = (scope.selectedIds ?? scope.items).length || !scope.endEvidence || scope.pages.length !== scope.pageCount;
-          if (params.maxSteps === undefined && maxSteps < 50 && advanced && !failure && !task?.submitted &&
-              !work.awaitingInput && !work.pending && hasMaterial && nextWorkStep(work)) {
-            segmentVerified = work.verified.length;
-            maxSteps = Math.min(50, maxSteps + 12);
-          } else {
-            const result = finish();
-            if (task?.paused === "document_check") task.paused = "step_limit";
-            return result;
+          if (openedApp && openedReceipt(openedApp.name).kind === "success") task.facts!.add("opened:" + openedApp.name);
+          const count = recordProgress(task);
+          if (count > progressCount || steeringChanged()) stalls = 0;
+          else if (!refused && !onlyMemoryCallsThisTurn) stalls++;
+          progressCount = count;
+          const round = stepIdx + 1;
+          const decision = decideContinuation({
+            round, limit: maxSteps(), complete: !!work && !nextWorkStep(work), advanced: count > checkpoint, stalls,
+            inspecting, pending: !!task.submitted, documentPending: !!work?.pending,
+            timeSpent: timeSpent(),
+          });
+          if (decision.action === "finish") return finish();
+          if (decision.action === "pause") {
+            if (decision.reason === "document_check") return finish();
+            if (decision.reason === "step_limit") {
+              if (!work) break;
+              const result = finish();
+              if (task.paused === "document_check") task.paused = "step_limit";
+              log?.({ stage: "automation.limit", reason: "step_limit", step: round });
+              return result;
+            }
+            task.paused = decision.reason;
+            task.completed = false;
+            log?.({ stage: "automation.limit", reason: task.paused, step: round });
+            const summary = task.paused === "uncertain" ? "请先确认上一步是否已提交" :
+              task.paused === "active_time" ? timeNotice :
+              (work ? nextWorkStep(work) : task.remaining?.[0] ?? progressSummary()) + "，未看到新进展，请检查目标后继续";
+            return { status: failure ? "error" : "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
           }
+          inspecting = decision.action === "inspect";
+          if (round % reviewInterval === 0) {
+            checkpoint = count;
+            log?.({ stage: "automation.review", status: decision.action, step: round });
+          }
+          if (inspecting) feedback.push("Check the current result once using read-only observation. Do not act.");
+          else if (stalls === 2) feedback.push("No new result twice. Use a different method, or stop and explain the blocker.");
+          else if (stalls === 1) feedback.push("Check the new screen against the goal before continuing. Do not repeat an unverified action.");
         }
         const screenshotPayload: CuaScreenshot = {
           dataBase64: basisFrame.jpegBase64,
@@ -3353,11 +3455,11 @@ export class CuaRunner {
       }
 
       if (routine) throw new Error("Routine stopped before completion.");
-      log?.({ stage: "automation.limit", reason: "step_limit", step: maxSteps });
-      if (task && !failure && task.lastCommand) task.paused = task.submitted ? "uncertain" : "step_limit";
-      const summary = `已达步数上限（${maxSteps}），${progressSummary()}`;
+      log?.({ stage: "automation.limit", reason: "step_limit", step: maxSteps() });
+      if (task && !failure) task.paused = task.submitted ? "uncertain" : "step_limit";
+      const summary = `已达步数上限（${maxSteps()}），${progressSummary()}`;
       return {
-        status: failure || guiActionsExecuted === 0 ? "error" : "ok",
+        status: failure || !task && guiActionsExecuted === 0 ? "error" : "ok",
         summary,
         receipt: { kind: "paused", text: summary },
         stepsExecuted,
@@ -3387,6 +3489,7 @@ export class CuaRunner {
         skippedStaleCount,
       };
     } finally {
+      if (task?.pendingEffect && !task.completed && !signal.aborted) task.paused = "uncertain";
       if (task && (["pointer", "keyboard", "click", "pointer_timeout", "target_changed", "unverified_target"].includes(signal.reason) ||
           work && ["uncertain_effect", "stale_stream", "stale_observation", "display_changed"].includes(signal.reason) ||
           signal.reason === "preview_rejected" && this.partialTypedText)) {

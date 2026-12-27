@@ -526,7 +526,17 @@ export const GOAL_STEP_TOOL: OpenAiToolDefinition["function"] = {
   },
 };
 
-const GOAL_TOOLS: OpenAiToolDefinition[] = [...OPENAI_CUA_TOOLS, { type: "function", function: GOAL_STEP_TOOL }];
+const GOAL_TOOLS: OpenAiToolDefinition[] = [
+  ...OPENAI_CUA_TOOLS.map(tool => {
+    if (!["click", "drag", "type", "hotkey", "press_key"].includes(tool.function.name)) return tool;
+    const parameters = tool.function.parameters;
+    return { ...tool, function: { ...tool.function, parameters: { ...parameters, properties: {
+      ...parameters.properties as object,
+      expected_result: { type: "string", description: "For a one-time commit only, quote the short visible result to check before any further action." },
+    } } } };
+  }),
+  { type: "function", function: GOAL_STEP_TOOL },
+];
 
 const DOCUMENT_TOOLS: OpenAiToolDefinition[] = [
   ...OPENAI_CUA_TOOLS.filter(t => t.function.name !== "vfs_memory" && t.function.name !== "manage_task"),
@@ -1011,6 +1021,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       bodyText.toLowerCase().includes("reasoning_effort")
     ) {
       this.supportsReasoningEffort = false;
+      request.onRetry?.();
       response = await sendOnce(false);
       bodyText = response.ok ? "" : await response.text();
     }
