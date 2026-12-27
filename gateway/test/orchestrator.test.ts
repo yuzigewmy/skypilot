@@ -4749,6 +4749,112 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(called).not.toHaveBeenCalled();
       });
 
+    describe("tool-first interim guidance", () => {
+      const deciding = async () => {
+        let settle!: (value: CuaTurnResponse) => void;
+        const model = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+          .mockResolvedValueOnce(hit(240));
+        live.callbacks!.onInterrupted!();
+        run("early", "点击归档");
+        await waitForCondition(() => !!settle);
+        return { model, settle };
+      };
+
+      it.each(["请别替我点击归档", "告诉我怎么点击归档", "点击归档会删掉原件吗？"])(
+        "blocks a still undecided click on stable speech: %s", async text => {
+          const { settle } = await deciding();
+          say(text, false);
+          settle(hit(100));
+          await flush();
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+          expect(live.toolResponses.flat()).toHaveLength(1);
+          lateFinal(text);
+          await flush();
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        });
+
+      it.each(["before", "after", "stable tail", "unstable tail", "whole"])("runs only the positive final (%s)", async when => {
+        const { model, settle } = await deciding();
+        const prefix = "请别替我点击归档";
+        const goal = prefix + "，点击第一个结果";
+        if (when === "unstable tail") live.callbacks!.onTranscript!({ role: "user", text: goal, stabilizedText: prefix, final: false });
+        else say(when === "whole" ? goal : prefix, false);
+        if (when === "stable tail") say(goal, false);
+        if (when === "before") lateFinal(goal);
+        settle(hit(100));
+        if (when !== "before") {
+          await flush();
+          lateFinal(goal);
+        }
+        await flush();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch"))
+          .toMatchObject([{ action: { kind: "click", point: { x: 240 } } }]);
+        const revised = model.mock.calls[1]![0];
+        expect([revised.goal, revised.promptMetadata].join(" ")).toContain(goal);
+        say("停");
+      });
+
+      it.each(["点击归档", "能不能帮我点击归档？", "请", "点击", "能不能", "请你能不能", "请问你能不能帮我", "unstable", "next turn", "no ASR"])(
+        "does not delay the first click on %s", async text => {
+          const { settle } = await deciding();
+          if (text === "unstable") live.callbacks!.onTranscript!({ role: "user", text: "不要点击归档", final: false });
+          else if (text === "next turn") {
+            live.callbacks!.onInterrupted!();
+            say("怎么点击归档", false);
+          } else if (text !== "no ASR") say(text, false);
+          settle(hit(100));
+          await flush();
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch"))
+            .toMatchObject([{ action: { kind: "click", point: { x: 100 } } }]);
+          say("停");
+        });
+
+      it.each(["", "北"])("cancels an unfinished typing preview without replaying the prefix '%s'", async prefix => {
+        let finish!: () => void;
+        const model = vi.spyOn(cua, "nextTurn").mockImplementationOnce(async req => {
+          req.onStreamStart!();
+          const action = { kind: "type", text: "", clearFirst: false, pressEnter: false } as const;
+          req.onToolPreview!({ op: "begin", action, intent: "填写" });
+          if (prefix) req.onToolPreview!({ op: "delta", action: { ...action, text: prefix } });
+          await new Promise<void>(resolve => { finish = resolve; });
+          req.onToolPreview!({ op: "delta", action: { ...action, text: "京" } });
+          return { interactionId: "typing", calls: [{ id: "t", name: "type", args: {
+            text: prefix + "京", clear_before_typing: false, press_enter: false, intent: "填写",
+            safety_decision: { decision: "allow" }, done: true,
+          } }] };
+        });
+        live.callbacks!.onInterrupted!();
+        run("early", "输入北京");
+        const begin = await client.waitFor("command.dispatch", m => m.op === "begin");
+        if (prefix) await client.waitFor("command.dispatch", m => m.op === "delta");
+        say("不要输入北京", false);
+        finish();
+        await flush();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch"))
+          .toMatchObject([{ commandId: begin.commandId, op: "cancelled" }]);
+        client.send({ type: "command.result", commandId: begin.commandId, status: "cancelled_by_user", partialTypedText: prefix });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        lateFinal(prefix ? "不要输入北京，输入上海" : "不要输入北京");
+        await flush();
+        expect(model).toHaveBeenCalledOnce();
+      });
+
+      it("keeps a pending confirmation and allows an explicitly approved click", async () => {
+        const { settle } = await deciding();
+        settle({ interactionId: "choice", calls: [
+          { id: "hit", name: "click", args: { x: 100, y: 300, intent: "Delete selected invoice", done: true } },
+        ] });
+        const pending = await client.waitFor("command.dispatch");
+        if (pending.action.kind !== "confirm") throw new Error("Expected a pending confirmation");
+        say("点击归档会删掉原件吗？", false);
+        client.send({ type: "confirm.decision", confirmId: pending.action.confirmId, approved: true });
+        const next = await client.waitFor("command.dispatch");
+        expect(next).toMatchObject({ userConfirmed: true, action: { kind: "click" } });
+        client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+        await oneReceipt();
+      });
+    });
+
     it("does not fall back to a writable tool when a selection reference already ended", async () => {
       const called = observeRun();
       live.callbacks!.onInterrupted!();

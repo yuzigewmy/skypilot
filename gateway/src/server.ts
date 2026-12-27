@@ -433,6 +433,7 @@ type LiveTurn = {
   goal: string;
   reference?: TurnReference;
   toolFirst: boolean;
+  interimGuidance?: boolean;
   joinedInput?: number;
   recoveredInput?: number;
   runId?: number;
@@ -1238,6 +1239,14 @@ class GatewaySessionConnection {
       const turn = this.liveTurn;
       if (turn?.toolFirst && turn.inputTurn === this.inputTurn && turn.progress) {
         applyProvisionalStepLimit(turn, text);
+        // A tentative tail cannot authorize the old decision. Ignore an unfinished polite request.
+        const clause = stabilizedText && (extractCompletedLeadingClause(stabilizedText)?.firstClause ?? stabilizedText);
+        if (clause && !turn.progress.lastCommand && isGuidanceOnly(clause.replace(/能不能(?:[帮替给]我?)?\s*$/u, ""))) {
+          turn.interimGuidance = true;
+          if ([...this.pendingCommands.values()].some(entry => entry.preview === "begin" && entry.action.kind === "type")) {
+            this.cuaRunner?.abortActive("superseded");
+          }
+        }
       }
       if (isContinuationSpeech(text)) this.pendingContinuationSteering = this.liveTurn;
       return;
@@ -2733,6 +2742,15 @@ class GatewaySessionConnection {
       };
     }
 
+    const pending = this.liveTurn;
+    if (pending?.toolFirst && pending.interimGuidance && pending.inputTurn === this.inputTurn &&
+        pending.runId === this.executionContext.getStore()?.runId && !pending.progress?.lastCommand &&
+        !params.userConfirmed && isMutatingAction(params.action)) {
+      // No action was taken. A later final transcript can still add an explicit request.
+      pending.toolFirst = false;
+      this.inspectedTurn = this.inputTurn;
+      return { type: "command.result", commandId, status: "cancelled_by_user" };
+    }
     const include = params.action.kind === "inspect" && params.action.includeUserReference;
     const reference = include && this.currentReference();
     if (include && !reference) return { type: "command.result", commandId, status: "skipped_stale" };
