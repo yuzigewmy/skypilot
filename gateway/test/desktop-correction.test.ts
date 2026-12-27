@@ -72,3 +72,18 @@ it.each(["hover", "batch"])("observes the correction and reports the initiating 
     { status: "progress", action: retry[0]!.name },
   ]);
 });
+
+it("does not retry after user takeover during a non-streaming recheck", async () => {
+  const plan = [inspect, drag(125), inspect, drag(250)];
+  const d = replay({ goal }, {
+    view,
+    decide() {
+      if (plan.length === 2) { d.takeover(); d.show(); }
+      return plan.length ? [plan.shift()!] : [];
+    },
+    apply() {},
+  });
+  const result = await d.run(8);
+  expect(d.actions.map(c => c.action.kind)).toEqual(["drag"]);
+  expect(result.status).toBe("cancelled_by_user");
+});

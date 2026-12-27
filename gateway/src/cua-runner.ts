@@ -1735,6 +1735,8 @@ export class CuaRunner {
     let stepsExecuted = 0;
     let skippedStaleCount = 0;
     let heldFrame: RecordedFrame | undefined;
+    let movedWhileHeld = false;
+    let invalidHoldRound: number | undefined;
     let heldModifiers: string[] = [];
     const releaseHeldInputs = async (): Promise<void> => {
       if (!heldFrame) return;
@@ -1744,6 +1746,7 @@ export class CuaRunner {
         action: { kind: "release" },
         signal: new AbortController().signal,
       });
+      log?.({ stage: "automation.gesture", action: "release", status: result.status, reason: "cleanup" });
       if (result.status === "ok") {
         heldFrame = undefined;
         heldModifiers = [];
@@ -1817,6 +1820,7 @@ export class CuaRunner {
       let consecutiveMemoryOnlyTurns = 0;
       let consecutiveRefusals = 0;
       let progress: TaskReceipt | undefined;
+      let heldReceipt: TaskReceipt | undefined;
       let failure: TaskReceipt | undefined;
       let openedApp: { name: string; receipt: TaskReceipt } | undefined;
       const openGoal = () => canonicalApplicationName(/^(?:打开 *|open +)(.+?) *[。！.!]?$/i.exec(currentGoal().trim())?.[1] ?? "");
@@ -2140,7 +2144,8 @@ export class CuaRunner {
           }
           request.workContext = workContext(work, task.goal, document, task.openedApp);
         }
-        if (task) task.target = {
+        // Moving a held pointer invalidates the AX cache. Keep the origin window until the drop.
+        if (task && !(heldFrame && task.target?.lineageId && sameTaskSurface(basisFrame, heldFrame))) task.target = {
           bundleId: basisFrame.frontmostBundleId, displayGeneration: basisFrame.displayGeneration,
           displayId: basisFrame.activeDisplayId, lineageId: this.ax.current(basisFrame)?.lineageId,
         };
@@ -2385,6 +2390,7 @@ export class CuaRunner {
         let allCallsSucceeded = true;
         let attempt: DesktopAction | undefined;
         let correcting: DesktopAction["kind"] | undefined;
+        let gesturePart = false;
         let terminalDoneRequested = false;
         let performedMutatingGuiAction: GoalObservation["action"];
         let mutationCount = 0;
@@ -2889,6 +2895,7 @@ export class CuaRunner {
 
           if (mapped.unsupportedReason) {
             skipped("invalid_tool");
+            if (!heldFrame && turn.calls.length === 1 && call.name === "hold") invalidHoldRound = stepIdx;
             if (call.name.trim() === "open_application_or_url") failedWrite("authorize_open");
             else if (!failedTarget && ["type", "type_text_at"].includes(call.name.trim())) failedWrite("type");
             allCallsSucceeded = false;
@@ -3286,6 +3293,7 @@ export class CuaRunner {
               (basisFrame.activeDisplayId !== undefined || (basisFrame.displays?.length ?? 0) < 2)
               ? { activeDisplayId: origin.activeDisplayId, bundleId: origin.bundleId, lineageId: origin.lineageId } : undefined;
             if (isMutatingAction(action)) this.ax.invalidate();
+            const inputRevision = this.fence.getLatestNackRevision();
             let axRevision: number | undefined;
             let execResult: CommandResultEnvelope;
             let dispatchAction = action;
@@ -3297,7 +3305,7 @@ export class CuaRunner {
               signal.throwIfAborted();
               this.streamGeneration = undefined;
             } else {
-              if ((visual || recovery?.guardsWrites) && action.kind === "hold" && !finishHoldCleanup) {
+              if (action.kind === "hold" && !finishHoldCleanup) {
                 // A new task cannot use the keyboard until this hold's receipt and release are settled.
                 this.holdCleanup = new Promise(resolve => { finishHoldCleanup = resolve; });
               }
@@ -3338,8 +3346,21 @@ export class CuaRunner {
 
             if (pendingEffect && !task?.pendingEffect) pendingEffect(execResult.commandId);
             // A late receipt can still require cleanup, but cannot replace the new owner's frame fence.
-            if (execResult.status === "ok" && action.kind === "hold") heldFrame = basisFrame;
-            if (execResult.status === "ok" && action.kind === "release") heldFrame = undefined;
+            const released = execResult.status === "ok" && action.kind === "release" && !!heldFrame;
+            if (execResult.status === "ok" && action.kind === "hold" && !heldFrame) {
+              heldFrame = basisFrame;
+              movedWhileHeld = false;
+              gesturePart = true;
+            }
+            if (execResult.status === "ok" && action.kind === "move" && heldFrame && !movedWhileHeld) {
+              movedWhileHeld = true;
+              gesturePart = true;
+            }
+            if (released) heldFrame = undefined;
+            if (execResult.status === "ok" && (heldFrame || released) && inputRevision !== this.fence.getLatestNackRevision()) {
+              abortController.abort("stale_observation");
+              signal.throwIfAborted();
+            }
             if (work) signal.throwIfAborted();
             if (work?.pending?.kind === "create" && work.pending.commandId === execResult.commandId &&
                 (execResult.status === "skipped_stale" || execResult.detail === "target_occluded")) {
@@ -3348,10 +3369,10 @@ export class CuaRunner {
             checkVisual?.();
             callStatus = execResult.status;
             callDetail = execResult.detail;
-            if (isMutatingAction(action) && action.kind !== "hold") {
+            if (released || isMutatingAction(action) && action.kind !== "hold" && !(action.kind === "move" && heldFrame)) {
               if (correction?.observed && !attempt && !submitting) {
                 correcting = action.kind;
-                const reason = isDeepStrictEqual(action, correction.action) ? "repeat" :
+                const reason = released ? "gesture" : isDeepStrictEqual(action, correction.action) ? "repeat" :
                   action.kind === correction.action.kind ? "adjusted" : action.kind === "hotkey" ? "shortcut" : "changed_action";
                 log?.({ stage: "automation.correction", status: "attempted", action: action.kind, reason });
               }
@@ -3425,6 +3446,17 @@ export class CuaRunner {
                 cursorPosition = cursorAfterDesktopAction(action, cursorPosition, basisFrame);
                 if (action.kind === "click" || action.kind === "double_click") failedTarget = undefined;
                 const result = actionReceipt(action, execResult.commandId, clickOnly);
+                if (action.kind === "hold" && !result && !task?.submitted) {
+                  heldReceipt = { kind: "info", text: "已按下" };
+                  progress = heldReceipt;
+                }
+                if (released && !task?.submitted) {
+                  observedAX = false;
+                  performedMutatingGuiAction ??= "release";
+                  if (heldReceipt && progress === heldReceipt) {
+                    progress = { kind: "info", text: movedWhileHeld ? "已移动并松开" : "已按下并松开" };
+                  }
+                }
                 if (action.kind === "move" && !heldFrame && !task?.submitted) {
                   progress ??= { kind: "info", text: "已移动指针" };
                 }
@@ -3528,7 +3560,7 @@ export class CuaRunner {
 
         recovery?.finishBatch();
         if (inspectingWrite && work?.pending) return finish();
-        if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined || !allCallsSucceeded) {
+        if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined || !allCallsSucceeded || steeringChanged()) {
           await releaseHeldInputs();
         }
 
@@ -3756,7 +3788,9 @@ export class CuaRunner {
             const selection = readSelection(task, beforeAX, after);
             if (selection !== undefined) goalView = undefined;
             else if (task.target?.lineageId && !nextFrame.busyAnimation) {
-              added = newGoalResults(task, beforeAX, after, previousAX).filter(label => !task.facts!.has(goalFact(label)));
+              // A corrected drop may replace a label in place. Offer a read-only check, not progress credit.
+              added = newGoalResults(task, beforeAX, after, previousAX, !!correcting && navigated && stalls === 2)
+                .filter(label => !task.facts!.has(goalFact(label)));
               if (stalls === 2) resultLabels = added;
             }
             if (selection && !steeringChanged() && canFinishGoal(task, "verified")) {
@@ -3809,6 +3843,10 @@ export class CuaRunner {
             stalls = 0;
             waiting = undefined;
             correction = undefined;
+          } else if (gesturePart && heldFrame && allCallsSucceeded && !attempt && !work && !task.submitted) {
+            // Count the gesture at release. Only its start and first move are intermediate.
+            if (soleTool === "hold" && invalidHoldRound === stepIdx - 1 && stalls) stalls--;
+            log?.({ stage: "automation.gesture", status: "held", action: movedWhileHeld ? "move" : "hold" });
           } else if (observationOnly && correction && !correction.observed) {
             correction.observed = true;
             log?.({ stage: "automation.correction", status: "rechecked", action: correction.action.kind, reason: soleTool });
@@ -3821,7 +3859,7 @@ export class CuaRunner {
           const round = stepIdx + 1;
           const decision = decideContinuation({
             round, limit: maxSteps(), complete: !!work && !nextWorkStep(work) && !steeringChanged(), advanced: count > checkpoint, stalls,
-            inspecting, pending: !!task.submitted, documentPending: !!work?.pending, inspectGoal: !!resultLabels?.length,
+            inspecting, holding: !!heldFrame, pending: !!task.submitted, documentPending: !!work?.pending, inspectGoal: !!resultLabels?.length,
             inspectWrite: performedMutatingGuiAction === "type" && work?.pending?.kind === "write" && !work.pending.mismatch &&
               !work.awaitingInput && !steeringChanged() && document?.changed === true && document.bodyFocused === true &&
               document.ref === work.destination.ref && !document.writeMatch && !document.empty,
@@ -3847,8 +3885,8 @@ export class CuaRunner {
             return { status: failure ? "error" : "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
           }
           inspecting = decision.action === "inspect";
-          // A takeover must cancel the read-only check even for adapters without onStreamStart.
-          if (inspecting && resultLabels?.length) this.streamGeneration = basisFrame.displayGeneration;
+          // A takeover also cancels non-streaming observations and unfinished gestures.
+          if (heldFrame || correction || inspecting && resultLabels?.length) this.streamGeneration = basisFrame.displayGeneration;
           if (round % reviewInterval === 0) {
             checkpoint = count;
             log?.({ stage: "automation.review", status: decision.action, step: round });
@@ -3857,6 +3895,7 @@ export class CuaRunner {
             ? "Use only work_step(op=observe) once. Read the actual addition from the new screenshot into visibleText for the current item. Do not act."
             : resultLabels?.length ? "Use goal_step once. In evidence copy only one newly added result label verbatim from the screenshot. Do not act."
             : "Check the current result once using read-only observation. Do not act.");
+          else if (heldFrame) feedback.push("Input is held. Finish the gesture with move if needed, then release before checking the result.");
           else if (added?.length && !steeringChanged()) {
             resultLabels = added;
             feedback.push("Call goal_step first. In evidence copy only one new result label verbatim from the screenshot. If unfinished, set complete=false and list pending steps in remaining. The next action may follow in the same batch.");

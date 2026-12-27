@@ -234,14 +234,14 @@ function usableResult(evidence: string): boolean {
 }
 
 // A newly added label is a candidate for a read-only check, not a verified fact.
-export function newGoalResults(task: DesktopTaskProgress, before: string, after: string, previous?: string) {
+export function newGoalResults(task: DesktopTaskProgress, before: string, after: string, previous?: string, includeReplacements = false) {
   if (!before.startsWith("TREE:") || !after.startsWith("TREE:") || selectionCount(task.goal) && !selectionComplete(task)) return [];
   const controls = (tree: string) => tree.matchAll(/^ *(AX\w+) "([^"\n]+)"/gm);
   const growth = new Map<string, number>();
   for (const [, role] of controls(before)) growth.set(role!, (growth.get(role!) ?? 0) - 1);
   const current = [...controls(after)];
   for (const [, role] of current) growth.set(role!, (growth.get(role!) ?? 0) + 1);
-  const visible = current.filter(m => growth.get(m[1]!)! > 0).map(m => m[2]!.trim());
+  const visible = current.filter(m => includeReplacements || growth.get(m[1]!)! > 0).map(m => m[2]!.trim());
   const transient = /处理中|请稍候|\b(?:processing|please wait)\b|^(?:倒计时|countdown|time left)?[\p{N}\p{P}\p{Sm}\s]+(?:秒|s)?$/iu;
   return visible.filter(label => !transient.test(label) && usableResult(label) && !before.includes(label) && !previous?.includes(label));
 }
