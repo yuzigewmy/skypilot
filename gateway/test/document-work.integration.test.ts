@@ -128,7 +128,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
 
 // Legacy action-level success is not document delivery. Compare these gaps with the work-mode path.
 describe("document delivery baseline without a work context", () => {
-  it("observes a completed action after only opening the source", async () => {
+  it("keeps the rest of the goal pending after only opening the source", async () => {
     const d = desktop();
     const result = await d.run([open]);
     expect(d.requests.at(-1)?.functionResults?.[0]?.screenshot?.dataBase64)
@@ -136,7 +136,8 @@ describe("document delivery baseline without a work context", () => {
     expect(d.actions.filter(a => a.kind !== "inspect")).toMatchObject([{ kind: "double_click" }]);
     expect(d.documents.A).toBe("");
     expect(result.status).toBe("ok");
-    expect(d.progress.completed).toBe(true);
+    expect(d.progress.completed).toBe(false);
+    expect(result.receipt?.kind).toBe("paused");
   });
 
   it("distinguishes a successful keyboard receipt from actual text", async () => {
@@ -145,7 +146,8 @@ describe("document delivery baseline without a work context", () => {
     expect(d.actions.filter(a => a.kind === "type")).toMatchObject([{ text: first + second }]);
     expect(d.documents.A).toBe("");
     expect(result.status).toBe("ok");
-    expect(d.progress.completed).toBe(true);
+    expect(d.progress.completed).toBe(false);
+    expect(result.receipt?.kind).toBe("paused");
   });
 
   it("observes where a resumed write goes after a tab change in the same window", async () => {
@@ -185,11 +187,12 @@ it("retains the current source facts, pairs local results and never counts them 
   expect(result.stepsExecuted).toBe(1);
 });
 
-it("keeps the original tool set and skips document probes without a deliverable", async () => {
+it("verifies the overall goal without using document probes when no deliverable was supplied", async () => {
   const d = desktop();
   await d.run([open]);
   expect(d.requests.every(r => r.workContext === undefined)).toBe(true);
-  expect(d.actions.some(a => a.kind === "inspect" && a.localOnly)).toBe(false);
+  expect(d.requests.every(r => r.verifyGoal)).toBe(true);
+  expect(d.expectedRefs).toEqual([]);
   expect(d.onOperation.mock.calls).toEqual([[{ stage: "model.tool", tool: "double_click" }]]);
 });
 

@@ -925,9 +925,10 @@ describe("Milestone 1: SQLite WAL TaskCheckpointStore & VFS Memory", () => {
     ]);
 
     await waitForCondition(() => liveAdapter.toolResponses.length === 4);
+    // Both memory writes succeeded, but there is no desktop export result.
     expect(liveAdapter.toolResponses[3]?.[0]?.response).toMatchObject({
-      status: "ok",
-      summary: "Export finished and recorded in VFS.",
+      status: "paused",
+      summary: expect.stringContaining("尚未确认最终结果"),
     });
     expect(capturedCuaBootstrapPrompt).toContain("<permanent_memory");
     expect(capturedCuaBootstrapPrompt).toContain("Export format: Lossless PDF");

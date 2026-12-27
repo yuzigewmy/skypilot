@@ -1,0 +1,143 @@
+import type { DesktopTaskProgress } from "./cua-runner.js";
+import type { DesktopAction } from "./protocol.js";
+import type { RecordedFrame } from "./frame-fence.js";
+import { extractCompletedLeadingClause } from "./instant-router.js";
+import { canonicalApplicationName } from "./macos-open.js";
+
+function activeRequest(goal: string) {
+  return goal.trim()
+    .replace(/^(?:然后|接着|随后|and then\b|then\b|next\b)[，,\s]*(?:再)?/iu, "")
+    .replace(/^(?:不要|别|不用|无需|do not\b|don['’]?t\b)[^，,。；;]*[，,；;]\s*/iu, "")
+    .split(/(?:不要|别再|不用|无需|(?<=[，,；;])\s*(?:先)?[不别]|\b(?:without|do not|don['’]?t)\b)/iu, 1)[0]!.replace(/[，,。;；.!\s]+$/u, "");
+}
+
+function outcomes(goal: string) {
+  return activeRequest(goal).split(/\s*(?:[，,；;]|然后|接着|随后|之后|(?<!合)并且?|再(?!次)|\b(?:then|and)\b)\s*/iu).filter(Boolean);
+}
+
+// A quantity is part of the deliverable. An ordinal or an execution limit is not.
+export function requestedItems(goal: string): number | undefined {
+  const matches = activeRequest(goal).matchAll(/(?<!第)(?<![\d一二三四五六七八九十])(\d+|[一二两三四五六七八九十]+)\s*(?:个|项|份|张|条|行|页|封|次|files?\b|items?\b|rows?\b|options?\b)/giu);
+  const digits = (part: string) => "零一二三四五六七八九".indexOf(part.replace("两", "二"));
+  for (const [, value] of matches) {
+    const [tens, ones] = value!.split("十");
+    const n = Number(value) || (ones !== undefined ? (tens ? digits(tens) : 1) * 10 + digits(ones) : digits(value!));
+    if (n > 1) return n;
+  }
+}
+
+export function requiresGoalVerification(goal: string, openedApp?: string | true): boolean {
+  const clauses = openedApp && extractCompletedLeadingClause(goal);
+  if (clauses && (openedApp === true || canonicalApplicationName(clauses.firstClause.replace(/^(?:打开\s*|open\s+)/iu, "")) === openedApp)) {
+    goal = clauses.remainder.replace(/^(?:然后|接着|并且?|再|and (?:then )?|then )/iu, "");
+  }
+  const text = activeRequest(goal.replace(/[“「"][^”」"]*[”」"]/gu, ""))
+    .replace(/^(?:peek|move to|hover over) [^,]+? and (?=click\b|press\b|type\b)/iu, "");
+  const steps = outcomes(text);
+  if (steps.length === 2 && /输入|键入|填写?|\b(?:type|enter|fill)\b/iu.test(steps[0]!) &&
+      /^(?:按下?|敲|press\s+)?(?:回车|enter|return)(?:键)?$/iu.test(steps[1]!)) return false;
+  if (requestedItems(text) || steps.length > 1) return true;
+  if (/^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/iu.test(text) &&
+      !/直到|\buntil\b/iu.test(text)) return false;
+  return /依次|逐[个一项条页]|每[个项条页]|批量|全部|直到|循环|完成|做完|分组|归类|整理|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|each|every|all|batch|afterwards|finish|complete|export)\b/iu.test(text);
+}
+
+export function canFinishGoal(task: DesktopTaskProgress, effect: "action" | "verified" | "unknown", openedApp?: string | true): boolean {
+  if (effect === "unknown" || task.remaining?.length) return false;
+  const count = selectionCount(task.goal);
+  if (count && task.verifiedItems?.size !== count) return false;
+  return effect === "verified" || !requiresGoalVerification(task.goal, openedApp);
+}
+
+export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): string {
+  return [
+    includeGoal && "Full goal: " + task.goal,
+    task.currentStep && task.currentStep !== task.goal && "Current step: " + task.currentStep,
+    task.lastVerified && "Last verified: " + task.lastVerified,
+    !!task.remaining?.length && "Remaining: " + task.remaining.join(" / "),
+    "Continue to the full outcome. Use goal_step with a new visible result, never a click or a plan. Set complete only after verifying the final result.",
+  ].filter(Boolean).join("\n");
+}
+
+// Only count independent controls whose state changed, never the number of issued clicks.
+function selectionStates(snapshot: string): Map<string, boolean> {
+  const states = new Map<string, boolean>();
+  for (const [row, label] of snapshot.matchAll(/^ *((?:AXCheckBox|AXRow|AXCell|AXRadioButton) "[^"\n]+")[^\n]*/gm)) {
+    const center = row.match(/@\(\d+,\d+\)/)?.[0] ?? "";
+    states.set(label! + center, /value="(?:1|true|on)"|\[selected\]/i.test(row));
+  }
+  return states;
+}
+
+function selectionCount(goal: string): number | undefined {
+  return /勾选|点选|选中|选择|选项|\b(?:select|check|options?)\b/iu.test(goal) ? requestedItems(goal) : undefined;
+}
+
+export function readSelection(task: DesktopTaskProgress, before: string, after: string): boolean | undefined {
+  const total = selectionCount(task.goal);
+  if (!total) return;
+  const prior = selectionStates(before);
+  const items = task.verifiedItems ?? new Set<string>();
+  let changed = false;
+  for (const [key, selected] of selectionStates(after)) {
+    if (prior.get(key) !== !selected) continue;
+    const id = (task.target?.lineageId ?? task.target?.bundleId ?? "") + ":" + key;
+    if (selected) items.add(id);
+    else items.delete(id);
+    changed = true;
+  }
+  if (!changed) return;
+  task.verifiedItems = items;
+  task.lastVerified = `已选中 ${items.size}/${total} 项`;
+  if (items.size !== total) {
+    task.remaining = [items.size < total ? `还需选中 ${total - items.size} 项` : "选中数量超过要求"];
+    return false;
+  }
+  const steps = outcomes(task.goal);
+  task.remaining = steps.slice(steps.findIndex(selectionCount) + 1);
+  return !task.remaining.length;
+}
+
+export interface GoalObservation {
+  frameId: number;
+  action?: DesktopAction["kind"] | "open";
+  before?: string;
+  after?: string;
+  changed?: RecordedFrame["changedRect"];
+}
+
+// When the final clause names a specific visible target, a different new label cannot satisfy it.
+function matchesFinalTarget(task: DesktopTaskProgress, evidence: string, action: GoalObservation["action"]): boolean {
+  const steps = outcomes(task.goal);
+  const last = steps.at(-1) ?? "";
+  if (/滚动|向[上下]滚|\bscroll\b/iu.test(last) && action !== "scroll") return false;
+  const count = requestedItems(last);
+  if (count && requestedItems(evidence) !== count) return false;
+  if (/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence)) return false;
+  if (/导出|\bexport\b/iu.test(last) &&
+      !/已导出|导出.{0,12}(?:完成|成功)|\b(?:exported|export complete)\b|\.[a-z0-9]{2,5}\b/iu.test(evidence)) return false;
+  const identified = task.lastVerified?.match(/^([^：:]+)[：:]\s*(.+)/u);
+  if (identified && steps.some(step => step.includes(identified[1]!)) && !evidence.includes(identified[2]!)) return false;
+  const target = last.match(/(?:查看|告诉我|找到|显示|打开|点击|搜索|选择|\b(?:show|tell me|find|open|click|search for|select)\b)\s*(.+)/iu)?.[1];
+  if (!target) return true;
+  const number = target.match(/\d+/)?.[0];
+  if (number && !evidence.match(/\d+/g)?.includes(number)) return false;
+  const owner = target.match(/^(.{2,}?)的/u)?.[1];
+  if (owner && !evidence.includes(owner)) return false;
+  const names = [...(owner ? target.slice(owner.length + 1) : target).matchAll(/(?=(\p{Script=Han}{2}))|\b([a-z]{2,})\b/giu)]
+    .map(m => (m[1] ?? m[2]!).toLowerCase()).filter(name => !["the", "of", "一下"].includes(name));
+  return !names.length || names.some(name => evidence.toLowerCase().includes(name));
+}
+
+export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
+  const evidence = typeof args.evidence === "string" && args.evidence.trim();
+  if (!evidence || view.before?.includes(evidence)) return false;
+  if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
+  const changed = view.changed;
+  const anchored = changed && typeof args.x === "number" && typeof args.y === "number" &&
+    args.x >= changed.x1 && args.x <= changed.x2 && args.y >= changed.y1 && args.y <= changed.y2;
+  if (!view.after?.includes(evidence) && (view.after?.startsWith("TREE:") || !anchored)) return false;
+  if (Array.isArray(args.remaining)) task.remaining = args.remaining.filter((item): item is string => typeof item === "string" && !!item.trim());
+  task.lastVerified = evidence;
+  return true;
+}

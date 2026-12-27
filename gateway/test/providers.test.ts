@@ -2186,3 +2186,26 @@ it("sends only current document progress and the same work tool on manual and Ge
     expect(JSON.stringify(body.input)).toContain(i < 2 ? first.promptMetadata : next.promptMetadata);
   }
 });
+
+it("offers the same goal verification tool only for tracked desktop goals on both execution routes", async () => {
+  const manualTools: (typeof OPENAI_CUA_TOOLS)[] = [];
+  const nativeTools: { name?: string }[][] = [];
+  const manual = new Gpt62SolCuaAdapter({ apiKey: "demo", fetchImpl: async (_, init) => {
+    manualTools.push(JSON.parse(String(init?.body)).tools);
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  } });
+  const native = new Gemini4HydrogenCuaAdapter({ client: { interactions: {
+    async create(body: { tools: { name?: string }[] }) {
+      nativeTools.push(body.tools);
+      return { id: "item", steps: [] };
+    },
+  } } as never });
+  for (const adapter of [manual, native]) {
+    await adapter.nextTurn({ goal: "Find the title then show the index", verifyGoal: true });
+    await adapter.nextTurn({ goal: "click the first result" });
+  }
+  const definition = manualTools[0]!.find(t => t.function.name === "goal_step")?.function;
+  expect(definition?.parameters).toBeDefined();
+  expect(nativeTools[0]!.find(t => t.name === "goal_step")).toEqual({ type: "function", ...definition });
+  expect(JSON.stringify([manualTools[1], nativeTools[1]])).not.toContain("goal_step");
+});

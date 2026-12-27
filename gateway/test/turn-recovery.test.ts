@@ -4,6 +4,7 @@ import {
   type CuaTurnRequest, type CuaTurnResponse, type DesktopTaskProgress, type DispatchActionCallbacks,
 } from "../src/cua-runner.js";
 import { createDocumentWork, recordWorkStep, verifyDocumentAction } from "../src/document-work.js";
+import { readSelection, requiresGoalVerification, requestedItems, verifyGoalStep } from "../src/goal-progress.js";
 import { CausalFrameFence, type RecordedFrame } from "../src/frame-fence.js";
 import type { TimingSample } from "../src/execution-timing.js";
 import { launchMacApplication, launchMacUrl } from "../src/macos-open.js";
@@ -105,6 +106,153 @@ afterEach(() => {
   const remaining = vi.getTimerCount();
   vi.useRealTimers();
   expect(remaining).toBe(0);
+});
+
+it.each([
+  ["不要保存，先勾选14个选项", true], ["不要发送，把这些文件按月份归类", true],
+  ["选中一个目录里的14个文件", true], ["然后再点一下第一个结果", false],
+  ["点击第一个结果，告诉我作者是谁", true], ["点击第一个结果，向下滚动", true],
+  ["然后再点一下第一个结果，然后导出", true], ["then click the first item", false],
+] as const)("recognizes the actual remaining request in %s", (goal, expected) => {
+  expect(requiresGoalVerification(goal)).toBe(expected);
+});
+
+it("counts distinct same-title controls once on the same surface", () => {
+  const task: DesktopTaskProgress = { goal: "不要提交，勾选一个组中的两个选项" };
+  expect(requestedItems(task.goal)).toBe(2);
+  const rows = (state: number) => [200, 300].map(y => 'AXCheckBox "启用" value="' + state + '" @(200,' + y + ')').join("\n");
+  expect(readSelection(task, rows(0), rows(1))).toBe(true);
+  expect(task.verifiedItems?.size).toBe(2);
+});
+
+it.each([
+  ["选择前两项并导出", "导出失败", false],
+  ["选择前两项并导出", "请选择保存位置", false],
+  ["选择前两项并导出", "导出中", false],
+  ["打开资料，找到作者，再查看作品列表", "张三的作品列表正在加载", false],
+  ["选择前两项并导出", "已导出", true],
+  ["打开地图并搜索上海", "网络断开", false],
+  ["点击第一项，向下滚动", "文档内容", false],
+  ["点击第一项，告诉我作者是谁", "文档内容", false],
+  ["点击第一项，告诉我作者是谁", "作者：张三", true],
+  ["打开地图并搜索上海", "上海搜索结果", true],
+  ["打开资料，找到作者，再查看作品列表", "李四的作品列表", false],
+  ["打开资料，找到作者，再查看作品列表", "张三的作品列表", true],
+  ["导出14份报告", "已导出1份", false],
+  ["导出14份报告", "已导出14份", true],
+] as const)("checks the final visible result of %s against %s", (goal, evidence, expected) => {
+  const task: DesktopTaskProgress = { goal, lastVerified: goal.includes("找到作者") ? "作者：张三" : undefined };
+  if (goal.startsWith("选择")) {
+    const rows = (value: number) => ["alpha", "beta"].map(t => 'AXRow "' + t + '" value="' + value + '"').join("\n");
+    expect(readSelection(task, rows(0), rows(1))).toBe(false);
+    expect(task.remaining?.join("")).toContain("导出");
+  }
+  expect(verifyGoalStep(task, { complete: true, remaining: [], evidence }, {
+    frameId: 12, action: "click", after: 'TREE:\nAXStaticText "' + evidence + '"',
+  })).toBe(expected);
+});
+
+it("keeps the original multi-part goal and thirteen outstanding items despite first-click done", async () => {
+  const progress: DesktopTaskProgress = { goal: "依次勾选十四个选项", currentStep: "点击第一项" };
+  const d = desktop({ callbacks: {
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      return action.kind === "inspect" ? receipt({
+        axSnapshot: 'TREE:\nAXCheckBox "alpha" value="' + (basisFrame.frameId === 10 ? "0" : "1") + '"',
+        axControls: ax(basisFrame),
+      }) : receipt({ actionCompletedAtNtpMs: 105 });
+    },
+  } });
+  const result = d.runner.run({ goal: progress.currentStep!, progress });
+  await tick();
+  expect(d.turns[0]!.goal).toBe(progress.goal);
+  d.turns[0]!.resolve(reply(click(200)));
+  d.show();
+  await tick(10);
+  expect(d.turns[1]!.promptMetadata).toContain("13");
+  expect(d.turns[1]!.promptMetadata).toContain(progress.goal);
+  expect(progress.completed).not.toBe(true);
+  d.turns[1]!.resolve({ ...reply(), outputText: "都完成了" });
+  expect((await result).receipt?.kind).toBe("paused");
+  expect(d.writes).toEqual([[10, 200]]);
+});
+
+it.each([
+  ["visible", "资料", "作者作品列表", "作者作品列表", "查看作品列表", true],
+  ["unrelated", "资料", "资料", "作者作品列表", "查看作品列表", false],
+  ["stale", "作者作品列表", "作者作品列表", "作者作品列表", "查看作品列表", false],
+  ["different author", "资料", "李四的作品列表", "李四的作品列表", "查看张三的作品列表", false],
+  ["matching author", "资料", "张三的作品列表", "张三的作品列表", "查看张三的作品列表", true],
+  ["unrelated change", "资料", "网络断开", "网络断开", "查看作品列表", false],
+  ["trailing restriction", "资料", "网络断开", "网络断开", "查看作品列表，不要发送。", false],
+  ["no selection", "资料", "网络断开", "网络断开", "勾选前14个选项", false],
+] as const)("requires a current visible result for the whole goal (%s)", async (_, before, after, evidence, last, complete) => {
+  const progress: DesktopTaskProgress = { goal: "打开资料，找到作者，再" + last };
+  const d = desktop({ callbacks: {
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      return action.kind === "inspect" ? receipt({
+        axControls: ax(basisFrame),
+        axSnapshot: 'TREE:\nAXWindow "' + (basisFrame.frameId > 10 ? after : before) + '"',
+      }) : receipt({ actionCompletedAtNtpMs: 105 });
+    },
+  } });
+  const result = d.runner.run({ goal: progress.goal, progress });
+  await tick();
+  d.turns[0]!.resolve(reply(click(300)));
+  d.show(11, { changedRect: { x1: 5, x2: 80, y1: 5, y2: 80 } });
+  await tick(10);
+  expect(d.turns).toHaveLength(2);
+  d.turns[1]!.resolve(reply(call("goal_step", { evidence, x: 20, y: 20, complete: true })));
+  await tick(10);
+  d.turns[2]?.resolve(reply());
+  const outcome = await result;
+  expect(outcome.receipt?.kind).toBe(complete ? "success" : "paused");
+  expect(progress.completed).toBe(complete);
+  expect(d.writes).toHaveLength(1);
+});
+
+it.each(["伪造完成", "后续操作", "目标切换"])("will not finish on an intermediate selection (%s)", async mode => {
+  const goal = mode === "伪造完成" ? "勾选前 14 个选项" : "勾选前 2 个选项，然后将结果导出";
+  const progress: DesktopTaskProgress = { goal };
+  const d = desktop({ callbacks: {
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      const checked = basisFrame.frameId > 10;
+      const snapshot = ["alpha", "beta"].map(item => 'AXCheckBox "' + item + '" value="' + (checked ? "1" : "0") + '"').join("\n");
+      return action.kind === "inspect" ? receipt({
+        axSnapshot: "TREE:\n" + snapshot,
+        axControls: { ...ax(basisFrame), lineageId: mode === "目标切换" && checked ? "new" : "old" },
+      }) : receipt({ actionCompletedAtNtpMs: 105 });
+    },
+  } });
+  const result = d.runner.run({ goal, progress });
+  await tick();
+  d.turns[0]!.resolve(reply(click(100)));
+  d.show();
+  await tick(10);
+  expect(d.turns).toHaveLength(2);
+  if (mode === "目标切换") expect(progress.lastVerified).toBeUndefined();
+  if (mode !== "目标切换") {
+    d.turns[1]!.resolve(reply(call("goal_step", { evidence: 'AXCheckBox "alpha" value="1"', remaining: [], complete: true })));
+    await tick(10);
+    d.turns[2]?.resolve(reply());
+  } else d.turns[1]!.resolve(reply());
+  expect((await result).receipt?.kind).toBe("paused");
+  expect(progress.completed).toBe(false);
+});
+
+it("discards a pending decision when the final goal changes and keeps a single action fast", async () => {
+  const progress: DesktopTaskProgress = { goal: "点击第一项" };
+  const d = desktop();
+  const result = d.runner.run({ goal: progress.goal, progress });
+  await tick();
+  progress.goal = "点击第二项";
+  d.turns[0]!.resolve(reply(click(100)));
+  await tick(10);
+  expect(d.writes).toEqual([]);
+  expect(d.turns[1]!.promptMetadata).toContain(progress.goal);
+  d.turns[1]!.resolve(reply(click(350)));
+  expect((await result).receipt?.kind).toBe("success");
+  expect(d.writes).toEqual([[10, 350]]);
+  expect(d.turns).toHaveLength(2);
 });
 
 it("pointerReplansOnceFromNewPicture", async () => {

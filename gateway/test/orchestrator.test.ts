@@ -2173,6 +2173,13 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const hit = (x: number, done = true) => ({ interactionId: "click", calls: [
       { id: "hit", name: "click", args: { x, y: 300, done } },
     ] });
+    const resultFrame = (frameId: number, jpegBase64: string) => client.send({
+      ...frame, frameId, captureNtpMs: 2100 + frameId * 100, jpegBase64,
+      changedRect: { x1: 50, y1: 20, x2: 300, y2: 140 },
+    });
+    const verified = (evidence: string) => ({ interactionId: "verified", calls: [
+      { id: "verify", name: "goal_step", args: { evidence, x: 122, y: 60, complete: true } },
+    ] });
     const receipts = () => client.drainReceived().flatMap(m => m.type === "session.status" && m.receipt ? [m.receipt] : []);
     const oneReceipt = async () => {
       const status = await client.waitFor("session.status", m => !!m.receipt);
@@ -2188,6 +2195,194 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const original = "把会议纪要的第 1、3 项写入新文档，不保存";
     const observeRun = () => vi.spyOn(CuaRunner.prototype, "run").mockResolvedValue({
       status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
+    });
+
+    const fullGoal = "点击第一个结果，找到作者，再查看作品列表，不要发送";
+    const lateFinal = (text: string) => live.callbacks!.onTranscript!({ role: "user", text, final: true, afterDesktopTool: true });
+
+    it.each(["speech", "text"])("shortToolGoalKeepsFullInstruction (%s)", async source => {
+      const called = observeRun();
+      if (source === "speech") say(fullGoal);
+      else {
+        client.send({ type: "input.text", text: fullGoal });
+        await flush();
+      }
+      run("job", "点击第一个结果");
+      expect(called.mock.calls[0]![0]).toMatchObject({
+        goal: fullGoal, progress: { goal: fullGoal, currentStep: "点击第一个结果" },
+      });
+      run("echo", fullGoal);
+      expect(called).toHaveBeenCalledOnce();
+    });
+
+    it.each(["after tool", "same clause", "no speech start"])("merges the final goal into a single running task (%s)", mode => {
+      const called = observeRun();
+      if (mode !== "no speech start") live.callbacks!.onInterrupted!();
+      run("job", "点击第一个结果");
+      const progress = called.mock.calls[0]![0].progress!;
+      if (mode === "same clause") say(fullGoal);
+      else lateFinal(fullGoal);
+      expect(progress).toMatchObject({ goal: fullGoal, currentStep: "点击第一个结果" });
+      run("echo", "查看作者的作品");
+      expect(called).toHaveBeenCalledOnce();
+    });
+
+    it("discards a pending done click once the full instruction arrives", async () => {
+      let settle!: (value: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+        .mockResolvedValueOnce(hit(200));
+      live.callbacks!.onInterrupted!();
+      run("job", "点击第一个结果");
+      await waitForCondition(() => !!settle);
+      lateFinal(fullGoal);
+      settle(hit(100));
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toMatchObject({ kind: "click", point: { x: 200 } });
+      const revised = calls.mock.calls[1]![0];
+      expect(revised.functionResults?.[0]?.result.status).toBe("skipped_stale");
+      expect([revised.goal, revised.promptMetadata].join(" ")).toContain(fullGoal);
+      say("停一下");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+    });
+
+    it.each(["automation", "open tool", "early", "pending", "failed", "takeover"])("lateFinalExtendsAlreadyOpenedApp (%s)", async mode => {
+      const called = observeRun();
+      const goal = "打开地图，然后点击第一个结果";
+      live.callbacks!.onInterrupted!();
+      if (mode === "early") say("打开地图，然后点击", false);
+      if (mode === "open tool") live.callbacks!.onToolCall!([{ id: "open", name: "open_application_or_url", args: { appName: "Maps" } }]);
+      else run("open", "打开地图");
+      const launch = await client.waitFor("command.dispatch");
+      if (mode === "pending") lateFinal(goal);
+      client.send({ type: "command.result", commandId: launch.commandId, status: mode === "failed" ? "error" : "ok" });
+      client.send({ ...frame, frameId: 2, captureNtpMs: 2030, frontmostBundleId: "com.apple.Maps" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      if (mode === "takeover") {
+        client.send({ type: "input.nack", scope: "pointer", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 2040 });
+        await flush();
+      }
+      if (mode === "open tool") say(goal);
+      else if (mode !== "pending") lateFinal(goal);
+      await flush();
+      if (mode === "failed" || mode === "takeover") expect(called).not.toHaveBeenCalled();
+      else {
+        expect(called.mock.calls[0]?.[0]).toMatchObject({ goal, progress: { goal, openedApp: "Maps" } });
+        run("echo", "点击第一个结果");
+        expect(called).toHaveBeenCalledOnce();
+      }
+      expect(macOpen.launchMacApplication).toHaveBeenCalledTimes(mode === "failed" ? 0 : 1);
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it("ignores a late goal from a superseded speech input", () => {
+      const called = observeRun();
+      live.callbacks!.onInterrupted!();
+      run("job", "点击第一个结果");
+      live.callbacks!.onInterrupted!();
+      say("点击第三个结果");
+      run("new", "点击第三个结果");
+      lateFinal(fullGoal);
+      expect(called.mock.calls.map(([p]) => p.progress?.goal)).toEqual(["点击第一个结果", "点击第三个结果"]);
+    });
+
+    it("carries a confirmed click into the remaining late goal", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+      live.callbacks!.onInterrupted!();
+      run("first", "点击第一个结果");
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok", actionCompletedAtNtpMs: 2010 });
+      client.send({ ...frame, frameId: 2, captureNtpMs: 2020, jpegBase64: "detail" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      lateFinal(fullGoal);
+      const next = await client.waitFor("command.dispatch");
+      expect(next.action).toMatchObject({ point: { x: 200 } });
+      const after = calls.mock.calls[1]![0];
+      expect(after.goal).toBe(fullGoal);
+      expect(after.screenshot?.dataBase64).toBe("detail");
+      expect(after.promptMetadata).toContain("100, 300");
+      say("停一下");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled");
+    });
+
+    it("does not resume a tool-first click after pointer takeover without a speech-start event", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValue(hit(100));
+      run("first", "点击第一个结果");
+      const first = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      client.send({ type: "input.nack", scope: "pointer", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 2010 });
+      client.send({ ...frame, frameId: 2, captureNtpMs: 2020 });
+      await flush();
+      lateFinal(fullGoal);
+      await flush();
+      expect(calls).toHaveBeenCalledOnce();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it.each(["只告诉我点击哪里，不要帮我操作", "我刚才点击了第一个结果"])("cancels a pending automation on a late non-action: %s", async text => {
+      let settle!: (value: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
+        .mockResolvedValue(hit(200));
+      live.callbacks!.onInterrupted!();
+      run("job", "点击第一个结果");
+      await waitForCondition(() => !!settle);
+      lateFinal(text);
+      settle(hit(100));
+      await flush();
+      expect(calls).toHaveBeenCalledOnce();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it("routes the late document goal through inspection before any write and replies once", async () => {
+      let settle!: (value: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }));
+      const goal = "点击第一个结果，然后把这份资料写入新文档，不保存";
+      live.callbacks!.onInterrupted!();
+      run("job", "点击第一个结果");
+      await waitForCondition(() => !!settle);
+      lateFinal(goal);
+      settle(hit(100));
+      await flush();
+      const [check] = client.drainReceived().filter(m => m.type === "command.dispatch");
+      expect(check).toMatchObject({ action: { kind: "inspect", localOnly: true }, documentCheck: {} });
+      client.send({ type: "command.result", commandId: check!.commandId, status: "ok",
+        document: { ref: "source", bodyFocused: false } });
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(calls.mock.calls[1]![0].workContext).toContain(goal);
+      expect(live.toolResponses.flat()).toMatchObject([{ id: "job", response: { status: "paused" } }]);
+      expect((await oneReceipt()).receipt?.kind).toBe("paused");
+    });
+
+    it("keeps an unconfirmed submission paused when the late document goal arrives at the limit", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "submit", calls: [
+        { id: "return", name: "hotkey", args: { keys: ["Return"], done: true } },
+      ] });
+      live.callbacks!.onInterrupted!();
+      run("submit", "按回车提交", 1);
+      const submit = await client.waitFor("command.dispatch");
+      lateFinal("按回车提交，然后把这份资料写入新文档，不保存");
+      await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === submit.commandId);
+      expect((await oneReceipt()).receipt?.text).toBe("请先确认上一步是否已提交");
+      say("继续");
+      await flush();
+      expect(calls).toHaveBeenCalledOnce();
+      expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+    });
+
+    it("keeps the complete follow-up when Live abbreviates a queued instruction", async () => {
+      const called = vi.spyOn(CuaRunner.prototype, "run");
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+      run("first", "点击第一行");
+      const click = await client.waitFor("command.dispatch");
+      live.callbacks!.onInterrupted!();
+      say("然后" + fullGoal);
+      run("next", "点击第一个结果");
+      expect(called).toHaveBeenCalledOnce();
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+      await waitForCondition(() => called.mock.calls.length === 2);
+      expect(called.mock.calls[1]![0]).toMatchObject({
+        goal: "然后" + fullGoal, progress: { goal: "然后" + fullGoal, currentStep: "点击第一个结果" },
+      });
     });
 
     it.each([
@@ -2776,12 +2971,14 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         const failure = mode.endsWith("failed");
         const batch = mode.startsWith("batch");
         const independent = mode === "independent";
+        const fill = { interactionId: "fill", calls: [
+          { id: "type", name: "type", args: { text: english ? "Shanghai" : "上海", press_enter: false, done: true } },
+        ] };
         const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(async () => {
           if (mode === "batch mid") say(goal);
-          return { interactionId: "fill", calls: [
-            { id: "type", name: "type", args: { text: english ? "Shanghai" : "上海", press_enter: false, done: true } },
-          ] };
+          return fill;
         });
+        if (mode === "batch mid") calls.mockResolvedValueOnce(fill);
         if (mode === "lost window") {
           client.send({ ...frame, frameId: 2, captureNtpMs: 2010, frontmostBundleId: "com.apple.Maps" });
           await flush();
@@ -2820,6 +3017,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         } else {
           const type = await client.waitFor("command.dispatch");
           expect(type.action).toMatchObject({ kind: "type", pressEnter: false });
+          if (mode === "batch mid") {
+            expect(calls.mock.calls[1]![0].functionResults?.[0]?.result.status).toBe("skipped_stale");
+            expect(calls.mock.calls[1]![0].promptMetadata).toContain(goal);
+          }
           if (!independent && !url) expect(type.requiredBundleId).toBe("com.apple.Maps");
           client.send({ type: "command.result", commandId: type.commandId, status: "ok" });
           expect((await oneReceipt()).receipt?.commandId).toBe(type.commandId);
@@ -3104,7 +3305,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         let settle!: (turn: CuaTurnResponse) => void;
         const calls = vi.spyOn(cua, "nextTurn")
           .mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }))
-          .mockResolvedValueOnce(hit(200));
+          .mockResolvedValueOnce(hit(200)).mockResolvedValueOnce(verified("GitHub PR #935"));
         const goal = "打开 GitHub 并点击第 935 号 PR";
         run("original", goal);
         await waitForCondition(() => !!settle);
@@ -3139,9 +3340,12 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         } else if (mode !== "spoken only") {
           expect(update.functionResults?.[0]?.result.status).toBe("skipped_stale");
         }
-        client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
-        await waitForCondition(() => live.toolResponses.length === (mode === "tool echo" ? 2 : 1));
         expect(calls).toHaveBeenCalledTimes(2);
+        client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+        resultFrame(3, "PR_935");
+        await waitForCondition(() => live.toolResponses.length === (mode === "tool echo" ? 2 : 1));
+        expect(calls).toHaveBeenCalledTimes(3);
+        expect(calls.mock.calls[2]![0].functionResults?.[0]?.screenshot?.dataBase64).toBe("PR_935");
         expect(live.toolResponses.flat()[0]?.response.status).toBe("ok");
       });
 
@@ -3179,7 +3383,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       "resumes a step-limited task from its confirmed progress only on request (%s)", async mode => {
         const goal = "点击第一项再点第二项，然后点击第三项";
         const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100, false))
-          .mockResolvedValueOnce(hit(200, false)).mockResolvedValue(hit(300));
+          .mockResolvedValueOnce(hit(200, false)).mockResolvedValueOnce(hit(300)).mockResolvedValueOnce(verified("第三项已选中"));
         run("task", goal, 2);
         for (const [i, x] of [100, 200].entries()) {
           const click = await client.waitFor("command.dispatch");
@@ -3210,23 +3414,29 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(resumed.promptMetadata).toMatch(/100, 300[\s\S]*200, 300/);
         if (mode === "context") expect(resumed.promptMetadata).toContain("在谷歌里面");
         client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
-        await oneReceipt();
+        resultFrame(4, "THIRD_SELECTED");
+        expect((await oneReceipt()).receipt?.text).toBe("第三项已选中");
+        expect(calls.mock.calls[3]![0].functionResults?.[0]?.screenshot?.dataBase64).toBe("THIRD_SELECTED");
         say("继续");
         await flush();
-        expect(calls).toHaveBeenCalledTimes(3);
+        expect(calls).toHaveBeenCalledTimes(4);
       });
 
     it("does not let a paraphrased Live continue tool replace an active run", async () => {
-      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(hit(200));
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(verified("仓库 PR 列表"));
       run("task", "打开仓库并找到 PR");
       const click = await client.waitFor("command.dispatch");
       say("继续");
       run("echo", "继续寻找第 935 个 PR");
       await flush();
       expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
-      client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
-      await waitForCondition(() => live.toolResponses.length === 2);
       expect(calls).toHaveBeenCalledTimes(1);
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+      resultFrame(2, "PULL_REQUESTS");
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(calls).toHaveBeenCalledTimes(2);
+      expect(calls.mock.calls[1]![0].functionResults?.[0]?.screenshot?.dataBase64).toBe("PULL_REQUESTS");
+      expect(live.toolResponses.flat().map(r => r.response.status)).toEqual(["ok", "ok"]);
     });
 
     it.each(["text", "speech"])("maintains the current action on bare continue via %s", async source => {
@@ -3543,7 +3753,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           live.callbacks!.onToolCall!([open({ appName: "Maps" })]);
         } else {
           vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({ interactionId: "one", calls: [call] });
-          live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation", args: { goal: "打开地图并搜索上海" } }]);
+          live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation", args: { goal: "启动地图" } }]);
         }
         const command = await client.waitFor("command.dispatch");
         expect(command.action).toEqual({ kind: "authorize_open", appName: "Maps" });
@@ -3557,6 +3767,22 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(cua.requests).toHaveLength(0);
         expect(live.textInputs).toEqual([]);
         expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      });
+
+      it("does not report a search as completed when only the Maps launch succeeded", async () => {
+        await browserFrame();
+        const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce({
+          interactionId: "launch", calls: [open({ appName: "地图", done: true })],
+        });
+        run("run", "打开地图并搜索上海");
+        const command = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        await client.waitFor("application.opened");
+        client.send({ ...frame, frameId: 3, captureNtpMs: 2030, jpegBase64: "MAPS_HOME", frontmostBundleId: "com.apple.Maps" });
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(live.toolResponses[0]![0]!.response.status).toBe("paused");
+        expect(calls).toHaveBeenCalledTimes(2);
+        expect(macOpen.launchMacApplication).toHaveBeenCalledExactlyOnceWith("Maps");
       });
 
       it("hands an unknown application to Live unchanged and never searches on permission or launch errors", async () => {
@@ -3841,6 +4067,20 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       live.callbacks!.onInteractionStatus!("IDLE", true);
       await flush();
       expect(cua.requests).toHaveLength(text === "点击创建任务按钮" ? 1 : 0);
+    });
+
+    it.each([
+      ["创建一个任务，然后点击第一个结果", "manage_task", { action: "activate", title: "整理周报" }],
+      ["保存偏好设置，再点击第一个结果", "vfs_memory", { action: "write", path: "preferences.md", contents: "notes" }],
+    ] as const)("keeps the desktop request after a completed auxiliary operation: %s", async (text, name, args) => {
+      const called = observeRun();
+      say(text);
+      live.callbacks!.onInteractionStatus!("IDLE", false, undefined, true);
+      live.callbacks!.onToolCall!([{ id: "aux", name, args }]);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(live.toolResponses[0]![0]?.response.status).toBe("ok");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      expect(called.mock.calls.map(([p]) => p.goal)).toEqual([text]);
     });
 
     it.each([
@@ -5876,9 +6116,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     });
 
     await waitForCondition(() => liveAdapter.toolResponses.length === 1);
+    // The authorized click is confirmed. The two requested outcomes are not.
     expect(liveAdapter.toolResponses[0]?.[0]?.response).toMatchObject({
-      status: "ok",
-      summary: "已点击",
+      status: "paused",
+      summary: "已点击，尚未确认最终结果",
     });
 
     // Run 2: safety_decision.decision === "block" -> immediately blocked_safety with zero dispatches

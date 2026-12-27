@@ -3,6 +3,9 @@ import {
   type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep,
   canWriteDocument, verifyDocumentAction, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
+import {
+  canFinishGoal, goalContext, readSelection, requiresGoalVerification, verifyGoalStep, type GoalObservation,
+} from "./goal-progress.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
@@ -37,7 +40,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { CUA_INPUT_TOOLS, OPENAI_CUA_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
+import { CUA_INPUT_TOOLS, GOAL_STEP_TOOL, OPENAI_CUA_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
 import { annotationTargetDescription, clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export interface CuaFunctionCall {
@@ -66,6 +69,7 @@ export interface CuaTurnRequest {
   awaitStreamDrain?: boolean;
   promptMetadata?: string;
   workContext?: string;
+  verifyGoal?: boolean;
   previousInteractionId?: string;
   screenshot?: CuaScreenshot;
   functionResults?: CuaFunctionResult[];
@@ -191,7 +195,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
   public async nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse> {
     const contextTools: Interactions.Tool[] = request.workContext
       ? [{ type: "function", ...WORK_STEP_TOOL }]
-      : GEMINI_CUA_MEMORY_TOOLS;
+      : request.verifyGoal ? [...GEMINI_CUA_MEMORY_TOOLS, { type: "function", ...GOAL_STEP_TOOL }] : GEMINI_CUA_MEMORY_TOOLS;
     const instruction = this.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION(request.workContext);
     const input = this.buildInput(request.workContext
       ? { ...request, promptMetadata: [request.promptMetadata, request.workContext].filter(Boolean).join("\n") }
@@ -1316,10 +1320,15 @@ export interface CuaRunOutcome extends Record<string, unknown> {
 export interface DesktopTaskProgress {
   work?: DocumentWork;
   goal: string;
+  currentStep?: string;
+  remaining?: string[];
+  lastVerified?: string;
+  verifiedItems?: Set<string>;
   steering?: string;
   completed?: boolean;
-  paused?: "takeover" | "step_limit" | "uncertain" | "document_check";
+  paused?: "takeover" | "step_limit" | "uncertain" | "document_check" | "goal_check";
   openedApp?: string;
+  openedUrl?: boolean;
   lastCommand?: string;
   confirmedCommands?: string[];
   scrollDeltaY?: number;
@@ -1574,7 +1583,10 @@ export class CuaRunner {
     const skipped = (reason: string) => log?.({ stage: "tool.skipped", reason });
     // Document work stays interruptible between model calls, including while a command is in flight.
     this.streamGeneration = work ? this.fence.getCurrentDisplayGeneration() ?? undefined : undefined;
+    const currentGoal = () => params.afterFrameId === undefined ? task?.goal ?? params.goal : params.goal;
     const userGoal = task?.goal ?? params.goal;
+    const priorApp = task?.openedUrl || task?.openedApp;
+    const tracking = () => !!task && !work && params.afterFrameId === undefined && requiresGoalVerification(task.goal, priorApp);
     const resuming = task?.paused;
     if (task) task.paused = undefined;
     let preview: {
@@ -1716,22 +1728,24 @@ export class CuaRunner {
       let progress: TaskReceipt | undefined;
       let failure: TaskReceipt | undefined;
       let openedApp: { name: string; receipt: TaskReceipt } | undefined;
-      const openGoal = canonicalApplicationName(/^(?:打开 *|open +)(.+?) *[。！.!]?$/i.exec(params.goal.trim())?.[1] ?? "");
+      const openGoal = () => canonicalApplicationName(/^(?:打开 *|open +)(.+?) *[。！.!]?$/i.exec(currentGoal().trim())?.[1] ?? "");
       const openedReceipt = (name: string) => {
         const receipt = applicationReceipt(name, this.getValidLatestFrame());
-        if (name !== openGoal) receipt.kind = "info";
+        if (name !== openGoal()) receipt.kind = "info";
         return receipt;
       };
       if (task?.openedApp) openedApp = { name: task.openedApp, receipt: openedReceipt(task.openedApp) };
       const progressSummary = () => [progress?.text, failure?.text].filter(Boolean).join("。") || "未执行桌面操作";
-      const hasFollowUp = /[，,；;]|然后|再|并|提交|发送|\b(?:then|and|submit|send)\b/i.test(params.goal);
-      const clickOnly = !hasFollowUp && !/打开|\bopen\b/i.test(params.goal) &&
-        /^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/i.test(params.goal.trim());
-      const requestedPR = params.goal.match(/\b(?:PR|pull request)\b(?:\s*#?\s*(\d+)\b)?/i);
+      const hasFollowUp = /[，,；;]|然后|再|并|提交|发送|\b(?:then|and|submit|send)\b/i.test(currentGoal());
+      const clickOnly = !hasFollowUp && !/打开|\bopen\b/i.test(currentGoal()) &&
+        /^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/i.test(currentGoal().trim());
+      const requestedPR = currentGoal().match(/\b(?:PR|pull request)\b(?:\s*#?\s*(\d+)\b)?/i);
       let reportActionOnly = clickOnly || !!requestedPR ||
-        /页面|网页|链接|搜索结果|提交|发送|回车|https?:\/\/|\b(?:page|website|link|result|submit|send)\b/i.test(params.goal) ||
-        (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(params.goal));
+        /页面|网页|链接|搜索结果|提交|发送|回车|https?:\/\/|\b(?:page|website|link|result|submit|send)\b/i.test(currentGoal()) ||
+        (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
       let documentPause: string | undefined;
+      let goalView: GoalObservation | undefined;
+      let appliedGoal = currentGoal();
       const finish = (reply?: string): CuaRunOutcome => {
         const counts = { stepsExecuted, skippedStaleCount };
         if (routine) return { status: "ok", summary: routine.finish(), ...counts };
@@ -1743,10 +1757,21 @@ export class CuaRunner {
           if (!task.completed) task.paused = task.submitted ? "uncertain" : "document_check";
           return { status: "ok", summary: receipt.text, receipt, ...counts };
         }
+        if (task && tracking()) {
+          const verified = task.completed === true && !steeringChanged();
+          if (!verified) {
+            task.completed = false;
+            task.paused = task.submitted ? "uncertain" : "goal_check";
+            const summary = [task.lastVerified ?? progress?.text ?? "未执行桌面操作", task.remaining?.join("、") || "尚未确认最终结果"].filter(Boolean).join("，");
+            return { status: "ok", summary, receipt: { kind: "paused", text: summary }, ...counts };
+          }
+          const summary = task.lastVerified!;
+          return { status: "ok", summary, receipt: { kind: "success", text: summary }, ...counts };
+        }
         if (task) task.completed = !!task.lastCommand;
         if (openedApp && progress === openedApp.receipt) progress = openedReceipt(openedApp.name);
-        if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(params.goal)) {
-          const receipt = applicationReceipt(openGoal, this.getValidLatestFrame(), initialAxSnapshot);
+        if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(currentGoal())) {
+          const receipt = applicationReceipt(openGoal(), this.getValidLatestFrame(), initialAxSnapshot);
           if (receipt.kind === "success") return { status: "ok", summary: receipt.text, receipt, ...counts };
           // A completed model turn can be a no-op, including an already populated field.
           const summary = "未执行桌面操作";
@@ -1863,7 +1888,9 @@ export class CuaRunner {
       let turnLineage: string | undefined;
       let appliedSteering: string | undefined;
       let awaitingInput: boolean | undefined;
-      const steeringChanged = () => task?.steering !== appliedSteering || work?.awaitingInput !== awaitingInput;
+      const steeringChanged = (dispatched = false) =>
+        task?.steering !== appliedSteering || work?.awaitingInput !== awaitingInput ||
+        appliedGoal !== currentGoal() && !(dispatched && task?.currentStep === appliedGoal && !tracking());
       let document: WorkObservation | undefined;
       let verifiedCount = work?.verified.length;
       let createFrom: string | undefined;
@@ -1981,6 +2008,12 @@ export class CuaRunner {
         let candidate: PreparedFirst | null | undefined;
         awaitingInput = work?.awaitingInput;
         appliedSteering = task?.steering;
+        const revised = appliedGoal !== currentGoal();
+        appliedGoal = currentGoal();
+        if (task && (tracking() || revised)) {
+          request.promptMetadata = [tracking() ? goalContext(task, !request.goal) : "Updated goal: " + appliedGoal, request.promptMetadata].join("\n");
+          request.verifyGoal = tracking();
+        }
         params.onModelRequest?.();
         const pending = this.adapter.nextTurn({
           ...request,
@@ -2085,7 +2118,7 @@ export class CuaRunner {
             const screenshot = { dataBase64: basisFrame.jpegBase64, mimeType: "image/jpeg" } as const;
             return nextTurn({
               ...request,
-              regroundAfterPointer: { goal: params.goal },
+              regroundAfterPointer: { goal: currentGoal() },
               promptMetadata: formatSkydivePromptMetadata({
                 ...context, frame: basisFrame, initialAxSnapshot: undefined, userPoint: undefined, sawStaleInterruption: true,
                 memoryContext: context.memoryContext ?? (bootstrapMemory || undefined),
@@ -2117,7 +2150,7 @@ export class CuaRunner {
         return turn!;
       };
       let turn = await nextTurn({
-        goal: params.goal,
+        goal: currentGoal(),
         promptMetadata: metadataForTurn({
           frame: basisFrame,
           cursorPosition,
@@ -2164,11 +2197,12 @@ export class CuaRunner {
 
         const functionResults: CuaFunctionResult[] = [];
         const turnBasis = basisFrame;
+        const beforeAX = lastAXText;
         let sawStaleThisTurn = false;
         let requiredNextDisplayGeneration: number | undefined;
         let allCallsSucceeded = true;
         let terminalDoneRequested = false;
-        let performedMutatingGuiAction = false;
+        let performedMutatingGuiAction: GoalObservation["action"];
         let needsNewFrame = false;
         const observeAfterAction = async (waitMs = Math.max(this.postActionFrameWaitMs, this.freshFrameTimeoutMs)) => {
           const fresh = await this.waitForValidFrame(waitMs, signal);
@@ -2248,7 +2282,7 @@ export class CuaRunner {
 
           if (log) {
             const name = call.name.trim();
-            const tool = name === "work_step" || name === "type_text_at" || OPENAI_CUA_TOOLS.some(t => t.function.name === name)
+            const tool = name === "work_step" || name === "goal_step" || name === "type_text_at" || OPENAI_CUA_TOOLS.some(t => t.function.name === name)
               ? name : "unknown";
             const action = tool === "work_step" ? WorkStepSchema.options.find(o => o.shape.op.value === call.args.op)?.shape.op.value : undefined;
             log({ stage: "model.tool", tool, action });
@@ -2278,6 +2312,23 @@ export class CuaRunner {
                   : "Display switched via thumbnail peek; inspect the fresh peeked frame before acting.",
               },
             });
+            continue;
+          }
+
+          if (call.name === "goal_step" && task && tracking()) {
+            onlyMemoryCallsThisTurn = false;
+            const verified = !performedMutatingGuiAction && goalView?.frameId === basisFrame.frameId &&
+              verifyGoalStep(task, call.args, goalView);
+            log?.({ stage: "goal.check", status: verified ? "verified" : "unconfirmed" });
+            if (verified) {
+              goalView = undefined;
+              if (call.args.complete === true && canFinishGoal(task, "verified")) {
+                task.completed = true;
+                return finish();
+              }
+            }
+            functionResults.push({ callId: call.id, name: call.name,
+              result: { status: verified ? "ok" : "unconfirmed" } });
             continue;
           }
 
@@ -2409,7 +2460,7 @@ export class CuaRunner {
               await new Promise((r) => setTimeout(r, 450));
               stepsExecuted += 1;
               guiActionsExecuted += 1;
-              performedMutatingGuiAction = true;
+              performedMutatingGuiAction = "open";
               needsNewFrame = true;
               clicks.length = 0;
               checkBrowser = url.length > 0;
@@ -2950,7 +3001,7 @@ export class CuaRunner {
                   if (userConfirmedCall || action.kind === "hotkey" || action.kind === "type") reportActionOnly = true;
                 }
                 if (isMutatingAction(action) && action.kind !== "move") {
-                  performedMutatingGuiAction = true;
+                  performedMutatingGuiAction = action.kind;
                   if (work?.destination.lastWrite && document?.ref === work.destination.ref && !work.pending) {
                     work.destination.recheck = true;
                   }
@@ -3058,7 +3109,7 @@ export class CuaRunner {
           guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
-          terminalDoneRequested && !work && !steeringChanged()
+          terminalDoneRequested && !work && !steeringChanged(true) && (!task || canFinishGoal(task, "action", priorApp))
         ) {
           return finish();
         }
@@ -3217,6 +3268,26 @@ export class CuaRunner {
         }
         basisFrame = nextFrame;
         let inspected = false;
+        if (task && tracking() && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
+          if (this.autoInspectOnStart && !observedAX) {
+            const result = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
+            signal.throwIfAborted();
+            observeAX(result);
+          }
+          const after = observedAX ? lastAXText : undefined;
+          goalView = { frameId: nextFrame.frameId, action: performedMutatingGuiAction, before: beforeAX, after,
+            changed: nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
+          const sameWindow = turnBasis.frontmostBundleId === nextFrame.frontmostBundleId &&
+            (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
+          if (sameWindow && allCallsSucceeded && !steeringChanged() && beforeAX && after) {
+            const selection = readSelection(task, beforeAX, after);
+            if (selection !== undefined) goalView = undefined;
+            if (selection && canFinishGoal(task, "verified")) {
+              task.completed = true;
+              return finish();
+            }
+          }
+        }
         if (work && stepIdx + 1 >= maxSteps) {
           if (work.pending) {
             await inspectDocument(work);
@@ -3259,7 +3330,7 @@ export class CuaRunner {
         }
         turn = await nextTurn({
           previousInteractionId: turn.interactionId,
-          ...(turn.calls.length === 0 ? { goal: params.goal, screenshot: screenshotPayload } : {}),
+          ...(turn.calls.length === 0 ? { goal: currentGoal(), screenshot: screenshotPayload } : {}),
           promptMetadata: metadataForTurn({
             frame: basisFrame,
             cursorPosition,

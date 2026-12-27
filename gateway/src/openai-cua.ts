@@ -511,6 +511,23 @@ export const WORK_STEP_TOOL: OpenAiToolDefinition["function"] = {
   },
 };
 
+export const GOAL_STEP_TOOL: OpenAiToolDefinition["function"] = {
+  name: "goal_step",
+  description: "Record a result visible AFTER the preceding action. Quote the changed control or give x,y within the changed region. Only finish when the full goal is verified; otherwise include remaining outcomes.",
+  parameters: {
+    type: "object",
+    properties: {
+      evidence: { type: "string" },
+      x: { type: "integer" }, y: { type: "integer" },
+      remaining: { type: "array", items: { type: "string" } },
+      complete: { type: "boolean" },
+    },
+    required: ["evidence", "complete"],
+  },
+};
+
+const GOAL_TOOLS: OpenAiToolDefinition[] = [...OPENAI_CUA_TOOLS, { type: "function", function: GOAL_STEP_TOOL }];
+
 const DOCUMENT_TOOLS: OpenAiToolDefinition[] = [
   ...OPENAI_CUA_TOOLS.filter(t => t.function.name !== "vfs_memory" && t.function.name !== "manage_task"),
   { type: "function", function: WORK_STEP_TOOL },
@@ -735,7 +752,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       Math.max(this.maxImagesInContext, 1 + crops),
     );
 
-    const tools = request.workContext ? DOCUMENT_TOOLS : OPENAI_CUA_TOOLS;
+    const tools = request.workContext ? DOCUMENT_TOOLS : request.verifyGoal ? GOAL_TOOLS : OPENAI_CUA_TOOLS;
     // Only the current request needs this snapshot, not every cached turn of the conversation.
     const messages: ChatMessage[] = request.workContext
       ? [...outboundMessages, { role: "user", content: request.workContext }]
