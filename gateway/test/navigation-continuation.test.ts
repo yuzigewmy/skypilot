@@ -3,6 +3,78 @@ import { call, replay, verify } from "./fixtures/continuous-task.js";
 
 const click = (x: number, intent?: string) => call("click", { x, y: 200, intent });
 
+it.each(["miss", "error", "screenshot", "single goal", "shortcut", "untitled"])("uses a post-click observation to correct the target and continue (%s)", async mode => {
+  const tool = mode === "screenshot" ? "take_screenshot" : "inspect_active_window";
+  const single = mode === "single goal";
+  const retry = mode === "shortcut" ? call("hotkey", { keys: ["Command", "f"] }) : click(500);
+  let focused = false, found = false;
+  const plan = [call("inspect_active_window", {}), click(100), call(tool, {}), retry,
+    call("type", { text: "地图", press_enter: false, done: single }), verify("地图详情", true)];
+  const d = replay({ goal: single ? "在搜索框输入地图" : "点击搜索框，然后搜索地图" }, {
+    view: () => ({ app: "com.google.Chrome", window: "main", labels: found ? ["地图详情"] : ["搜索"] }),
+    tree: () => 'TREE:\nAXSearchField' + (mode === "untitled" ? "" : ' "搜索"') + (focused ? " [focused]" : "") + ' @(500,200)' +
+      (found ? '\nAXStaticText "地图详情"' : ""),
+    decide: () => plan.length ? [plan.shift()!] : [],
+    apply(action) {
+      if (mode === "error" && action.kind === "click" && action.point.x === 100) return "error";
+      if (action.kind === "click") focused = action.point.x === 500;
+      if (action.kind === "hotkey") focused = true;
+      if (action.kind === "type") found = focused;
+    },
+  });
+  const result = await d.run(8);
+  expect(d.requests[3]?.functionResults?.[0]).toMatchObject({ name: tool, screenshot: { mimeType: "image/jpeg" } });
+  expect(d.requests[3]?.promptMetadata).toMatch(/corrected coordinates|shortcut/i);
+  expect(d.actions.map(c => c.action.kind === "click" ? c.action.point.x : c.action.kind)).toEqual([100, mode === "shortcut" ? "hotkey" : 500, "type"]);
+  expect(found).toBe(true);
+  expect(result.receipt?.kind).toBe(single ? "info" : "success");
+});
+
+it("stops alternating clicks and inspections when none of the attempts work", async () => {
+  let round = 0;
+  const d = replay({ goal: "点击菜单，然后打开详情" }, {
+    view: () => ({ app: "browser", window: "main", labels: ["菜单"] }),
+    decide: () => [++round % 2 ? click(100 * round) : call("inspect_active_window", {})],
+    apply() {},
+  });
+  await d.run(8);
+  expect(d.progress.paused).toBe("stalled");
+  expect(d.actions).toHaveLength(3);
+  expect(d.requests).toHaveLength(5);
+});
+
+it("uses the screen after waiting for search suggestions without typing again", async () => {
+  let opened = false;
+  const plan = [click(100), call("type", { text: "目的地", press_enter: false }), call("wait", { milliseconds: 50 }),
+    click(300), verify("路线详情", true)];
+  const d = replay({ goal: "搜索目的地，然后打开路线详情" }, {
+    view: () => ({ app: "maps", window: "main", labels: opened ? ["搜索", "路线详情"] : ["搜索"] }),
+    decide: () => plan.length ? [plan.shift()!] : [],
+    apply(action) { if (action.kind === "click" && action.point.x === 300) opened = true; },
+  });
+  expect((await d.run(7)).receipt?.kind).toBe("success");
+  expect(d.actions.map(c => c.action.kind)).toEqual(["click", "type", "wait", "click"]);
+});
+
+it.each(["unchanged", "pending", "limit", "cancel"])("bounds correction after a click (%s)", async mode => {
+  const inspect = call("inspect_active_window", {});
+  const plan = [inspect, click(100, mode === "pending" ? "点击提交" : "打开详情"), inspect];
+  const d = replay({ goal: "打开详情，然后查看进度" }, {
+    view: () => ({ app: "browser", window: "main", labels: ["详情"] }),
+    decide() {
+      if (plan.length) return [plan.shift()!];
+      if (mode === "cancel") d.controller.abort();
+      return [mode === "unchanged" ? inspect : click(500)];
+    },
+    apply() {},
+  });
+  const result = await d.run(mode === "limit" ? 3 : 8);
+  expect(d.actions).toHaveLength(1);
+  expect(d.requests).toHaveLength(mode === "pending" || mode === "limit" ? 3 : 4);
+  if (mode === "cancel") expect(result.status).toBe("cancelled_by_user");
+  else expect(d.progress.paused).toBe(mode === "limit" ? "step_limit" : mode === "pending" ? "uncertain" : "stalled");
+});
+
 it.each(["type and enter", "separate return", "suggestion"])("continues a search without asking whether it was submitted (%s)", async mode => {
   const goal = "搜索 Agnes Harness，然后打开仓库";
   const enter = mode === "type and enter";
