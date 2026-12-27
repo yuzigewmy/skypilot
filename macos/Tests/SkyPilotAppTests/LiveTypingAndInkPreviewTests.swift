@@ -18,10 +18,11 @@ struct LiveTypingAndInkPreviewTests {
 
     private func start(
         _ decision: SafetyDecision = .allow, backend: (any DesktopActionExecuting)? = nil,
-        evaluator: (any SafetyEvaluating)? = nil
+        evaluator: (any SafetyEvaluating)? = nil, companion: Bool = false
     ) async throws -> SessionCoordinator {
         let transport = socket
         let coordinator = SessionCoordinator(
+            companion: companion ? (SessionCoordinator.defaultGatewayURL, "fixture") : nil,
             initialDisplayGeometry: display, transportFactory: { transport },
             voiceEngine: MockVoiceAudioController(), actionExecutor: backend ?? executor,
             screenCapturer: screen, inputMonitor: monitor, safetyEvaluator: evaluator ?? ClosureSafetyEvaluator { _, _ in decision },
@@ -141,6 +142,24 @@ struct LiveTypingAndInkPreviewTests {
                 WindowContextSnapshot(bundleID: bundleID, windowTitle: nil, secureInputActive: secure)
             })
         }
+    }
+
+    @Test("Companion typing skips local prompts but still blocks Secure Input", arguments: [false, true], [false, true])
+    func companionTyping(_ streaming: Bool, _ secure: Bool) async throws {
+        let safety = TypingSafety()
+        safety.secure = secure
+        let coordinator = try await start(evaluator: safety, companion: true)
+        defer { Task { await coordinator.shutdown() } }
+        frame()
+        if streaming {
+            send(.begin, .type(text: ""))
+            send(.delta, .type(text: "one"))
+        }
+        send(.ready, .type(text: "one\ntwo"))
+        try await waitFor { !results.isEmpty || coordinator.cursorPanel.activeConfirmationID != nil }
+        #expect(coordinator.cursorPanel.activeConfirmationID == nil)
+        #expect(results.map(\.status) == [secure ? .blockedSafety : .ok])
+        #expect(typed == (secure ? "" : "one\ntwo"))
     }
 
     @Test("Prior approval cannot release blocked text or a streamed prefix", arguments: [false, true])

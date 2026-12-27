@@ -62,7 +62,7 @@ struct FlightSpring {
 final class FlightBlurOverlayPanel: NSPanel {
     let metalLayer = CAMetalLayer()
 
-    init() {
+    init(allowScreenRecording: Bool = false) {
         super.init(contentRect: CGRect(x: 0, y: 0, width: 1, height: 1),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         ignoresMouseEvents = true
@@ -71,7 +71,7 @@ final class FlightBlurOverlayPanel: NSPanel {
         backgroundColor = .clear
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        sharingType = .none
+        sharingType = allowScreenRecording ? .readOnly : .none
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         metalLayer.isOpaque = false
@@ -191,14 +191,35 @@ final class ComposerFlightController: NSObject {
         var lastTime: CFTimeInterval
     }
 
-    let overlay = FlightBlurOverlayPanel()
+    let overlay: FlightBlurOverlayPanel
     private let launcher: LauncherPanel
     private lazy var renderer = MTLCreateSystemDefaultDevice().flatMap { try? DockFlightRenderer(device: $0) }
     private var flight: Flight?
     private var link: CADisplayLink?
+    var onMotionInterrupted: ((Notification.Name) -> Void)?
 
-    init(launcher: LauncherPanel) {
+    init(launcher: LauncherPanel, allowScreenRecording: Bool = false) {
         self.launcher = launcher
+        self.overlay = FlightBlurOverlayPanel(allowScreenRecording: allowScreenRecording)
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(motionChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        center.addObserver(self, selector: #selector(motionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: overlay)
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.accessibilityDisplayOptionsDidChangeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(motionChanged), name: name, object: nil)
+        }
+    }
+
+    @objc private func motionChanged(_ note: Notification) {
+        if note.name == NSWindow.didChangeOcclusionStateNotification,
+           flight == nil || overlay.occlusionState.contains(.visible) { return }
+        interruptMotion(note.name)
+    }
+
+    func interruptMotion(_ name: Notification.Name) {
+        launcher.restorePlacement(recenter: name == NSApplication.didChangeScreenParametersNotification)
+        finish()
+        onMotionInterrupted?(name)
     }
 
     func toggle() {
@@ -210,9 +231,10 @@ final class ComposerFlightController: NSObject {
     }
 
     func setVisible(_ show: Bool) {
-        if flight != nil {
+        let inFlight = flight != nil
+        if inFlight {
             flight?.motion.show = show
-        } else if show != launcher.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        } else if show != launcher.isVisible, !launcher.reduceMotion() {
             if show {
                 launcher.prepareForSummon()
                 launcher.positionAtTopCenter()
@@ -231,7 +253,8 @@ final class ComposerFlightController: NSObject {
         }
 
         if show {
-            launcher.showLauncher(focusPrompt: true, reposition: flight == nil)
+            // Only the initial summon can request focus. A reversal preserves outside clicks and edits.
+            launcher.showLauncher(focusPrompt: !inFlight, reposition: flight == nil)
         } else {
             launcher.hideLauncher()
         }
@@ -263,6 +286,7 @@ final class ComposerFlightController: NSObject {
         overlay.orderOut(nil)
         launcher.alphaValue = 1
         launcher.ignoresMouseEvents = false
+        // The summon already requested focus. A later outside click or menu takes precedence.
         launcher.onWindowVisibilityChanged?()
     }
 }

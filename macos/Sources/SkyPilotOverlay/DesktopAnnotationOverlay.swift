@@ -52,10 +52,41 @@ public final class DesktopAnnotationOverlay: NSPanel {
     }
 
     public var onDismissHitRectsChanged: (@MainActor () -> Void)?
+    package var onClearAll: (@MainActor () -> Void)?
 
     /// Overlay-local (flipped top-left) hit rectangles of currently visible dismiss controls.
     public var dismissHitRectsInOverlay: [CGRect] {
-        canvasView.dismissHitRectsInCanvas()
+        canvasView.dismissHitRectsInCanvas() + (canvasView.receipt?.hitRects ?? [])
+    }
+
+    public var taskReceiptAnchor: CGRect? { canvasView.receipt?.anchor }
+
+    public func showTaskReceipt(_ receipt: TaskReceipt, anchor: CGRect, avoiding: [CGRect] = []) {
+        dismissTaskReceipt()
+        let teaching = canvasView.teachingFrames
+        guard !teaching.contains(where: { $0.intersects(anchor) }) else { return }
+        let bounds = canvasView.bounds
+        let visible = screen.map { canvasView.convert(convertFromScreen($0.visibleFrame), from: nil).intersection(bounds) } ?? bounds
+        guard let view = TaskReceiptView(receipt: receipt, anchor: anchor, bounds: bounds, visible: visible,
+                                         avoiding: avoiding + teaching + canvasView.dismissHitRectsInCanvas()) else { return }
+        view.onDismiss = { [weak self] in self?.dismissTaskReceipt() }
+        view.onInteractionChanged = { [weak self] point in
+            guard let self else { return }
+            guard let point else { return self.syncMouseHoverMonitors() }
+            self.updatePointerHover(atOverlayPoint: point)
+            self.onDismissHitRectsChanged?()
+        }
+        canvasView.receipt = view
+        canvasView.addSubview(view)
+        view.present()
+        syncMouseHoverMonitors()
+    }
+
+    public func dismissTaskReceipt() {
+        guard let view = canvasView.receipt else { return }
+        view.remove()
+        canvasView.receipt = nil
+        syncMouseHoverMonitors()
     }
 
     /// Per-display annotation storage ("Drawings persist per display" across display switches & Thumbnail Peek).
@@ -81,7 +112,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
 
-    public init(isCanvas: Bool = false) {
+    public init(isCanvas: Bool = false, allowScreenRecording: Bool = false) {
         _ = NSApplication.shared
         let initialRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
         let canvas = AnnotationOverlayCanvasView(frame: initialRect)
@@ -99,7 +130,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         self.hasShadow = isCanvas
         self.ignoresMouseEvents = true
         self.level = .floating
-        self.sharingType = .none
+        self.sharingType = allowScreenRecording ? .readOnly : .none
         self.collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
@@ -116,6 +147,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
             if let targetID {
                 self.dismissAnnotation(id: targetID)
             } else {
+                self.onClearAll?()
                 self.canvasView.clearAll()
                 self.clearSnapshotForCurrentDisplay()
                 self.syncMouseHoverMonitors()
@@ -152,6 +184,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
     /// Clears all annotations across both the active canvas and every stored display snapshot.
     public func clearAllAnnotationsAcrossDisplays() {
+        onClearAll?()
         canvasView.clearAll()
         snapshotsByDisplayID.removeAll()
         edits.removeAll()
@@ -168,16 +201,12 @@ public final class DesktopAnnotationOverlay: NSPanel {
     /// Evaluates whether `overlayLocalPoint` (in flipped overlay-local coordinates) hovers over a dismiss pill,
     /// toggling `ignoresMouseEvents` to `false` only inside dismiss hit rects and `true` everywhere else.
     public func updatePointerHover(atOverlayPoint overlayLocalPoint: CGPoint) {
-        guard activeAnnotationCount > 0 else {
-            if !ignoresMouseEvents {
-                ignoresMouseEvents = true
-            }
-            return
-        }
-        let hoveringDismiss = dismissHitRectsInOverlay.contains {
+        let receipt = canvasView.receipt
+        receipt?.updateHover(overlayLocalPoint)
+        let hoveringDismiss = canvasView.dismissHitRectsInCanvas().contains {
             $0.insetBy(dx: -2, dy: -2).contains(overlayLocalPoint)
         }
-        let desiredIgnore = !hoveringDismiss
+        let desiredIgnore = !hoveringDismiss && receipt?.isTrackingDrag != true && receipt?.hitTest(overlayLocalPoint) == nil
         if ignoresMouseEvents != desiredIgnore {
             ignoresMouseEvents = desiredIgnore
         }
@@ -274,6 +303,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
                 canvasView.removeAnnotation(id: targetId)
                 removeIDFromCurrentDisplaySnapshot(targetId)
             } else {
+                onClearAll?()
                 canvasView.clearAll()
                 clearSnapshotForCurrentDisplay()
             }
@@ -313,7 +343,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
     private func syncMouseHoverMonitors() {
         onDismissHitRectsChanged?()
-        if activeAnnotationCount == 0 {
+        if activeAnnotationCount == 0 && canvasView.receipt?.hitRects.isEmpty != false {
             removeMouseHoverMonitors()
             if !ignoresMouseEvents {
                 ignoresMouseEvents = true
@@ -1358,6 +1388,16 @@ private final class DisplayLinkProxy: NSObject {
 @MainActor
 private final class AnnotationOverlayCanvasView: NSView {
     private(set) var orderedIDs: [String] = []
+    var receipt: TaskReceiptView?
+    var teachingFrames: [CGRect] {
+        entries.values.compactMap {
+            switch $0 {
+            case let .platter(item): item.glassView.frame
+            case let .label(item): item.glassView.frame
+            case .vector: nil
+            }
+        }
+    }
     private var entries: [String: AnnotationEntry] = [:]
     private let displayLinkProxy = DisplayLinkProxy()
     private var activeDisplayLink: CADisplayLink?
@@ -1396,9 +1436,10 @@ private final class AnnotationOverlayCanvasView: NSView {
     /// Click-through hit-testing: ONLY active dismiss controls (`"× Clear"` pill and per-platter `"×"` buttons)
     /// accept mouse events; platter bodies, labels, and ink/shape drawings pass straight through.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !orderedIDs.isEmpty else { return nil }
         let localPoint = superview != nil ? convert(point, from: superview) : point
         guard bounds.contains(localPoint) else { return nil }
+        if let control = receipt?.hitTest(localPoint) { return control }
+        guard !orderedIDs.isEmpty else { return nil }
 
         if let clearPill = clearAllPillView,
            !clearPill.isHidden,
@@ -1689,6 +1730,8 @@ private final class AnnotationOverlayCanvasView: NSView {
     }
 
     func clearAll() {
+        receipt?.remove()
+        receipt = nil
         showSelection([])
         eraserCursor.removeAllAnimations()
         eraserCursor.removeFromSuperlayer()

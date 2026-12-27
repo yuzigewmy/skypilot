@@ -231,4 +231,20 @@ struct SecureFieldRedactorTests {
         #expect(masked.capturedAtUptime == 12)
         #expect(rgbSum(CIImage(cgImage: masked.image), x: 196, y: 76) == 0)
     }
+
+    @Test("Display intersection excludes off-screen WindowManager sentinel windows while keeping dual-display windows")
+    func displayWindowFiltering() {
+        let primary = DisplayGeometry(id: 1, originX: 0, originY: 0, widthPoints: 1470, heightPoints: 956, scaleFactor: 2)
+        let secondary = DisplayGeometry(id: 2, originX: 1470, originY: 0, widthPoints: 1920, heightPoints: 1080, scaleFactor: 2)
+        let displays = [primary, secondary]
+
+        let offscreenSentinel = CGRect(x: 1_000_000_000, y: 1_000_000_000, width: 1, height: 1)
+        let primaryWindow = CGRect(x: 0, y: 33, width: 1470, height: 923)
+        let secondaryWindow = CGRect(x: 1500, y: 40, width: 1600, height: 900)
+
+        #expect(!AXWindowInspector.windowIntersectsDisplays(offscreenSentinel, displays: displays))
+        #expect(!AXWindowInspector.windowIntersectsDisplays(.zero, displays: displays))
+        #expect(AXWindowInspector.windowIntersectsDisplays(primaryWindow, displays: displays))
+        #expect(AXWindowInspector.windowIntersectsDisplays(secondaryWindow, displays: displays))
+    }
 }

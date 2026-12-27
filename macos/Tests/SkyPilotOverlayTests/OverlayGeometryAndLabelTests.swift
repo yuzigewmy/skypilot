@@ -1,7 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import SkyPilotOverlay
+@testable import SkyPilotOverlay
 import SkyPilotProtocol
 import Testing
 
@@ -293,6 +293,65 @@ struct OverlayGeometryAndLabelTests {
     // MARK: - 5. AgentCursorPanel
 
     @MainActor
+    @Test func returnAnimationNeverMovesLogicalCursor() throws {
+        let panel = AgentCursorPanel()
+        defer { panel.close() }
+        let screen = CGRect(x: -1440, y: -100, width: 1440, height: 900)
+        let click = CGPoint(x: -300, y: 400)
+        let target = CGPoint(x: -135, y: 710)
+        for pressed in [true, false] {
+            panel.updateCursor(cgPoint: click, angleDegrees: -15, isPressed: pressed, primaryScreenHeight: 900)
+        }
+        panel.returnCursor(to: target, in: screen, reduceMotion: false)
+        let layers = try #require(panel.contentView?.layer?.sublayers)
+        let arrows = layers.filter { $0.animation(forKey: "cursorReturn") != nil }
+        #expect(arrows.count == 2)
+        for layer in arrows {
+            let group = try #require(layer.animation(forKey: "cursorReturn") as? CAAnimationGroup)
+            #expect(group.duration >= 0.18 && group.duration <= 0.26)
+            let move = try #require(group.animations?.compactMap { $0 as? CABasicAnimation }.first { $0.keyPath == "position" })
+            let end = try #require(move.toValue as? CGPoint)
+            #expect(end.x + panel.frame.minX == target.x)
+            #expect(panel.frame.maxY - end.y == target.y)
+        }
+        #expect(panel.currentCursorCGPoint == click && panel.currentAngleDegrees == -15)
+        #expect(!panel.isCursorPressed && panel.tapBurstGeneration == 1)
+        #expect(!panel.isVisible && panel.ignoresMouseEvents)
+        let next = CGPoint(x: -303, y: 408)
+        panel.updateCursor(cgPoint: next, angleDegrees: 30, isPressed: true, primaryScreenHeight: 900)
+        #expect(panel.currentCursorCGPoint == next)
+        #expect(panel.frame.midX == next.x && panel.frame.midY == 900 - next.y)
+        #expect(panel.tapBurstGeneration == 2)
+        #expect(arrows.allSatisfy { $0.opacity == 1 && $0.animation(forKey: "cursorReturn") == nil })
+    }
+
+    @MainActor
+    @Test func hiddenFarCrossScreenAndReducedMotionNeverFly() throws {
+        let panel = AgentCursorPanel()
+        defer { panel.close() }
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let start = CGPoint(x: 1370, y: 400)
+        for target in [nil, CGPoint(x: 1450, y: 500), CGPoint(x: 100, y: 300), CGPoint(x: 1200, y: 400)] {
+            panel.updateCursor(cgPoint: start, angleDegrees: 0, isPressed: false, primaryScreenHeight: 900)
+            let original = panel.frame
+            panel.returnCursor(to: target, in: screen, reduceMotion: target?.x == 1200)
+            #expect(panel.frame == original)
+            #expect(panel.currentCursorCGPoint == start)
+            let layers = try #require(panel.contentView?.layer?.sublayers)
+            for layer in layers {
+                let group = layer.animation(forKey: "cursorReturn") as? CAAnimationGroup
+                #expect(group?.animations?.count ?? 0 <= 1)
+            }
+        }
+        panel.presentConfirmation(confirmId: "existing", cgPoint: start, title: "确认", timeoutMs: 5000,
+                                  primaryScreenHeight: 900, onDecision: { _ in })
+        let frame = panel.frame
+        panel.returnCursor(to: CGPoint(x: 1260, y: 450), in: screen, reduceMotion: false)
+        #expect(panel.frame == frame)
+        #expect(panel.activeConfirmationID == "existing" && !panel.ignoresMouseEvents)
+    }
+
+    @MainActor
     @Test("AgentCursorPanel configures non-activating screen-capture-excluded flags, TapBurst edge trigger, and ConfirmPill idempotence")
     func agentCursorPanelFlagsTapBurstAndConfirmationLifecycle() async throws {
         let panel = AgentCursorPanel()
@@ -407,6 +466,119 @@ struct OverlayGeometryAndLabelTests {
     }
 
     // MARK: - 6. DesktopAnnotationOverlay
+
+    @MainActor
+    @Test("A long result keeps its qualification visible on the second line")
+    func longTaskReceipt() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let text = "已将 12 项写入新文档，未保存"
+        let view = try #require(TaskReceiptView(receipt: TaskReceipt(kind: .success, text: text),
+            anchor: CGRect(x: 340, y: 100, width: 50, height: 50), bounds: bounds, visible: bounds, avoiding: []))
+        let label = try #require(view.card.contentView.subviews.compactMap { $0 as? NSTextField }.first)
+        #expect(label.stringValue == text)
+        #expect(label.maximumNumberOfLines == 2)
+        #expect(label.frame.height >= 36)
+    }
+
+    @MainActor
+    private func showReceipt(_ overlay: DesktopAnnotationOverlay) throws -> TaskReceiptView {
+        overlay.attachToDisplay(sampleDisplay, primaryScreenHeight: 900)
+        overlay.showTaskReceipt(TaskReceipt(kind: .info, text: "已填入「上海」\n未提交", commandId: "field"),
+                                anchor: CGRect(x: 420, y: 280, width: 220, height: 30))
+        return try #require(overlay.contentView?.subviews.compactMap { $0 as? TaskReceiptView }.first)
+    }
+
+    @MainActor
+    @Test("The receipt owns only two hit regions, without any saved drawings")
+    func receiptOnlyCloseHandleWorks() throws {
+        let overlay = DesktopAnnotationOverlay()
+        defer { overlay.close() }
+        let receipt = try showReceipt(overlay)
+        let canvas = try #require(overlay.contentView)
+        #expect(overlay.activeAnnotationIDs.isEmpty && overlay.dismissHitRectsInOverlay.count == 2)
+        #expect(!overlay.isOpaque && overlay.sharingType == .none)
+        for control in [receipt.closeButton, receipt.handle] {
+            let r = canvas.convert(control.bounds, from: control)
+            #expect(r.width >= 28 && r.height >= 28)
+            #expect(overlay.dismissHitRectsInOverlay.contains(r))
+            let p = CGPoint(x: r.midX, y: r.midY)
+            overlay.updatePointerHover(atOverlayPoint: p)
+            #expect(!overlay.ignoresMouseEvents)
+            #expect(canvas.hitTest(canvas.convert(p, to: canvas.superview)) === control)
+        }
+        receipt.closeButton.performClick(nil)
+        #expect(overlay.ignoresMouseEvents && overlay.dismissHitRectsInOverlay.isEmpty)
+        #expect(receipt.superview == nil)
+    }
+
+    @MainActor
+    @Test("A body click reaches an underlying search page exactly once, controls consume it")
+    func bodyClickPassesThrough() throws {
+        let overlay = DesktopAnnotationOverlay(allowScreenRecording: true)
+        defer { overlay.close() }
+        let receipt = try showReceipt(overlay)
+        let canvas = try #require(overlay.contentView)
+        let page = NSButton(frame: canvas.bounds)
+        var underlyingClicks = 0
+        for p in [CGPoint(x: receipt.card.frame.midX, y: receipt.card.frame.midY)] +
+            overlay.dismissHitRectsInOverlay.map({ CGPoint(x: $0.midX, y: $0.midY) }) {
+            overlay.updatePointerHover(atOverlayPoint: p)
+            let hit = canvas.hitTest(canvas.convert(p, to: canvas.superview))
+            #expect(overlay.ignoresMouseEvents == (hit == nil))
+            if overlay.ignoresMouseEvents, page.hitTest(p) != nil { underlyingClicks += 1 }
+        }
+        #expect(underlyingClicks == 1 && overlay.sharingType == .readOnly)
+    }
+
+    @MainActor
+    @Test("Drag stays captured beyond the handle and only moves after the threshold")
+    func draggedCardStaysInPlace() throws {
+        let overlay = DesktopAnnotationOverlay()
+        defer { overlay.close() }
+        let receipt = try showReceipt(overlay)
+        let handle = receipt.handle
+        let start = handle.convert(CGPoint(x: 14, y: 14), to: nil)
+        let original = receipt.card.frame
+        func event(_ kind: NSEvent.EventType, _ dx: CGFloat) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: kind, location: CGPoint(x: start.x + dx, y: start.y),
+                                            modifierFlags: [], timestamp: 0, windowNumber: overlay.windowNumber,
+                                            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        handle.mouseDown(with: try event(.leftMouseDown, 0))
+        handle.mouseDragged(with: try event(.leftMouseDragged, 3))
+        #expect(receipt.card.frame == original)
+        overlay.updatePointerHover(atOverlayPoint: .zero)
+        #expect(!overlay.ignoresMouseEvents)
+        handle.mouseDragged(with: try event(.leftMouseDragged, 130))
+        handle.mouseUp(with: try event(.leftMouseUp, 130))
+        overlay.updatePointerHover(atOverlayPoint: .zero)
+        #expect(overlay.ignoresMouseEvents)
+        #expect(receipt.card.frame == original.offsetBy(dx: 130, dy: 0))
+        #expect(overlay.dismissHitRectsInOverlay.contains(receipt.convert(handle.bounds, from: handle)))
+    }
+
+    @MainActor
+    @Test("Switching displays restores the original circle without restoring its receipt")
+    func receiptIsNeverRestoredFromDisplaySnapshot() throws {
+        let overlay = DesktopAnnotationOverlay()
+        defer { overlay.close() }
+        overlay.apply(.shape(id: "field", shape: .circle,
+                             rect: NormalizedRect(x1: 50, y1: 50, x2: 150, y2: 150)), in: sampleDisplay)
+        let snapshot = overlay.snapshotsByDisplayID
+        let receipt = try showReceipt(overlay)
+        #expect(overlay.dismissHitRectsInOverlay.count == 3)
+        receipt.closeButton.performClick(nil)
+        #expect(overlay.activeAnnotationIDs == ["field"] && overlay.dismissHitRectsInOverlay.count == 1)
+        _ = try showReceipt(overlay)
+        #expect(overlay.snapshotsByDisplayID == snapshot)
+        overlay.attachToDisplay(secondaryDisplay, primaryScreenHeight: 900)
+        #expect(overlay.dismissHitRectsInOverlay.isEmpty)
+        overlay.attachToDisplay(sampleDisplay, primaryScreenHeight: 900)
+        #expect(overlay.activeAnnotationIDs == ["field"] && overlay.dismissHitRectsInOverlay.count == 1)
+        _ = try showReceipt(overlay)
+        overlay.apply(.clearAnnotations(targetId: nil), in: sampleDisplay)
+        #expect(overlay.dismissHitRectsInOverlay.isEmpty && overlay.ignoresMouseEvents)
+    }
 
     @MainActor
     @Test("DesktopAnnotationOverlay applies ink/eraser, shapes (including polyline), platters, labels, ID upserts, and targeted/full clears")

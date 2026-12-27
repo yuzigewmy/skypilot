@@ -54,7 +54,8 @@ On normal startup, SkyPilot requests any missing Accessibility and Screen Record
 | `Cmd + Q` | Quit SkyPilot when it’s the active app. You can also right-click its Dock icon and choose **Quit**. |
 | `Cmd + Shift + .` | Emergency Stop (releases held inputs, halts automation, flushes voice, clears annotations) |
 | `Esc` (double-press `< 500ms`) | Interrupt active automation / voice and clear all desktop annotations |
-| `Tab` / `Esc` (when `ConfirmPill` visible) | Approve (`Tab`) or Reject (`Esc`) high-risk desktop action |
+
+Skypilot can execute desktop actions directly, including sending, submitting and deleting. If you only want a draft, explicitly say “fill only, do not send.” Use the stop button or the emergency shortcut to interrupt.
 
 ## Single-app privacy and saved routines
 

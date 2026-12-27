@@ -9,6 +9,8 @@ import {
   DesktopActionSchema,
   InkToolSchema,
   LABEL_STYLES,
+  NormalizedPointSchema,
+  NormalizedRectSchema,
   ShapeKindSchema,
   type DesktopAction,
   type NormalizedPoint,
@@ -61,7 +63,7 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
         canvasId: CANVAS_ID,
         targetDescription: {
           type: Type.STRING,
-          description: "Original on-screen control label for a desktop shape (not ink or arc). A unique enabled match supplies the exact rectangle, so omit coordinates. Add a visual ordinal such as 第二个 to disambiguate.",
+          description: "Original on-screen control label for a desktop shape (not ink or arc). Include rect or points from the current picture when known. A unique enabled match takes precedence. Add a visual ordinal such as 第二个 to disambiguate.",
         },
         kind: {
           type: Type.STRING,
@@ -224,6 +226,22 @@ export const LIVE_DRAWING_TOOLS: FunctionDeclaration[] = [
   },
 ];
 
+export const DOCUMENT_DELIVERABLE: Schema = {
+  type: Type.OBJECT,
+  description: "Describe the source material and the new document requested. Preserve the requested scope, exclusions and format in goal.",
+  properties: {
+    source: { type: Type.STRING },
+    destination: { type: Type.STRING },
+  },
+  required: ["source", "destination"],
+};
+
+// These can help with a request but cannot replace a requested desktop action.
+export function isAuxiliaryLiveTool(name: string): boolean {
+  return name === "inspect_active_window" || name === "manage_task" || name === "vfs_memory" ||
+    LIVE_DRAWING_TOOLS.some(tool => tool.name === name);
+}
+
 export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
   ...LIVE_DRAWING_TOOLS,
   {
@@ -259,7 +277,7 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
     name: "run_desktop_automation",
     behavior: Behavior.NON_BLOCKING,
     description:
-      "Execute a single click, typing into a field, a search or a multi-step GUI task. Call this tool in the same turn as the request, including a requested retry.",
+      "Execute a single click, typing into a field, a search or a multi-step GUI task. Call in the same turn, including retries. For producing a NEW document from material, always include deliverable={source: material, destination: new document} alongside goal. Omit deliverable otherwise.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -268,9 +286,10 @@ export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
           description:
             "Clear description of the desktop GUI task to execute (e.g. 'Click Export and choose PDF').",
         },
+        deliverable: DOCUMENT_DELIVERABLE,
         maxSteps: {
           type: Type.INTEGER,
-          description: "Optional maximum number of GUI grounding turns (default 12).",
+          description: "Omit unless the user explicitly limits execution turns (1–50). Never use an item count as a turn limit.",
         },
       },
       required: ["goal"],
@@ -492,6 +511,21 @@ export function annotationTargetDescription(name: string, args: Record<string, u
   }
 }
 
+function annotationFallback(kind: string, args: Record<string, unknown>) {
+  const directed = ["line", "arrow", "polyline"].includes(kind);
+  const drawable = (r: NormalizedRect) => directed
+    ? r.x1 !== r.x2 || r.y1 !== r.y2
+    : r.x1 < r.x2 && r.y1 < r.y2;
+  const rect = NormalizedRectSchema.safeParse(args.rect ?? args).data;
+  const explicit = rect && drawable(rect) ? { rect } : undefined;
+  if (explicit && !directed) return explicit;
+  const points = NormalizedPointSchema.array().safeParse(args.points).data;
+  if (!points?.length || (points.length === 1 && kind !== "box" && kind !== "circle")) return explicit;
+  const bounds = synthesizeRectFromPoints(points);
+  if (kind === "polyline" && points.some(p => p.x !== bounds.x1 || p.y !== bounds.y1)) return { points };
+  return drawable(bounds) ? { rect: bounds, points } : explicit;
+}
+
 export function mapLiveToolCallToDesktopActions(
   name: string,
   args: Record<string, unknown>,
@@ -510,12 +544,14 @@ export function mapLiveToolCallToDesktopActions(
       return [DesktopActionSchema.parse({ ...args, kind: name })];
 
     case "draw_screen_annotation": {
-      if (args.targetDescription !== undefined) {
-        if (!axBounds) throw new Error("No unique enabled desktop control matched targetDescription.");
-        const { points, windowTarget, ...style } = args;
-        args = { ...style, rect: axBounds };
-      }
       const rawKind = typeof args.kind === "string" ? args.kind.trim() : "circle";
+      if (args.targetDescription !== undefined) {
+        const geometry = axBounds ? { rect: axBounds }
+          : annotationTargetDescription(name, args) && annotationFallback(rawKind, args);
+        if (!geometry) throw new Error("No unique enabled desktop control matched targetDescription. Supply rect or points from the current picture.");
+        const { points, rect, windowTarget, ...style } = args;
+        args = { ...style, ...geometry };
+      }
       const id = optionalNonEmptyString(args.id);
       const colorHex = optionalNonEmptyString(args.colorHex);
       const caption = optionalNonEmptyString(args.label);

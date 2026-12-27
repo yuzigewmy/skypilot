@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mapCuaCallToDesktopActions } from "../src/cua-runner.js";
 import { OPENAI_CUA_TOOLS, CUA_INPUT_TOOLS } from "../src/openai-cua.js";
-import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema } from "../src/protocol.js";
+import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema, CommandResultEnvelopeSchema, ServerEnvelopeSchema } from "../src/protocol.js";
 import { LIVE_COPILOT_TOOLS, mapLiveToolCallToDesktopActions } from "../src/tools.js";
 
 const point = { x: 200, y: 200 };
@@ -10,6 +10,30 @@ const rect = { x1: 100, y1: 200, x2: 700, y2: 800 };
 const arc = { center: point, radius: 100, startAngleDeg: 12.5, endAngleDeg: 180 };
 const selection = { kind: "ink", tool: "selection", points: [] };
 const canvas = { kind: "canvas", canvasId: "board", action: "open", title: "Plans", rect };
+
+it("keeps user references optional and independent of inspect reticles", () => {
+  const result = { type: "command.result", commandId: "inspect", status: "ok" };
+  for (const action of [{ kind: "inspect" }, { kind: "inspect", point }, { kind: "inspect", includeUserReference: true }]) {
+    expect(DesktopActionSchema.parse(action)).toEqual(action);
+  }
+  for (const message of [result, { ...result, userPoint: point }]) {
+    expect(CommandResultEnvelopeSchema.parse(message)).toEqual(message);
+  }
+  expect(CommandResultEnvelopeSchema.safeParse({ ...result, userPoint: { x: 1234, y: 5 } }).success).toBe(false);
+  expect(mapCuaCallToDesktopActions("inspect", { includeUserReference: true }).actions).toEqual([{ kind: "inspect" }]);
+});
+
+it("keeps task receipts optional on session.status and independent of Live activity", () => {
+  const idle = { type: "session.status", interactionStatus: "IDLE" };
+  for (const message of [
+    idle, { ...idle, interactionStatus: "IN_PROGRESS", activeTask: "Exporting PDF" },
+    { ...idle, receipt: { kind: "success", text: "已填入", commandId: "cmd_45" } },
+    { ...idle, interactionStatus: "IN_PROGRESS", receipt: { kind: "info", text: "已点击" } },
+    { ...idle, receipt: { kind: "paused", text: "已暂停" } },
+    { ...idle, receipt: { kind: "error", text: "未能打开" } },
+  ]) expect(ServerEnvelopeSchema.parse(message)).toEqual(message);
+  expect(ServerEnvelopeSchema.safeParse({ ...idle, receipt: { kind: "working", text: "工作中" } }).success).toBe(false);
+});
 
 describe("drawing wire parity", () => {
   it("requires explicit geometry, supports an arc and two-corner rect / fill without rect", () => {
@@ -118,4 +142,19 @@ describe("drawing wire parity", () => {
     expect(OPENAI_CUA_TOOLS[0]?.function.name).toBe("click");
     expect(JSON.stringify(OPENAI_CUA_TOOLS[0]?.function.parameters)).toContain('"allow"');
   });
+});
+
+it("round trips optional document checks and readback evidence without document contents", () => {
+  const inspect = { type: "command.dispatch", commandId: "inspect", basisFrameId: 12,
+    basisCaptureNtpMs: 100, displayGeneration: 1, op: "ready", action: { kind: "inspect" } };
+  for (const documentCheck of [{}, { expectedRef: "tab" }, { writeCommandId: "insert" }]) {
+    const message = { ...inspect, documentCheck };
+    expect(CommandDispatchSchema.parse(message)).toEqual(message);
+  }
+  expect(CommandDispatchSchema.parse(inspect)).toEqual(inspect);
+  const result = { type: "command.result", commandId: "inspect", status: "ok" };
+  const document = { ref: "tab", bodyFocused: true, empty: false, writeMatch: "prefix", prefixLength: 5 };
+  expect(CommandResultEnvelopeSchema.parse({ ...result, document: { ...document, text: "private" } }))
+    .toEqual({ ...result, document });
+  expect(CommandResultEnvelopeSchema.parse(result)).toEqual(result);
 });

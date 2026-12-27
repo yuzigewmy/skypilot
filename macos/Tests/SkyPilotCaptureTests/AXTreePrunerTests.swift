@@ -10,6 +10,32 @@ import Testing
 @Suite("SkyPilotCapture — 9-Pass AXTreePruner, AXWindowInspector & ScreenStreamCapturer Tests")
 struct AXTreePrunerTests {
 
+    @Test("Selection is a fresh, bounded footer even when the canonical tree is unchanged")
+    func selectionChangedWithUnchangedTree() {
+        let tree = RawAXNode(role: "AXWindow", title: "Report")
+        let baseline = AXTreePruner.pruneAndRender(tree)
+        #expect(AXTreePruner.pruneAndRender(tree, previousSnapshot: baseline) == "[unchanged]")
+        for text in ["first", "second", String(repeating: "字", count: 430)] {
+            let footer = AXWindowInspector.selectionFooter(role: "AXTextArea", subrole: nil, label: "Report", selectedText: text)
+            #expect(footer == "Selected text: ```\n\(text.prefix(400))\n```")
+        }
+        #expect(AXWindowInspector.selectionFooter(role: "AXTextArea", subrole: nil, label: "", selectedText: "  ") == nil)
+    }
+
+    @Test("Secure fields and one-time codes never read their selected text")
+    func secureSelectionNeverReturned() {
+        func read() -> String {
+            Issue.record("Unexpected selected text read")
+            return "secret"
+        }
+        for (role, subrole, name) in [
+            ("AXSecureTextField", "", ""), ("AXTextField", "AXSecureTextField", ""),
+            ("AXTextField", "", "验证码"), ("AXTextField", "", "one-time code"), ("AXTextField", "", "password")
+        ] {
+            #expect(AXWindowInspector.selectionFooter(role: role, subrole: subrole, label: name, selectedText: read()) == nil)
+        }
+    }
+
     @Test("Only non-interactive labels may suggest nearby associated, enabled controls")
     func clickPreflight() {
         let point = CGPoint(x: -100, y: 24)

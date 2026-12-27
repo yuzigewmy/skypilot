@@ -57,6 +57,7 @@ struct ProtocolAndFenceTests {
     func reticleWire() throws {
         for json in [
             #"{"kind":"inspect"}"#,
+            #"{"includeUserReference":true,"kind":"inspect"}"#,
             #"{"kind":"inspect","localOnly":true}"#,
             #"{"kind":"inspect","point":{"x":62,"y":800}}"#
         ] {
@@ -66,6 +67,7 @@ struct ProtocolAndFenceTests {
         for json in [
             #"{"type":"media.frame","frameId":7,"captureNtpMs":45,"displayGeneration":3,"widthPx":2,"heightPx":2,"jpegBase64":"YQ==","sentAtNtpMs":91}"#,
             #"{"type":"command.result","commandId":"cmd","status":"ok","actionCompletedAtNtpMs":72}"#,
+            #"{"type":"command.result","commandId":"inspect","status":"ok","userPoint":{"x":123,"y":456}}"#,
             #"{"type":"command.result","commandId":"inspect","status":"ok","reticleJpegBase64":"YQ=="}"#
         ] {
             let data = Data(json.utf8)
@@ -524,6 +526,24 @@ struct ProtocolAndFenceTests {
     }
 
     // MARK: - ServerEnvelope Wire Tests
+
+    @Test("Session status preserves optional receipts independently of Live activity")
+    func sessionStatusReceiptRoundTrip() throws {
+        for json in [
+            #"{"type":"session.status","interactionStatus":"IDLE"}"#,
+            #"{"type":"session.status","interactionStatus":"IN_PROGRESS","activeTask":"Exporting PDF"}"#,
+            #"{"type":"session.status","interactionStatus":"IDLE","receipt":{"kind":"success","text":"已填入","commandId":"cmd_45"}}"#,
+            #"{"type":"session.status","interactionStatus":"IN_PROGRESS","receipt":{"kind":"info","text":"已点击"}}"#,
+            #"{"type":"session.status","interactionStatus":"IDLE","receipt":{"kind":"paused","text":"已暂停"}}"#,
+            #"{"type":"session.status","interactionStatus":"IDLE","receipt":{"kind":"error","text":"未能打开"}}"#
+        ] {
+            let data = Data(json.utf8)
+            let decoded = try decoder.decode(ServerEnvelope.self, from: data)
+            let encoded = try encoder.encode(decoded)
+            let result = try #require(JSONSerialization.jsonObject(with: encoded) as? NSDictionary)
+            #expect(result == (try JSONSerialization.jsonObject(with: data) as? NSDictionary))
+        }
+    }
 
     @Test("ServerEnvelope round-trips each message type with TranscriptRole and flattened command.dispatch")
     func serverEnvelopeRoundTripsAllCasesWithFlattenedCommandDispatch() throws {
@@ -1086,5 +1106,22 @@ struct ProtocolAndFenceTests {
         // Even after frame 1 is captured, basisFrameId == 0 remains rejected for annotations
         await freshFence.recordCapturedFrame(frameId: 1, displayGeneration: 1)
         #expect(await freshFence.evaluate(dispatch: frameZeroPlatter, currentDisplayGeneration: 1) == .rejectStale)
+    }
+}
+
+extension ProtocolAndFenceTests {
+    @Test("Document evidence and the command it checks survive the envelope round trip")
+    func documentWire() throws {
+        let input = Data(#"{"type":"command.dispatch","commandId":"inspect","basisFrameId":12,"basisCaptureNtpMs":100,"displayGeneration":1,"op":"ready","action":{"kind":"inspect"},"documentCheck":{"writeCommandId":"insert"}}"#.utf8)
+        let command = try decoder.decode(ServerEnvelope.self, from: input)
+        let request = try #require(JSONSerialization.jsonObject(with: encoder.encode(command)) as? [String: Any])
+        #expect((request["documentCheck"] as? [String: String])?["writeCommandId"] == "insert")
+
+        let output = Data(#"{"type":"command.result","commandId":"inspect","status":"ok","document":{"ref":"tab","bodyFocused":true,"empty":false,"writeMatch":"prefix","prefixLength":5}}"#.utf8)
+        let result = try decoder.decode(ClientEnvelope.self, from: output)
+        let encoded = try #require(JSONSerialization.jsonObject(with: encoder.encode(result)) as? [String: Any])
+        let document = try #require(encoded["document"] as? [String: Any])
+        #expect(document["ref"] as? String == "tab")
+        #expect(document["prefixLength"] as? Int == 5)
     }
 }

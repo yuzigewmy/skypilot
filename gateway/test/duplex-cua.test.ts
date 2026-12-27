@@ -1,8 +1,78 @@
 import { expect, it, vi } from "vitest";
+import { CuaRunner, formatSkydivePromptMetadata, type CuaTurnRequest } from "../src/cua-runner.js";
 import { reply } from "./fixtures/desktop-replay.js";
 import { DuplexCua } from "./fixtures/duplex-cua.js";
 
-vi.mock("../src/macos-open.js", () => ({}));
+vi.mock("../src/macos-open.js", () => ({
+  browserForBundleId: () => undefined, canonicalApplicationName: (name: string) => name, localizedApplications: new Map(),
+}));
+
+it("humanPointNeverUsesAgentCursor", () => {
+  const frame = new DuplexCua().capture();
+  const state = { frame, cursorPosition: { x: 811, y: 219 }, recentCommands: [] };
+  const metadata = formatSkydivePromptMetadata({ ...state, userPoint: { x: 101, y: 220 } });
+  expect(metadata).toContain("AI cursor position: (811, 219)");
+  expect(metadata).toContain("User pointer position: (101, 220)");
+  expect(formatSkydivePromptMetadata(state)).not.toContain("User pointer");
+});
+
+it.each(["点击保存", "输入“我鼠标指的这个是什么”", "click Save", "设置鼠标速度", "选中这段文字",
+  "什么是选区羽化？", "如何取消选区？", "What is the selection tool?", "在搜索框输入选区工具", "帮我把选区工具放到右侧",
+  "解释如何清除选中内容", "解释选中文本的快捷键", "Explain how to copy the selected text", "What is selected text formatting?",
+  "解释选中文字为什么会变蓝", "解释选中文本为什么不能复制", "解释选中的文本为什么不能编辑",
+  "What is selected text in HTML?", "What is the selection in Photoshop?", "点击保存（我的鼠标指向删除）",
+  "怎么清除选中的内容？", "选中的文本如何加粗？", "解释选区工具", "请点保存，我鼠标指着删除", "鼠标指着删除，点保存",
+  "请点击我的收藏，鼠标指着删除", "请按下保存按钮，鼠标指着删除", "把这个拖到归档文件夹",
+  "鼠标指着删除，点击保存", "Change my mouse settings", "如何更改鼠标指针颜色", "清除选区", "这里有几个按钮"])(
+  "noReferenceForNormalTask (%s)", async goal => {
+    const desktop = new DuplexCua().desktop;
+    const dispatch = vi.fn(async () => ({ type: "command.result", commandId: "ax", status: "ok" } as const));
+    const nextTurn = vi.fn(async () => ({ interactionId: "one", calls: [] }));
+    const runner = new CuaRunner({ fence: desktop.fence, adapter: { modelName: "offline", nextTurn },
+      callbacks: { dispatchAndAwaitResult: dispatch, dispatchConfirmAndAwaitDecision: vi.fn() } });
+    await runner.run({ goal });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(nextTurn).toHaveBeenCalledOnce();
+  });
+
+it.each(["解释我选中的这段", "翻译当前选中文本", "读一下我选中的这行", "帮我总结选区内容", "描述选区中的文字",
+  "解释这段选中文字", "帮我解释我现在选中的句子", "选中的文字是什么意思", "Translate the selected text",
+  "解释我选中的这段话", "翻译选中文字为英文", "Translate the selected text into English", "Translate my selection in French",
+  "把我选中的这段翻译成英文", "请概括刚才选取的段落", "告诉我我选了什么", "Translate my selection",
+  "What does the selected text mean?", "What did I select?"])("reads just the current selection (%s)", async goal => {
+  const d = new DuplexCua();
+  const frame = d.capture();
+  const nextTurn = vi.fn(async (_request: CuaTurnRequest) => ({ interactionId: "one", calls: [] }));
+  const dispatch = vi.fn(async () => ({
+    type: "command.result" as const, commandId: "ax", status: "ok" as const, userPoint: { x: 200, y: 300 },
+    axSnapshot: "TREE:\n" + "unrelated".repeat(300) + "\nSelected text: ```\nfirst\n```",
+    axControls: { frameId: frame.frameId, displayGeneration: frame.displayGeneration, activeDisplayId: 1,
+      lineageId: "window", bundleId: frame.frontmostBundleId, controls: [] },
+  }));
+  const runner = new CuaRunner({ fence: d.desktop.fence, adapter: { modelName: "offline", nextTurn },
+    callbacks: { dispatchAndAwaitResult: dispatch, dispatchConfirmAndAwaitDecision: vi.fn() } });
+  await runner.run({ goal });
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: { kind: "inspect", includeUserReference: true } }));
+  const metadata = nextTurn.mock.calls[0]?.[0].promptMetadata;
+  expect(metadata).toContain("first");
+  expect(metadata).not.toMatch(/unrelated|User pointer/);
+  expect(runner.ax.current(frame)).toBeUndefined();
+});
+
+it.each(["把这个拖到那里", "把这个拖到那里去", "把这个拖到那里吧", "把这个拖拽到那里"])("asks for a missing drag endpoint (%s)", async goal => {
+  const d = new DuplexCua();
+  d.capture();
+  const dispatch = vi.fn(async () => ({ type: "command.result", commandId: "bad", status: "ok" } as const));
+  const nextTurn = vi.fn(async () => ({ interactionId: "bad", calls: [
+    { id: "drag", name: "drag", args: { x1: 100, y1: 200, x2: 950, y2: 500, done: true } },
+  ] }));
+  const runner = new CuaRunner({ fence: d.desktop.fence, adapter: { modelName: "offline", nextTurn },
+    callbacks: { dispatchAndAwaitResult: dispatch, dispatchConfirmAndAwaitDecision: vi.fn() } });
+  const outcome = await runner.run({ goal });
+  expect(outcome.summary).toMatch(/拖到|终点/);
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(nextTurn).not.toHaveBeenCalled();
+});
 
 function call(ordinal = 1, task: "click" | "type" | "confirm" | "delete" = "click") {
   const { name, args } = reply(task, task === "type" ? 2 : 1);
@@ -10,6 +80,30 @@ function call(ordinal = 1, task: "click" | "type" | "confirm" | "delete" = "clic
 }
 
 const hold = { ordinal: 1, id: "hold", name: "hold", args: { x: 100, y: 100, keys: ["shift"] } };
+
+it("consumes only the clarification read by the accepted decision", async () => {
+  const d = new DuplexCua();
+  d.capture();
+  const progress = { goal: "点击按钮", steering: "左边那个" };
+  const dispatch = vi.fn(async () => ({ type: "command.result", commandId: "click", status: "ok" } as const));
+  const nextTurn = vi.fn(async (request: CuaTurnRequest) => {
+    const first = !request.previousInteractionId;
+    expect(request.promptMetadata).toContain(first ? "左边那个" : "右边那个");
+    if (first) progress.steering = "右边那个";
+    return { interactionId: first ? "left" : "right", calls: [
+      { id: "click", name: "click", args: { x: first ? 100 : 900, y: 300, done: true } },
+    ] };
+  });
+  const runner = new CuaRunner({ fence: d.desktop.fence, adapter: { modelName: "offline", nextTurn },
+    callbacks: { dispatchAndAwaitResult: dispatch, dispatchConfirmAndAwaitDecision: vi.fn() } });
+  const outcome = await runner.run({ goal: progress.goal, progress });
+  expect(outcome.status).toBe("ok");
+  expect(nextTurn).toHaveBeenCalledTimes(2);
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    action: expect.objectContaining({ point: { x: 900, y: 300 } }),
+  }));
+  expect(progress.steering).toBeUndefined();
+});
 
 function deliver(d: DuplexCua, frame = d.capture()) {
   expect(d.offerFrame(frame, d.attempt)).toBe(true);

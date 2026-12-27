@@ -23,7 +23,7 @@ export class PointerRecovery {
 
   public constructor(
     private readonly parent: AbortController,
-    private readonly maxSteps: number,
+    private readonly maxSteps: () => number,
     private readonly timeoutMs: number,
     private readonly changed: (before: RecordedFrame, after: RecordedFrame) => boolean,
     private readonly isActive?: () => boolean,
@@ -37,7 +37,7 @@ export class PointerRecovery {
       basis, revision, ordinal, controller, streaming: false, closed: false,
       signal: AbortSignal.any([this.parent.signal, controller.signal]),
     };
-    if (!this.dispatched && !this.recovered && ordinal < this.maxSteps && !basis.isPeekingDisplay &&
+    if (!this.dispatched && !this.recovered && ordinal < this.maxSteps() && !basis.isPeekingDisplay &&
         !basis.busyAnimation && (basis.sentAtNtpMs ?? basis.captureNtpMs) >= basis.captureNtpMs &&
         basis.frontmostBundleId && ax?.bundleId === basis.frontmostBundleId &&
         (basis.activeDisplayId !== undefined || (basis.displays?.length ?? 0) < 2)) {

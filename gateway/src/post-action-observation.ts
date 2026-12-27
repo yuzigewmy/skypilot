@@ -1,5 +1,5 @@
 import type { RecordedFrame } from "./frame-fence.js";
-import type { AXControls, CommandResultEnvelope } from "./protocol.js";
+import type { AXControls, CommandResultEnvelope, NormalizedRect } from "./protocol.js";
 
 export type ObservationTarget = Pick<AXControls, "activeDisplayId" | "lineageId" | "bundleId">;
 
@@ -21,6 +21,87 @@ export interface ObservationResult {
   local?: CommandResultEnvelope;
   needsInspect: boolean;
   reason: "timeout" | "immediate" | "serial" | "overlap" | "replaced" | "discarded";
+}
+
+export function sameTaskSurface(frame: RecordedFrame, basis: RecordedFrame): boolean {
+  return frame.displayGeneration === basis.displayGeneration && frame.activeDisplayId === basis.activeDisplayId &&
+    frame.frontmostBundleId === basis.frontmostBundleId && !frame.isPeekingDisplay;
+}
+
+type TaskChange = { status: "changed"; frame: RecordedFrame; changed?: NormalizedRect } | { status: "expired" | "cancelled" };
+
+export function waitForTaskChange(input: Pick<ObservationInput, "basis" | "signal" | "getLatest" | "stillCurrent"> & {
+  region: NormalizedRect;
+  checkLatest?: boolean;
+  hasLabel?: boolean;
+  duringDecision?: Pick<RecordedFrame, "changedRect" | "busyAnimation">[];
+  timeoutMs: number;
+  noticeMs?: number;
+  subscribe: (cb: (frame: RecordedFrame) => void) => () => void;
+  onNotice: () => void;
+  inspect?: (frame: RecordedFrame, signal: AbortSignal) => Promise<"matched" | "unmatched" | "different_window" | "unavailable">;
+}): Promise<TaskChange> {
+  const { basis, region, signal, inspect } = input;
+  const current = () => !signal.aborted && input.stillCurrent();
+  return new Promise<TaskChange>(resolve => {
+    let latest = basis;
+    let settled: NodeJS.Timeout | undefined;
+    let reading: AbortController | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let finished = false;
+    const finish = (result: TaskChange) => {
+      finished = true;
+      clearTimeout(settled);
+      clearTimeout(notice);
+      clearTimeout(deadline);
+      signal.removeEventListener("abort", cancel);
+      unsubscribe?.();
+      reading?.abort();
+      resolve(result);
+    };
+    const cancel = () => finish({ status: "cancelled" });
+    const deadline = setTimeout(() => finish({ status: current() ? "expired" : "cancelled" }), input.timeoutMs);
+    const notice = setTimeout(() => current() ? input.onNotice() : cancel(), input.noticeMs ?? 120_000);
+
+    const check = async (changed?: NormalizedRect) => {
+      if (!current()) return cancel();
+      const read = reading = new AbortController();
+      const state = await inspect?.(latest, read.signal).catch(() => "unavailable");
+      if (read.signal.aborted) return;
+      if (!current() || state === "different_window") return cancel();
+      if (state === "matched" || changed && state !== "unmatched") finish({ status: "changed", frame: latest, changed });
+    };
+    const consider = (frame: Pick<RecordedFrame, "changedRect" | "busyAnimation">) => {
+      const rect = frame.changedRect;
+      if (!rect || rect.x1 >= region.x2 || rect.x2 <= region.x1 || rect.y1 >= region.y2 || rect.y2 <= region.y1) return;
+      // FrameChangeGate uses a 16 × 10 grid. Ignore pointer-sized deltas below a capture block.
+      if (rect.x2 - rect.x1 < 1000 / 16 && rect.y2 - rect.y1 < 1000 / 10) return;
+      clearTimeout(settled);
+      reading?.abort();
+      // Static samples are suppressed. One quiet heartbeat also filters once-a-second updates.
+      if (!frame.busyAnimation) settled = setTimeout(check, 1500, rect);
+      else if (input.hasLabel) settled = setTimeout(check, 1500);
+    };
+    const observe = (frame: RecordedFrame | null) => {
+      if (finished) return;
+      if (!current()) return cancel();
+      if (!frame || frame.frameId <= latest.frameId) return;
+      if (!sameTaskSurface(frame, basis)) return cancel();
+      latest = frame;
+      consider(frame);
+    };
+    input.duringDecision?.forEach(consider);
+    signal.addEventListener("abort", cancel, { once: true });
+    observe(input.getLatest());
+    if (finished) return;
+    unsubscribe = input.subscribe(observe);
+    if (finished) return unsubscribe();
+    observe(input.getLatest());
+    if (!finished && input.checkLatest && latest.frameId > basis.frameId && !latest.busyAnimation) {
+      clearTimeout(settled);
+      void check();
+    }
+  });
 }
 
 // The runner supplies only frames admitted by its CausalFrameFence, including the client completion clock.

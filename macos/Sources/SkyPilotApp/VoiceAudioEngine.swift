@@ -9,6 +9,7 @@ public enum VoiceAudioEngineError: Error, Sendable, Equatable {
 /// Injectable full-duplex audio interface for 16kHz PCM16 mic capture and 24kHz PCM16 barge-in playback.
 public protocol VoiceAudioControlling: AnyObject, Sendable {
     var isEchoSuppressionActive: Bool { get }
+    var isHardwareEchoCancellationActive: Bool { get }
     func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws
     func stopCapture()
     func enqueuePlaybackPCM24(_ pcm24Data: Data)
@@ -20,6 +21,7 @@ public protocol VoiceAudioControlling: AnyObject, Sendable {
 
 public extension VoiceAudioControlling {
     var isEchoSuppressionActive: Bool { false }
+    var isHardwareEchoCancellationActive: Bool { false }
     func enqueuePlaybackPCM24(_ pcm24Data: Data, onPlayed: (@Sendable () -> Void)?) {
         enqueuePlaybackPCM24(pcm24Data)
     }
@@ -37,6 +39,11 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     public static let playbackSampleRate: Double = 24_000.0
     /// Acoustic room-reverb + CoreAudio HAL output/input tap tail after the final TTS buffer plays out.
     public static let echoSuppressionTailSeconds: TimeInterval = 0.36
+    /// Near-end speech envelope threshold on the hardware-AEC microphone stream for instant local barge-in.
+    public static let localBargeInLevelThreshold: Float = 0.38
+    public static let localBargeInRequiredChunks: Int = 2
+
+    private static let playbackQueueKey = DispatchSpecificKey<Void>()
 
     private final class CaptureConverterInputState: @unchecked Sendable {
         var didProvideBuffer = false
@@ -54,18 +61,17 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         qos: .userInteractive
     )
 
-    // Dedicated capture engine so muting/unmuting mic never glitches assistant playback.
-    private var captureEngine: AVAudioEngine?
-    private var captureTapInstalled = false
-    private var envelopeFFT = SpeechEnvelopeFFT()
-    private var pendingCaptureSamples: [Int16] = []
-    private var wasSuppressingCaptureForEcho = false
-
-    // Dedicated playback engine owned exclusively by `playbackQueue` (never touches `captureLock` or `@MainActor`).
-    private let playbackEngine = AVAudioEngine()
+    // Unified AVAudioEngine so Apple's VoiceProcessingIO hardware AEC cancels playerNode TTS output from inputNode in real time.
+    private let audioEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let playbackFormat: AVAudioFormat
     private var playerNodeAttached = false
+    private var captureTapInstalled = false
+    private var hardwareEchoCancellationActive = false
+    private var envelopeFFT = SpeechEnvelopeFFT()
+    private var pendingCaptureSamples: [Int16] = []
+    private var wasSuppressingCaptureForEcho = false
+    private var bargeInConsecutiveSpeechChunks: Int = 0
     private var pendingPlaybackCarryByte: UInt8?
     private var playbackGeneration: UInt64 = 0
     private var pendingPlaybackEnqueues: Int = 0
@@ -79,10 +85,24 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             standardFormatWithSampleRate: Self.playbackSampleRate,
             channels: 1
         )!
+        self.playbackQueue.setSpecific(key: Self.playbackQueueKey, value: ())
     }
 
     deinit {
         shutdown()
+    }
+
+    private func runOnPlaybackQueueSync<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: Self.playbackQueueKey) != nil {
+            return try body()
+        }
+        return try playbackQueue.sync(execute: body)
+    }
+
+    public var isHardwareEchoCancellationActive: Bool {
+        captureLock.lock()
+        defer { captureLock.unlock() }
+        return hardwareEchoCancellationActive
     }
 
     // MARK: - 16kHz PCM16 Capture
@@ -92,71 +112,121 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
     ) throws {
         stopCapture()
 
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            throw VoiceAudioEngineError.invalidInputFormat
+        try runOnPlaybackQueueSync {
+            let inputNode = audioEngine.inputNode
+            let wasRunning = audioEngine.isRunning
+            let wasPlaying = playerNodeAttached && playerNode.isPlaying
+
+            attachPlayerNodeIfNeededOnQueue()
+
+            var aecEnabled = inputNode.isVoiceProcessingEnabled
+            if !aecEnabled {
+                if wasRunning {
+                    audioEngine.stop()
+                }
+                do {
+                    try inputNode.setVoiceProcessingEnabled(true)
+                    if #available(macOS 14.0, *) {
+                        inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(
+                            enableAdvancedDucking: false,
+                            duckingLevel: .min
+                        )
+                    }
+                    aecEnabled = inputNode.isVoiceProcessingEnabled
+                } catch {
+                    aecEnabled = false
+                }
+                audioEngine.connect(
+                    playerNode,
+                    to: audioEngine.mainMixerNode,
+                    format: playbackFormat
+                )
+            }
+
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+                throw VoiceAudioEngineError.invalidInputFormat
+            }
+
+            guard let monoInputFormat = AVAudioFormat(
+                standardFormatWithSampleRate: hwFormat.sampleRate,
+                channels: 1
+            ),
+            let targetFormat = AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
+                sampleRate: Self.captureSampleRate,
+                channels: 1,
+                interleaved: true
+            ),
+            let converter = AVAudioConverter(from: monoInputFormat, to: targetFormat)
+            else {
+                throw VoiceAudioEngineError.converterCreationFailed
+            }
+
+            captureLock.lock()
+            envelopeFFT.reset()
+            pendingCaptureSamples.removeAll(keepingCapacity: true)
+            pendingCaptureSamples.reserveCapacity(Self.captureChunkSamples * 2)
+            wasSuppressingCaptureForEcho = false
+            bargeInConsecutiveSpeechChunks = 0
+            hardwareEchoCancellationActive = aecEnabled
+            captureTapInstalled = true
+            captureLock.unlock()
+
+            let tapBufferSize: AVAudioFrameCount = 2_048
+            inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: nil) { [weak self] buffer, _ in
+                self?.processCapturedHardwareBuffer(
+                    buffer,
+                    monoInputFormat: monoInputFormat,
+                    converter: converter,
+                    targetFormat: targetFormat,
+                    onPCM16Chunk: onPCM16Chunk
+                )
+            }
+
+            do {
+                if !audioEngine.isRunning {
+                    audioEngine.prepare()
+                    try audioEngine.start()
+                }
+                if wasPlaying && !playerNode.isPlaying {
+                    playerNode.play()
+                }
+            } catch {
+                inputNode.removeTap(onBus: 0)
+                captureLock.lock()
+                captureTapInstalled = false
+                hardwareEchoCancellationActive = false
+                captureLock.unlock()
+                throw error
+            }
         }
-
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: Self.captureSampleRate,
-            channels: 1,
-            interleaved: true
-        ),
-        let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
-        else {
-            throw VoiceAudioEngineError.converterCreationFailed
-        }
-
-        captureLock.lock()
-        envelopeFFT.reset()
-        pendingCaptureSamples.removeAll(keepingCapacity: true)
-        pendingCaptureSamples.reserveCapacity(Self.captureChunkSamples * 2)
-        wasSuppressingCaptureForEcho = false
-        captureLock.unlock()
-
-        let tapBufferSize: AVAudioFrameCount = 2_048
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hwFormat) { [weak self] buffer, _ in
-            self?.processCapturedHardwareBuffer(
-                buffer,
-                converter: converter,
-                targetFormat: targetFormat,
-                onPCM16Chunk: onPCM16Chunk
-            )
-        }
-
-        do {
-            engine.prepare()
-            try engine.start()
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            throw error
-        }
-
-        captureLock.lock()
-        self.captureEngine = engine
-        self.captureTapInstalled = true
-        captureLock.unlock()
     }
 
     public func stopCapture() {
+        var hadTap = false
         captureLock.lock()
-        let activeEngine = captureEngine
-        let hadTap = captureTapInstalled
-        captureEngine = nil
+        hadTap = captureTapInstalled
         captureTapInstalled = false
+        hardwareEchoCancellationActive = false
         pendingCaptureSamples.removeAll(keepingCapacity: false)
         envelopeFFT.reset()
         wasSuppressingCaptureForEcho = false
+        bargeInConsecutiveSpeechChunks = 0
         captureLock.unlock()
 
-        if let activeEngine {
-            if hadTap {
-                activeEngine.inputNode.removeTap(onBus: 0)
+        guard hadTap else { return }
+
+        runOnPlaybackQueueSync {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            let playbackBusy: Bool = {
+                playbackGenerationLock.lock()
+                defer { playbackGenerationLock.unlock() }
+                return activePlaybackBuffers > 0 || pendingPlaybackEnqueues > 0
+            }()
+            if !playbackBusy && !(playerNodeAttached && playerNode.isPlaying) && audioEngine.isRunning {
+                audioEngine.stop()
             }
-            activeEngine.stop()
         }
     }
 
@@ -383,7 +453,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         playbackQueue.async { [weak self] in
             guard let self else { return }
             self.pendingPlaybackCarryByte = nil
-            guard self.playerNodeAttached, self.playbackEngine.isRunning else {
+            guard self.playerNodeAttached, self.audioEngine.isRunning else {
                 return
             }
             self.playerNode.stop()
@@ -403,7 +473,7 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
         externalEchoTailDeadlineUptime = -.infinity
         playbackGenerationLock.unlock()
 
-        let engine = playbackEngine
+        let engine = audioEngine
         let node = playerNode
         playbackQueue.async { [weak self] in
             self?.pendingPlaybackCarryByte = nil
@@ -417,20 +487,78 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
 
     // MARK: - Private Helpers
 
-    private func ensurePlaybackEngineRunningOnQueue() throws {
+    private func attachPlayerNodeIfNeededOnQueue() {
         if !playerNodeAttached {
-            playbackEngine.attach(playerNode)
-            playbackEngine.connect(
+            audioEngine.attach(playerNode)
+            audioEngine.connect(
                 playerNode,
-                to: playbackEngine.mainMixerNode,
+                to: audioEngine.mainMixerNode,
                 format: playbackFormat
             )
             playerNodeAttached = true
         }
-        if !playbackEngine.isRunning {
-            playbackEngine.prepare()
-            try playbackEngine.start()
+    }
+
+    private func ensurePlaybackEngineRunningOnQueue() throws {
+        attachPlayerNodeIfNeededOnQueue()
+        if !audioEngine.isRunning {
+            audioEngine.prepare()
+            try audioEngine.start()
         }
+    }
+
+    /// Extracts channel 0 (the hardware-AEC voice channel on multi-channel `VoiceProcessingIO` units)
+    /// into a 1-channel Float32 `AVAudioPCMBuffer` matching `monoFormat`.
+    public static func extractMonoFloatBuffer(
+        _ inputBuffer: AVAudioPCMBuffer,
+        monoFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        let inFrames = inputBuffer.frameLength
+        guard inFrames > 0 else { return nil }
+        let fmt = inputBuffer.format
+        if fmt.channelCount == 1,
+           fmt.commonFormat == .pcmFormatFloat32,
+           !fmt.isInterleaved,
+           abs(fmt.sampleRate - monoFormat.sampleRate) < 1.0
+        {
+            return inputBuffer
+        }
+
+        guard let monoBuffer = AVAudioPCMBuffer(
+            pcmFormat: monoFormat,
+            frameCapacity: inFrames
+        ),
+        let dst = monoBuffer.floatChannelData?[0]
+        else {
+            return nil
+        }
+        monoBuffer.frameLength = inFrames
+        let frameCount = Int(inFrames)
+        let channels = max(1, Int(fmt.channelCount))
+
+        if fmt.commonFormat == .pcmFormatFloat32, let floatChannels = inputBuffer.floatChannelData {
+            let src = floatChannels[0]
+            if fmt.isInterleaved && channels > 1 {
+                for i in 0..<frameCount {
+                    dst[i] = src[i * channels]
+                }
+            } else {
+                dst.update(from: src, count: frameCount)
+            }
+            return monoBuffer
+        }
+
+        if fmt.commonFormat == .pcmFormatInt16, let int16Channels = inputBuffer.int16ChannelData {
+            let src = int16Channels[0]
+            let invScale: Float = 1.0 / 32_768.0
+            let stride = fmt.isInterleaved ? channels : 1
+            for i in 0..<frameCount {
+                dst[i] = Float(src[i * stride]) * invScale
+            }
+            return monoBuffer
+        }
+
+        return nil
     }
 
     /// Converts an arbitrary hardware `AVAudioPCMBuffer` (e.g., 44.1kHz/48kHz mono or stereo Float32)
@@ -478,16 +606,21 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
 
     private func processCapturedHardwareBuffer(
         _ inputBuffer: AVAudioPCMBuffer,
+        monoInputFormat: AVAudioFormat,
         converter: AVAudioConverter,
         targetFormat: AVAudioFormat,
         onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void
     ) {
-        if isEchoSuppressionActive {
+        let suppressingEcho = isEchoSuppressionActive
+        let hasHardwareAEC = isHardwareEchoCancellationActive
+
+        if suppressingEcho && !hasHardwareAEC {
             var shouldEmitZeroLevel = false
             captureLock.lock()
             if captureTapInstalled {
                 pendingCaptureSamples.removeAll(keepingCapacity: true)
                 envelopeFFT.reset()
+                bargeInConsecutiveSpeechChunks = 0
                 if !wasSuppressingCaptureForEcho {
                     wasSuppressingCaptureForEcho = true
                     shouldEmitZeroLevel = true
@@ -500,14 +633,22 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             return
         }
 
-        let newSamples = Self.convertHardwareBufferToPCM16Samples(
+        guard let monoBuffer = Self.extractMonoFloatBuffer(
             inputBuffer,
+            monoFormat: monoInputFormat
+        ) else {
+            return
+        }
+
+        let newSamples = Self.convertHardwareBufferToPCM16Samples(
+            monoBuffer,
             converter: converter,
             targetFormat: targetFormat
         )
         guard !newSamples.isEmpty else { return }
 
         var emittedChunks: [(Data, Float)] = []
+        var shouldFlushForLocalBargeIn = false
 
         captureLock.lock()
         guard captureTapInstalled else {
@@ -515,6 +656,9 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             return
         }
         wasSuppressingCaptureForEcho = false
+        if !suppressingEcho {
+            bargeInConsecutiveSpeechChunks = 0
+        }
         pendingCaptureSamples.append(contentsOf: newSamples)
 
         while pendingCaptureSamples.count >= Self.captureChunkSamples {
@@ -522,10 +666,25 @@ public final class VoiceAudioEngine: VoiceAudioControlling, @unchecked Sendable 
             pendingCaptureSamples.removeFirst(Self.captureChunkSamples)
 
             let level = envelopeFFT.processPCM16(chunkSlice)
+            if hasHardwareAEC && suppressingEcho {
+                if level >= Self.localBargeInLevelThreshold {
+                    bargeInConsecutiveSpeechChunks += 1
+                    if bargeInConsecutiveSpeechChunks >= Self.localBargeInRequiredChunks {
+                        bargeInConsecutiveSpeechChunks = 0
+                        shouldFlushForLocalBargeIn = true
+                    }
+                } else {
+                    bargeInConsecutiveSpeechChunks = 0
+                }
+            }
             let pcmData = Self.encodeLittleEndianPCM16(chunkSlice)
             emittedChunks.append((pcmData, level))
         }
         captureLock.unlock()
+
+        if shouldFlushForLocalBargeIn {
+            flushPlaybackImmediately()
+        }
 
         for (data, level) in emittedChunks {
             onPCM16Chunk(data, level)

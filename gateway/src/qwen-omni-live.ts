@@ -9,7 +9,8 @@ import {
   type LiveToolCall,
   type LiveToolResponseItem,
 } from "./live-session.js";
-import { LIVE_COPILOT_TOOLS } from "./tools.js";
+import { correction, isAbortOrCorrectionSpeech, isDesktopActionRequest } from "./instant-router.js";
+import { isAuxiliaryLiveTool, LIVE_COPILOT_TOOLS } from "./tools.js";
 
 export const DEFAULT_ALIYUN_BASE_URL =
   "https://dashscope.aliyuncs.com/compatible-mode/v1";
@@ -36,6 +37,7 @@ const MIN_COMMITTABLE_AUDIO_BYTES = 3_200;
  * if no `input_audio_buffer.append` has occurred yet on the session.
  */
 const SILENT_40MS_PCM16_BASE64 = Buffer.alloc(1_280).toString("base64");
+const SILENT_200MS_PCM16_BASE64 = Buffer.alloc(6_400).toString("base64");
 
 export interface RealtimeWebSocketLike {
   readonly readyState: number;
@@ -62,6 +64,7 @@ export interface QwenOmniLiveAdapterOptions {
   transcriptionModel?: string;
   vadSilenceDurationMs?: number;
   handshakeTimeoutMs?: number;
+  deferToolCancelOnSpeechStart?: boolean;
   webSocketFactory?: RealtimeWebSocketFactory;
 }
 
@@ -217,12 +220,14 @@ function estimateBase64DecodedBytes(b64: string): number {
  */
 export class QwenOmniLiveAdapter implements LiveModelAdapter {
   public readonly modelName: string;
+  public readonly supportsTaskWait = true;
   private readonly apiKey: string;
   private readonly wsUrl: string;
   private readonly defaultVoice: string;
   private readonly transcriptionModel: string;
   private readonly vadSilenceDurationMs: number;
   private readonly handshakeTimeoutMs: number;
+  private readonly deferToolCancelOnSpeechStart: boolean;
   private readonly webSocketFactory: RealtimeWebSocketFactory;
 
   private ws: RealtimeWebSocketLike | null = null;
@@ -231,13 +236,35 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private explicitlyClosed = false;
   private hasAudioForNextImage = false;
   private uncommittedAudioBytes = 0;
+  private userSpeaking = false;
+  private hasImageInActiveSpeech = false;
+  private lastSpeechImageBase64: string | null = null;
+  private latestJpegBase64: string | null = null;
+  private latestFrameGetter?: LiveConnectOptions["latestFrame"];
+  private manualImageCommitPending = false;
+  private vadCommitPending = false;
   private responseInProgress = false;
+  private responseCreated = false;
+  private pendingResponseCancel = false;
+  private discardCurrentResponseTools = false;
   private pendingResponseCreate = false;
   private awaitingUserResponse = false;
+  private responseId?: string;
+  private speech?: {
+    itemId?: string;
+    interruptedResponse: boolean;
+    stopped?: true | "interim";
+    final?: boolean;
+    lateTranscript?: { completedWithoutTools: true } | { afterDesktopTool: true };
+    actionable?: boolean;
+    pendingDesktop?: { allowEarly: boolean; dispatch: () => void; timer: ReturnType<typeof setTimeout> };
+  } | null;
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
   private readonly pendingFunctionCalls = new Map<string, LiveToolCall>();
   private readonly activeServerToolCallIds = new Set<string>();
+  private toolBatchResult: "replay" | "failed_annotation" | "fresh" = "replay";
+  private retryingAnnotation = false;
   private activeCallbacks: LiveAdapterCallbacks | null = null;
 
   public constructor(options: QwenOmniLiveAdapterOptions = {}) {
@@ -276,6 +303,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         ? Math.round(rawVadMs)
         : DEFAULT_ALIYUN_VAD_SILENCE_MS;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000;
+    this.deferToolCancelOnSpeechStart = options.deferToolCancelOnSpeechStart ?? false;
     this.webSocketFactory =
       options.webSocketFactory ??
       ((url, wsOpts) => new WebSocket(url, wsOpts));
@@ -289,6 +317,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.closeCurrentSocketOnly();
     this.explicitlyClosed = false;
     this.activeCallbacks = options.callbacks;
+    this.latestFrameGetter = options.latestFrame;
 
     const epoch = ++this.connectionEpoch;
     const systemText = buildLiveSystemInstruction(
@@ -380,14 +409,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
                 input_audio_transcription: {
                   model: this.transcriptionModel,
                 },
-                turn_detection: {
-                  type: "server_vad",
-                  threshold: 0.5,
-                  prefix_padding_ms: 300,
-                  silence_duration_ms: this.vadSilenceDurationMs,
-                  create_response: true,
-                  interrupt_response: true,
-                },
+                turn_detection: this.buildServerVadConfig(),
                 tools: buildQwenRealtimeTools(),
               },
             });
@@ -485,16 +507,67 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     }
   }
 
-  public sendVideoFrame(jpegBase64: string, _mimeType = "image/jpeg"): void {
+  private buildServerVadConfig(): Record<string, unknown> {
+    return {
+      type: "server_vad",
+      threshold: 0.5,
+      prefix_padding_ms: 300,
+      silence_duration_ms: this.vadSilenceDurationMs,
+      create_response: true,
+      interrupt_response: true,
+    };
+  }
+
+  private currentJpegBase64(): string | null {
+    const liveFrame = this.latestFrameGetter?.()?.jpegBase64 ?? null;
     if (
-      !this.isOpen() ||
-      !this.ws ||
-      jpegBase64.length === 0 ||
-      this.responseInProgress
+      liveFrame &&
+      liveFrame.length > 0 &&
+      Buffer.byteLength(liveFrame, "utf8") <= MAX_QWEN_IMAGE_BASE64_BYTES
     ) {
+      this.latestJpegBase64 = liveFrame;
+      return liveFrame;
+    }
+    return this.latestJpegBase64;
+  }
+
+  private appendSpeechFrameIfNeeded(): void {
+    if (!this.isOpen() || !this.ws || !this.userSpeaking || this.responseInProgress || this.hasImageInActiveSpeech) {
+      return;
+    }
+    const cachedFrame = this.currentJpegBase64();
+    if (!cachedFrame) {
+      return;
+    }
+    this.hasImageInActiveSpeech = true;
+    this.lastSpeechImageBase64 = cachedFrame;
+    this.hasAudioForNextImage = false;
+    this.sendJsonOnSocket(this.ws, {
+      event_id: this.nextEventId("img_turn"),
+      type: "input_image_buffer.append",
+      image: cachedFrame,
+    });
+  }
+
+  public sendVideoFrame(jpegBase64: string, _mimeType = "image/jpeg"): void {
+    if (jpegBase64.length === 0) {
       return;
     }
     if (Buffer.byteLength(jpegBase64, "utf8") > MAX_QWEN_IMAGE_BASE64_BYTES) {
+      return;
+    }
+    // Always retain the latest valid frame even while a response is streaming,
+    // because DashScope server_vad evicts images older than speech_started - 300ms.
+    this.latestJpegBase64 = jpegBase64;
+    if (
+      !this.isOpen() ||
+      !this.ws ||
+      this.responseInProgress ||
+      this.vadCommitPending
+    ) {
+      return;
+    }
+    if (this.userSpeaking && this.hasImageInActiveSpeech && this.lastSpeechImageBase64 === jpegBase64) {
       return;
     }
     // DashScope resets `input_audio_buffer` on every turn commit / `response.create` and
@@ -507,6 +580,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       });
     }
     this.hasAudioForNextImage = false;
+    if (this.userSpeaking) {
+      this.hasImageInActiveSpeech = true;
+      this.lastSpeechImageBase64 = jpegBase64;
+    }
     this.sendJsonOnSocket(this.ws, {
       event_id: this.nextEventId("img"),
       type: "input_image_buffer.append",
@@ -519,7 +596,83 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws || trimmed.length === 0) {
       return;
     }
+    // A text replacement invalidates any outstanding transcription until the next audio turn.
+    this.speech = null;
+    this.retryingAnnotation = false;
+    const wasUserSpeaking = this.userSpeaking;
+    const hadImageInActiveSpeech = this.hasImageInActiveSpeech;
+    this.userSpeaking = false;
+    this.hasImageInActiveSpeech = false;
+    this.lastSpeechImageBase64 = null;
     this.cancelOutstandingToolCalls();
+    if (this.responseCreated) {
+      this.discardCurrentResponseTools = true;
+      this.pendingResponseCancel = false;
+      this.pendingFunctionCalls.clear();
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("cancel"),
+        type: "response.cancel",
+      });
+    } else if (this.responseInProgress) {
+      // DashScope rejects `response.cancel` before `response.created` arrives.
+      this.discardCurrentResponseTools = true;
+      this.pendingResponseCancel = true;
+    }
+
+    const cachedFrame =
+      !this.responseInProgress && !this.vadCommitPending
+        ? this.currentJpegBase64()
+        : null;
+    if (cachedFrame && wasUserSpeaking) {
+      // An active `server_vad` speech buffer is already open upstream; toggling `turn_detection: null`
+      // triggers DashScope 1011 ("active input belongs to a different input origin"). Commit directly
+      // under `server_vad` so the active speech+image buffer closes cleanly before `input_text`.
+      this.manualImageCommitPending = true;
+      this.uncommittedAudioBytes = 0;
+      this.hasAudioForNextImage = false;
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("aud_txt"),
+        type: "input_audio_buffer.append",
+        audio: SILENT_200MS_PCM16_BASE64,
+      });
+      if (!hadImageInActiveSpeech) {
+        this.sendJsonOnSocket(this.ws, {
+          event_id: this.nextEventId("img_txt"),
+          type: "input_image_buffer.append",
+          image: cachedFrame,
+        });
+      }
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("commit_txt"),
+        type: "input_audio_buffer.commit",
+      });
+    } else if (cachedFrame) {
+      // DashScope Qwen-Omni only binds `input_image_buffer` when `input_audio_buffer` commits;
+      // commit a 200ms silent audio+image pair under manual turn mode, then restore `server_vad`.
+      this.manualImageCommitPending = true;
+      this.uncommittedAudioBytes = 0;
+      this.hasAudioForNextImage = false;
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("td_off"),
+        type: "session.update",
+        session: { turn_detection: null },
+      });
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("aud_txt"),
+        type: "input_audio_buffer.append",
+        audio: SILENT_200MS_PCM16_BASE64,
+      });
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("img_txt"),
+        type: "input_image_buffer.append",
+        image: cachedFrame,
+      });
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("commit_txt"),
+        type: "input_audio_buffer.commit",
+      });
+    }
+
     this.awaitingUserResponse = true;
     this.sendJsonOnSocket(this.ws, {
       event_id: this.nextEventId("msg"),
@@ -536,6 +689,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       },
     });
     this.requestResponseCreate();
+    if (cachedFrame && !wasUserSpeaking) {
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("td_on"),
+        type: "session.update",
+        session: { turn_detection: this.buildServerVadConfig() },
+      });
+    }
   }
 
   public sendToolResponse(responses: LiveToolResponseItem[]): void {
@@ -549,6 +709,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       return;
     }
     for (const item of validResponses) {
+      if (!item.replayed && item.response.status !== "waiting" && this.toolBatchResult !== "fresh") {
+        this.toolBatchResult = item.name === "draw_screen_annotation" && item.response.status !== "ok"
+          ? "failed_annotation" : "fresh";
+      }
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("fco"),
         type: "conversation.item.create",
@@ -559,7 +723,26 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         },
       });
     }
-    this.requestResponseCreate();
+    if (this.activeServerToolCallIds.size) return;
+    // Allow one automatic correction for a failed annotation batch. Other fresh tools still need their response.
+    const failed = this.toolBatchResult === "failed_annotation";
+    const retry = failed && !this.retryingAnnotation;
+    this.retryingAnnotation = failed;
+    if (this.toolBatchResult === "fresh" || retry || this.pendingResponseCreate) this.requestResponseCreate();
+    else if (failed && this.awaitingUserResponse) {
+      this.awaitingUserResponse = false;
+      if (this.speech && !this.speech.final) this.speech.lateTranscript = { completedWithoutTools: true };
+      else this.activeCallbacks?.onInteractionStatus?.("IDLE", true);
+    }
+  }
+
+  public cancelActiveToolCalls(preserveResponse = false): void {
+    this.awaitingUserResponse = false;
+    if (!preserveResponse && (this.speech || this.responseInProgress)) {
+      this.speech ??= { interruptedResponse: false };
+      this.speech.stopped = true;
+    }
+    this.cancelOutstandingToolCalls();
   }
 
   public close(): void {
@@ -580,12 +763,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws) {
       return;
     }
-    if (this.responseInProgress) {
+    if (this.responseInProgress || this.vadCommitPending || this.userSpeaking) {
       this.pendingResponseCreate = true;
       return;
     }
     this.pendingResponseCreate = false;
     this.responseInProgress = true;
+    this.responseCreated = false;
     this.hasAudioForNextImage = false;
     this.sendJsonOnSocket(this.ws, {
       event_id: this.nextEventId("resp"),
@@ -599,21 +783,86 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   ): void {
     const type = typeof msg.type === "string" ? msg.type : "";
 
+    const respObj = msg.response as Record<string, unknown> | undefined;
+    const responseId = respObj?.id ?? msg.response_id;
+    if (type !== "response.created" && responseId && this.responseId && responseId !== this.responseId) return;
+    const itemId = typeof msg.item_id === "string" ? msg.item_id : undefined;
+    if (type.startsWith("conversation.item.input_audio_transcription.") &&
+        (this.speech === null || this.speech?.stopped === true || this.speech?.final ||
+          (itemId && this.speech?.itemId && itemId !== this.speech.itemId))) return;
+
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        this.retryingAnnotation = false;
+        this.speech = { itemId, interruptedResponse: this.responseInProgress };
+        this.userSpeaking = true;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
+        this.vadCommitPending = false;
         this.awaitingUserResponse = true;
         this.assistantTurnTranscriptBuffer = "";
         this.pendingAssistantTranscriptOpen = false;
-        this.cancelOutstandingToolCalls();
+        if (!this.deferToolCancelOnSpeechStart) {
+          this.cancelOutstandingToolCalls();
+        }
+        this.appendSpeechFrameIfNeeded();
         callbacks.onInterrupted?.();
         break;
       }
 
-      case "input_audio_buffer.speech_stopped":
-      case "input_audio_buffer.committed":
-      case "input_audio_buffer.cleared": {
+      case "input_audio_buffer.speech_stopped": {
+        this.userSpeaking = false;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
+        this.vadCommitPending = true;
         this.uncommittedAudioBytes = 0;
         this.hasAudioForNextImage = false;
+        break;
+      }
+
+      case "input_audio_buffer.committed": {
+        if (this.manualImageCommitPending) {
+          this.manualImageCommitPending = false;
+          this.uncommittedAudioBytes = 0;
+          this.hasAudioForNextImage = false;
+          break;
+        }
+        // Keep the old turn stopped until the server acknowledges a manual mic commit.
+        const manual = !this.userSpeaking && !this.vadCommitPending && (this.speech === null || this.speech?.stopped);
+        const newItem = itemId && this.speech?.itemId && this.speech.itemId !== itemId;
+        if (manual || newItem || this.speech === undefined || (!this.awaitingUserResponse && this.speech?.final)) {
+          this.speech = { itemId, interruptedResponse: this.responseInProgress };
+          this.awaitingUserResponse = true;
+          callbacks.onInterrupted?.();
+        } else if (this.speech) {
+          this.speech.itemId ??= itemId;
+        }
+        // Committing a new user audio turn invalidates earlier unanswered function_call IDs
+        // on DashScope; drop upstream ID tracking without cancelling in-flight local CUA work.
+        this.activeServerToolCallIds.clear();
+        this.retryingAnnotation = false;
+        this.userSpeaking = false;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
+        this.vadCommitPending = false;
+        this.pendingResponseCreate = false;
+        this.responseInProgress = true;
+        this.responseCreated = false;
+        this.uncommittedAudioBytes = 0;
+        this.hasAudioForNextImage = false;
+        break;
+      }
+
+      case "input_audio_buffer.cleared": {
+        this.userSpeaking = false;
+        this.hasImageInActiveSpeech = false;
+        this.lastSpeechImageBase64 = null;
+        this.vadCommitPending = false;
+        this.uncommittedAudioBytes = 0;
+        this.hasAudioForNextImage = false;
+        if (!this.responseInProgress && this.pendingResponseCreate) {
+          this.requestResponseCreate();
+        }
         break;
       }
 
@@ -623,34 +872,60 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         const stash = typeof msg.stash === "string" ? msg.stash : "";
         const delta = typeof msg.delta === "string" ? msg.delta : "";
         const interim = `${prefix}${stash}` || delta;
-        if (interim.length > 0) {
+        if (interim.length > 0 && !this.speech?.stopped) {
           callbacks.onTranscript?.({
             role: "user",
             text: interim,
             final: false,
+            ...(prefix.length > 0 ? { stabilizedText: prefix } : {}),
           });
+          if (this.speech && prefix) {
+            this.speech.actionable = isDesktopActionRequest(prefix);
+            if (this.speech.actionable && this.speech.pendingDesktop?.allowEarly) this.speech.pendingDesktop.dispatch();
+          }
+          // “不对” may still become a correction. An explicit Escape stays final.
+          if (this.speech?.stopped) this.speech.stopped = "interim";
         }
         break;
       }
 
+      case "conversation.item.input_audio_transcription.failed":
       case "conversation.item.input_audio_transcription.completed": {
         const transcript =
           typeof msg.transcript === "string" ? msg.transcript : "";
+        if (this.speech) this.speech.final = true;
+        if (this.speech?.stopped === "interim") {
+          if (!isAbortOrCorrectionSpeech(transcript)) return;
+          this.speech.stopped = correction.test(transcript) ? undefined : true;
+        }
         if (transcript.length > 0) {
           callbacks.onTranscript?.({
             role: "user",
             text: transcript,
             final: true,
+            ...this.speech?.lateTranscript,
           });
         }
+        this.speech?.pendingDesktop?.dispatch();
         break;
       }
 
       case "response.created": {
+        this.responseId = typeof responseId === "string" ? responseId : undefined;
+        if (this.speech && !this.userSpeaking && !this.vadCommitPending) this.speech.interruptedResponse = false;
+        this.vadCommitPending = false;
         this.responseInProgress = true;
+        this.responseCreated = true;
         this.hasAudioForNextImage = false;
         this.uncommittedAudioBytes = 0;
         this.pendingFunctionCalls.clear();
+        if (this.pendingResponseCancel && this.ws) {
+          this.pendingResponseCancel = false;
+          this.sendJsonOnSocket(this.ws, {
+            event_id: this.nextEventId("cancel"),
+            type: "response.cancel",
+          });
+        }
         callbacks.onInteractionStatus?.("IN_PROGRESS");
         break;
       }
@@ -744,6 +1019,19 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       case "response.cancelled":
       case "response.failed": {
         this.responseInProgress = false;
+        this.responseCreated = false;
+        this.pendingResponseCancel = false;
+        const discardedByNewerPrompt = this.discardCurrentResponseTools;
+        this.discardCurrentResponseTools = false;
+        // A barge-in can start before the previous response finishes. It owns the next response.
+        if (this.speech?.interruptedResponse || discardedByNewerPrompt) {
+          this.pendingFunctionCalls.clear();
+          this.pendingAssistantTranscriptOpen = false;
+          this.assistantTurnTranscriptBuffer = "";
+          if (this.pendingResponseCreate) this.requestResponseCreate();
+          this.appendSpeechFrameIfNeeded();
+          break;
+        }
 
         if (this.pendingAssistantTranscriptOpen) {
           const flushed = this.assistantTurnTranscriptBuffer;
@@ -758,11 +1046,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           }
         }
 
-        const respObj =
-          msg.response && typeof msg.response === "object"
-            ? (msg.response as Record<string, unknown>)
-            : null;
-        if (respObj && Array.isArray(respObj.output)) {
+        const isCompletedResponse =
+          type === "response.done" &&
+          (respObj?.status === undefined || respObj.status === "completed") &&
+          this.speech?.stopped !== true;
+
+        if (isCompletedResponse && respObj && Array.isArray(respObj.output)) {
           for (const outItem of respObj.output) {
             if (outItem && typeof outItem === "object") {
               const rec = outItem as Record<string, unknown>;
@@ -786,37 +1075,134 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           }
         }
 
-        const calls = [...this.pendingFunctionCalls.values()];
+        const calls = isCompletedResponse
+          ? [...this.pendingFunctionCalls.values()]
+          : [];
         this.pendingFunctionCalls.clear();
 
-        // The spoken follow-up to a tool result must not trigger another action, even with late ASR.
-        const completedWithoutTools = this.awaitingUserResponse && type === "response.done" && !this.pendingResponseCreate &&
-          (respObj?.status === undefined || respObj.status === "completed") && calls.length === 0;
-        if (!this.pendingResponseCreate) this.awaitingUserResponse = false;
-        callbacks.onInteractionStatus?.("IDLE", completedWithoutTools);
+        // Only a desktop tool consumes the pending action before the follow-up.
+        const userResponse = this.awaitingUserResponse && isCompletedResponse && !this.pendingResponseCreate;
+        const auxiliaryOnly = userResponse && calls.length > 0 && calls.every(call => isAuxiliaryLiveTool(call.name));
+        const completedWithoutTools = userResponse && calls.length === 0;
+        if (!this.pendingResponseCreate) this.awaitingUserResponse = auxiliaryOnly;
+        if (auxiliaryOnly) {
+          callbacks.onInteractionStatus?.("IDLE", false, undefined, true);
+        } else if (completedWithoutTools && this.speech && !this.speech.final) {
+          // Deliver the missing-tool check on the late transcript, without a second IDLE.
+          this.speech.lateTranscript = { completedWithoutTools: true };
+          callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "late");
+        } else {
+          callbacks.onInteractionStatus?.("IDLE", completedWithoutTools, undefined, undefined,
+            !isCompletedResponse || calls.length > 0 ? "discard" : undefined);
+        }
 
         if (calls.length > 0) {
-          for (const call of calls) {
-            this.activeServerToolCallIds.add(call.id);
+          const speech = this.speech;
+          const automation = calls.some(call => call.name === "run_desktop_automation");
+          const dispatch = () => {
+            if (speech !== this.speech || speech?.stopped) return;
+            if (speech?.pendingDesktop) {
+              clearTimeout(speech.pendingDesktop.timer);
+              speech.pendingDesktop = undefined;
+            }
+            if (speech && !speech.final && automation) speech.lateTranscript = { afterDesktopTool: true };
+            if (!this.activeServerToolCallIds.size) this.toolBatchResult = "replay";
+            for (const call of calls) this.activeServerToolCallIds.add(call.id);
+            callbacks.onToolCall?.(calls);
+          };
+          // Let an affirmative prefix start work. A new utterance during a task may still be steering.
+          if (speech && !speech.final &&
+              (automation || calls.some(call => call.name === "open_application_or_url" || call.name === "hold"))) {
+            const allowEarly = !speech.stopped && !callbacks.hasActiveDesktopTask?.();
+            if (!allowEarly || callbacks.onTranscript && !speech.actionable) {
+              speech.pendingDesktop = { allowEarly, dispatch, timer: setTimeout(dispatch, 500) };
+              break;
+            }
           }
-          callbacks.onToolCall?.(calls);
+          dispatch();
         } else if (this.pendingResponseCreate) {
           this.requestResponseCreate();
         }
+        this.appendSpeechFrameIfNeeded();
         break;
       }
 
       case "error": {
-        this.responseInProgress = false;
         const errMsg = this.extractErrorMessage(msg);
         const lowerErr = errMsg.toLowerCase();
+        const errRec =
+          msg.error && typeof msg.error === "object"
+            ? (msg.error as Record<string, unknown>)
+            : null;
+        const errCode =
+          typeof errRec?.code === "string" ? errRec.code.toLowerCase() : "";
         if (
-          lowerErr.includes("buffer too small, or have no audio") ||
-          lowerErr.includes("unknown function call id")
+          lowerErr.includes("already has an active response") ||
+          errCode === "conversation_already_has_active_response"
         ) {
-          // Benign server_vad / barge-in turn transition races on DashScope Realtime; do not surface as fatal UI error.
+          this.responseInProgress = true;
+          this.pendingResponseCreate = true;
           break;
         }
+        if (lowerErr.includes("cannot cancel response")) {
+          this.responseInProgress = true;
+          if (!this.responseCreated) {
+            this.pendingResponseCancel = true;
+          }
+          break;
+        }
+        if (
+          lowerErr.includes("no active response") ||
+          lowerErr.includes("cancellation failed") ||
+          lowerErr.includes("cancelled by new input") ||
+          lowerErr.includes("canceled by new input") ||
+          errCode === "response_cancel_not_active"
+        ) {
+          if (
+            lowerErr.includes("cancelled by new input") ||
+            lowerErr.includes("canceled by new input")
+          ) {
+            this.responseInProgress = false;
+          }
+          this.responseCreated = false;
+          this.pendingResponseCancel = false;
+          if (this.pendingResponseCreate) {
+            this.responseInProgress = false;
+            if (this.isOpen()) {
+              this.requestResponseCreate();
+            }
+          }
+          break;
+        }
+        if (
+          lowerErr.includes("unknown function call id") ||
+          lowerErr.includes("cannot create response after rejected function_call_output")
+        ) {
+          this.pendingResponseCreate = false;
+          if (!this.responseCreated) {
+            this.responseInProgress = false;
+          }
+          break;
+        }
+        if (
+          lowerErr.includes("buffer too small, or have no audio") ||
+          lowerErr.includes("append image before append audio")
+        ) {
+          // Benign server_vad / frame-append / barge-in turn transition races on DashScope Realtime;
+          // do NOT clobber an active response or surface as a fatal UI error.
+          this.hasAudioForNextImage = false;
+          if (lowerErr.includes("buffer too small")) {
+            this.uncommittedAudioBytes = 0;
+          }
+          if (!this.responseInProgress && this.pendingResponseCreate && this.isOpen()) {
+            this.requestResponseCreate();
+          }
+          break;
+        }
+        this.responseInProgress = false;
+        this.responseCreated = false;
+        this.pendingResponseCancel = false;
+        this.discardCurrentResponseTools = false;
         callbacks.onError?.(new Error(errMsg));
         if (this.pendingResponseCreate && this.isOpen()) {
           this.requestResponseCreate();
@@ -872,9 +1258,20 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private resetTurnState(): void {
     this.hasAudioForNextImage = false;
     this.uncommittedAudioBytes = 0;
+    this.userSpeaking = false;
+    this.hasImageInActiveSpeech = false;
+    this.lastSpeechImageBase64 = null;
+    this.manualImageCommitPending = false;
+    this.vadCommitPending = false;
     this.responseInProgress = false;
+    this.responseCreated = false;
+    this.pendingResponseCancel = false;
+    this.discardCurrentResponseTools = false;
     this.pendingResponseCreate = false;
     this.awaitingUserResponse = false;
+    this.responseId = undefined;
+    this.speech = undefined;
+    this.retryingAnnotation = false;
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
     this.pendingFunctionCalls.clear();
@@ -886,6 +1283,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     const current = this.ws;
     this.ws = null;
     this.open = false;
+    this.latestJpegBase64 = null;
+    this.latestFrameGetter = undefined;
     this.resetTurnState();
     if (current) {
       try {

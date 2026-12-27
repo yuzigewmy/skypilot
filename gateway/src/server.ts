@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -9,19 +10,46 @@ import {
   CuaRunner,
   Gemini4HydrogenCuaAdapter,
   isHighRiskIntent,
+  unverifiedAction,
+  pressesEnter,
+  requestedReference,
   type ConfirmDecisionOutcome,
   type CuaAbortReason,
   type CuaModelAdapter,
+  type CuaRunOutcome,
+  type DesktopTaskProgress,
+  type TaskReceipt,
+  type UserReference,
 } from "./cua-runner.js";
+import { createDocumentWork, reviseDocumentWork } from "./document-work.js";
+import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
+import { executionStepLimit, requiresGoalVerification } from "./goal-progress.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, type CommandTiming, type RouteKind } from "./execution-timing.js";
-import { InstantRouter, isFieldEntryRequest, type InstantAction } from "./instant-router.js";
+import {
+  InstantRouter,
+  classifyTaskInterjection,
+  extractCompletedLeadingClause,
+  extractTargetLabelHint,
+  correction,
+  isAbortOrCorrectionSpeech,
+  isBareContinuation,
+  isContinuationSpeech,
+  isDesktopActionRequest,
+  isDocumentRequest,
+  isFieldEntryRequest,
+  isFillWithoutEnter,
+  isGuidanceOnly,
+  resolveInputDisposition,
+  type InstantAction,
+} from "./instant-router.js";
 import { parseRoutineCommand } from "./saved-routines.js";
-import { supportsAuthorizeOpen } from "./macos-open.js";
+import { localizedApplications, supportsAuthorizeOpen } from "./macos-open.js";
 import {
   Gemini4LiveAdapter,
   LiveSessionSupervisor,
+  documentDeliverable,
   SKYPILOT_DEFAULT_IDLE_WATCHDOG_MS,
   type LiveFrameBasis,
   type LiveModelAdapter,
@@ -43,6 +71,7 @@ import {
   isFenceExemptAction,
   isMutatingAction,
   type ClientEnvelope,
+  type CommandDispatch,
   type CommandResultEnvelope,
   type DesktopAction,
   type InteractionStatus,
@@ -55,7 +84,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { annotationTargetDescription, mapLiveToolCallToDesktopActions } from "./tools.js";
+import { annotationTargetDescription, isAuxiliaryLiveTool, LIVE_COPILOT_TOOLS, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export const SKYPILOT_DEFAULT_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 
@@ -65,6 +94,12 @@ interface GatewaySessionModels {
 }
 
 export interface GatewayServerOptions {
+  onOperation?: (event: {
+    requestId?: number; runId?: number; round?: number;
+    activeMs?: number; requests?: number; retries?: number;
+    stage: string; turn: number; source?: string; tool?: string; action?: string;
+    status?: string; reason?: string; step?: number; target?: string; bodyFocused?: boolean;
+  }) => void;
   readonly execution?: ExecutionPolicy;
   port: number;
   host?: string;
@@ -383,17 +418,110 @@ interface PendingConfirmEntry {
 }
 
 interface ActiveToolCallEntry {
+  inputTurn: number;
+  desktopTask?: LiveTurn;
   timing?: ExecutionTiming;
   controller: AbortController;
   cancelledByServer: boolean;
 }
 
-type InstantResult = Pick<CommandResultEnvelope, "status" | "detail">;
-type FieldRequest = { text: string; check?: AbortController };
+type InstantResult = Awaited<ReturnType<CuaRunner["openApplicationOrUrl"]>>;
+type FieldRequest = { text: string; check?: AbortController; waitingForTools?: boolean };
+type TurnReference = { kind: UserReference; ended?: boolean };
+type LiveTurn = {
+  inputTurn: number;
+  key: string;
+  goal: string;
+  reference?: TurnReference;
+  toolFirst: boolean;
+  interimGuidance?: boolean;
+  joinedInput?: number;
+  recoveredInput?: number;
+  runId?: number;
+  rounds?: number;
+  repliedInput?: number;
+  ended?: boolean;
+  browser?: string;
+  leadingKey?: string;
+  hasDependentTool?: boolean;
+  result?: Promise<InstantResult>;
+  waitNotice?: Promise<void>;
+  waitState?: "waiting" | "resumed" | "disconnected";
+  lastSteering?: string;
+  pausing?: boolean;
+  resumeDependent?: (resume: boolean) => void;
+  controller?: AbortController;
+  openedApp?: string;
+  progress?: DesktopTaskProgress;
+  earlyReceipt?: TaskReceipt;
+  finishOpen?: (receipt?: TaskReceipt) => void;
+  toolQuestionId?: string;
+};
+
+const ambiguousStepLimit = /(?:(?:最多|至多|不超过)\s*(?:执行|操作|进行)?\s*[\d一二两三四五六七八九十]+|\b(?:at most|no more than|up to)\s+\d+)\s*[。.!！]?$/iu;
+
+function applyProvisionalStepLimit(turn: LiveTurn, text: string, hint?: number) {
+  const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
+  const limits = [progress.stepLimit, hint, executionStepLimit(turn.goal), executionStepLimit(text)]
+    .filter(limit => limit !== undefined);
+  if (limits.length) {
+    progress.stepLimit = Math.min(...limits);
+    turn.joinedInput = turn.inputTurn;
+  }
+}
+
+function remainingSteps(limit: number | undefined, used: number) {
+  return limit === undefined ? undefined : Math.max(1, Math.min(50, Math.round(limit))) - used;
+}
+
+function documentRoute(request?: string, call?: LiveToolCall) {
+  const delivery = call && documentDeliverable(call);
+  if (delivery) return { delivery, basis: "deliverable" };
+  const goal = call?.args.goal;
+  const basis = request && isDocumentRequest(request) ? "request"
+    : typeof goal === "string" && isDocumentRequest(goal) ? "goal" : undefined;
+  if (!basis) return;
+  // These are instructions only. Document identity still comes from inspecting the actual windows.
+  return { basis, delivery: {
+    source: basis === "goal" ? String(goal) : "Source material specified in the request",
+    destination: "New document specified in the request",
+  } };
+}
+
+function executionStatus({ status, receipt, executed }: { status: string; receipt?: TaskReceipt; executed?: boolean }) {
+  if (status !== "ok") return status;
+  if (receipt?.kind === "paused") return "paused";
+  return executed === false ? "not_executed" : status;
+}
+
+async function desktopToolResponse(pending: Promise<InstantResult & { executed?: boolean }>, turn?: LiveTurn) {
+  const result = await (turn?.waitNotice ? Promise.race([pending, turn.waitNotice]) : pending);
+  if (!result) return { status: "waiting" };
+  const { receipt, searchStopped, executed, ...response } = result;
+  return { ...response, status: executionStatus({ status: response.status, receipt, executed }) };
+}
+
+function openReceipt(result: InstantResult): TaskReceipt {
+  return result.receipt ?? (result.status === "ok"
+    ? { kind: "info", text: "已请求打开页面" }
+    : { kind: "error", text: "未能打开" });
+}
+
+function desktopReceipt(outcome: CuaRunOutcome, progress: DesktopTaskProgress): TaskReceipt | undefined {
+  if (progress.paused === "uncertain") return { kind: "info", text: unverifiedAction };
+  if (progress.paused) return outcome.receipt ?? { kind: "paused", text: "已暂停" };
+  if (outcome.receipt?.kind === "paused") return { kind: "error", text: outcome.receipt.text };
+  if (outcome.receipt) return outcome.receipt;
+  if (!progress.lastCommand && !isDesktopActionRequest(progress.goal)) return;
+  if (outcome.status === "cancelled_by_user") return { kind: "info", text: "已停止" };
+  if (outcome.status !== "ok") return { kind: "error", text: "操作未完成" };
+  if (isFieldEntryRequest(progress.goal)) return { kind: "info", text: "未执行桌面操作" };
+}
 
 class GatewaySessionConnection {
   private readonly execution?: ExecutionPolicy;
   private readonly ws: WebSocket;
+  private readonly onOperation?: GatewayServerOptions["onOperation"];
   private readonly managed?: GatewayServerOptions["managed"];
   private readonly supervisor: LiveSessionSupervisor;
   private readonly createCuaAdapter: () => CuaModelAdapter;
@@ -403,8 +531,30 @@ class GatewaySessionConnection {
   private lastAction?: { frameId: number; completedAtNtpMs: number };
   private readonly liveFrameChecks = new Set<() => void>();
   private readonly instantRouter = new InstantRouter();
-  private liveTurn?: { key: string; toolFirst: boolean; result?: Promise<InstantResult>; controller?: AbortController };
+  private liveTurn?: LiveTurn;
+  private earlyClauseTurn?: LiveTurn;
+  private interimText?: string;
+  private interimReference?: TurnReference;
+  private interimAborted = false;
+  private inputTurn = 0;
+  private runSequence = 0;
+  private readonly executionContext = new AsyncLocalStorage<{ requestId: number; runId: number; round: number }>();
+  private speechPending = false;
+  private pendingAnswer?: { text: string; late?: boolean };
+  private takeoverTurn?: number;
+  private automationTurn = 0;
+  private inspectedTurn?: number;
+  private readonly completedAuxiliary = new Set<string>();
+  private speechInvalidated = false;
+  private interruptedTurn?: Pick<LiveTurn, "key" | "goal" | "toolFirst">;
+  private liveInputHeld = false;
   private fieldRequest?: FieldRequest;
+  private actionRequest?: FieldRequest & { clarify?: boolean };
+  private pendingContinuationSteering?: LiveTurn;
+  private activeAutomationPromise: Promise<CuaRunOutcome> | null = null;
+  private speculativeHoverController?: AbortController;
+  private axSpeculativeInspectFrameId?: number;
+  private lastSpeculativeHoverKey?: string;
   private firstFrameWait?: AbortController;
   private cuaRunner: CuaRunner | null = null;
   private readonly liveFrameMinIntervalMs: number;
@@ -432,6 +582,7 @@ class GatewaySessionConnection {
     readonly execution?: ExecutionPolicy;
     ws: WebSocket;
     managed?: GatewayServerOptions["managed"];
+    onOperation?: GatewayServerOptions["onOperation"];
     taskStore: TaskCheckpointStore;
     liveFactory: () => LiveModelAdapter;
     cuaFactory: () => CuaModelAdapter;
@@ -447,6 +598,8 @@ class GatewaySessionConnection {
     this.execution = params.execution && { ...params.execution };
     this.ws = params.ws;
     this.managed = params.managed;
+    const record = params.onOperation;
+    this.onOperation = record && (event => record({ requestId: event.turn, ...event }));
     this.taskStore = params.taskStore;
     this.createCuaAdapter = params.cuaFactory;
     this.requireGeminiApiKey = params.requireGeminiApiKey;
@@ -472,6 +625,7 @@ class GatewaySessionConnection {
     if (!this.cuaRunner) {
       this.cuaRunner = new CuaRunner({
         execution: this.execution,
+        confirmActions: !this.managed,
         adapter: this.cuaAdapter,
         fence: this.fence,
         taskStore: this.taskStore,
@@ -503,6 +657,8 @@ class GatewaySessionConnection {
             intent,
             userConfirmed,
             requiredBundleId,
+            documentCheck,
+            onDispatched,
             signal,
           }) =>
             await this.dispatchActionAndAwaitResult({
@@ -517,6 +673,8 @@ class GatewaySessionConnection {
               intent,
               userConfirmed,
               requiredBundleId,
+              documentCheck,
+              onDispatched,
               signal,
             }),
           dispatchConfirmAndAwaitDecision: async ({
@@ -560,6 +718,12 @@ class GatewaySessionConnection {
     this.closed = true;
     for (const check of this.liveFrameChecks) check();
     this.firstFrameWait?.abort();
+    this.liveTurn?.controller?.abort();
+    this.liveTurn?.resumeDependent?.(false);
+    this.speculativeHoverController?.abort();
+    this.earlyClauseTurn?.controller?.abort();
+    this.actionRequest?.check?.abort("teardown");
+    this.fieldRequest?.check?.abort("teardown");
 
     for (const [, toolEntry] of this.activeToolCalls) {
       toolEntry.controller.abort("teardown" satisfies CuaAbortReason);
@@ -595,6 +759,25 @@ class GatewaySessionConnection {
     const timing = new ExecutionTiming(this.execution.timing, route);
     timing.mark(stage);
     return timing;
+  }
+
+  private beginInput(source: "text" | "speech"): void {
+    this.inputTurn++;
+    this.completedAuxiliary.clear();
+    if (!this.pendingAnswer?.late || source === "text") this.pendingAnswer = undefined;
+    this.speechPending = source === "speech";
+    this.onOperation?.({ stage: "input", turn: this.inputTurn, source });
+  }
+
+  // Live can finish speaking before it dispatches a tool or finishes recognizing the user.
+  // Desktop actions have their own receipts. Only surface a separate answer for questions.
+  private finishLiveAnswer(): void {
+    if (this.speechPending) return;
+    const text = this.pendingAnswer?.text;
+    this.pendingAnswer = undefined;
+    if (text && this.liveTurn && !this.liveTurn.result && !this.actionRequest && !this.fieldRequest) {
+      this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text });
+    }
   }
 
   private pushTrace(entry: Record<string, unknown>): void {
@@ -652,16 +835,123 @@ class GatewaySessionConnection {
     return action;
   }
 
-  private beginAutomation(goal: string): () => void {
+  private turnKey(text: string, action = this.routeInstant(text)): string {
+    if (action) return JSON.stringify(action);
+    const goal = text.trim().replace(/[，。！？,.!?\s]+$/u, "");
+    const url = /^(?:(?:请)?(?:帮我)?(?:打开|访问|前往) *(?:网址|链接)? *|(?:please )?(?:open|visit|go to) +)?(https?:\/\/\S+)$/i.exec(goal);
+    return url?.[1] ?? goal.toLowerCase();
+  }
+
+  private clearTurn(stopped = false, continuing?: LiveTurn): void {
+    if (stopped && (this.activeAutomationToken || this.liveTurn?.controller || this.liveTurn?.progress?.paused ||
+        this.earlyClauseTurn || this.liveInputHeld)) {
+      this.finishAutomation({ kind: "info", text: "已停止" });
+    } else if (this.liveTurn !== continuing) {
+      this.liveTurn?.finishOpen?.();
+    }
+    if (this.interimText) {
+      this.interruptedTurn = { key: this.turnKey(this.interimText), goal: this.interimText, toolFirst: false };
+    } else if (this.liveTurn) {
+      const interrupted = !this.liveTurn.result || this.liveTurn.controller || this.earlyClauseTurn ||
+        this.activeAutomationPromise === this.liveTurn.result;
+      const { key, goal, toolFirst } = this.liveTurn;
+      this.interruptedTurn = interrupted ? { key, goal, toolFirst } : undefined;
+    }
+    this.interimText = undefined;
+    this.interimReference = undefined;
+    this.liveTurn?.controller?.abort();
+    this.liveTurn?.resumeDependent?.(false);
+    this.liveTurn = undefined;
+    this.earlyClauseTurn = undefined;
+    this.pendingContinuationSteering = undefined;
+    this.instantRouter.clearLast();
+  }
+
+  private interrupted(key: string, tool = false): boolean {
+    const old = this.interruptedTurn;
+    if (!old || this.interimText || this.liveTurn?.key === key) return false;
+    // A fresh tool-only invocation can follow a cancelled stream without a speech transcript.
+    if (tool && old.toolFirst && !this.liveTurn) return false;
+    return old.key === key || this.turnKey(old.goal) === key;
+  }
+
+  private continuesTurn(text: string): boolean {
+    const first = this.earlyClauseTurn && extractCompletedLeadingClause(text)?.firstClause;
+    return isContinuationSpeech(text) || !!first && this.turnKey(first) === this.earlyClauseTurn?.key;
+  }
+
+  private uncertainRepeat(text: string, key: string): boolean {
+    return this.liveTurn?.progress?.paused === "uncertain" &&
+      (this.liveTurn.key === key || isBareContinuation(text) || /^(?:再来一次|again|more)[。.!！]?$/i.test(text.trim()));
+  }
+
+  private newTurn(goal: string, key: string, toolFirst = false, prior?: LiveTurn): LiveTurn {
+    // The interim speech belongs to the incoming turn, not the task being replaced.
+    const leadingKey = prior === this.earlyClauseTurn ? prior?.key : undefined;
+    this.interimText = undefined;
+    this.clearTurn(false, prior);
+    if (this.activeAutomationPromise) this.onOperation?.({ stage: "cancel", turn: this.automationTurn, reason: "superseded" });
+    this.cuaRunner?.abortActive("superseded");
+    const openedApp = prior?.openedApp ?? prior?.progress?.openedApp;
+    const openedUrl = prior?.browser !== undefined;
+    return this.liveTurn = { inputTurn: this.inputTurn, key, goal, toolFirst, leadingKey,
+      ...(openedApp || openedUrl ? { progress: { goal, openedApp, openedUrl } } : {}) };
+  }
+
+  private async canContinue(prior: LiveTurn, signal: AbortSignal, callId?: string): Promise<boolean> {
+    this.pendingContinuationSteering = undefined;
+    const result = await prior.result;
+    if (this.liveTurn !== prior) return false;
+    if (signal.aborted || result?.status !== "ok") {
+      if (prior.earlyReceipt) this.finishEarlyClause(prior);
+      return false;
+    }
+    // A waiting acknowledgement has already released the Live tool. Retain just one dependent request across a pause.
+    if (prior.progress?.paused && (!callId || !this.activeToolCalls.has(callId))) {
+      prior.resumeDependent?.(false);
+      const resumed = await new Promise<boolean>(resolve => { prior.resumeDependent = resolve; });
+      return resumed && this.canContinue(prior, signal, callId);
+    }
+    const app = prior.openedApp && localizedApplications.get(prior.openedApp);
+    const frame = this.fence.latestFrame();
+    if (app && frame && (frame.isPeekingDisplay || frame.frontmostBundleId?.toLowerCase() !== app.bundleId.toLowerCase())) {
+      // Only a dependent operation needs the launched window. A standalone open ends immediately.
+      const revision = this.fence.getLatestNackRevision();
+      const target = await this.afterToolFrame(frame, signal, app.bundleId);
+      if (this.liveTurn !== prior) return false;
+      if (signal.aborted || !target || revision !== this.fence.getLatestNackRevision()) {
+        this.finishEarlyClause(prior);
+        return false;
+      }
+    }
+    return !prior.progress || prior.progress.completed === true;
+  }
+
+  private finishEarlyClause(turn: LiveTurn, standalone = false): void {
+    this.earlyClauseTurn = undefined;
+    this.pendingContinuationSteering = undefined;
+    const receipt = turn.earlyReceipt;
+    if (receipt) {
+      this.finishAutomation(!standalone && receipt.kind === "success" ? { ...receipt, kind: "info" } : receipt);
+      turn.earlyReceipt = undefined;
+    }
+  }
+
+  private finishAutomation(receipt?: TaskReceipt): void {
+    this.activeAutomationToken = null;
+    this.activeAutomationGoal = undefined;
+    this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus, receipt });
+  }
+
+  private beginAutomation(goal: string): (receipt?: TaskReceipt) => void {
     const token = Symbol(goal);
+    const turn = this.liveTurn;
     this.activeAutomationToken = token;
     this.activeAutomationGoal = goal;
     this.sendEnvelope({ type: "session.status", interactionStatus: "IN_PROGRESS", activeTask: goal });
-    return () => {
+    return (receipt) => {
       if (this.activeAutomationToken !== token) return;
-      this.activeAutomationToken = null;
-      this.activeAutomationGoal = undefined;
-      this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus });
+      this.finishAutomation(this.liveTurn === turn ? receipt : undefined);
     };
   }
 
@@ -670,92 +960,678 @@ class GatewaySessionConnection {
     this.fieldRequest = text && isFieldEntryRequest(text) ? { text } : undefined;
   }
 
+  private auxiliarySatisfied(text: string): boolean {
+    const goal = text.replace(/^(?:请|帮我|你|麻烦|替我|please\s+)*\s*/iu, "").replace(/[。.!！\s]+$/u, "");
+    if (this.completedAuxiliary.has("preferences") && /^(?:(?:保存|记住)(?:我的)?偏好(?:设置)?|save (?:my )?preferences)$/i.test(goal)) return true;
+    return this.completedAuxiliary.has("activate") && /^(?:(?:创建|新建)(?:一个)?任务(?:[，,\s]*(?:标题为|名为|叫)[^，,。；;]+)?|create (?:a )?task)$/i.test(goal);
+  }
+
+  private trackActionRequest(text?: string): void {
+    if (!text || !this.pendingContinuationSteering) this.actionRequest?.check?.abort("superseded");
+    const disposition = text && !isFieldEntryRequest(text) && resolveInputDisposition(text);
+    this.actionRequest = text && (disposition === "act" || disposition === "clarify") && !this.auxiliarySatisfied(text)
+      ? { text, clarify: disposition === "clarify" } : undefined;
+  }
+
+  private checkMissedRequest(completedWithoutTools?: boolean): boolean {
+    const request = this.fieldRequest ?? this.actionRequest;
+    const toolsBusy = [...this.activeToolCalls.values()].some(entry => entry.inputTurn === this.inputTurn &&
+      (!entry.desktopTask || entry.desktopTask === this.liveTurn));
+    if (completedWithoutTools && request && !request.check && this.inspectedTurn === this.inputTurn && toolsBusy) {
+      request.waitingForTools = true;
+      return true;
+    }
+    // newTurn has already aborted a replaced run, even if its promise has not settled yet.
+    const available = !toolsBusy && (!this.activeAutomationToken ||
+      (this.activeAutomationPromise && this.automationTurn !== this.inputTurn && !this.liveTurn?.result));
+    if (this.fieldRequest && !this.fieldRequest.check) {
+      if (completedWithoutTools && available) {
+        this.trackActionRequest();
+        void this.checkMissedFieldRequest(this.fieldRequest);
+        return true;
+      }
+      this.trackFieldRequest();
+    }
+    if (this.actionRequest && !this.actionRequest.check) {
+      if (completedWithoutTools && (this.pendingContinuationSteering || available)) {
+        if (this.actionRequest.clarify) {
+          this.actionRequest = undefined;
+          this.onOperation?.({ stage: "task.input", turn: this.inputTurn, status: "clarify" });
+          this.finishAutomation({ kind: "info", text: "请说明要操作的对象和希望得到的结果" });
+        } else {
+          void this.checkMissedActionRequest(this.actionRequest);
+        }
+        return true;
+      }
+      this.trackActionRequest();
+    }
+    return false;
+  }
+
+  private async checkMissedActionRequest(request: FieldRequest, extending?: LiveTurn): Promise<void> {
+    const check = new AbortController();
+    request.check = check;
+    const prior = extending ?? this.pendingContinuationSteering;
+    if (prior) {
+      if (!await this.canContinue(prior, check.signal)) {
+        if (this.actionRequest === request) this.actionRequest = undefined;
+        return;
+      }
+      if (extending) {
+        this.earlyClauseTurn = undefined;
+        const progress: DesktopTaskProgress = extending.progress ??= {
+          goal: request.text, openedApp: extending.openedApp, openedUrl: extending.browser !== undefined,
+        };
+        extending.goal = progress.goal = request.text;
+        progress.completed = false;
+        progress.currentStep = extractCompletedLeadingClause(request.text)?.remainder;
+        progress.stepLimit = remainingSteps(executionStepLimit(request.text), extending.rounds ?? 0);
+        if (progress.stepLimit !== undefined && progress.stepLimit <= 0) {
+          progress.paused = "step_limit";
+          this.finishAutomation({ kind: "paused", text: "已达指定步数上限" });
+          return;
+        }
+      } else this.newTurn(request.text, this.turnKey(request.text), false, prior);
+    } else if (this.liveTurn?.goal !== request.text) {
+      this.newTurn(request.text, this.turnKey(request.text));
+    }
+    try {
+      await this.runDesktopTask(undefined, {
+        goal: request.text,
+        allowPointerRecovery: this.execution?.recoverPointer,
+        signal: check.signal,
+      });
+    } finally {
+      if (this.actionRequest === request) this.actionRequest = undefined;
+    }
+  }
+
   private async checkMissedFieldRequest(request: FieldRequest): Promise<void> {
     const check = new AbortController();
     request.check = check;
-    const finish = this.beginAutomation(request.text);
     try {
+      if (this.liveTurn?.goal !== request.text) this.newTurn(request.text, this.turnKey(request.text));
       const goal = "Check the current field first. If the target is unclear or the requested text is already present, do nothing. " +
         "Otherwise enter only the requested text with press_enter=false and leave the field in edit mode. User request: " + request.text;
-      const outcome = await this.runDesktopTask(crypto.randomUUID(), {
+      const outcome = await this.runDesktopTask(undefined, {
         goal, signal: check.signal, afterFrameId: this.fence.latestFrame()?.frameId ?? 0,
       });
-      if (!check.signal.aborted && outcome.status !== "ok") {
+      if (!check.signal.aborted && !this.liveTurn?.progress?.paused && outcome.status !== "ok") {
         this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
       }
     } finally {
       if (this.fieldRequest === request) this.fieldRequest = undefined;
-      finish();
     }
   }
 
-  private async runDesktopTask(callId: string, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming) {
+  private async runDesktopTask(
+    callId: string | undefined, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming,
+    route?: ReturnType<typeof documentRoute>,
+  ) {
+    const inputTurn = this.automationTurn = this.inputTurn;
+    const source = params.afterFrameId !== undefined ? "field_check" : callId ? "live" : "action_check";
+    callId ??= crypto.randomUUID();
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
-    const outcome = await this.ensureCuaRunner().runner.run(params, timing);
-    this.pushTrace({
-      kind: "automation.result", callId, status: outcome.status,
-      stepsExecuted: outcome.stepsExecuted, skippedStaleCount: outcome.skippedStaleCount,
-      reason: outcome.reason,
+    const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
+    turn.waitState = undefined;
+    const finish = this.beginAutomation(turn.goal);
+    const run = { requestId: inputTurn, runId: ++this.runSequence, round: 0 };
+    turn.runId = run.runId;
+    if (source !== "live") turn.recoveredInput = inputTurn;
+    let receipt: TaskReceipt | undefined;
+    const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
+    if (!turn.result && !turn.toolFirst) {
+      progress.stepLimit = executionStepLimit(turn.goal);
+      if (progress.stepLimit !== undefined) turn.joinedInput = inputTurn;
+    }
+    if (source === "action_check" && !progress.work) route = documentRoute(params.goal);
+    if (route) {
+      progress.work = createDocumentWork(route.delivery);
+      if (turn.toolFirst) progress.work.awaitingInput = true;
+      progress.goal = params.goal;
+      turn.joinedInput = inputTurn;
+    }
+    this.onOperation?.({
+      stage: "automation.start", turn: inputTurn, ...run, source, status: progress.work ? "document" : "ordinary",
+      reason: route?.basis ?? (turn.result ? "resume" : "none"),
     });
-    return outcome;
+    const reference = this.currentReference();
+    const initialWork = progress.work;
+    // Live can acknowledge the first wait while the same desktop task keeps its promise and token.
+    let acknowledgeWait: (() => void) | undefined;
+    const armWait = () => {
+      turn.waitNotice = new Promise<void>(resolve => { acknowledgeWait = resolve; });
+    };
+    if (this.supervisor.supportsTaskWait) armWait();
+    const execute = (maxSteps = params.maxSteps) => this.executionContext.run(run, () => this.ensureCuaRunner().runner.run({
+      onTaskWait: phase => {
+        if (turn.waitState === "disconnected") {
+          this.activeToolCalls.delete(callId);
+          return false;
+        }
+        if (!acknowledgeWait && (source === "live" ||
+            [...this.activeToolCalls.values()].some(entry => entry.desktopTask === turn && !entry.cancelledByServer))) return false;
+        if (phase === "waiting") {
+          turn.waitState = "waiting";
+          if (this.inputTurn === inputTurn) turn.joinedInput = inputTurn;
+          acknowledgeWait?.();
+        } else {
+          this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "仍在等待界面变化" });
+        }
+        return true;
+      },
+      onModelRequest: () => {
+        if (turn.waitState === "waiting") {
+          turn.waitState = "resumed";
+          if (acknowledgeWait) armWait();
+        }
+        turn.rounds = ++run.round;
+        this.onOperation?.({ stage: "model.request", turn: inputTurn, ...run });
+      },
+      onOperation: this.onOperation && (event => this.onOperation?.({ ...event, turn: inputTurn, ...run })),
+      ...params, maxSteps, ...(progress.work && { goal: progress.goal }), progress,
+      referenceIsCurrent: () => this.currentReference() === reference,
+    }, timing));
+    const taskPromise = execute().then(async (outcome): Promise<CuaRunOutcome> => {
+      if (turn.pausing && this.liveTurn === turn) {
+        turn.pausing = false;
+        const summary = progress.paused === "uncertain" ? unverifiedAction : "已暂停";
+        return { ...outcome, status: "ok", summary, receipt: { kind: "paused", text: summary } };
+      }
+      if (!progress.work) return outcome;
+      // A late document request changes the runner's inspection and write rules. Drain the old decision first.
+      if (!initialWork && this.liveTurn === turn && !params.signal?.aborted && this.takeoverTurn !== this.inputTurn) {
+        const remaining = remainingSteps(params.maxSteps ?? progress.stepLimit, run.round);
+        if (remaining !== undefined && remaining <= 0) progress.paused ??= "step_limit";
+        if (progress.paused) {
+          const summary = progress.paused === "uncertain" ? unverifiedAction
+            : progress.paused === "step_limit" ? "已达指定步数上限" : "未能核实上一步结果，已停止写入";
+          return { ...outcome, status: "ok", summary, receipt: { kind: "paused", text: summary } };
+        }
+        outcome = await execute(remaining);
+      }
+      if (progress.paused !== "takeover") return outcome;
+      const receipt = outcome.receipt ?? { kind: "paused", text: "已暂停" };
+      return { ...outcome, status: "ok", receipt, summary: receipt.text };
+    });
+    turn.result = this.activeAutomationPromise = taskPromise;
+    turn.resumeDependent?.(true);
+    turn.resumeDependent = undefined;
+    try {
+      const outcome = await taskPromise;
+      const status = executionStatus(outcome);
+      this.onOperation?.({
+        stage: "automation.result", turn: inputTurn, ...run, step: outcome.stepsExecuted, status, reason: outcome.reason,
+        activeMs: Math.round(progress.activeMs ?? 0), requests: progress.requests ?? 0, retries: progress.retries ?? 0,
+      });
+      if (this.liveTurn === turn && !params.signal?.aborted) {
+        receipt = desktopReceipt(outcome, progress);
+        if (this.managed && !receipt && !progress.lastCommand && outcome.status === "ok" && outcome.summary) {
+          this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
+        }
+        if (!progress.work && outcome.status === "ok" && outcome.stepsExecuted === 1 && progress.completed) {
+          const shortcut = this.routeInstant(turn.goal);
+          if (shortcut?.kind === "hotkey") receipt = undefined;
+          if (shortcut?.kind === "scroll" && progress.scrollDeltaY && shortcut.deltaY * progress.scrollDeltaY > 0) {
+            this.instantRouter.recordSuccess(shortcut);
+            receipt = undefined;
+          }
+        }
+      }
+      this.pushTrace({
+        kind: "automation.result", callId, status,
+        stepsExecuted: outcome.stepsExecuted, skippedStaleCount: outcome.skippedStaleCount,
+        reason: outcome.reason,
+      });
+      return outcome;
+    } finally {
+      if (this.activeAutomationPromise === taskPromise) this.activeAutomationPromise = null;
+      turn.waitNotice = undefined;
+      finish(receipt);
+    }
+  }
+
+  private disconnectTaskWait(): void {
+    const turn = this.liveTurn;
+    turn?.resumeDependent?.(false);
+    if (!turn || turn.result !== this.activeAutomationPromise) return;
+    if (turn.waitState === "waiting" || turn.waitState === "resumed") this.cuaRunner?.abortActive("teardown");
+    turn.waitState = "disconnected";
+  }
+
+  private abortActiveLiveAndCuaTasks(text: string): void {
+    this.onOperation?.({ stage: "cancel", turn: this.inputTurn, reason: correction.test(text) ? "correction" : "stop" });
+    this.speechInvalidated = true;
+    const reason: CuaAbortReason = "tool_cancelled";
+    this.clearTurn(!correction.test(text));
+    this.speculativeHoverController?.abort();
+    this.speculativeHoverController = undefined;
+    this.trackFieldRequest();
+    this.trackActionRequest();
+    this.supervisor.cancelActiveToolCalls(correction.test(text));
+    for (const [, active] of this.activeToolCalls) {
+      active.cancelledByServer = true;
+      active.controller.abort(reason);
+    }
+    this.cuaRunner?.abortActive(reason);
+    if (this.liveInputHeld) {
+      this.liveInputHeld = false;
+      const frame = this.fence.latestFrame()!;
+      void this.dispatchActionAndAwaitResult({
+        action: { kind: "release" }, basisFrameId: frame.frameId,
+        basisCaptureNtpMs: frame.captureNtpMs, displayGeneration: frame.displayGeneration,
+      });
+    }
+  }
+
+  private handleInterimLiveTranscript(text: string, stabilizedText?: string): void {
+    if (isAbortOrCorrectionSpeech(text)) {
+      if (!this.interimAborted) {
+        this.pushTrace({ kind: "speech.abort", text });
+        this.abortActiveLiveAndCuaTasks(text);
+        this.interimAborted = true;
+      }
+      return;
+    }
+    this.interimAborted = false;
+    this.interimText = text;
+    const kind = requestedReference(text);
+    if (kind !== this.interimReference?.kind) this.interimReference = kind && { kind };
+    if (this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+      const turn = this.liveTurn;
+      if (turn?.toolFirst && turn.inputTurn === this.inputTurn && turn.progress) {
+        applyProvisionalStepLimit(turn, text);
+        // A tentative tail cannot authorize the old decision. Ignore an unfinished polite request.
+        const clause = stabilizedText && (extractCompletedLeadingClause(stabilizedText)?.firstClause ?? stabilizedText);
+        if (clause && !turn.progress.lastCommand && isGuidanceOnly(clause.replace(/能不能(?:[帮替给]我?)?\s*$/u, ""))) {
+          turn.interimGuidance = true;
+          if ([...this.pendingCommands.values()].some(entry => entry.preview === "begin" && entry.action.kind === "type")) {
+            this.cuaRunner?.abortActive("superseded");
+          }
+        }
+      }
+      if (isContinuationSpeech(text)) this.pendingContinuationSteering = this.liveTurn;
+      return;
+    }
+
+    if (!stabilizedText) return;
+
+    if (!this.earlyClauseTurn) {
+      const split = extractCompletedLeadingClause(stabilizedText);
+      const action = split ? this.routeInstant(split.firstClause) : undefined;
+      if (action) {
+        const key = JSON.stringify(action);
+        this.pushTrace({ kind: "speech.early_clause", clause: split!.firstClause, actionKind: action.kind });
+        const turn = this.newTurn(text, key);
+        this.earlyClauseTurn = turn;
+        this.startInstant(action, turn);
+        return;
+      }
+    }
+
+    const hint = extractTargetLabelHint(stabilizedText);
+    if (hint && this.pendingCommands.size === 0 && this.pendingConfirms.size === 0) {
+      void this.speculativelyPrePositionCursor(hint);
+    }
+  }
+
+  private async speculativelyPrePositionCursor(hint: string): Promise<void> {
+    const frame = this.latestLiveFrame();
+    if (!frame || this.closed || this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+      return;
+    }
+    const hoverKey = `${frame.frameId}:${hint.toLowerCase()}`;
+    if (this.lastSpeculativeHoverKey === hoverKey) return;
+
+    const { runner } = this.ensureCuaRunner();
+    let snapshot = runner.ax.current(frame);
+    if (!snapshot) {
+      if (this.axSpeculativeInspectFrameId === frame.frameId) return;
+      this.axSpeculativeInspectFrameId = frame.frameId;
+      const controller = new AbortController();
+      this.speculativeHoverController = controller;
+      try {
+        await runner.ax.inspect(this.dispatchActionAndAwaitResult({
+          discardLocal: true,
+          basisFrameId: frame.frameId,
+          basisCaptureNtpMs: frame.captureNtpMs,
+          displayGeneration: frame.displayGeneration,
+          action: { kind: "inspect", localOnly: true },
+          signal: controller.signal,
+        }));
+      } finally {
+        if (this.speculativeHoverController === controller) {
+          this.speculativeHoverController = undefined;
+        }
+      }
+      const currentFrame = this.latestLiveFrame();
+      if (!currentFrame || controller.signal.aborted || this.activeAutomationToken !== null || this.activeToolCalls.size > 0) {
+        return;
+      }
+      snapshot = runner.ax.current(currentFrame);
+    }
+    const targetFrame = this.latestLiveFrame();
+    if (!snapshot || !targetFrame) return;
+
+    const control = SemanticResolver.resolve(hint, snapshot.controls);
+    if (!control) return;
+
+    const point: NormalizedPoint = {
+      x: Math.round((control.bounds.x1 + control.bounds.x2) / 2),
+      y: Math.round((control.bounds.y1 + control.bounds.y2) / 2),
+    };
+    const moveAction: DesktopAction = { kind: "move", point };
+    if (!this.fence.validateDispatch(targetFrame.frameId, targetFrame.displayGeneration, moveAction).allowed) {
+      return;
+    }
+
+    this.lastSpeculativeHoverKey = `${targetFrame.frameId}:${hint.toLowerCase()}`;
+    const controller = new AbortController();
+    this.speculativeHoverController = controller;
+    this.pushTrace({ kind: "speech.speculative_hover", hint, title: control.title, point });
+    try {
+      await this.dispatchActionAndAwaitResult({
+        basisFrameId: targetFrame.frameId,
+        basisCaptureNtpMs: targetFrame.captureNtpMs,
+        displayGeneration: targetFrame.displayGeneration,
+        action: moveAction,
+        intent: `Pre-position pointer on ${control.title}`,
+        signal: controller.signal,
+      });
+    } finally {
+      if (this.speculativeHoverController === controller) {
+        this.speculativeHoverController = undefined;
+      }
+    }
   }
 
   private async handleText(text: string, timing?: ExecutionTiming): Promise<void> {
-    this.cuaRunner?.stopPointerRecovery();
-    this.trackFieldRequest(text);
-    const action = this.routeInstant(text);
-    if (action) {
-      void this.startInstant(action, undefined, timing);
-    } else {
-      this.liveTurn = undefined;
-      await this.supervisor.sendText(text);
+    if (!this.acceptRequest(text, false, timing)) await this.supervisor.sendText(text);
+  }
+
+  private applyFinalStepLimit(turn: LiveTurn, text: string): void {
+    const progress = turn.progress!;
+    const limited = progress.paused === "step_limit" && progress.stepLimit !== undefined;
+    progress.stepLimit = remainingSteps(executionStepLimit(text), limited ? turn.rounds ?? 0 : 0);
+    if (progress.stepLimit !== undefined || limited) turn.joinedInput = this.inputTurn;
+    // The tool may have already stopped at its provisional limit before its transcript arrived.
+    if (limited && (progress.stepLimit === undefined || progress.stepLimit > 0) &&
+        isDesktopActionRequest(text) && requiresGoalVerification(text)) {
+      void this.checkMissedActionRequest({ text: turn.goal });
     }
   }
 
-  private handleLiveTranscript(text: string): void {
-    const timing = this.startTiming("transcriptFinal");
-    this.trackFieldRequest(text);
-    const action = this.routeInstant(text);
-    const key = JSON.stringify(action);
-    if (this.liveTurn?.toolFirst && this.liveTurn.key === key) {
-      this.liveTurn.toolFirst = false;
+  private handleLiveTranscript(text: string, afterDesktopTool?: boolean): void {
+    this.lastSpeculativeHoverKey = undefined;
+    const turn = this.liveTurn;
+    const sameInput = turn?.inputTurn === this.inputTurn && this.takeoverTurn !== this.inputTurn;
+    const split = sameInput && turn.toolFirst && extractCompletedLeadingClause(text);
+    const leading = split && this.turnKey(split.firstClause);
+    // Qwen marks a late transcript after automation. An open-only tool can also precede its own clause.
+    if ((afterDesktopTool || sameInput && turn.progress?.work?.awaitingInput ||
+        leading && (leading === turn.key || leading === turn.leadingKey)) && !isAbortOrCorrectionSpeech(text)) {
+      if (!sameInput) return;
+      if (isGuidanceOnly(text) || ambiguousStepLimit.test(text)) {
+        this.acceptRequest(text, true);
+        return;
+      }
+      this.interimText = undefined;
+      this.interimReference = undefined;
+      if (turn.toolFirst && turn.progress && !turn.progress.work) {
+        if ((turn.result === this.activeAutomationPromise || turn.progress.paused) && classifyTaskInterjection(text)) {
+          turn.toolFirst = false;
+          this.acceptRequest(text, true);
+          return;
+        }
+        // A tail on its own depends on the first action's receipt.
+        if (isContinuationSpeech(text) && isDesktopActionRequest(text) && !text.includes(turn.goal)) {
+          turn.toolFirst = false;
+          turn.joinedInput = this.inputTurn;
+          void this.checkMissedActionRequest({ text }, turn);
+          return;
+        }
+      }
+      if (turn === this.earlyClauseTurn && turn.hasDependentTool) {
+        turn.goal = text;
+        turn.toolFirst = false;
+      } else if (turn.toolFirst || turn === this.earlyClauseTurn) {
+        const previous = turn.goal;
+        turn.toolFirst = false;
+        turn.goal = text;
+        turn.joinedInput = this.inputTurn;
+        const progress = turn.progress;
+        if (progress) {
+          progress.goal = text;
+          if (progress.work) delete progress.work.awaitingInput;
+          else {
+            const route = documentRoute(text);
+            if (route && turn.result === this.activeAutomationPromise) {
+              progress.work = createDocumentWork(route.delivery);
+              if ([...this.pendingCommands.values()].some(entry => isMutatingAction(entry.action))) {
+                progress.paused = progress.submitted ? "uncertain" : "document_check";
+              }
+              this.cuaRunner?.abortActive("superseded");
+            } else if (previous !== text) progress.currentStep = previous;
+          }
+          this.applyFinalStepLimit(turn, text);
+          if (previous !== text) this.cuaRunner?.interruptWait();
+        }
+        if ((!progress || progress.completed && !progress.work) && (previous !== text || turn === this.earlyClauseTurn) &&
+            isDesktopActionRequest(text) && requiresGoalVerification(text)) {
+          if (turn.controller) this.earlyClauseTurn = turn;
+          void this.checkMissedActionRequest({ text }, turn);
+        } else if (turn === this.earlyClauseTurn) this.finishEarlyClause(turn, true);
+      }
       return;
     }
-    const controller = action?.kind === "authorize_open" ? new AbortController() : undefined;
-    this.liveTurn = action && { key, toolFirst: false, controller, result: this.startInstant(action, controller?.signal, timing) };
+    this.acceptRequest(text, true, this.startTiming("transcriptFinal"));
+  }
+
+  private acceptRequest(text: string, speech: boolean, timing?: ExecutionTiming): boolean {
+    const alreadyAborted = speech && this.interimAborted;
+    this.interimAborted = false;
+    if (isAbortOrCorrectionSpeech(text)) {
+      if (!alreadyAborted) this.abortActiveLiveAndCuaTasks(text);
+      const replacement = correction.exec(text);
+      if (!replacement?.[1] || this.liveTurn) return !replacement;
+      text = replacement[1];
+    }
+    const action = this.routeInstant(text);
+    const key = this.turnKey(text, action);
+    if (ambiguousStepLimit.test(text) && isDesktopActionRequest(text)) {
+      const next = this.newTurn(text, key);
+      this.trackFieldRequest();
+      this.trackActionRequest();
+      const detail = "请确认限制的是执行轮数还是处理的项目数量";
+      next.joinedInput = this.inputTurn;
+      next.result = Promise.resolve({ status: "skipped_stale", detail });
+      this.finishAutomation({ kind: "info", text: detail });
+      return true;
+    }
+    const kind = requestedReference(text);
+    const incoming = speech && this.interimReference?.kind === kind ? this.interimReference : undefined;
+    this.interimReference = undefined;
+    this.interimText = undefined;
+    const turn = this.liveTurn;
+    const resume = isBareContinuation(text);
+    if (!resume && turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
+      const progress = turn.progress;
+      if (progress && /^(?:暂停(?:一下)?|pause)[。！!.]?$/iu.test(text.trim())) {
+        this.pendingContinuationSteering = undefined;
+        turn.joinedInput = this.inputTurn;
+        if (turn.result === this.activeAutomationPromise) {
+          turn.pausing = true;
+          progress.paused = progress.submitted ? "uncertain" : "takeover";
+          this.cuaRunner?.abortActive("tool_cancelled");
+        }
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId, status: "pause" });
+        return true;
+      }
+      const work = progress?.work;
+      const input = classifyTaskInterjection(text);
+      if (input === "ack" || (input === "steer" && progress)) {
+        if (work || input === "steer") this.pendingContinuationSteering = undefined;
+        if (input === "steer" && progress && (text !== turn.lastSteering || !progress.steering && !this.cuaRunner?.isWaiting)) {
+          if (work) reviseDocumentWork(work, text);
+          turn.lastSteering = text;
+          progress.steering = progress.steering ? [progress.steering, text].join("\n") : text;
+          this.cuaRunner?.interruptWait();
+        }
+        turn.joinedInput = this.inputTurn;
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId, status: input });
+        return true;
+      }
+    }
+    if (turn && (!turn.toolFirst || turn.key !== key || turn.reference !== incoming)) turn.reference = undefined;
+    if (resume || this.uncertainRepeat(text, key)) {
+      this.supervisor.touchActivity();
+      if (turn?.pausing) {
+        const inputTurn = turn.joinedInput = this.inputTurn;
+        void turn.result!.then(() => {
+          if (this.liveTurn === turn && this.inputTurn === inputTurn) this.acceptRequest(text, speech, timing);
+        });
+        return true;
+      }
+      if (resume && turn?.result) {
+        if (turn.progress?.work) this.pendingContinuationSteering = undefined;
+        turn.joinedInput = this.inputTurn;
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId,
+          status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
+      }
+      if (turn?.progress?.paused === "uncertain" && !(resume && turn.progress.work?.pending?.kind === "write")) {
+        this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: unverifiedAction });
+      } else if (turn?.progress?.paused && !this.activeAutomationPromise) {
+        delete turn.progress.stepLimit;
+        void this.checkMissedActionRequest({ text: turn.goal });
+      } else if (action && !this.activeAutomationPromise && !this.activeToolCalls.size) {
+        this.startInstant(action, this.newTurn(text, key), timing);
+      }
+      return true;
+    }
+    if (speech && turn?.key === key && (turn.toolFirst || turn === this.earlyClauseTurn)) {
+      turn.toolFirst = false;
+      if (turn.progress && turn.inputTurn === this.inputTurn && this.takeoverTurn !== this.inputTurn) this.applyFinalStepLimit(turn, text);
+      if (turn === this.earlyClauseTurn) this.finishEarlyClause(turn, true);
+      return true;
+    }
+    this.speculativeHoverController?.abort();
+    if (!action && turn?.result && this.continuesTurn(text)) {
+      if (turn === this.earlyClauseTurn) turn.goal = text;
+      this.pendingContinuationSteering = turn;
+      this.trackActionRequest(text);
+      return false;
+    }
+
+    const next = this.newTurn(text, key);
+    next.reference = incoming ?? (kind && { kind });
+    this.trackFieldRequest(text);
+    this.trackActionRequest(action ? undefined : text);
+    if (!action) return false;
+    // Local text shortcuts skip Live.sendText, which normally retires the prior response.
+    if (!speech) this.supervisor.cancelActiveToolCalls();
+    this.startInstant(action, next, timing);
+    return true;
+  }
+
+  private currentInstruction(): string | undefined {
+    if (this.speechPending) return this.interimText ?? this.earlyClauseTurn?.goal;
+    const turn = this.liveTurn;
+    return turn && !turn.toolFirst && (!turn.result || turn === this.earlyClauseTurn) ? turn.goal : undefined;
   }
 
   // A Live tool and its input transcription can arrive in either order.
-  private matchLiveTool(call: LiveToolCall, signal: AbortSignal, timing?: ExecutionTiming): Promise<InstantResult> | undefined {
+  private matchLiveTool(call: LiveToolCall, signal: AbortSignal, document: boolean, timing?: ExecutionTiming): Promise<InstantResult> | undefined {
+    const url = call.name === "open_application_or_url" && typeof call.args.url === "string" && call.args.url.trim();
     const text = call.name === "run_desktop_automation" ? call.args.goal
-      : call.name === "open_application_or_url" && !call.args.url && typeof call.args.appName === "string"
-        ? `open ${call.args.appName}` : undefined;
+      : url || (call.name === "open_application_or_url" && !call.args.url && typeof call.args.appName === "string"
+        ? `open ${call.args.appName}` : undefined);
     if (typeof text !== "string") return;
-    const action = this.routeInstant(text);
-    if (!action) return;
-    const key = JSON.stringify(action);
-    if (this.liveTurn?.key === key) {
-      const { controller, result } = this.liveTurn;
+    const action = url ? undefined : this.routeInstant(text);
+    const key = this.turnKey(text, action);
+    const turn = this.liveTurn;
+    // A timed-out Qwen transcript can still turn this tool into an acknowledgement or correction.
+    if (this.speechPending && turn?.result && (turn.waitNotice && this.cuaRunner?.isWaiting ||
+        turn.inputTurn !== this.inputTurn && (turn.result === this.activeAutomationPromise || turn.progress?.paused) &&
+        (!this.interimText || classifyTaskInterjection(this.interimText)))) turn.joinedInput = this.inputTurn;
+    // A Live echo of this input must share the original task, even with a paraphrased goal.
+    const joined = turn?.joinedInput === this.inputTurn;
+    if (this.uncertainRepeat(text, key) || (joined && turn.progress?.paused === "uncertain")) {
+      return Promise.resolve({ status: "skipped_stale", detail: unverifiedAction });
+    }
+    if (joined) return turn.result;
+    // A rejected, interrupted or stale tool-only attempt may be retried even before IDLE.
+    if (turn?.key === key && turn.result && !(document && turn === this.earlyClauseTurn) && (!url || turn.browser === (call.args.appName ?? "")) &&
+        (!turn.toolFirst || turn.controller || this.activeAutomationPromise === turn.result ||
+          !turn.ended && (!turn.progress || turn.progress.completed))) {
+      const { controller } = turn;
       if (controller) signal.addEventListener("abort", () => controller.abort(), { once: true });
+      return turn.result;
+    }
+    if (isBareContinuation(text)) {
+      this.acceptRequest(text, true, timing);
+      return this.liveTurn?.result ?? Promise.resolve({ status: "cancelled_by_user" });
+    }
+    if (this.interrupted(key, true)) {
+      return Promise.resolve({ status: "cancelled_by_user" });
+    }
+    if (url) return;
+    if (document) {
+      if (turn && turn === this.earlyClauseTurn) this.pendingContinuationSteering = turn;
+      return;
+    }
+    if (!action && turn?.result && this.continuesTurn(text)) this.pendingContinuationSteering = turn;
+    if (this.pendingContinuationSteering) return;
+    if (action?.kind === "authorize_open") {
+      const next = this.openTurn(text, key);
+      const result = this.startInstant(action, next, timing);
+      const controller = next.controller!;
+      signal.addEventListener("abort", () => controller.abort(), { once: true });
       return result;
     }
-    const result = action.kind === "authorize_open" ? this.startInstant(action, signal, timing) : undefined;
-    this.liveTurn = { key, toolFirst: true, result };
-    return result;
   }
 
-  private startInstant(action: InstantAction, signal?: AbortSignal, timing?: ExecutionTiming): Promise<InstantResult> {
+  private openTurn(text: string, key: string, prior?: LiveTurn): LiveTurn {
+    const turn = this.liveTurn;
+    if (!prior && turn?.key === key && !turn.ended) return turn;
+    // Live can split one complete request into an open and a dependent automation.
+    const goal = this.interimText ?? (!turn?.result ? turn?.goal : undefined);
+    const first = goal && extractCompletedLeadingClause(goal)?.firstClause;
+    if ((!first || this.turnKey(first) !== key) && !(goal && isDocumentRequest(goal))) {
+      return this.newTurn(text, key, true, prior);
+    }
+    const next = this.interimText ? this.newTurn(this.interimText, key, true) : turn!;
+    next.key = key;
+    return this.earlyClauseTurn = this.pendingContinuationSteering = next;
+  }
+
+  private finishInstant(turn: LiveTurn, result: InstantResult, receipt = openReceipt(result)): void {
+    if (result.status !== "ok") turn.ended = true;
+    if (turn === this.earlyClauseTurn) turn.earlyReceipt = receipt;
+    else if (turn.finishOpen) turn.finishOpen(receipt);
+    else this.finishAutomation(receipt);
+  }
+
+  private startInstant(action: InstantAction, turn: LiveTurn, timing?: ExecutionTiming): Promise<InstantResult> {
     this.supervisor.touchActivity();
-    if (this.activeAutomationToken) this.cuaRunner?.abortActive("superseded");
-    return this.executeInstant(action, signal, timing).then(result => {
+    const controller = turn.controller = new AbortController();
+    if (action.kind === "authorize_open") turn.finishOpen = this.beginAutomation(turn.goal);
+    return turn.result = this.executeInstant(action, controller.signal, timing).then(result => {
+      turn.controller = undefined;
+      if (controller.signal.aborted || this.liveTurn !== turn) {
+        turn.finishOpen?.();
+        return { status: "cancelled_by_user" } as const;
+      }
       if (result.status === "ok") {
-        this.instantRouter.recordSuccess(action);
+        if (action.kind === "authorize_open") turn.openedApp = action.appName;
+        if (turn !== this.earlyClauseTurn) this.instantRouter.recordSuccess(action);
       } else {
         this.sendEnvelope({
           type: "voice.transcript", role: "assistant", final: true,
           text: result.detail || result.status,
         });
       }
+      if (action.kind === "authorize_open") this.finishInstant(turn, result);
+      else if (result.status !== "ok") this.finishInstant(turn, result, { kind: "error", text: "操作未完成" });
       return result;
     });
   }
@@ -1000,14 +1876,21 @@ class GatewaySessionConnection {
       }
 
       case "input.text": {
+        this.beginInput("text");
+        this.speechInvalidated = true;
         const routine = parseRoutineCommand(msg.text);
         const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
         if (routine) {
+          this.supervisor.cancelActiveToolCalls();
           this.trackFieldRequest();
-          this.liveTurn = undefined;
+          this.trackActionRequest();
+          this.clearTurn();
           this.supervisor.touchActivity();
           const finish = this.beginAutomation(routine.goal ? "Save routine" : "Run routine");
-          const outcome = await this.ensureCuaRunner().runner.run({ goal: routine.goal ?? "", routine }, timing).finally(finish);
+          const outcome = await this.ensureCuaRunner().runner.run({ goal: routine.goal ?? "", routine }, timing);
+          finish(outcome.status === "ok"
+            ? { kind: "success", text: routine.goal ? "流程已保存" : "流程已完成" }
+            : { kind: "error", text: routine.goal ? "流程保存失败" : "流程执行失败" });
           this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
           break;
         }
@@ -1020,7 +1903,26 @@ class GatewaySessionConnection {
       }
 
       case "input.nack": {
-        this.trackFieldRequest();
+        if (msg.scope === "escape" || (this.takeoverTurn !== this.inputTurn &&
+            (this.activeAutomationToken || this.pendingCommands.size || this.activeToolCalls.size ||
+             this.actionRequest || this.fieldRequest || this.speechPending ||
+             this.liveTurn?.toolFirst && this.liveTurn.inputTurn === this.inputTurn))) {
+          this.takeoverTurn = this.inputTurn;
+          this.onOperation?.({ stage: "cancel", turn: this.inputTurn, reason: msg.scope });
+        }
+        this.speechInvalidated = true;
+        this.liveInputHeld = false;
+        if (msg.scope === "escape") {
+          this.clearTurn(true);
+          this.supervisor.cancelActiveToolCalls();
+        }
+        this.pendingContinuationSteering = undefined;
+        this.earlyClauseTurn?.finishOpen?.();
+        this.earlyClauseTurn?.controller?.abort();
+        this.earlyClauseTurn = undefined;
+        this.speculativeHoverController?.abort();
+        if (msg.scope === "escape" || !this.fieldRequest?.check || !this.liveTurn?.progress?.target) this.trackFieldRequest();
+        if (msg.scope === "escape" || !this.actionRequest?.check) this.trackActionRequest();
         this.supervisor.touchActivity();
         this.firstFrameWait?.abort();
         this.firstFrameWait = undefined;
@@ -1064,6 +1966,11 @@ class GatewaySessionConnection {
           }
           this.pendingCommands.delete(msg.commandId);
           clearTimeout(pending.timer);
+          if (pending.action.kind === "inspect" && !pending.action.includeUserReference) {
+            // Older clients appended selected text to every changed tree.
+            if (msg.axSnapshot) msg.axSnapshot = msg.axSnapshot.split("\nSelected text: ```\n", 1)[0];
+            delete msg.userPoint;
+          }
           pending.resolve(msg);
         }
         for (const [confirmId, confirmEntry] of this.pendingConfirms) {
@@ -1175,17 +2082,17 @@ class GatewaySessionConnection {
     return frame && frame.frameId >= this.fence.getMinimumValidFrameId() ? frame : null;
   }
 
-  private afterToolFrame(basis: LiveFrameBasis, signal: AbortSignal): Promise<RecordedFrame | null> {
+  private afterToolFrame(basis: LiveFrameBasis, signal: AbortSignal, bundleId?: string): Promise<RecordedFrame | null> {
     // Client and gateway share the Mac clock. A host-only tool has no client completion timestamp.
     const action = this.lastAction;
     const after = action && action.completedAtNtpMs > basis.captureNtpMs
-      ? action : { frameId: basis.frameId, completedAtNtpMs: Date.now() };
+      ? action : { frameId: basis.frameId, completedAtNtpMs: bundleId ? basis.captureNtpMs : Date.now() };
     return new Promise(resolve => {
       const stop = AbortSignal.any([signal, AbortSignal.timeout(this.cuaFreshFrameTimeoutMs ?? 1000)]);
       const check = () => {
         const invalid = this.closed || stop.aborted || this.fence.getCurrentDisplayGeneration() !== basis.displayGeneration;
         const frame = invalid ? null : this.latestLiveFrame(after);
-        if (!invalid && !frame) return;
+        if (!invalid && (!frame || bundleId && (frame.isPeekingDisplay || frame.frontmostBundleId?.toLowerCase() !== bundleId.toLowerCase()))) return;
         this.liveFrameChecks.delete(check);
         stop.removeEventListener("abort", check);
         resolve(frame);
@@ -1234,42 +2141,114 @@ class GatewaySessionConnection {
         latestFrame: () => this.latestLiveFrame(),
         afterToolFrame: (basis, signal) => this.afterToolFrame(basis, signal),
         callbacks: {
-          onReady: () => { this.liveTurn = undefined; },
+          hasActiveDesktopTask: () => !!(this.activeAutomationPromise || this.liveTurn?.controller || this.liveTurn?.progress?.paused),
+          onReady: () => { if (!this.activeAutomationPromise && !this.activeAutomationToken && !this.liveTurn?.progress?.paused) this.liveTurn = undefined; },
+          onClose: () => this.disconnectTaskWait(),
+          onGoAway: () => this.disconnectTaskWait(),
           onAudio: (pcm24Base64, playbackId) => {
+            if (this.managed) {
+              if (playbackId) this.supervisor.acknowledgePlayback(playbackId);
+              return;
+            }
             this.sendEnvelope({
               type: "voice.audio",
               pcm24Base64,
               ...(playbackId ? { playbackId } : {}),
             });
           },
-          onTranscript: ({ role, text, final }) => {
-            this.sendEnvelope({
-              type: "voice.transcript",
-              role,
-              text,
-              final,
-            });
+          onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools, afterDesktopTool, notice }) => {
             if (role === "user") {
-              if (final) this.handleLiveTranscript(text);
-              else if (!this.liveTurn?.toolFirst) this.liveTurn = undefined;
+              // Some providers only signal an interruption when a response is playing.
+              if (!this.speechPending) {
+                // Some providers deliver a tool and then the first transcript without a speech-start event.
+                const turn = this.liveTurn;
+                const toolFirst = turn?.toolFirst && turn.inputTurn === this.inputTurn && this.takeoverTurn !== this.inputTurn;
+                this.beginInput("speech");
+                if (toolFirst) turn.inputTurn = this.inputTurn;
+              }
+              if (final) this.speechPending = false;
+            }
+            if (final) this.onOperation?.({
+              stage: "transcript", turn: this.inputTurn, source: role,
+              status: completedWithoutTools ? "late" : afterDesktopTool ? "after_tool" : undefined,
+            });
+            if (role === "user" && final && this.interrupted(this.turnKey(text))) return;
+            if (this.managed && role === "assistant" && !notice) {
+              if (final) this.pendingAnswer = { text };
+              return;
+            }
+            this.sendEnvelope({ type: "voice.transcript", role, text, final });
+            if (role === "user") {
+              if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
+              else if (!this.speechInvalidated || (!completedWithoutTools && this.inspectedTurn !== this.inputTurn) || isAbortOrCorrectionSpeech(text)) {
+                const pending = this.liveTurn?.toolFirst && this.liveTurn.inputTurn === this.inputTurn ? this.liveTurn : undefined;
+                const waitingEcho = afterDesktopTool && this.liveTurn?.joinedInput === this.inputTurn &&
+                  this.liveTurn.inputTurn !== this.inputTurn;
+                const readOnly = this.inspectedTurn === this.inputTurn && !pending;
+                this.handleLiveTranscript(text, afterDesktopTool && !waitingEcho && !readOnly);
+                if (pending?.runId && pending === this.liveTurn && !pending.toolFirst) {
+                  this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: pending.runId, status: "transcript" });
+                }
+                if (this.pendingAnswer?.late) this.finishLiveAnswer();
+                if (completedWithoutTools || waitingEcho || readOnly) this.checkMissedRequest(true);
+              }
             }
           },
           onInterrupted: (replacementText) => {
-            this.cuaRunner?.stopPointerRecovery();
-            this.trackFieldRequest(replacementText);
-            this.liveTurn = undefined;
+            this.pendingAnswer = undefined;
+            if (replacementText === undefined) this.beginInput("speech");
+            this.speechInvalidated = replacementText !== undefined;
+            this.speculativeHoverController?.abort();
+            if (this.earlyClauseTurn?.finishOpen) this.clearTurn();
+            this.interimText = undefined;
+            this.interimReference = undefined;
+            const turn = this.liveTurn;
+            if (turn?.reference) {
+              // A typed replacement can arrive after IDLE was queued for the interrupted audio.
+              turn.reference = replacementText === turn.goal ? { kind: turn.reference.kind } : undefined;
+            }
+            if (replacementText) {
+              this.cuaRunner?.stopPointerRecovery();
+              this.trackFieldRequest(replacementText);
+              this.trackActionRequest(replacementText);
+            } else {
+              if (!this.fieldRequest?.check) this.trackFieldRequest();
+              if (!this.actionRequest?.check) this.trackActionRequest();
+            }
             this.sendEnvelope({
               type: "voice.interrupted",
             });
           },
-          onInteractionStatus: (interactionStatus, completedWithoutTools) => {
+          onInteractionStatus: (interactionStatus, completedWithoutTools, toolQuestionId, auxiliaryOnly, answer) => {
             this.lastLiveStatus = interactionStatus;
-            if (interactionStatus === "IDLE" && this.fieldRequest && !this.fieldRequest.check) {
-              if (completedWithoutTools && !this.activeAutomationToken && !this.activeToolCalls.size) {
-                void this.checkMissedFieldRequest(this.fieldRequest);
-                return;
+            const early = this.earlyClauseTurn;
+            if (interactionStatus === "IN_PROGRESS" && early?.toolQuestionId && early.toolQuestionId !== toolQuestionId) {
+              this.finishEarlyClause(early);
+            }
+            if (interactionStatus === "IDLE") {
+              if (this.liveTurn?.toolFirst) this.liveTurn.ended = true;
+              // Qwen delivers this turn's tools immediately after IDLE.
+              const reference = this.currentReference();
+              if (reference) queueMicrotask(() => { reference.ended = true; });
+              this.onOperation?.({
+                stage: "live.idle", turn: this.inputTurn,
+                status: auxiliaryOnly ? "auxiliary_only" : completedWithoutTools ? "no_tools" : undefined,
+              });
+              if (auxiliaryOnly || toolQuestionId || answer === "discard") this.pendingAnswer = undefined;
+              else if (answer === "late" && this.pendingAnswer) this.pendingAnswer.late = true;
+              else this.finishLiveAnswer();
+              // Qwen announces its tool batch before dispatch, including echoes after a recovered action settled.
+              if (answer === "discard" && this.liveTurn?.recoveredInput === this.inputTurn) this.liveTurn.joinedInput = this.inputTurn;
+              if (auxiliaryOnly) this.inspectedTurn = this.inputTurn;
+              else if (this.checkMissedRequest(completedWithoutTools)) return;
+              if (early && this.pendingContinuationSteering === early) {
+                if (toolQuestionId) early.toolQuestionId = toolQuestionId;
+                // Qwen emits IDLE immediately before dispatching this response's tool calls.
+                else queueMicrotask(() => {
+                  if (this.pendingContinuationSteering !== early || this.activeToolCalls.size) return;
+                  this.finishEarlyClause(early);
+                });
               }
-              this.trackFieldRequest();
             }
             this.sendEnvelope({
               type: "session.status",
@@ -1283,18 +2262,32 @@ class GatewaySessionConnection {
             });
           },
           onToolCall: (calls) => {
-            this.trackFieldRequest();
+            this.pendingAnswer = undefined;
+            this.speculativeHoverController?.abort();
             let input: Promise<void> | undefined;
             let annotations: Promise<void> | undefined;
-            for (const call of calls) {
+            for (const [index, call] of calls.entries()) {
+              this.onOperation?.({
+                stage: "live.tool", turn: this.inputTurn,
+                ...(call.name === "run_desktop_automation" && {
+                  status: documentDeliverable(call) ? "deliverable_valid"
+                    : "deliverable" in call.args ? "deliverable_invalid" : "deliverable_missing",
+                }),
+                tool: LIVE_COPILOT_TOOLS.some(t => t.name === call.name) ? call.name : "unknown",
+              });
+              if (call.name === "run_desktop_automation" && calls[index - 1]?.name === "open_application_or_url" &&
+                  this.liveTurn?.result && typeof call.args.goal === "string" && this.turnKey(call.args.goal) !== this.liveTurn.key) {
+                this.earlyClauseTurn = this.pendingContinuationSteering = this.liveTurn;
+              }
               const entry: ActiveToolCallEntry = {
+                inputTurn: this.inputTurn,
                 timing: this.startTiming("liveTool", call.name === "run_desktop_automation"
                   ? this.cuaAdapter?.routeKind ?? "manual" : "live"),
                 controller: new AbortController(),
                 cancelledByServer: false,
               };
               this.activeToolCalls.set(call.id, entry);
-              const run = () => this.handleLiveToolCall(call, entry);
+              const run = () => this.handleLiveToolCall(call, entry, calls);
               if (call.name === "hold" || call.name === "release") {
                 input = input ? input.then(run) : run();
               } else if (annotationTargetDescription(call.name, call.args)) {
@@ -1308,6 +2301,7 @@ class GatewaySessionConnection {
             for (const id of ids) {
               const active = this.activeToolCalls.get(id);
               if (active) {
+                this.onOperation?.({ stage: "cancel", turn: this.inputTurn, reason: "tool_cancelled" });
                 active.cancelledByServer = true;
                 active.controller.abort("tool_cancelled" satisfies CuaAbortReason);
               }
@@ -1315,6 +2309,7 @@ class GatewaySessionConnection {
           },
           onError: (err) => {
             this.trackFieldRequest();
+            this.trackActionRequest();
             this.reportUpstreamError("LIVE_UPSTREAM_ERROR", err);
           },
         },
@@ -1326,6 +2321,7 @@ class GatewaySessionConnection {
       }
 
       this.started = true;
+      this.onOperation?.({ stage: "session", turn: this.inputTurn });
       this.sendEnvelope({
         type: "session.ready",
         sessionId: msg.sessionId,
@@ -1343,9 +2339,14 @@ class GatewaySessionConnection {
     }
   }
 
+  private currentReference(): TurnReference | undefined {
+    return this.interimText === undefined ? this.liveTurn?.reference : this.interimReference;
+  }
+
   private async handleLiveToolCall(
     call: LiveToolCall,
     toolEntry: ActiveToolCallEntry,
+    batch: LiveToolCall[],
   ): Promise<void> {
     if (!this.isActive(true) || toolEntry.cancelledByServer) {
       this.activeToolCalls.delete(call.id);
@@ -1353,19 +2354,71 @@ class GatewaySessionConnection {
     }
 
     const canSendToolResponse = (): boolean =>
-      !this.closed && !toolEntry.cancelledByServer;
+      !this.closed && !toolEntry.cancelledByServer && this.activeToolCalls.get(call.id) === toolEntry &&
+      toolEntry.desktopTask?.waitState !== "disconnected";
+    const joinDesktopTask = (turn: LiveTurn) => {
+      toolEntry.desktopTask = turn;
+      if (!turn.waitNotice) this.cuaRunner?.interruptWait("unsupported");
+    };
 
     try {
-      const instant = this.matchLiveTool(call, toolEntry.controller.signal, toolEntry.timing);
+      const inputTurn = this.inputTurn;
+      const instruction = this.currentInstruction() ?? (this.pendingContinuationSteering && this.actionRequest?.text);
+      const readingReference = this.speechPending && this.interimReference?.kind === "selection" &&
+        !this.interimReference.ended && call.name === "run_desktop_automation";
+      if (instruction && !readingReference && isGuidanceOnly(instruction) &&
+          (call.name === "open_application_or_url" || call.name === "hold" || call.name === "run_desktop_automation")) {
+        // The tool did no desktop work. A final transcript can still add a positive instruction.
+        if (this.speechPending) this.inspectedTurn = inputTurn;
+        this.onOperation?.({ stage: "live.tool.skipped", turn: inputTurn, reason: "guidance" });
+        await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response: { status: "not_executed" } }]);
+        return;
+      }
+      const route = call.name === "run_desktop_automation" ? documentRoute(instruction, call) : undefined;
+      const instant = this.matchLiveTool(call, toolEntry.controller.signal, !!route, toolEntry.timing);
       if (instant) {
-        const response = await instant;
+        const turn = this.liveTurn;
+        // The uncertain-submission guard returns a fresh promise for the same pending decision.
+        const owner = turn && (instant === turn.result || turn.progress?.paused === "uncertain") ? turn : undefined;
+        if (owner && instant === this.activeAutomationPromise) joinDesktopTask(owner);
+        const replayed = owner?.repliedInput === inputTurn;
+        const response = await desktopToolResponse(instant, owner);
         if (canSendToolResponse()) {
-          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
+          if (owner) owner.repliedInput = inputTurn;
+          if (replayed) this.onOperation?.({ stage: "live.replay", turn: inputTurn, tool: call.name, status: response.status });
+          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response, ...(replayed && { replayed }) }]);
         }
         return;
       }
 
+      if (!isAuxiliaryLiveTool(call.name)) {
+        if (!this.fieldRequest?.check) this.trackFieldRequest();
+        if (!this.actionRequest?.check) this.trackActionRequest();
+      }
+      const prior = this.pendingContinuationSteering;
+      if (prior && (call.name === "run_desktop_automation" || call.name === "open_application_or_url")) {
+        prior.hasDependentTool = true;
+        if (prior.result === this.activeAutomationPromise) joinDesktopTask(prior);
+        const ready = this.canContinue(prior, toolEntry.controller.signal, call.id);
+        if (prior.waitNotice && await Promise.race([ready, prior.waitNotice]) === undefined && canSendToolResponse()) {
+          if (this.inputTurn === inputTurn) prior.joinedInput = inputTurn;
+          this.activeToolCalls.delete(call.id);
+          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response: { status: "waiting" } }]);
+        }
+        const proceed = await ready;
+        if (!this.isActive(true) || toolEntry.controller.signal.aborted) return;
+        if (!proceed) {
+          if (!canSendToolResponse()) return;
+          await this.supervisor.sendToolResponse([{
+            id: call.id, name: call.name,
+            response: { status: "skipped_stale", detail: "The preceding desktop action did not complete." },
+          }]);
+          return;
+        }
+      }
+
       if (call.name === "open_application_or_url") {
+        this.instantRouter.clearLast();
         const appName =
           typeof call.args.appName === "string" ? call.args.appName.trim() : "";
         const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
@@ -1374,52 +2427,90 @@ class GatewaySessionConnection {
           ...(appName ? { appName } : {}),
           ...(url ? { hasUrl: true } : {}),
         });
-        const result = await this.executeInstant(
-          { kind: call.name, args: call.args }, toolEntry.controller.signal, toolEntry.timing,
+        const goal = url || `open ${appName}`;
+        const key = this.turnKey(goal);
+        const turn = this.openTurn(goal, key, prior);
+        if (url) turn.browser = appName;
+        const controller = turn.controller ??= new AbortController();
+        const finish = turn.finishOpen = this.beginAutomation(url ? "打开页面" : turn.goal);
+        const pending = turn.result = this.executeInstant(
+          { kind: call.name, args: call.args }, AbortSignal.any([controller.signal, toolEntry.controller.signal]), toolEntry.timing,
         );
+        const outcome = await pending;
+        if (turn.result === pending) {
+          turn.controller = undefined;
+          if (!toolEntry.cancelledByServer && this.liveTurn === turn) this.finishInstant(turn, outcome);
+          else finish();
+        }
+        const { receipt: _receipt, searchStopped: _searchStopped, ...result } = outcome;
         if (result.status === "ok") await new Promise((r) => setTimeout(r, 450));
         if (canSendToolResponse()) {
+          turn.repliedInput = inputTurn;
           const response = result.status === "error" ? { status: "error", error: result.detail } : result;
           await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response }]);
         }
         return;
       }
 
+      const token = this.currentReference();
+      const reference = token?.ended ? undefined : token?.kind;
       if (call.name === "run_desktop_automation") {
         const goal =
           typeof call.args.goal === "string" && call.args.goal.trim().length > 0
             ? call.args.goal.trim()
             : "Execute requested desktop task";
-        const maxSteps =
-          typeof call.args.maxSteps === "number" && Number.isFinite(call.args.maxSteps)
-            ? call.args.maxSteps
-            : undefined;
+        let turn = this.liveTurn;
+        const finalInstruction = this.currentInstruction() ?? instruction;
+        const document = prior ? documentRoute(finalInstruction, call) : route;
+        const original = !this.speechPending ? finalInstruction : undefined;
+        const key = this.turnKey(goal);
+        if (prior || turn?.key !== key || turn.result) {
+          // A tool can start before the last interim and final transcript of this same utterance.
+          const interim = this.interimReference;
+          const request = this.interimText ?? (prior && prior === this.earlyClauseTurn ? prior.goal
+            : !this.liveTurn?.result ? this.liveTurn?.goal : undefined);
+          turn = this.newTurn(original ?? goal, key, !original, prior);
+          turn.reference = token;
+          if (request && isFillWithoutEnter(request)) turn.progress = { ...turn.progress, goal: request };
+          this.interimReference = interim;
+        }
+        if (!document && original && original !== goal) {
+          turn.progress = { ...turn.progress, goal: original, currentStep: goal };
+          if (requiresGoalVerification(original)) turn.joinedInput = inputTurn;
+        }
+        // A Live limit is provisional until the user's own transcript arrives.
+        if (!original) {
+          const hint = typeof call.args.maxSteps === "number" && Number.isFinite(call.args.maxSteps) ? call.args.maxSteps : undefined;
+          applyProvisionalStepLimit(turn, finalInstruction ?? "", hint);
+        }
+        const pending = this.runDesktopTask(call.id, {
+          goal: original ?? goal,
+          userReference: reference ?? null,
+          allowPointerRecovery: this.execution?.recoverPointer,
+          signal: toolEntry.controller.signal,
+        }, toolEntry.timing, document);
+        const response = await desktopToolResponse(pending, turn);
 
-        const finish = this.beginAutomation(goal);
-        try {
-          const outcome = await this.runDesktopTask(call.id, {
-            goal,
-            maxSteps,
-            allowPointerRecovery: this.execution?.recoverPointer,
-            signal: toolEntry.controller.signal,
-          }, toolEntry.timing);
-
-          if (canSendToolResponse()) {
-            await this.supervisor.sendToolResponse([
-              {
-                id: call.id,
-                name: call.name,
-                response: outcome,
-              },
-            ]);
-          }
-        } finally {
-          finish();
+        if (canSendToolResponse()) {
+          turn.repliedInput = inputTurn;
+          await this.supervisor.sendToolResponse([
+            {
+              id: call.id,
+              name: call.name,
+              response,
+            },
+          ]);
         }
         return;
       }
 
       if (call.name === "vfs_memory" || call.name === "manage_task") {
+        const instruction = this.currentInstruction();
+        if ((this.liveTurn?.progress?.work && this.liveTurn.joinedInput === this.inputTurn) ||
+            (instruction && isDocumentRequest(instruction)) ||
+            batch.some(tool => tool.name === "run_desktop_automation" && documentRoute(undefined, tool))) {
+          throw new Error("Persistent memory is unavailable for document work.");
+        }
         this.pushTrace({
           kind: call.name,
           action: call.args.action,
@@ -1430,6 +2521,12 @@ class GatewaySessionConnection {
             call.name === "vfs_memory"
               ? executeVfsMemoryToolCall(this.taskStore, call.args)
               : executeManageTaskToolCall(this.taskStore, call.args);
+          if (response.status === "ok") {
+            if (call.name === "manage_task") this.completedAuxiliary.add(String(call.args.action));
+            else if (["write", "append", "patch"].includes(String(call.args.action)) &&
+                     /^preferences[./]/.test(String(call.args.path))) this.completedAuxiliary.add("preferences");
+            if (this.actionRequest && !this.actionRequest.check && this.auxiliarySatisfied(this.actionRequest.text)) this.trackActionRequest();
+          }
           if (canSendToolResponse()) {
             await this.supervisor.sendToolResponse([
               {
@@ -1457,15 +2554,25 @@ class GatewaySessionConnection {
       }
 
       if (call.name === "inspect_active_window") {
+        const inputTurn = this.inputTurn;
         const frame = this.fence.latestFrame();
-        const result = await this.ensureCuaRunner().runner.ax.inspect(this.dispatchActionAndAwaitResult({
+        const runner = this.ensureCuaRunner().runner;
+        const include = frame && reference && reference !== "destination" ? reference : undefined;
+        const pending = this.dispatchActionAndAwaitResult({
           onTiming: toolEntry.timing?.command(0, 0),
           basisFrameId: frame?.frameId ?? 0,
           basisCaptureNtpMs: frame?.captureNtpMs ?? 0,
           displayGeneration: frame?.displayGeneration ?? 0,
-          action: { kind: "inspect" },
+          action: { kind: "inspect", ...(include && { includeUserReference: true }) },
+          ...(include && { intent: include }),
           signal: toolEntry.controller.signal,
-        }));
+        });
+        const result = include && frame ? await runner.inspectReference(frame, include, pending) : await runner.ax.inspect(pending);
+        if (this.inputTurn === inputTurn && result.status !== "ok") {
+          this.speechInvalidated = true;
+          if (!this.fieldRequest?.check) this.trackFieldRequest();
+          if (!this.actionRequest?.check) this.trackActionRequest();
+        }
         if (canSendToolResponse()) {
           await this.supervisor.sendToolResponse([
             {
@@ -1476,6 +2583,7 @@ class GatewaySessionConnection {
                 ...(result.axSnapshot !== undefined
                   ? { axSnapshot: result.axSnapshot }
                   : {}),
+                ...(include && result.userPoint && { userPoint: result.userPoint }),
                 ...(result.detail ? { detail: result.detail } : {}),
               },
             },
@@ -1513,7 +2621,7 @@ class GatewaySessionConnection {
         this.fence.validateDispatch(basisFrameId, displayGeneration, action).allowed &&
         (call.basis === undefined || isFenceExemptAction(action) ||
           (!this.fence.changedSince(basisFrameId) && basisCaptureNtpMs > (this.lastAction?.completedAtNtpMs ?? -1)));
-      let finalStatus: CommandResultEnvelope["status"] = "ok";
+      let finalStatus: CommandResultEnvelope["status"] | "skipped" = "ok";
       let finalDetail: string | undefined;
 
       for (const [actionIndex, action] of actions.entries()) {
@@ -1531,8 +2639,13 @@ class GatewaySessionConnection {
 
         let userConfirmed = false;
         if (action.kind === "hold" && frame) {
+          if (pressesEnter(action) && isFillWithoutEnter(this.liveTurn?.progress?.goal ?? this.liveTurn?.goal ?? "")) {
+            finalStatus = "skipped";
+            finalDetail = "Not executed because the user requested no Enter.";
+            break;
+          }
           const risk = isHighRiskIntent(action, typeof call.args.intent === "string" ? call.args.intent : undefined);
-          if (risk.highRisk) {
+          if (!this.managed && risk.highRisk) {
             toolEntry.timing?.mark("confirmStart", { ordinal: 0, actionIndex });
             const decision = await this.dispatchConfirmAndAwaitDecision({
               basisFrame: frame,
@@ -1569,6 +2682,7 @@ class GatewaySessionConnection {
         if (res.status !== "ok") {
           break;
         }
+        if (action.kind === "hold" || action.kind === "release") this.liveInputHeld = action.kind === "hold";
       }
 
       if (canSendToolResponse()) {
@@ -1601,7 +2715,10 @@ class GatewaySessionConnection {
         }
       }
     } finally {
-      this.activeToolCalls.delete(call.id);
+      if (this.activeToolCalls.get(call.id) === toolEntry) this.activeToolCalls.delete(call.id);
+      if (toolEntry.inputTurn === this.inputTurn && (this.fieldRequest ?? this.actionRequest)?.waitingForTools) {
+        this.checkMissedRequest(!toolEntry.cancelledByServer);
+      }
     }
   }
 
@@ -1617,6 +2734,8 @@ class GatewaySessionConnection {
     intent?: string;
     userConfirmed?: boolean;
     requiredBundleId?: string;
+    documentCheck?: CommandDispatch["documentCheck"];
+    onDispatched?: (commandId: string) => void;
     signal?: AbortSignal;
   }): Promise<CommandResultEnvelope> {
     const commandId = params.preview?.id ?? `cmd_${crypto.randomUUID()}`;
@@ -1628,10 +2747,24 @@ class GatewaySessionConnection {
       };
     }
 
+    const pending = this.liveTurn;
+    if (pending?.toolFirst && pending.interimGuidance && pending.inputTurn === this.inputTurn &&
+        pending.runId === this.executionContext.getStore()?.runId && !pending.progress?.lastCommand &&
+        !params.userConfirmed && isMutatingAction(params.action)) {
+      // No action was taken. A later final transcript can still add an explicit request.
+      pending.toolFirst = false;
+      this.inspectedTurn = this.inputTurn;
+      return { type: "command.result", commandId, status: "cancelled_by_user" };
+    }
+    const include = params.action.kind === "inspect" && params.action.includeUserReference;
+    const reference = include && this.currentReference();
+    if (include && !reference) return { type: "command.result", commandId, status: "skipped_stale" };
     if (isMutatingAction(params.action)) this.cuaRunner?.ax.invalidate();
     // Native cancellation also releases held input. Drop only a speculative read's local waiter.
     const discardLocal = params.discardLocal && params.action.kind === "inspect" && params.action.localOnly;
-    return await new Promise<CommandResultEnvelope>((resolve) => {
+    const turn = this.inputTurn;
+    const run = { ...this.executionContext.getStore() };
+    const result = await new Promise<CommandResultEnvelope>((resolve) => {
       const cleanupAbort = (): void => {
         params.signal?.removeEventListener("abort", onAbort);
       };
@@ -1719,6 +2852,8 @@ class GatewaySessionConnection {
       });
 
       params.signal?.addEventListener("abort", onAbort, { once: true });
+      this.onOperation?.({ stage: "command.dispatch", turn, ...run, action: params.action.kind });
+      params.onDispatched?.(commandId);
 
       this.sendEnvelope({
         type: "command.dispatch",
@@ -1728,11 +2863,15 @@ class GatewaySessionConnection {
         displayGeneration: params.displayGeneration,
         op: params.preview ? "begin" : "ready",
         requiredBundleId: params.requiredBundleId,
+        documentCheck: params.documentCheck,
         ...(params.intent ? { intent: params.intent } : {}),
         ...(params.userConfirmed ? { userConfirmed: true } : {}),
         action: params.action,
       });
     });
+    this.onOperation?.({ stage: "command.result", turn, ...run, action: params.action.kind, status: result.status });
+    if (reference && this.currentReference() !== reference) return { type: "command.result", commandId, status: "skipped_stale" };
+    return result;
   }
 
   private async dispatchConfirmAndAwaitDecision(params: {
@@ -1879,6 +3018,7 @@ export function createGatewayServer(
         return new QwenOmniLiveAdapter({
           apiKey: resolved.apiKey,
           modelName: resolved.modelName,
+          deferToolCancelOnSpeechStart: true,
         });
       }
       return new Gemini4LiveAdapter({
@@ -2111,6 +3251,7 @@ export function createGatewayServer(
     rawSockets.add(ws);
     const sessionConn = new GatewaySessionConnection({
       execution: opts.execution,
+      onOperation: opts.onOperation,
       ws,
       managed,
       taskStore,

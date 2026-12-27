@@ -1,0 +1,317 @@
+import type { DesktopTaskProgress } from "./cua-runner.js";
+import type { DesktopAction } from "./protocol.js";
+import type { RecordedFrame } from "./frame-fence.js";
+import { classifyTaskRefinement, extractCompletedLeadingClause } from "./instant-router.js";
+import { canonicalApplicationName } from "./macos-open.js";
+
+const stepLimit = /(?:(?:最多|至多|(?:不要|不能|请勿|别|不)超过|限制在|上限(?:是|为)?)\s*(?:执行|运行|操作|进行|走)?|(?:只|仅)?(?:执行|运行|操作|进行))\s*(\d+|[一二两三四五六七八九十]+)\s*(?:轮|步)|\b(?:at most|no more than|up to|within|(?:a )?max(?:imum)?(?: of)?|limit(?:ed)? to|only)\s+(\d+)\s+(?:turns?|steps?|rounds?)\b/iu;
+
+function count(value: string) {
+  const digits = (part: string) => "零一二三四五六七八九".indexOf(part.replace("两", "二"));
+  const [tens, ones] = value.split("十");
+  return Number(value) || (ones !== undefined ? (tens ? digits(tens) : 1) * 10 + digits(ones) : digits(value));
+}
+
+export function taskWaitMs(goal: string): number {
+  const duration = goal.match(/(?:等(?:待)?|wait(?:\s+(?:up to|for))?)\s*(\d+|[一二两三四五六七八九十]+)\s*(分钟?|秒|minutes?\b|seconds?\b)/iu);
+  if (!duration) return 300_000;
+  return count(duration[1]!) * (/^分|^m/i.test(duration[2]!) ? 60_000 : 1000);
+}
+
+export function executionStepLimit(goal: string): number | undefined {
+  const match = goal.replace(/[“「"][^”」"]*[”」"]/gu, "").match(stepLimit);
+  if (match) return count(match[1] ?? match[2]!);
+}
+
+function activeRequest(goal: string) {
+  return goal.replace(stepLimit, "").trim()
+    .replace(/^(?:然后|接着|随后|and then\b|then\b|next\b)[，,\s]*(?:再)?/iu, "")
+    .replace(/^(?:不要|别|不用|无需|do not\b|don['’]?t\b)[^，,。；;]*[，,；;]\s*/iu, "")
+    .split(/(?:不要|别再|不用|无需|(?<=[，,；;])\s*(?:先)?[不别]|\b(?:without|do not|don['’]?t)\b)/iu, 1)[0]!.replace(/[，,。;；.!\s]+$/u, "");
+}
+
+function outcomes(goal: string) {
+  return activeRequest(goal).split(/\s*(?:[，,；;]|然后|接着|随后|之后|(?<!合)并且?|再(?!次)|\b(?:then|and)\b)\s*/iu).filter(Boolean);
+}
+
+// A quantity is part of the deliverable. An ordinal or an execution limit is not.
+export function requestedItems(goal: string): number | undefined {
+  const matches = activeRequest(goal).matchAll(/(?<!第)(?<![\d一二三四五六七八九十])(\d+|[一二两三四五六七八九十]+)\s*(?:个|项|份|张|条|行|页|封|次|files?\b|items?\b|rows?\b|options?\b)/giu);
+  for (const [, value] of matches) {
+    const n = count(value!);
+    if (n > 1) return n;
+  }
+}
+
+export function requiresGoalVerification(goal: string, openedApp?: string | true): boolean {
+  const clauses = openedApp && extractCompletedLeadingClause(goal);
+  if (clauses && (openedApp === true || canonicalApplicationName(clauses.firstClause.replace(/^(?:打开\s*|open\s+)/iu, "")) === openedApp)) {
+    goal = clauses.remainder.replace(/^(?:然后|接着|并且?|再|and (?:then )?|then )/iu, "");
+  }
+  const text = activeRequest(goal.replace(/[“「"][^”」"]*[”」"]/gu, ""))
+    .replace(/^(?:peek|move to|hover over) [^,]+? and (?=click\b|press\b|type\b)/iu, "");
+  const steps = outcomes(text);
+  if (steps.length === 2 && /输入|键入|填写?|\b(?:type|enter|fill)\b/iu.test(steps[0]!) &&
+      /^(?:按下?|敲|press\s+)?(?:回车|enter|return)(?:键)?$/iu.test(steps[1]!)) return false;
+  if (requestedItems(text) || steps.length > 1 || /按顺序|所有|这些|全部|每[个项条页]|逐[个一项条页]|\b(?:each|every|all)\b/iu.test(text)) return true;
+  if (/^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/iu.test(text) &&
+      !/直到|\buntil\b/iu.test(text)) return false;
+  return /依次|批量|等待|直到|循环|完成|做完|分组|归类|整理|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|batch|afterwards|finish|complete|export)\b/iu.test(text);
+}
+
+export function canFinishGoal(task: DesktopTaskProgress, effect: "action" | "verified" | "unknown", openedApp?: string | true): boolean {
+  if (effect === "unknown" || task.remaining?.length) return false;
+  if (selectionCount(task.goal) && !selectionComplete(task)) return false;
+  return effect === "verified" || !requiresGoalVerification(task.goal, openedApp);
+}
+
+export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): string {
+  return [
+    includeGoal && "Full goal: " + task.goal,
+    task.currentStep && task.currentStep !== task.goal && "Current step: " + task.currentStep,
+    task.scope && "Updated scope: " + task.scope.instruction,
+    task.lastVerified && "Last verified: " + task.lastVerified,
+    !!task.remaining?.length && "Remaining: " + task.remaining.join(" / "),
+    task.pendingEffect && "Confirm the previous commit using goal_step before acting. Expected: " + (task.pendingEffect.expected ?? "visible confirmation"),
+    "For an external result or another participant use wait(until), then verify on the new screen.",
+    "Continue to the full outcome. In goal_step quote a new visible result verbatim, never a click or a plan. Set complete only after verifying the final result.",
+  ].filter(Boolean).join("\n");
+}
+
+// Only count independent controls whose state changed, never the number of issued clicks.
+function selectionStates(snapshot: string): Map<string, boolean> {
+  const states = new Map<string, boolean>();
+  for (const [row, label] of snapshot.matchAll(/^ *((?:AXCheckBox|AXRow|AXCell|AXRadioButton) "[^"\n]+")[^\n]*/gm)) {
+    const center = row.match(/@\(\d+,\d+\)/)?.[0] ?? "";
+    states.set(label! + center, /value="(?:1|true|on)"|\[selected\]/i.test(row));
+  }
+  return states;
+}
+
+function selectionCount(goal: string): number | undefined {
+  return /勾选|点选|选中|选择|选项|\b(?:select|check|options?)\b/iu.test(goal) ? requestedItems(goal) : undefined;
+}
+
+function selectionId(task: DesktopTaskProgress, key: string): string {
+  return (task.target?.lineageId ?? task.target?.bundleId ?? "") + ":" + key;
+}
+
+function selectionComplete(task: DesktopTaskProgress): boolean {
+  const total = task.scope?.total ?? selectionCount(task.goal);
+  const keys = task.scope?.keys;
+  return !!task.verifiedItems && task.verifiedItems.size === total && (!keys || keys.length === total && keys.every(k => task.verifiedItems!.has(k)));
+}
+
+export function requestedScope(input: string) {
+  const change = input.split("\n").reverse().find(line => classifyTaskRefinement(line) === "scope");
+  const match = change?.match(/(第|前|最后|后|item|section)?\s*([\d一二两三四五六七八九十]+(?:\s*[、,，]\s*[\d一二两三四五六七八九十]+)*)/iu);
+  if (!change || !match) return;
+  const numbers = match[2]!.split(/\s*[、,，]\s*/u).map(count);
+  const first = match[1] === "前" || !match[1] && numbers.length === 1;
+  const last = match[1] === "后" || match[1] === "最后";
+  const total = first || last ? numbers[0]! : numbers.length;
+  return { instruction: change, total, numbers, first, last };
+}
+
+export function recheckSelection(task: DesktopTaskProgress, snapshot: string): void {
+  const items = task.verifiedItems;
+  if (!items?.size) return;
+  const previous = items.size;
+  for (const [key, selected] of selectionStates(snapshot)) {
+    if (!selected) items.delete(selectionId(task, key));
+  }
+  if (items.size !== previous) updateSelection(task, task.scope?.total ?? selectionCount(task.goal)!);
+}
+
+// The user alone can narrow an established scope. Keep the original request and verified facts intact.
+export function applyGoalScope(task: DesktopTaskProgress, input: string, snapshot?: string): boolean {
+  const scope = requestedScope(input);
+  if (!scope) return false;
+  const { instruction, total, numbers, first, last } = scope;
+  task.scope = { instruction, total };
+  if (!selectionCount(task.goal) || !snapshot) return false;
+  const keys = [...selectionStates(snapshot).keys()].map(key => selectionId(task, key));
+  task.scope.keys = first ? keys.slice(0, total) : last ? keys.slice(-total) : keys.filter((_, i) => numbers.includes(i + 1));
+  return updateSelection(task, total) && !task.pendingEffect;
+}
+
+export function readSelection(task: DesktopTaskProgress, before: string, after: string): boolean | undefined {
+  const quantity = selectionCount(task.goal);
+  if (!quantity) return;
+  const total = task.scope?.total ?? quantity;
+  const prior = selectionStates(before);
+  const items = task.verifiedItems ?? new Set<string>();
+  let changed = false;
+  for (const [key, selected] of selectionStates(after)) {
+    if (prior.get(key) !== !selected) continue;
+    const id = selectionId(task, key);
+    if (selected) items.add(id);
+    else items.delete(id);
+    changed = true;
+  }
+  if (!changed) return;
+  task.verifiedItems = items;
+  return updateSelection(task, total);
+}
+
+function updateSelection(task: DesktopTaskProgress, total: number): boolean {
+  const items = task.verifiedItems ?? new Set<string>();
+  task.lastVerified = `已选中 ${items.size}/${total} 项`;
+  if (items.size !== total) {
+    task.remaining = [items.size < total ? `还需选中 ${total - items.size} 项` : "选中数量超过要求"];
+    return false;
+  }
+  if (!selectionComplete(task)) {
+    task.remaining = ["请核对最新指定的选项"];
+    return false;
+  }
+  const steps = outcomes(task.goal);
+  task.remaining = steps.slice(steps.findIndex(selectionCount) + 1);
+  return !task.remaining.length;
+}
+
+export interface GoalObservation {
+  frameId: number;
+  action?: DesktopAction["kind"] | "open";
+  commandId?: string;
+  before?: string;
+  after?: string;
+  changed?: RecordedFrame["changedRect"];
+  matchedLabel?: string;
+}
+
+// When the final clause names a specific visible target, a different new label cannot satisfy it.
+function matchesFinalTarget(task: DesktopTaskProgress, evidence: string, action: GoalObservation["action"]): boolean {
+  const steps = outcomes(task.goal);
+  const last = steps.at(-1) ?? "";
+  if (/滚动|向[上下]滚|\bscroll\b/iu.test(last) && action !== "scroll") return false;
+  const requested = requestedItems(last);
+  const total = requested && (task.scope?.total ?? requested);
+  if (total && total > 1 && requestedItems(evidence) !== total) return false;
+  if (/导出|\bexport\b/iu.test(last) &&
+      !/已导出|导出.{0,12}(?:完成|成功)|\b(?:exported|export complete)\b|\.[a-z0-9]{2,5}\b/iu.test(evidence)) return false;
+  const identified = task.lastVerified?.match(/^([^：:]+)[：:]\s*(.+)/u);
+  if (identified && steps.some(step => step.includes(identified[1]!)) && !evidence.includes(identified[2]!)) return false;
+  const until = last.match(/(?:直到|\buntil\b)\s*(?:出现|显示|看到)?\s*([^。.!?！？]+)/iu)?.[1];
+  if (until && /[暂尚还]未|未到|未分|未完成|未就绪|等待|\b(?:not|waiting)\b/iu.test(evidence)) return false;
+  if (until && /终局|胜负|\bgame over\b/iu.test(until)) {
+    return /终局|对局结束|比赛结束|获胜|胜利|负于|(?<!胜)[胜负][!！。]?$|平局|和棋|\b(?:game over|won|lost|draw)\b/iu.test(evidence);
+  }
+  const target = until ?? last.match(/(?:查看|告诉我|找到|显示|打开|点击|搜索|选择|\b(?:show|tell me|find|open|click|search for|select)\b)\s*(.+)/iu)?.[1];
+  if (!target) return true;
+  const number = target.match(/\d+/)?.[0];
+  if (number && !evidence.match(/\d+/g)?.includes(number)) return false;
+  const owner = target.match(/^(.{2,}?)的/u)?.[1];
+  if (owner && !evidence.includes(owner)) return false;
+  const names = [...(owner ? target.slice(owner.length + 1) : target).matchAll(/(?=(\p{Script=Han}{2}))|\b([a-z]{2,})\b/giu)]
+    .map(m => (m[1] ?? m[2]!).toLowerCase()).filter(name => !["the", "of", "一下"].includes(name));
+  return !names.length || names.some(name => evidence.toLowerCase().includes(name));
+}
+
+const pastTense: Record<string, string> = {
+  send: "sent", pay: "paid", submit: "submitted", delete: "deleted", publish: "published",
+  overwrite: "overwritten", "commit move": "move committed",
+};
+
+export function effectKey(label: string): string {
+  return pastTense[label.toLowerCase()] ?? label.replace(/^(?:已)?(发送|提交|支付|删除|覆盖|发布|走子|落子)(?:成功)?$/u, "$1");
+}
+
+function confirmedEffect(expected: string | undefined, evidence: string): boolean {
+  if (/尚?未|没有|\bnot\b/iu.test(evidence)) return false;
+  if (!expected) return /成功|已完成|\b(?:completed|confirmed)\b/iu.test(evidence);
+  if (/^(?:发送|提交|支付|删除|覆盖|发布|走子|落子)$/u.test(expected)) {
+    return evidence.includes("已" + expected) || evidence.includes(expected + "成功");
+  }
+  if (expected.match(/\d+/g)?.some(n => !evidence.match(/\d+/g)?.includes(n))) return false;
+  const label = expected.toLowerCase();
+  return evidence.toLowerCase().includes(pastTense[label] ?? label);
+}
+
+function usableResult(evidence: string): boolean {
+  return !/失败|错误|断开|未成功|无法|正在|处理中|发送中|加载中|(?:成功|完成)之?后|\b(?:failed|failure|error|unavailable|loading|pending|cancelled|processing)\b/iu.test(evidence) &&
+    !/^(?:倒计时|countdown|time left)?\s*\d+(?::\d+)*\s*(?:秒|s)?$/iu.test(evidence);
+}
+
+// A newly added label is a candidate for a read-only check, not a verified fact.
+export function newGoalResults(task: DesktopTaskProgress, before: string, after: string, previous?: string, includeReplacements = false) {
+  if (!before.startsWith("TREE:") || !after.startsWith("TREE:") || selectionCount(task.goal) && !selectionComplete(task)) return [];
+  const controls = (tree: string) => tree.matchAll(/^ *(AX\w+) "([^"\n]+)"/gm);
+  const growth = new Map<string, number>();
+  for (const [, role] of controls(before)) growth.set(role!, (growth.get(role!) ?? 0) - 1);
+  const current = [...controls(after)];
+  for (const [, role] of current) growth.set(role!, (growth.get(role!) ?? 0) + 1);
+  const visible = current.filter(m => includeReplacements || growth.get(m[1]!)! > 0).map(m => m[2]!.trim());
+  const transient = /处理中|请稍候|\b(?:processing|please wait)\b|^(?:倒计时|countdown|time left)?[\p{N}\p{P}\p{Sm}\s]+(?:秒|s)?$/iu;
+  return visible.filter(label => !transient.test(label) && usableResult(label) && !before.includes(label) && !previous?.includes(label));
+}
+
+export function citedGoalResult(text: string, labels: string[]): string | undefined {
+  if (labels.includes(text)) return text;
+  const clauses = text.split(/[，。！？；,;!?\n]|\.(?=\s|$)/u);
+  const quotes = [...text.matchAll(/“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|'[^']*'/gu)].map(m => m[0].slice(1, -1));
+  const cited = quotes.length ? quotes : clauses.flatMap(part => part.split(/[：:|]/u)).flatMap(part => {
+    const group = part.split("、").map(label => label.trim());
+    return group.some(label => labels.includes(label)) ? group : [];
+  });
+  if (!usableResult(text) || !cited.every(label => labels.includes(label))) return;
+  const denied = /未|没|不是|并非|不存在|不到|无|否认|\b(?:no|not|never|missing|wrong|without)\b|n['’]t\b/iu;
+  if (clauses.some(part => {
+    const rest = cited.reduce((s, label) => s.replaceAll(label, " "), part);
+    return rest !== part && denied.test(rest);
+  })) return;
+  return cited.at(-1);
+}
+
+// AXTreePruner emits [title](url#N) for links and [title] for a URL-less AXLink.
+export function visibleAXTitle(row: string): string | undefined {
+  const line = row.trimStart().replace(/^\+\s*/, "");
+  const title = /^AX\w+ "([^"]+)"/.exec(line)?.[1] ??
+    /^AX\w+ \[(.+)\]\(url#\d+\)/.exec(line)?.[1] ??
+    /^AXLink \[(.+?)\](?=$| (?:value=|\[(?:focused|selected|disabled)\]|@\(|\(actions:))/.exec(line)?.[1];
+  return title?.trim();
+}
+
+// Compare whole visible labels on both frames. "尚未导出成功" must not match "导出成功" on either side.
+function hasResultLabel(snapshot: string | undefined, evidence: string): boolean {
+  return snapshot?.split("\n").some(row => {
+    if (/^\s*- /.test(row) || !usableResult(row)) return false;
+    const line = row.replace(/^TREE:\s*/, "").trim();
+    return line === evidence || visibleAXTitle(line) === evidence || / value="([^"]+)"/.exec(line)?.[1]?.trim() === evidence;
+  }) ?? false;
+}
+
+// A model may move on without citing a receipt. Only accept a new, complete status label.
+export function verifyVisibleEffect(task: DesktopTaskProgress, view: GoalObservation): boolean {
+  const expected = task.pendingEffect?.expected;
+  if (!expected || !view.before || !view.after) return false;
+  const key = effectKey(expected);
+  return view.after.split("\n").some(row => {
+    if (!/^\s*(?:\+ )?\s*AXStaticText /.test(row)) return false;
+    const evidence = visibleAXTitle(row);
+    return !!evidence && effectKey(evidence) === key && verifyGoalStep(task, { evidence }, view);
+  });
+}
+
+export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
+  const evidence = typeof args.evidence === "string" && args.evidence.trim();
+  if (!evidence || view.matchedLabel !== evidence && hasResultLabel(view.before, evidence)) return false;
+  if (!usableResult(evidence)) return false;
+  if (!task.pendingEffect && selectionCount(task.goal) && !selectionComplete(task)) return false;
+  if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
+  const changed = view.changed;
+  const anchored = changed && typeof args.x === "number" && typeof args.y === "number" &&
+    args.x >= changed.x1 && args.x <= changed.x2 && args.y >= changed.y1 && args.y <= changed.y2;
+  if (!hasResultLabel(view.after, evidence) && (view.after?.startsWith("TREE:") || view.after?.startsWith("DIFF:") || !anchored)) return false;
+  const pending = task.pendingEffect;
+  if (pending) {
+    if (view.commandId !== pending.commandId || view.frameId <= pending.frameId) return false;
+    if (pending.recipient && !evidence.includes(pending.recipient)) return false;
+    if (!confirmedEffect(pending.expected, evidence)) return false;
+    task.pendingEffect = undefined;
+    task.submitted = false;
+  }
+  if (Array.isArray(args.remaining)) task.remaining = args.remaining.filter((item): item is string => typeof item === "string" && !!item.trim());
+  task.lastVerified = evidence;
+  return true;
+}

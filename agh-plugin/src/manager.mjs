@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { appendFile, constants, lstat, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import pkg from '../package.json' with { type: 'json' }
 
@@ -14,10 +15,12 @@ async function openGateway(options) {
 
 async function manager(init, { createGatewayServer = openGateway, startNative, models, supported }, log) {
   let instance
+  let operationWrites = Promise.resolve()
 
   async function cleanup(run, restart) {
     run.controller.abort()
     const results = await Promise.allSettled([run.gateway?.close(), run.native?.stop()])
+    await operationWrites
     if (results.some(result => result.status === 'rejected')) throw new Error('SkyPilot shutdown unconfirmed')
     instance = undefined
     if (restart && !run.stopped && !init.signal.aborted) {
@@ -53,8 +56,27 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
       }
       const { stateDirectory } = init.companion
       const token = randomBytes(32).toString('base64url')
+      const path = join(stateDirectory, 'operations.jsonl')
+      let size, sequence = 0
       run.gateway = await createGatewayServer({
         port: 0, host: '127.0.0.1', dbPath: join(stateDirectory, 'tasks.sqlite'),
+        onOperation({ stage, turn, requestId, runId, round, activeMs, requests, retries, tool, action, status, reason, source, step, target, bodyFocused }) {
+          const at = new Date().toISOString()
+          const line = JSON.stringify({ at, sequence: ++sequence, stage, turn, requestId, runId, round, activeMs, requests, retries, tool, action, status, reason, source, step, target, bodyFocused }) + '\n'
+          operationWrites = operationWrites.then(async () => {
+            size ??= await lstat(path).then(stat => stat.size, () => 0)
+            const bytes = Buffer.byteLength(line)
+            if (size + bytes > 256 * 1024) {
+              await rename(path, join(stateDirectory, 'operations.1.jsonl'))
+              size = 0
+            }
+            await appendFile(path, line, {
+              flag: constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW,
+              mode: 0o600,
+            })
+            size += bytes
+          }).catch(() => {}) // Diagnostics must not interrupt desktop commands.
+        },
         managed: {
           token,
           assertCurrent,

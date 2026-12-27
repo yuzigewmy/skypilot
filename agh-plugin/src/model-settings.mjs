@@ -40,7 +40,22 @@ const manualOffCapabilities = [
   },
 ]
 
-export const manualOffTargets = manualOffCapabilities.map(({ baseUrls, models }) => ({ baseUrls, models }))
+// Bailian selects the wire format by provider, independent of the workspace URL.
+// Only hybrid models with an enable_thinking switch belong here.
+const bailianModels = [
+  'qwen4-max', 'qwen4-35b-a3b',
+  'qwen3.8-max', 'qwen3.8-max-0902', 'qwen3.8-flash', 'qwen3.8-27b',
+  'qwen3.7-max', 'qwen3.7-max-2026-05-20', 'qwen3.7-max-2026-06-08',
+  'qwen3.7-plus', 'qwen3.7-plus-2026-05-26', 'qwen3.7-flash', 'qwen3.7-flash-2026-07-15',
+  'qwen3.6-plus', 'qwen3.6-plus-2026-04-02', 'qwen3.6-flash', 'qwen3.6-flash-2026-04-16', 'qwen3.6-35b-a3b',
+  'qwen3.5-plus', 'qwen3.5-plus-2026-02-15', 'qwen3.5-flash', 'qwen3.5-flash-2026-02-23',
+  'qwen3.5-397b-a17b', 'qwen3.5-122b-a10b', 'qwen3.5-27b', 'qwen3.5-35b-a3b',
+]
+
+export const manualOffTargets = [
+  ...manualOffCapabilities.map(({ baseUrls, models }) => ({ baseUrls, models })),
+  { baseUrls: [], models: bailianModels },
+]
 
 export function manualOffWire(manual) {
   if (manual?.provider !== 'openai' || typeof manual.baseUrl !== 'string' || typeof manual.model !== 'string') return
@@ -85,6 +100,7 @@ const settings = z.object({
 
 // Only the store writes inactive profiles. Save requests contain the two selected entries.
 const storedSettings = settings.extend({
+  bailianThinking: z.boolean().optional(),
   profiles: z.object({
     live: z.array(settings.shape.live).max(3),
     manual: z.array(settings.shape.manual).max(2),
@@ -105,7 +121,14 @@ export function modelSettings(directory) {
   function read() {
     if (!existsSync(path)) return defaults
     try {
-      return storedSettings.parse(JSON.parse(readFileSync(path, 'utf8')))
+      const { bailianThinking, ...saved } = storedSettings.parse(JSON.parse(readFileSync(path, 'utf8')))
+      // Old profiles sent false at every effort. Only an explicit opt-in enables thinking.
+      // The existing AGH contract accepts low/high but not off for the Bailian provider.
+      for (const entry of [saved.manual, ...(saved.profiles?.manual ?? [])]) {
+        if (entry.provider === 'aliyun')
+          entry.reasoningEffort = bailianThinking && bailianModels.includes(entry.model) ? 'high' : 'low'
+      }
+      return saved
     } catch {
       throw new Error('SkyPilot settings unavailable')
     }
@@ -188,6 +211,9 @@ export function modelSettings(directory) {
       if (old?.keyRef && old.keyRef !== entry.keyRef) replaced.push(old.keyRef)
     }
     if (profiles.live.length || profiles.manual.length) next.profiles = profiles
+    const bailian = [next.manual, ...profiles.manual].find(entry => entry.provider === 'aliyun')
+    if (bailian?.reasoningEffort === 'high' && bailianModels.includes(bailian.model)) next.bailianThinking = true
+    else if (bailian) bailian.reasoningEffort = 'low'
     next.revision++
     const claimed = []
     try {

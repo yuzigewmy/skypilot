@@ -187,8 +187,24 @@ struct HoldReleaseAndBackgroundFocusTests {
                 }, isCurrent: { current.withLock { $0 } }, confirm: canConfirm ? {
                     writes.withLock { $0.append(kAXConfirmAction) }
                     return .success
-                } : nil)
+                } : nil, elementID: 123)
             })
+        }
+    }
+
+    @Test("Only a complete, unsubmitted AX readback identifies a receipt field")
+    func verifiedTaskReceiptField() async throws {
+        for (old, submit) in [("", false), ("上", false), ("", true)] {
+            let field = Field()
+            let recorder = Recorder()
+            let ax = field.ax([old, old + "上海"], canConfirm: true)
+            let evidence = OSAllocatedUnfairLock<Int?>(initialState: nil)
+            try await DesktopActionExecutor.$verifiedFieldID.withValue(evidence) {
+                try await recorder.executor(ax: ax).execute(.type(text: "上海", point: point, pressEnter: submit), in: display) { _, _, _ in }
+            }
+            #expect(evidence.withLock { $0 } == (old.isEmpty && !submit ? 123 : nil))
+            #expect(field.reads.withLock { $0 } == 2)
+            #expect(recorder.deliveries.isEmpty)
         }
     }
 

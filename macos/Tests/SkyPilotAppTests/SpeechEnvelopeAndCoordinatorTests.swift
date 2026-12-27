@@ -15,6 +15,8 @@ import SkyPilotProtocol
 
 final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendable {
     private let lock = NSLock()
+    var beforeConnect: (@Sendable () async throws -> Void)?
+    var failInputText = false
     private var _connectedURL: URL?
     private var _sentEnvelopes: [ClientEnvelope] = []
     private var _isConnected = false
@@ -44,6 +46,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
         onReceive: @escaping @Sendable (ServerEnvelope) -> Void,
         onDisconnect: @escaping @Sendable ((any Error)?) -> Void
     ) async throws {
+        try await beforeConnect?()
         lock.withLock {
             _connectedURL = url
             _isConnected = true
@@ -56,6 +59,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
         lock.withLock {
             _sentEnvelopes.append(envelope)
         }
+        if failInputText, case .inputText = envelope { throw URLError(.networkConnectionLost) }
     }
 
     func disconnect() async {
@@ -96,6 +100,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
 
 final class MockVoiceAudioController: VoiceAudioControlling, @unchecked Sendable {
     private let lock = NSLock()
+    var failCapture = false
     private var _isCapturing = false
     private var _enqueuedPlaybackChunks: [Data] = []
     private var playbackCompletions: [@Sendable () -> Void] = []
@@ -128,6 +133,7 @@ final class MockVoiceAudioController: VoiceAudioControlling, @unchecked Sendable
     }
 
     func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {
+        if failCapture { throw URLError(.resourceUnavailable) }
         lock.lock()
         _isCapturing = true
         chunkHandler = onPCM16Chunk
@@ -686,16 +692,60 @@ struct BlossomOrbAndLauncherTests {
             submittedPrompts.append(text)
         }
 
+        // Verify showLauncher() unpauses BlossomOrbView display link and hideLauncher() pauses it (no 120Hz leak).
+        launcher.showLauncher(focusPrompt: true)
+        #expect(!launcher.orbView.isDisplayLinkPaused)
+        #expect(launcher.firstResponder === launcher.promptTextView)
+
         launcher.promptTextField.stringValue = "   Circle the Export button   "
         launcher.submitCurrentPrompt()
 
         #expect(submittedPrompts == ["Circle the Export button"])
         #expect(launcher.promptTextField.stringValue.isEmpty)
         #expect(launcher.promptTextView.string.isEmpty)
+        #expect(launcher.firstResponder !== launcher.promptTextView)
 
-        // Verify showLauncher() unpauses BlossomOrbView display link and hideLauncher() pauses it (no 120Hz leak).
-        launcher.showLauncher(focusPrompt: false)
-        #expect(!launcher.orbView.isDisplayLinkPaused)
+        // Regression check: after submitting the first prompt on an on-screen launcher (which clears
+        // text, unhides "Ask SkyPilot…", clears firstResponder, and resigns key), clicking inside
+        // the prompt area must pass through the placeholder label to LauncherPromptTextView and
+        // restore key + firstResponder focus so subsequent prompts can be typed and submitted.
+        let editorBoundsCenter = NSPoint(
+            x: launcher.promptScrollView.bounds.midX,
+            y: launcher.promptScrollView.bounds.midY
+        )
+        let windowClickPoint = launcher.promptScrollView.convert(editorBoundsCenter, to: nil)
+        let contentClickPoint = launcher.contentView?.superview?.convert(windowClickPoint, from: nil) ?? windowClickPoint
+        #expect(launcher.contentView?.hitTest(contentClickPoint) === launcher.promptTextView)
+
+        if let downEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: windowClickPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: launcher.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ), let upEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: windowClickPoint,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: launcher.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 0.0
+        ) {
+            NSApp.postEvent(upEvent, atStart: true)
+            launcher.sendEvent(downEvent)
+            #expect(launcher.isKeyWindow)
+            #expect(launcher.firstResponder === launcher.promptTextView)
+            launcher.promptTextView.insertText("Second prompt", replacementRange: launcher.promptTextView.selectedRange())
+            launcher.submitCurrentPrompt()
+            #expect(submittedPrompts == ["Circle the Export button", "Second prompt"])
+        }
 
         launcher.hideLauncher()
         #expect(launcher.orbView.isDisplayLinkPaused)
@@ -1276,11 +1326,26 @@ struct SessionCoordinatorClosedLoopTests {
         )
         for attempt in 1...2 {
             try await coordinator.startSession()
+            #expect(coordinator.isScreenRecordingPermissionRequired == true)
             #expect(coordinator.statusMessage == "Screen Recording permission required")
+            transport.simulateServerEnvelope(
+                .sessionReady(sessionId: "s_\(attempt)", modelLive: "qwen3.8-omni-flash-realtime", modelCua: "deepseek-flash")
+            )
+            try await Task.sleep(for: .milliseconds(20), clock: .continuous)
+            #expect(coordinator.statusMessage == "Screen Recording permission required")
+            try coordinator.startMicrophoneCapture()
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
+            coordinator.stopMicrophoneCapture(sendAudioEnd: false)
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
             #expect(await capturer.captureNow() == nil)
             coordinator.submitTextPrompt("Hello")
             let sent = await transport.waitForSentCount(attempt * 2)
             #expect(sent.last == .inputText(text: "Hello"))
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
+            transport.simulateServerEnvelope(.sessionError(code: "LIVE_UPSTREAM_ERROR", message: "暂时断开"))
+            transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "恢复", final: true))
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
         }
         await coordinator.shutdown()
     }
@@ -1613,6 +1678,127 @@ struct SessionCoordinatorClosedLoopTests {
         let tile = try await run(.inspect(point: layout.thumbnails[0].normalizedCenter))
         #expect(tile.reticleJpegBase64 == nil)
         #expect(try await run(.inspect).reticleJpegBase64 == nil)
+    }
+
+    @Test("An inspect cannot disclose a selection from another app or a private window")
+    @MainActor
+    func secureSelectionNeverReturned() async throws {
+        let h = makeHarness()
+        h.coordinator.frontmostBundleId = { "dev.test.Editor" }
+        h.coordinator.referenceWindow = { (42, 77, CGRect(x: 0, y: 0, width: 1440, height: 900)) }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 42, captureNtpMs: 42, displayGeneration: 3, geometry: Self.sampleDisplay,
+            widthPx: 1440, heightPx: 900, jpegData: Data([1])
+        ))
+        _ = await h.transport.waitForSentCount(2)
+        let action = try JSONDecoder().decode(
+            DesktopAction.self, from: Data(#"{"kind":"inspect","includeUserReference":true}"#.utf8)
+        )
+        for (owner, name, selected) in [
+            ("other.app", "Report", "private"), ("dev.test.Editor", "Incognito", "private"),
+            ("dev.test.Editor", "Report", "first"), ("dev.test.Editor", "Report", "second")
+        ] {
+            h.coordinator.axInspectorWithBaseline = { _, _, _, _ in
+                #expect(AXWindowInspector.userReference?.kind == "selection")
+                return ("[unchanged]\nSelected text: ```\n\(selected)\n```", "TREE:\nAXWindow", name, owner, [])
+            }
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "解释我选中的这段", final: true))
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "ref-\(count)", basisFrameId: 42, basisCaptureNtpMs: 42, displayGeneration: 3,
+                op: .ready, intent: "selection", action: action
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            let result = try #require(sent.last?.commandResultValue)
+            if selected == "private" {
+                #expect(result.axSnapshot == nil && result.axControls == nil)
+            } else {
+                #expect(result.axSnapshot == "[unchanged]\nSelected text: ```\n\(selected)\n```")
+            }
+            #expect(result.userPoint == nil)
+        }
+    }
+
+    @Test("The first voice sample and pre-editor point are distinct from the AI cursor and launcher")
+    @MainActor
+    func ignorePointerOverLauncher() async throws {
+        let h = makeHarness()
+        let display = DisplayGeometry(id: 2, originX: -1000, originY: 0, widthPoints: 1000, heightPoints: 800, scaleFactor: 1)
+        let layout = MultiDisplayLayout(displays: [Self.sampleDisplay, display], activeDisplayID: 2, mouseDisplayID: 2)
+        let desktop = CGPoint(x: -715, y: 400)
+        let expected = layout.activeDisplayCGPointToCompositeNormalized(desktop)
+        let window = CGRect(x: -1000, y: 0, width: 1000, height: 800)
+        var samples = 0
+        h.coordinator.frontmostBundleId = { "dev.test.Editor" }
+        h.coordinator.referenceWindow = { (42, 77, window) }
+        h.coordinator.isTopmost = { pid, point, id in pid == 42 && point == desktop && id == 77 }
+        h.coordinator.userPointer = { samples += 1; return desktop }
+        h.coordinator.axInspectorWithBaseline = { _, _, _, _ in
+            ("[unchanged]", "TREE:\nAXWindow", "report", "dev.test.Editor", [])
+        }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 42, captureNtpMs: 42, displayGeneration: 3, geometry: display,
+            widthPx: 1000, heightPx: 932, jpegData: Data([1]), multiDisplayLayout: layout
+        ))
+        _ = await h.transport.waitForSentCount(2)
+        func inspect(_ include: Bool = true) async throws -> CommandResultPayload {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "pointer-\(count)", basisFrameId: 42, basisCaptureNtpMs: 42, displayGeneration: 3,
+                op: .ready, intent: include ? "pointer" : nil, action: .inspect(includeUserReference: include)
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            return try #require(sent.last?.commandResultValue)
+        }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.coordinator.userPointer = { samples += 1; return .zero }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == expected)
+        #expect(samples == 1)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == nil)
+        #expect(samples == 2)
+        h.coordinator.userPointer = { desktop }
+        h.coordinator.launcherPanel.onPromptFocus?()
+        h.coordinator.userPointer = { .zero }
+        h.coordinator.submitTextPrompt("我鼠标指的这个是什么")
+        _ = await h.transport.waitForSentCount(6)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle))
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        #expect(try await inspect().userPoint == expected)
+        h.coordinator.referenceWindow = { (42, 78, window) }
+        #expect(try await inspect().userPoint == nil)
+        h.coordinator.referenceWindow = { (42, 77, window) }
+        h.coordinator.userPointer = { desktop }
+        h.coordinator.isTopmost = { _, _, _ in false }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.coordinator.isTopmost = { _, _, _ in true }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == nil)
+        h.coordinator.userPointer = { CGPoint(x: -200, y: 400) }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle))
+        #expect(try await inspect().userPoint == nil)
+        h.coordinator.userPointer = { desktop }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == expected)
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        #expect(try await inspect().userPoint == nil)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标", final: false))
+        #expect(try await inspect(false).userPoint == nil)
+        h.coordinator.applicationActivated(pid: 43)
+        h.coordinator.referenceWindow = { (43, 78, window) }
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
+        #expect(try await inspect().userPoint == nil)
+        #expect(h.executor.executedActions.isEmpty)
     }
 
     @Test("Every inspect carries a fresh local AX control list independent of the incremental text")
@@ -2879,6 +3065,59 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(includeAudioItem.state == .on)
         #expect(isolatedDefaults.bool(forKey: "skypilot.sendSystemAudio") == true)
 
+        let showInRecordingItem = try #require(menu.items.first { $0.title == "Show in Screen Recordings" })
+        #expect(showInRecordingItem.state == .off)
+        #expect(coordinator.isVisibleInScreenRecordings == false)
+        #expect(coordinator.launcherPanel.sharingType == .none)
+        #expect(coordinator.cursorPanel.sharingType == .none)
+        #expect(coordinator.annotationOverlay.sharingType == .none)
+
+        var relaunchRequestedCount = 0
+        coordinator.onRelaunchForWindowSharingRequired = { relaunchRequestedCount += 1 }
+        appDelegate.performToggleScreenRecordingVisibilityForTesting()
+        #expect(coordinator.isVisibleInScreenRecordings == true)
+        #expect(showInRecordingItem.state == .on)
+        #expect(relaunchRequestedCount == 1)
+        #expect(isolatedDefaults.bool(forKey: SessionCoordinator.showInScreenRecordingsDefaultsKey) == true)
+
+        // Simulate warm relaunch reading `skypilot.showInScreenRecordings == true`:
+        // panels are born `.readOnly` (capturable by external recorders) while still self-excluding from AI frames!
+        let recordingCoordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { MockWebSocketTransport() },
+            voiceEngine: MockVoiceAudioController(),
+            actionExecutor: MockDesktopActionExecutor(),
+            screenCapturer: MockScreenCapturer(),
+            userDefaults: isolatedDefaults,
+            safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            installHardwareEventTap: false
+        )
+        let recordingDelegate = SkyPilotAppDelegate()
+        let recordingMenu = recordingDelegate.buildStatusMenu(for: recordingCoordinator)
+        let recordingMenuItem = try #require(recordingMenu.items.first { $0.title == "Show in Screen Recordings" })
+        #expect(recordingCoordinator.isVisibleInScreenRecordings == true)
+        #expect(recordingMenuItem.state == .on)
+        #expect(recordingCoordinator.launcherPanel.sharingType == .readOnly)
+        #expect(recordingCoordinator.composerFlight.overlay.sharingType == .readOnly)
+        #expect(recordingCoordinator.cursorPanel.sharingType == .readOnly)
+        #expect(recordingCoordinator.annotationOverlay.sharingType == .readOnly)
+        #expect(recordingCoordinator.currentExcludedWindowIDs().contains(CGWindowID(recordingCoordinator.launcherPanel.windowNumber)))
+
+        // Toggling OFF downgrades all panels back to `.none` in-place immediately without another relaunch!
+        var secondRelaunchCount = 0
+        recordingCoordinator.onRelaunchForWindowSharingRequired = { secondRelaunchCount += 1 }
+        recordingDelegate.performToggleScreenRecordingVisibilityForTesting()
+        #expect(secondRelaunchCount == 0)
+        #expect(recordingCoordinator.isVisibleInScreenRecordings == false)
+        #expect(recordingMenuItem.state == .off)
+        #expect(isolatedDefaults.bool(forKey: SessionCoordinator.showInScreenRecordingsDefaultsKey) == false)
+        #expect(recordingCoordinator.launcherPanel.sharingType == .none)
+        #expect(recordingCoordinator.composerFlight.overlay.sharingType == .none)
+        #expect(recordingCoordinator.cursorPanel.sharingType == .none)
+        #expect(recordingCoordinator.annotationOverlay.sharingType == .none)
+        await recordingCoordinator.shutdown()
+
         coordinator.systemAudioVolume = 1.0
         #expect(abs(isolatedDefaults.float(forKey: "skypilot.systemAudioVolume") - 1.0) < 1e-6)
 
@@ -3142,6 +3381,559 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(gen2Data != zeroMic)
     }
 
+    @Test("Cancelling a microphone start leaves the cold text connection available")
+    @MainActor
+    func micStartCanBeCancelled() async throws {
+        let h = makeHarness()
+        let panel = h.coordinator.launcherPanel
+        panel.toggleOrbCollapse()
+        h.coordinator.toggleMicrophone()
+        #expect(!panel.microphoneButton.isHidden)
+        h.coordinator.toggleMicrophone()
+        _ = await h.transport.waitForSentCount(1)
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "ready", modelLive: "live", modelCua: "cua"))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(h.coordinator.isConnected)
+        #expect(!h.coordinator.isMicrophoneActive)
+        #expect(!h.voice.isCapturing)
+        #expect(panel.frame.size == LauncherPanel.miniOrbSize)
+        h.coordinator.submitTextPrompt("仍可发送")
+        #expect(await h.transport.waitForSentCount(2).contains(.inputText(text: "仍可发送")))
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A cancelled mic, a new request and text share the in-flight start", arguments: [true, false])
+    @MainActor
+    func textWaitsForPendingMicrophoneSession(_ reopen: Bool) async throws {
+        let h = makeHarness()
+        let started = AsyncStream<Void>.makeStream()
+        let ready = AsyncStream<Void>.makeStream()
+        h.transport.beforeConnect = {
+            started.continuation.yield()
+            for await _ in ready.stream {}
+        }
+        h.coordinator.toggleMicrophone()
+        for await _ in started.stream { break }
+        h.coordinator.toggleMicrophone()
+        if reopen { h.coordinator.toggleMicrophone() }
+        h.coordinator.submitTextPrompt("手动发送")
+        #expect(!h.voice.isCapturing)
+        ready.continuation.finish()
+        let sent = await h.transport.waitForSentCount(2)
+        #expect(sent.count == 2)
+        if case .sessionStart = sent.first {} else { Issue.record("The socket must start before text") }
+        #expect(sent.last == .inputText(text: "手动发送"))
+        #expect(h.voice.isCapturing == reopen)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("An interrupted send reports the failure, preserves history and does not replay")
+    @MainActor
+    func interruptedSendKeepsHistory() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.transport.failInputText = true
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("只发一次")
+        panel.submitCurrentPrompt()
+        panel.setPromptText("新草稿")
+        _ = await h.transport.waitForSentCount(2)
+        try await Task.sleep(for: .milliseconds(15))
+        #expect(panel.promptText == "新草稿")
+        #expect(!panel.statusLabel.isHidden)
+        #expect(h.coordinator.statusMessage.contains("failed"))
+        #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveUp(_:)), modifierFlags: [.option]))
+        #expect(panel.promptText == "只发一次")
+        #expect(h.transport.sentEnvelopes.filter { $0 == .inputText(text: "只发一次") }.count == 1)
+        h.transport.failInputText = false
+        panel.submitCurrentPrompt()
+        _ = await h.transport.waitForSentCount(3)
+        #expect(!h.coordinator.statusMessage.contains("failed"))
+        panel.updateActivityStatus(status: .inProgress, activeTask: "手动重试")
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .success, text: "已点击"))
+        #expect(panel.statusLabel.stringValue == "已点击")
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A failed microphone attempt clears after capture recovers or text takes over", arguments: [true, false])
+    @MainActor
+    func microphoneNoticeRecovery(_ reopen: Bool) async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        var now = Duration.zero
+        panel.presentationTime = { now }
+        panel.setGlassForm(.orb)
+        panel.updateActivityStatus(status: .inProgress, activeTask: "任务 B")
+        now = .milliseconds(200)
+        h.voice.failCapture = true
+        h.coordinator.toggleMicrophone()
+        #expect(!h.voice.isCapturing)
+        #expect(panel.statusLabel.stringValue.contains("unavailable"))
+        #expect(!panel.stopButton.isHidden)
+        if reopen {
+            h.voice.failCapture = false
+            h.coordinator.toggleMicrophone()
+            #expect(h.voice.isCapturing)
+        } else {
+            h.coordinator.submitTextPrompt("用文字继续")
+            _ = await h.transport.waitForSentCount(2)
+        }
+        panel.recordTranscript(role: .assistant, text: "补充说明", isFinal: true)
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
+        #expect(!h.coordinator.statusMessage.contains("unavailable"))
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .success, text: "已点击"))
+        #expect(panel.statusLabel.stringValue == "已点击")
+        #expect(!panel.resultButton.isHidden)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("External focus cancels editor input without affecting menu tracking or composition")
+    @MainActor
+    func externalFocusCancelsEditing() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("草稿")
+        panel.makeFirstResponder(panel.promptTextView)
+        #expect(panel.firstResponder === panel.promptTextView)
+        panel.promptTextView.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0),
+                                           replacementRange: NSRange(location: 2, length: 0))
+        h.coordinator.applicationActivated(pid: 42)
+        #expect(panel.firstResponder === panel.promptTextView)
+        #expect(panel.promptTextView.hasMarkedText())
+        panel.promptTextView.unmarkText()
+        let menu = try #require(panel.orbView.menu)
+        menu.delegate?.menuWillOpen?(menu)
+        h.coordinator.applicationActivated(pid: 42)
+        #expect(panel.firstResponder === panel.promptTextView)
+        menu.delegate?.menuDidClose?(menu)
+        h.coordinator.applicationActivated(pid: 42)
+        h.coordinator.composerFlight.finish()
+        #expect(panel.firstResponder !== panel.promptTextView)
+        #expect(panel.promptText.hasPrefix("草稿"))
+        #expect(h.transport.sentEnvelopes.count == 1)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A genuine non-fatal warning preserves stop and mic, then reveals the same task")
+    @MainActor
+    func voiceWarningKeepsTaskAndControls() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        panel.toggleOrbCollapse()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "warn", modelLive: "live", modelCua: "cua"))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "搜索"))
+        try h.coordinator.startMicrophoneCapture()
+        h.transport.simulateServerEnvelope(.sessionError(code: "LIVE_UPSTREAM_ERROR", message: "连接异常"))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(!panel.statusLabel.isHidden)
+        #expect(panel.statusLabel.stringValue.contains("连接异常"))
+        #expect(!panel.stopButton.isHidden)
+        #expect(!panel.microphoneButton.isHidden)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "说明", final: true))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
+        #expect(!panel.stopButton.isHidden)
+        #expect(!panel.microphoneButton.isHidden)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Only the unsent draft is restored on startup failure", arguments: ["", "新草稿"])
+    @MainActor
+    func lateFailureDoesNotReplaceNewDraft(_ newerDraft: String) async throws {
+        let h = makeHarness()
+        h.transport.beforeConnect = { throw URLError(.cannotConnectToHost) }
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("  未发出的请求  ")
+        panel.submitCurrentPrompt()
+        #expect(panel.promptText.isEmpty)
+        panel.setPromptText(newerDraft)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while !h.coordinator.statusMessage.contains("failed"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(panel.promptText == (newerDraft.isEmpty ? "  未发出的请求  " : newerDraft))
+        #expect(!panel.statusLabel.isHidden)
+        #expect(h.transport.sentEnvelopes.isEmpty)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("An unavailable single-app target keeps a submitted draft editable")
+    @MainActor
+    func pendingSelectionKeepsDraft() async throws {
+        let h = makeHarness()
+        h.coordinator.currentSingleApp = { nil }
+        h.coordinator.setSingleAppMode(true)
+        let panel = h.coordinator.launcherPanel
+        panel.setPromptText("请在选定窗口中输入")
+        panel.submitCurrentPrompt()
+        #expect(panel.promptText == "请在选定窗口中输入")
+        #expect(panel.statusLabel.stringValue.contains("重新指定窗口"))
+        #expect(h.transport.sentEnvelopes.isEmpty)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Selection lost before the scheduled startup preserves the unsent editor state", arguments: ["", "新草稿"])
+    @MainActor
+    func selectionLostBeforeStartup(_ newerDraft: String) async throws {
+        let h = makeHarness()
+        h.coordinator.currentSingleApp = { nil }
+        let panel = h.coordinator.launcherPanel
+        let original = "  上海，先别按回车  "
+        panel.setPromptText(original)
+        panel.submitCurrentPrompt()
+        h.coordinator.setSingleAppMode(true)
+        panel.setPromptText(newerDraft)
+        try await Task.sleep(for: .milliseconds(15))
+        #expect(panel.promptText == (newerDraft.isEmpty ? original : newerDraft))
+        #expect(h.transport.sentEnvelopes.isEmpty)
+        #expect(panel.statusLabel.stringValue.contains("重新指定窗口"))
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Three streaming segments preserve earlier selected text and a reader's scroll position")
+    @MainActor
+    func readingEarlierMessagesDuringStream() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        let earlier = String(repeating: "Earlier selected text and details.\n", count: 35)
+        panel.recordTranscript(role: .assistant, text: earlier, isFinal: true)
+        panel.recordUserPrompt("新问题")
+        let clip = panel.replyScrollView.contentView
+        clip.scroll(to: NSPoint(x: 0, y: 24))
+        let previous = clip.bounds.origin
+        let selection = NSRange(location: 8, length: 8)
+        panel.replyTextView.setSelectedRange(selection)
+        for segment in 1...3 {
+            let text = String(repeating: "后续内容", count: 30 * segment)
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: text, final: segment == 3))
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(panel.latestAssistantReply == (segment == 3 ? text : earlier.trimmingCharacters(in: .whitespacesAndNewlines)))
+            #expect(panel.replyTextView.string.contains(earlier.trimmingCharacters(in: .whitespacesAndNewlines)))
+            #expect(panel.replyTextView.selectedRange() == selection)
+            #expect(clip.bounds.origin == previous)
+        }
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Only verified, current local results have anchors", arguments: [
+        "typed", "background", "no readback", "old id", "title", "password", "code", "different value", "unfocused",
+        "toggle", "toggle unknown", "toggle prefix", "new heading", "list row", "row heading", "changed owner",
+        "changed window", "clear", "send", "security code", "clear during inspection",
+        "point unfocused", "point outside", "point focused", "field with heading", "toggle negated", "toggle with heading"
+    ])
+    @MainActor
+    func staleAnchorFallsBackToPill(_ scenario: String) async throws {
+        try await verifyReceipt(scenario)
+    }
+
+    @Test("A resumed field that the user filled is acknowledged without typing or taking credit")
+    @MainActor
+    func fieldAlreadyFilledIsNotAgentCredit() async throws {
+        try await verifyReceipt("manual")
+    }
+
+    @Test("A settled desktop task without a verified target shows its actual receipt beside the launcher",
+          arguments: [
+            TaskReceipt(kind: .success, text: "已新建文档，未保存"),
+            TaskReceipt(kind: .info, text: "已处理 2 项，剩余 1 项"),
+            TaskReceipt(kind: .paused, text: "已暂停，等待确认"),
+            TaskReceipt(kind: .error, text: "操作未完成"),
+            TaskReceipt(kind: .info, text: "已停止")
+          ])
+    @MainActor
+    func generalTaskReceipt(_ receipt: TaskReceipt) async throws {
+        let h = makeHarness()
+        let c = h.coordinator
+        try await c.startSession()
+        _ = await h.transport.waitForSentCount(1)
+        let initial = h.transport.sentEnvelopes.count
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 1, captureNtpMs: 1, displayGeneration: 1, geometry: Self.sampleDisplay,
+            widthPx: 1440, heightPx: 900, jpegData: Data([42])
+        ))
+        _ = await h.transport.waitForSentCount(initial + 1)
+        c.launcherPanel.showLauncher(focusPrompt: false)
+        let top = try #require(NSScreen.screens.first?.frame.maxY)
+        c.launcherPanel.setFrameOrigin(CGPoint(x: 180, y: top - 360))
+        func status(_ task: String?, result: TaskReceipt? = nil) async {
+            let state: InteractionStatus = task == nil ? .idle : .inProgress
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: state, activeTask: task, receipt: result))
+            let deadline = ContinuousClock.now + .seconds(1)
+            while c.interactionStatus != state && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(c.interactionStatus == state)
+        }
+        await status("整理材料")
+        c.submitTextPrompt("按日期排列")
+        await status(nil, result: receipt)
+        let overlay = c.annotationOverlay
+        if receipt.text == "已停止" {
+            #expect(overlay.taskReceiptAnchor == nil)
+        } else {
+            #expect(overlay.taskReceiptAnchor != nil)
+            #expect(overlay.dismissHitRectsInOverlay.count == 2)
+            func labels(_ view: NSView) -> [String] {
+                if let field = view as? NSTextField { return [field.stringValue] }
+                return view.subviews.flatMap(labels)
+            }
+            #expect(labels(try #require(overlay.contentView)).contains(receipt.text))
+            c.applicationActivated(pid: 42)
+            #expect(overlay.taskReceiptAnchor != nil)
+            let count = h.transport.sentEnvelopes.count
+            h.capturer.emitFrame(CapturedScreenFrame(
+                frameId: 2, captureNtpMs: 2, displayGeneration: 1, geometry: Self.sampleDisplay,
+                widthPx: 1440, heightPx: 900, jpegData: Data([42]),
+                changedRect: NormalizedRect(x1: 0, y1: 0, x2: 1000, y2: 1000)
+            ))
+            _ = await h.transport.waitForSentCount(count + 1)
+            #expect(overlay.taskReceiptAnchor != nil)
+        }
+        await status("下一项任务")
+        #expect(overlay.taskReceiptAnchor == nil)
+        c.emergencyStop()
+        await status(nil, result: receipt)
+        #expect(overlay.taskReceiptAnchor == nil)
+        await c.shutdown()
+    }
+
+    @Test("An outstanding receipt cannot restore a card after switching scope")
+    @MainActor
+    func lateTaskReceiptAfterScopeChange() async throws {
+        try await verifyReceipt("scope")
+    }
+
+    @MainActor
+    private func verifyReceipt(_ scenario: String) async throws {
+        let h = makeHarness()
+        let c = h.coordinator
+        let overlay = c.annotationOverlay
+        let display = DisplayGeometry(id: 81, originX: -9000, originY: -6000, widthPoints: 1200, heightPoints: 900, scaleFactor: 2)
+        let target = CGRect(x: 500, y: 210, width: 200, height: 30)
+        let transition = ["new heading", "list row", "row heading"].contains(scenario)
+        let toggle = scenario.hasPrefix("toggle")
+        let name = transition ? "com.apple.Safari" : "com.apple.Maps"
+        let manual = ["manual", "scope", "clear during inspection"].contains(scenario)
+        let phrase = scenario == "code" ? "345678" : scenario == "security code" ? "ALPHA" : "上海"
+        let suffix = ["send": "然后发送", "security code": "这是安全码，不要回车"][scenario] ?? "不要回车"
+        let toggleGoal = ["toggle prefix": "开启通知增强开关", "toggle negated": "不要打开通知开关"][scenario] ?? "开启通知开关"
+        let goal = transition ? "打开第一个 PR" : toggle ? toggleGoal : "在搜索框输入\(phrase)，\(suffix)"
+        let clearAnnotations = { @MainActor (display: DisplayGeometry) -> Void in
+            overlay.apply(.clearAnnotations(targetId: nil), in: display)
+        }
+        c.frontmostBundleId = { name }
+        c.axInspectorWithBaseline = { _, previous, display, layout in
+            var node = RawAXNode(role: "AXSearchField", title: "Search", value: phrase, identifier: "field", isFocused: true)
+            switch scenario {
+            case "background": node.value = nil
+            case "password": node.role = "AXSecureTextField"
+            case "title": node.title = phrase; node.value = nil
+            case "different value": node.value = "上"
+            case "unfocused", "point unfocused": node.isFocused = false
+            case _ where toggle:
+                node = RawAXNode(role: "AXSwitch", title: "通知", value: scenario == "toggle unknown" ? nil : "1", identifier: "field")
+            case "list row", "new heading", "row heading":
+                node = RawAXNode(role: scenario == "list row" || previous == nil && scenario == "new heading" ? "AXLink" : "AXHeading",
+                                 title: "Improve maps #957", identifier: "field")
+                if scenario == "row heading" {
+                    node = RawAXNode(role: "AXList", children: [RawAXNode(role: "AXRow", children: [node])])
+                }
+            case "clear during inspection":
+                let release = DispatchSemaphore(value: 0)
+                Task { @MainActor in
+                    clearAnnotations(display)
+                    release.signal()
+                }
+                #expect(release.wait(timeout: .now() + 2) == .success)
+            default: break
+            }
+            let bounds = target.offsetBy(dx: display.originX, dy: display.originY)
+            let heading = RawAXNode(role: "AXHeading", title: "PR #957", identifier: "heading")
+            let tree = AXWindowInspector.projectRawWindowTree(
+                RawAXNode(role: "AXWindow", title: name, children: scenario.hasSuffix("with heading") ? [node, heading] : [node]),
+                elementFramesByIdentifier: ["field": bounds, "heading": bounds.offsetBy(dx: 0, dy: 100)],
+                targetDisplay: display, multiDisplayLayout: layout
+            )
+            let switched = previous != nil && (scenario == "changed window" || transition)
+            return (tree.wireOutput, tree.newTreeBaseline, switched ? "window-B" : "window-A", name, tree.controls)
+        }
+        try await c.startSession()
+        _ = await h.transport.waitForSentCount(1)
+        func frame(_ id: Int, _ change: NormalizedRect? = nil) async {
+            let count = h.transport.sentEnvelopes.count
+            h.capturer.emitFrame(CapturedScreenFrame(
+                frameId: id, captureNtpMs: Int64(id), displayGeneration: 1, geometry: display,
+                widthPx: 1200, heightPx: 900, jpegData: Data([42]), changedRect: change
+            ))
+            _ = await h.transport.waitForSentCount(count + 1)
+        }
+        func dispatch(_ id: String, _ action: DesktopAction) async throws {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: id, basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 1, op: .ready, action: action
+            )))
+            let sent = await h.transport.waitForSentCount(count + 1)
+            #expect(sent.last?.commandResultValue?.status == .ok)
+        }
+        await frame(1)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: goal))
+        if transition || scenario == "changed window" || scenario == "background" { try await dispatch("before", .inspect) }
+        let point = NormalizedPoint(x: scenario == "point outside" ? 100 : 500, y: 250)
+        if scenario == "background" {
+            h.executor.onExecute = { DesktopActionExecutor.verifiedFieldID?.withLock { $0 = "field".hashValue } }
+        }
+        if !manual {
+            try await dispatch("act", transition || toggle
+                ? .click(point: point) : .type(text: phrase, point: scenario == "background" || scenario.hasPrefix("point") ? point : nil))
+            await frame(2)
+        }
+        if !["no readback", "background"].contains(scenario) { try await dispatch("read", .inspect(localOnly: true)) }
+        if scenario == "changed owner" { c.frontmostBundleId = { "com.apple.Notes" } }
+        if scenario == "clear" { try await dispatch("clear", .clearAnnotations(targetId: nil)) }
+        if scenario == "scope" {
+            c.currentSingleApp = { nil }
+            c.setSingleAppMode(true)
+        }
+        let summary = transition ? "已打开 PR #957" : toggle ? "已点击" : manual ? "已有内容，尚未提交" : "已填写，尚未提交"
+        let id = manual || transition ? "read" : scenario == "old id" ? "stale" : "act"
+        h.transport.simulateServerEnvelope(.sessionStatus(
+            interactionStatus: .idle, receipt: TaskReceipt(kind: .info, text: summary, commandId: id)
+        ))
+        if scenario != "scope" {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while c.interactionStatus != .idle && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(c.interactionStatus == .idle)
+        }
+        let expected = ["typed": "已填入「上海」", "background": "已填入「上海」", "manual": "已有「上海」",
+                        "point focused": "已填入「上海」", "field with heading": "已填入「上海」",
+                        "toggle": "已开启", "toggle with heading": "已开启", "new heading": "已打开 #957"][scenario]
+        if let expected {
+            #expect(overlay.dismissHitRectsInOverlay.count == 2)
+            #expect(overlay.dismissHitRectsInOverlay.allSatisfy { $0.minY >= target.maxY + 12 && $0.maxY <= target.maxY + 90 })
+            func labels(in view: NSView) -> [String] {
+                if let field = view as? NSTextField { return [field.stringValue] }
+                return view.subviews.flatMap { labels(in: $0) }
+            }
+            let texts = labels(in: try #require(overlay.contentView))
+            #expect(texts.contains(expected))
+            #expect(texts.contains("未提交") == expected.hasPrefix("已填入"))
+            #expect(h.capturer.excludedWindowIDs.contains(CGWindowID(overlay.windowNumber)))
+            await frame(4, NormalizedRect(x1: 0, y1: 0, x2: 120, y2: 100))
+            #expect(overlay.dismissHitRectsInOverlay.count == 2)
+            await frame(5, NormalizedRect(x1: 390, y1: 200, x2: 620, y2: 400))
+            #expect(overlay.dismissHitRectsInOverlay.isEmpty)
+        } else {
+            #expect(overlay.dismissHitRectsInOverlay.isEmpty)
+            if scenario != "scope" { #expect(c.launcherPanel.statusLabel.stringValue.contains(summary)) }
+        }
+        #expect(h.executor.executedActions.count == (manual ? 0 : 1))
+        await c.shutdown()
+    }
+
+    @Test("A new spoken question clears its predecessor's card only after the final transcript",
+          arguments: ["ordinary", "empty final", "late original"])
+    @MainActor
+    func speechTaskReceiptReplacement(_ scenario: String) async {
+        let c = makeHarness().coordinator
+        let panel = c.launcherPanel
+        let overlay = c.annotationOverlay
+        let late = scenario == "late original"
+        let goal = "在搜索框输入上海"
+        panel.setGlassForm(.orb)
+        panel.recordTranscript(role: .user, text: goal, isFinal: !late)
+        panel.updateActivityStatus(status: .inProgress, activeTask: goal)
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .info, text: "已填写，尚未提交"))
+        overlay.attachToDisplay(Self.sampleDisplay)
+        overlay.showTaskReceipt(.init(kind: .info, text: "已填入「上海」\n未提交"),
+                                anchor: CGRect(x: 480, y: 220, width: 200, height: 30))
+        let question = late ? goal : "解释一下天气预报"
+        if !late { panel.recordTranscript(role: .user, text: question, isFinal: false) }
+        #expect(!panel.resultButton.isHidden && overlay.taskReceiptAnchor != nil)
+        panel.recordTranscript(role: .user, text: scenario == "empty final" ? "" : question, isFinal: true)
+        #expect(panel.resultButton.isHidden == !late)
+        #expect((overlay.taskReceiptAnchor != nil) == late)
+        await c.shutdown()
+    }
+
+    @Test("Speech remains private while a task starts, and only the final answer is displayed")
+    @MainActor
+    func privateSpeechAndFinalAnswer() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        let goal = "给私人文档输入一段话"
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "给私人", final: false))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: goal))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "正在朗读", final: false))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(h.coordinator.activeTaskDescription == goal)
+        #expect(!panel.stopButton.isHidden)
+        #expect(panel.transcriptEntries.isEmpty)
+        #expect(panel.replyTextView.string.isEmpty)
+        #expect(h.coordinator.latestTranscript.isEmpty)
+        #expect(!panel.statusLabel.stringValue.contains("私人"))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: goal, final: true))
+        h.transport.simulateServerEnvelope(.voiceInterrupted)
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "", final: true))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(panel.transcriptEntries.isEmpty)
+        #expect(h.coordinator.latestTranscript.isEmpty)
+        if panel.transcriptEntries.isEmpty { #expect(panel.copyLatestReplyToPasteboard() == nil) }
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "第二个问题", final: true))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "最终答案", final: true))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(panel.transcriptEntries.map(\.text) == ["最终答案"])
+        #expect(h.coordinator.latestTranscript == "最终答案")
+        h.coordinator.submitTextPrompt("键入的文字")
+        #expect(panel.transcriptEntries.last?.text == "键入的文字")
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Ordinary IDLE keeps a desktop receipt until the next task replaces it")
+    @MainActor
+    func ordinaryIdlePreservesReceipt() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "result", modelLive: "live", modelCua: "cua"))
+        let panel = h.coordinator.launcherPanel
+        panel.toggleOrbCollapse()
+        let json = #"{"type":"session.status","interactionStatus":"IN_PROGRESS","receipt":{"kind":"success","text":"已填入","commandId":"cmd_45"}}"#
+        h.transport.simulateServerEnvelope(try JSONDecoder().decode(ServerEnvelope.self, from: Data(json.utf8)))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(h.coordinator.interactionStatus == .inProgress)
+        #expect(h.coordinator.activeTaskDescription == nil)
+        #expect(panel.statusLabel.stringValue.contains("已填入"))
+        h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "这里是详情", final: true))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(!panel.statusLabel.isHidden)
+        #expect(panel.statusLabel.stringValue.contains("已填入"))
+        #expect(panel.latestAssistantReply == "这里是详情")
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "点击下一项"))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在处理…", "Working…"))
+        #expect(!panel.stopButton.isHidden)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Shortcut feedback replaces the previous receipt without opening a task card")
+    @MainActor
+    func shortcutReplacesReceipt() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.toggleOrbCollapse()
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: TaskReceipt(kind: .paused, text: "已暂停"))
+        #expect(panel.statusLabel.stringValue == "已暂停")
+        panel.pulseShortcut()
+        #expect(panel.statusLabel.isHidden)
+        #expect(panel.frame.size == LauncherPanel.miniOrbSize)
+        #expect(panel.orbView.layer?.animation(forKey: "shortcut") != nil)
+    }
+
     @Test("LauncherPanel reply drawer renders complete multi-paragraph replies, survives IDLE transition, and folds into Mini Orb")
     @MainActor
     func launcherReplyDrawerAndMiniOrbLifecycle() async throws {
@@ -3166,9 +3958,9 @@ struct SessionCoordinatorClosedLoopTests {
         h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "Analyzing window"))
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "第 1 段详细说明：正在读取…", final: false))
         try await Task.sleep(for: .milliseconds(20), clock: .continuous)
-        #expect(panel.glassForm == .expanded)
-        #expect(!panel.replyScrollView.isHidden)
-        #expect(panel.replyTextView.string.contains("正在读取…"))
+        #expect(panel.glassForm == .collapsed)
+        #expect(panel.replyScrollView.isHidden)
+        #expect(!panel.replyTextView.string.contains("正在读取…"))
 
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: fullReply, final: true))
         // 2. Session transitions back to IDLE -> reply MUST remain completely intact and readable (never overwritten by "Ready")!
@@ -3193,17 +3985,19 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(!panel.replyScrollView.isHidden)
         #expect(panel.replyTextView.string.contains("第 12 段详细说明"))
 
-        // 4. Collapsing into `.orb` shrinks footprint to 46×46pt when idle, expands to 196×46pt micro pill when working,
+        // 4. The idle orb shows a stop control immediately without flashing a working title,
         //    marks unread replies arriving while minimized, and restores composer on click.
         panel.toggleOrbCollapse()
         #expect(panel.glassForm == .orb)
         #expect(panel.frame.size == LauncherPanel.miniOrbSize)
 
+        panel.presentationTime = { .zero }
         h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "Clicking Export"))
         try await Task.sleep(for: .milliseconds(20), clock: .continuous)
         #expect(panel.glassForm == .orb)
-        #expect(panel.frame.size == LauncherPanel.activeOrbPillSize)
+        #expect(panel.statusLabel.isHidden)
         #expect(!panel.stopButton.isHidden)
+        #expect(panel.stopButton.isEnabled)
 
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "后台导出已完成。", final: true))
         h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil))
@@ -3222,5 +4016,203 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(panel.transcriptEntries.isEmpty)
         #expect(panel.frame.size == LauncherPanel.defaultPanelSize)
         await h.coordinator.shutdown()
+    }
+
+    @Test("VoiceAudioEngine extracts channel 0 from multi-channel VoiceProcessingIO buffers, SessionCoordinator streams full-duplex mic audio during TTS when hardware AEC is active, and non-fatal LIVE_UPSTREAM_ERROR preserves active CUA commands")
+    @MainActor
+    func hardwareAecFullDuplexBargeInAndNonFatalLiveErrorIsolation() async throws {
+        // 1. Verify 7-channel 48kHz deinterleaved Float32 VoiceProcessingIO buffer -> 1ch 48kHz mono -> 16kHz PCM16 conversion
+        let sevenChLayout = try #require(
+            AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 7)
+        )
+        let sevenChFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: sevenChLayout
+        )
+        let mono48kFormat = try #require(
+            AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)
+        )
+        let target16kFormat = try #require(
+            AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)
+        )
+        let converter = try #require(AVAudioConverter(from: mono48kFormat, to: target16kFormat))
+        let multiBuf = try #require(AVAudioPCMBuffer(pcmFormat: sevenChFormat, frameCapacity: 4_800))
+        multiBuf.frameLength = 4_800
+        if let ch0 = multiBuf.floatChannelData?[0], let ch1 = multiBuf.floatChannelData?[1] {
+            for i in 0..<4_800 {
+                ch0[i] = sin(2.0 * .pi * 440.0 * Float(i) / 48_000.0) * 0.5
+                ch1[i] = 0.0
+            }
+        }
+        let extractedMono = try #require(
+            VoiceAudioEngine.extractMonoFloatBuffer(multiBuf, monoFormat: mono48kFormat)
+        )
+        #expect(extractedMono.format.channelCount == 1)
+        #expect(extractedMono.frameLength == 4_800)
+        let pcm16Samples = VoiceAudioEngine.convertHardwareBufferToPCM16Samples(
+            extractedMono,
+            converter: converter,
+            targetFormat: target16kFormat
+        )
+        #expect(pcm16Samples.count >= 1_300 && pcm16Samples.count <= 1_632)
+
+        // 2. Verify SessionCoordinator streams pure near-end mic audio during TTS when hardware AEC is active
+        //    (while still flushing ScreenAudioMixer desktop audio!), and isolates CUA tasks from LIVE_UPSTREAM_ERROR.
+        final class HardwareAecVoiceMock: VoiceAudioControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _echoSuppressed = false
+            private var _hardwareAec = true
+            private var handler: (@Sendable (Data, Float) -> Void)?
+
+            var isEchoSuppressionActive: Bool {
+                get { lock.withLock { _echoSuppressed } }
+                set { lock.withLock { _echoSuppressed = newValue } }
+            }
+
+            var isHardwareEchoCancellationActive: Bool {
+                get { lock.withLock { _hardwareAec } }
+                set { lock.withLock { _hardwareAec = newValue } }
+            }
+
+            func startCapture(onPCM16Chunk: @escaping @Sendable (Data, Float) -> Void) throws {
+                lock.withLock { handler = onPCM16Chunk }
+            }
+
+            func stopCapture() {
+                lock.withLock { handler = nil }
+            }
+
+            func enqueuePlaybackPCM24(_ pcm24Data: Data) {
+                lock.withLock { _echoSuppressed = true }
+            }
+
+            func flushPlaybackImmediately() {
+                lock.withLock { _echoSuppressed = false }
+            }
+
+            func shutdown() {}
+
+            func emitMicChunk(_ data: Data, level: Float) {
+                let cb = lock.withLock { handler }
+                cb?(data, level)
+            }
+        }
+
+        let suiteName = "dev.skypilot.tests.hwaec.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockWebSocketTransport()
+        let voice = HardwareAecVoiceMock()
+        let executor = MockDesktopActionExecutor()
+        executor.artificialDelayMs = 150
+        let capturer = MockScreenCapturer()
+        let mixer = ScreenAudioMixer()
+
+        let coordinator = SessionCoordinator(
+            gatewayURL: URL(string: "ws://127.0.0.1:8787/v1/session")!,
+            initialDisplayGeometry: Self.sampleDisplay,
+            transportFactory: { transport },
+            voiceEngine: voice,
+            actionExecutor: executor,
+            screenCapturer: capturer,
+            screenAudioMixer: mixer,
+            userDefaults: isolatedDefaults,
+            safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
+            installHardwareEventTap: false
+        )
+        defer { Task { @MainActor in await coordinator.shutdown() } }
+
+        coordinator.isSystemAudioEnabled = true
+        try await coordinator.startSession()
+        _ = await transport.waitForSentCount(1)
+        transport.simulateServerEnvelope(
+            .sessionReady(sessionId: "sess_aec", modelLive: "qwen3.5-omni-plus-realtime", modelCua: "deepseek-flash")
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+
+        capturer.emitFrame(CapturedScreenFrame(
+            frameId: 1,
+            captureNtpMs: 1_000,
+            displayGeneration: 1,
+            geometry: Self.sampleDisplay,
+            widthPx: 1440,
+            heightPx: 900,
+            jpegData: Data([1])
+        ))
+        _ = await transport.waitForSentCount(2)
+
+        try coordinator.startMicrophoneCapture()
+
+        // Start TTS playback (`isEchoSuppressionActive == true`) AND queue system audio
+        let sysBuf = try Self.makePlanar48kAudioSampleBuffer(frameCount: 4_800, amplitude: 0.7)
+        #expect(mixer.ingestSystemAudioSampleBuffer(sysBuf) == noErr)
+        transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: Data(count: 4_800).base64EncodedString()))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(voice.isEchoSuppressionActive == true)
+
+        // Emit near-end user barge-in mic chunk during active TTS while hardware AEC is enabled:
+        // System audio MUST be flushed (`mixer.queuedSampleCount == 0`), AND pure mic audio MUST be sent upstream!
+        #expect(mixer.ingestSystemAudioSampleBuffer(sysBuf) == noErr)
+        let pureMic = Data(repeating: 0x2A, count: 3_200)
+        let beforeBargeInCount = transport.sentEnvelopes.count
+        voice.emitMicChunk(pureMic, level: 0.55)
+        let afterBargeInSent = await transport.waitForSentCount(beforeBargeInCount + 1, timeoutMs: 600)
+        let sentMicDuringTTS = afterBargeInSent.suffix(from: beforeBargeInCount).compactMap { env -> Data? in
+            if case let .mediaAudio(b64, rate) = env, rate == 16_000 {
+                return Data(base64Encoded: b64)
+            }
+            return nil
+        }
+        #expect(sentMicDuringTTS == [pureMic])
+        #expect(mixer.queuedSampleCount == 0)
+
+        // 3. Dispatch an in-flight CUA command, then emit non-fatal LIVE_UPSTREAM_ERROR while connected:
+        //    In-flight CUA command MUST NOT be cancelled!
+        let baselineBeforeClick = transport.sentEnvelopes.count
+        let clickPayload = CommandDispatchPayload(
+            commandId: "cmd_cua_live_warn",
+            basisFrameId: 1,
+            basisCaptureNtpMs: 1_000,
+            displayGeneration: 1,
+            op: .ready,
+            intent: "Click search result",
+            userConfirmed: false,
+            action: .click(point: NormalizedPoint(x: 500, y: 500), button: .left)
+        )
+        transport.simulateServerEnvelope(.commandDispatch(clickPayload))
+        try await Task.sleep(for: .milliseconds(30), clock: .continuous)
+
+        transport.simulateServerEnvelope(
+            .sessionError(code: "LIVE_UPSTREAM_ERROR", message: "SkyPilot model request failed.")
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage?.contains("LIVE_UPSTREAM_ERROR") == true)
+
+        let afterClickDone = await transport.waitForSentCount(baselineBeforeClick + 1, timeoutMs: 800)
+        let result = try #require(
+            afterClickDone.suffix(from: baselineBeforeClick)
+                .compactMap(\.commandResultValue)
+                .first { $0.commandId == "cmd_cua_live_warn" }
+        )
+        #expect(result.status == .ok)
+
+        // Subsequent user speech, assistant transcript, or incoming voice audio clears transient LIVE_UPSTREAM_ERROR
+        transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "已找到新科大厦", final: false))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage == nil)
+
+        transport.simulateServerEnvelope(
+            .sessionError(code: "LIVE_UPSTREAM_ERROR", message: "SkyPilot model request failed.")
+        )
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage?.contains("LIVE_UPSTREAM_ERROR") == true)
+
+        let tinyPcm24 = Data([0, 0, 0, 0]).base64EncodedString()
+        transport.simulateServerEnvelope(.voiceAudio(pcm24Base64: tinyPcm24))
+        try await Task.sleep(for: .milliseconds(25), clock: .continuous)
+        #expect(coordinator.lastSessionErrorMessage == nil)
     }
 }

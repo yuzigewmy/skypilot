@@ -5,7 +5,7 @@ import SkyPilotOverlay
 import SkyPilotProtocol
 
 /// Tri-state adaptive footprint inspired by Skydive's `GlassForm`:
-/// - `.orb`: ultra-minimal floating Blossom Orb (`46×46pt` idle, or `196×46pt` micro activity pill when working/listening).
+/// - `.orb`: ultra-minimal floating Blossom Orb (`46×46pt` idle, up to `216×46pt` with activity controls).
 /// - `.collapsed`: single-row borderless smoked-glass composer (`480×48pt` default, auto-growing multi-line editor).
 /// - `.expanded`: composer header + seamless below-header scrollable Model Reply & Transcript drawer.
 public enum LauncherGlassForm: String, Sendable, Equatable {
@@ -36,6 +36,25 @@ private final class PassthroughDecorationView: NSView {
 }
 
 @MainActor
+private final class PassthroughTextField: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+@MainActor
+private final class LauncherStatusLabel: NSTextField {
+    override var mouseDownCanMoveWindow: Bool { action == nil }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { action != nil }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let action else { return false }
+        return sendAction(action, to: target)
+    }
+}
+
+@MainActor
 private final class FirstMouseButton: NSButton {
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -51,6 +70,20 @@ private final class LauncherResponsiveLayoutView: NSView {
     override var isFlipped: Bool {
         true
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control), let menu {
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            return
+        }
+        guard hitTest(superview!.convert(event.locationInWindow, from: nil)) === self else { return }
+        (window as? LauncherPanel)?.trackDrag(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) { (window as? LauncherPanel)?.trackDrag(event) }
+    override func mouseUp(with event: NSEvent) { (window as? LauncherPanel)?.trackDrag(event) }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -112,6 +145,16 @@ public final class LauncherPromptTextView: NSTextView {
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        if let window, !window.isKeyWindow {
+            window.makeKey()
+        }
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        super.mouseDown(with: event)
     }
 
     public override func becomeFirstResponder() -> Bool {
@@ -295,13 +338,14 @@ private final class LauncherReplyTextView: NSTextView {
 ///    assistant responses even after `session.status` returns to `.idle` (with 1-click Copy, Fold, and Dismiss).
 /// 4. One-click collapse into a `46×46pt` Mini Blossom Orb (`⌘M` or clicking the Orb) for near-zero desktop footprint.
 @MainActor
-public final class LauncherPanel: NSPanel, NSTextViewDelegate {
+public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     public static let defaultPanelSize = NSSize(width: 480, height: 48)
     public static let minimumPanelSize = NSSize(width: 340, height: 48)
     public static let maximumPanelSize = NSSize(width: 1400, height: 520)
     public static let miniOrbSize = NSSize(width: 46, height: 46)
     public static let activeOrbPillSize = NSSize(width: 216, height: 46)
 
+    private static let stoppedReceipt = TaskReceipt(kind: .info, text: "已停止")
     private static let topSafeMargin: CGFloat = 12
     private static let minPromptEditorHeight: CGFloat = 22
     private static let maxAutoPromptEditorHeight: CGFloat = 112
@@ -337,6 +381,9 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     public let dismissReplyButton: NSButton
     public let microphoneButton: NSButton
     public let stopButton: NSButton
+    let resultButton: NSButton
+    private let statusIcon = NSImageView()
+    private var trackingMenu = false
 
     private let layoutContainerView: LauncherResponsiveLayoutView
     private let promptPlaceholderLabel: NSTextField
@@ -345,17 +392,50 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     private let drawerHeaderLabel: NSTextField
     private let promptMirrorField: PromptMirrorTextField
 
-    public private(set) var glassForm: LauncherGlassForm = .collapsed
+    public private(set) var glassForm: LauncherGlassForm {
+        get { activity.form }
+        set { activity.form = newValue }
+    }
     public private(set) var transcriptEntries: [LauncherTranscriptEntry] = []
     public private(set) var latestAssistantReply: String = ""
     public private(set) var isReplyDrawerCollapsed: Bool = false
     public private(set) var hasUnreadReplyInOrb: Bool = false
-    public private(set) var isMicrophoneActive: Bool = false
+    public var isMicrophoneActive: Bool { activity.microphone == .listening }
+    var notice: LauncherPresentation.Notice { activity.notice }
 
-    private var lastInteractionStatus: InteractionStatus = .idle
-    private var activeTaskSummary: String?
-    private var rawStatusText: String = "Ready · ⌥Space to toggle"
+    private var activity = LauncherPresentation.State()
+    private var presentation = LauncherPresentation.resolve(state: .init(), now: .zero)
+    var presentationTime: () -> Duration = { .seconds(ProcessInfo.processInfo.systemUptime) }
+    private var titleRevealTask: Task<Void, Never>?
+    private var receiptExpiryTask: Task<Void, Never>?
+    private var lastReceipt: TaskReceipt?
+    private var receiptRequest: String?
+    private var lastUserRequest: String?
+    private var partialSpeech: [TranscriptRole: String] = [:]
+    private var completedSteps: [String] = []
+    private var userPreferredDrawerHeight: CGFloat?
     private var isApplyingProgrammaticFrame: Bool = false
+    private(set) var placement: LauncherPlacement?
+    private var topCenterVisibleFrame: CGRect?
+    private var drag: LauncherPlacement.Drag?
+    private var snap: (from: CGPoint, spring: FlightSpring, lastTime: CFTimeInterval)?
+    private var snapLink: CADisplayLink?
+    private var orbOnRight = false
+    private var expandsUp = false
+    var reduceMotion = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    var screenAreas = {
+        NSScreen.screens.map { screen in
+            let frame = screen.frame, inset = screen.safeAreaInsets
+            let safe = CGRect(x: frame.minX + inset.left, y: frame.minY + inset.bottom,
+                              width: frame.width - inset.left - inset.right,
+                              height: frame.height - inset.top - inset.bottom)
+            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber
+            return LauncherPlacement.Area(displayID: id.uint32Value, frame: frame, visibleFrame: screen.visibleFrame.intersection(safe))
+        }
+    }
+    var orbCenter: CGPoint {
+        convertPoint(toScreen: orbView.convert(CGPoint(x: orbView.bounds.midX, y: orbView.bounds.midY), to: nil))
+    }
     private var isSynchronizingPromptText: Bool = false
     private var userPreferredComposerWidth: CGFloat = defaultPanelSize.width
     private var promptHistory: [String] = []
@@ -365,13 +445,17 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     private let singleAppItem = NSMenuItem(title: "限定当前应用", action: #selector(toggleSingleApp), keyEquivalent: "")
     private let reselectItem = NSMenuItem(title: "重新指定窗口", action: #selector(reselectWindow), keyEquivalent: "")
+    private let showInRecordingItem = NSMenuItem(title: "录屏可见（演示录制）", action: #selector(handleToggleScreenRecordingVisibilityMenu), keyEquivalent: "")
     private let foldOrbMenuItem = NSMenuItem(title: "折叠为迷你悬浮球", action: #selector(handleToggleOrbModeMenu), keyEquivalent: "m")
     private let clearReplyMenuItem = NSMenuItem(title: "清空回复内容", action: #selector(handleDismissReplyClicked), keyEquivalent: "")
     var onSetSingleAppMode: (@MainActor (Bool) -> Void)?
+    var onPromptFocus: (@MainActor () -> Void)?
+    var onToggleScreenRecordingVisibility: (@MainActor () -> Void)?
 
     public var onSubmitPrompt: (@MainActor (String) -> Void)?
     public var onToggleMicrophone: (@MainActor () -> Void)?
     public var onEmergencyStop: (@MainActor () -> Void)?
+    var onDismissTaskReceipt: (@MainActor () -> Void)?
     public var onWindowVisibilityChanged: (@MainActor () -> Void)?
 
     public var promptText: String {
@@ -379,7 +463,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         set { setPromptText(newValue) }
     }
 
-    public init() {
+    public init(allowScreenRecording: Bool = false) {
         _ = NSApplication.shared
         let initialRect = NSRect(origin: .zero, size: Self.defaultPanelSize)
 
@@ -459,7 +543,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
                 .foregroundColor: Self.placeholderTextColor
             ]
         )
-        let placeholder = NSTextField(labelWithAttributedString: placeholderAttr)
+        let placeholder = PassthroughTextField(labelWithAttributedString: placeholderAttr)
         placeholder.frame = NSRect(x: 51, y: 14, width: 340, height: 20)
         placeholder.lineBreakMode = .byTruncatingTail
 
@@ -476,18 +560,18 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         mirrorField.cell?.isScrollable = false
         mirrorField.isHidden = true
 
-        let status = NSTextField(labelWithString: "Ready · ⌥Space to toggle")
+        let status = LauncherStatusLabel(labelWithString: "Ready · ⌥Space to toggle")
         status.frame = NSRect(x: 51, y: 36, width: 348, height: 16)
         status.font = .systemFont(ofSize: 11.5, weight: .medium)
         status.textColor = Self.normalStatusTextColor
-        status.lineBreakMode = .byTruncatingTail
+        status.lineBreakMode = .byTruncatingMiddle
         status.isHidden = true
 
         let sendBtn = Self.makeCircularIconButton(
             symbolName: "arrow.up",
             pointSize: 12,
             weight: .bold,
-            toolTip: "Send (Return)"
+            toolTip: LauncherPresentation.label("发送 (Return)", "Send (Return)")
         )
         sendBtn.contentTintColor = NSColor(srgbRed: 0.96, green: 0.99, blue: 1.0, alpha: 1.0)
         sendBtn.layer?.backgroundColor = NSColor(srgbRed: 0.16, green: 0.56, blue: 0.98, alpha: 0.86).cgColor
@@ -498,7 +582,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             symbolName: "chevron.up",
             pointSize: 11,
             weight: .semibold,
-            toolTip: "Collapse or Expand Reply"
+            toolTip: LauncherPresentation.label("展开回复", "Expand reply")
         )
         replyToggleBtn.contentTintColor = NSColor(srgbRed: 0.88, green: 0.93, blue: 1.0, alpha: 0.90)
         replyToggleBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
@@ -509,15 +593,23 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             symbolName: "mic.slash.fill",
             pointSize: 12.5,
             weight: .semibold,
-            toolTip: "Toggle Microphone"
+            toolTip: LauncherPresentation.label("打开麦克风", "Turn on microphone")
         )
 
         let stopBtn = Self.makeCircularIconButton(
             symbolName: "stop.fill",
-            pointSize: 10.5,
+            pointSize: 13,
             weight: .bold,
-            toolTip: "Emergency Stop & Clear (⌘⇧.)"
+            toolTip: LauncherPresentation.label("停止当前任务 (⌘⇧.)", "Stop current task (⌘⇧.)")
         )
+        stopBtn.setAccessibilityLabel(LauncherPresentation.label("停止当前任务", "Stop current task"))
+        stopBtn.sendAction(on: .leftMouseDown)
+
+        let resultBtn = Self.makeSmallUtilityButton(
+            symbolName: "xmark",
+            toolTip: LauncherPresentation.label("关闭任务结果", "Dismiss task result")
+        )
+        resultBtn.isHidden = true
 
         // Below-header collapsible Model Reply & Transcript Drawer
         let divider = PassthroughDecorationView(frame: NSRect(x: 12, y: 48, width: 456, height: 1))
@@ -525,21 +617,21 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
         divider.isHidden = true
 
-        let drawerHeader = NSTextField(labelWithString: "SkyPilot")
+        let drawerHeader = LauncherStatusLabel(labelWithString: "SkyPilot")
         drawerHeader.font = .systemFont(ofSize: 11.5, weight: .semibold)
         drawerHeader.textColor = Self.normalStatusTextColor
-        drawerHeader.lineBreakMode = .byTruncatingTail
+        drawerHeader.lineBreakMode = .byTruncatingMiddle
         drawerHeader.isHidden = true
 
         let copyBtn = Self.makeSmallUtilityButton(
             symbolName: "doc.on.doc",
-            toolTip: "Copy Reply"
+            toolTip: LauncherPresentation.label("复制回复", "Copy reply")
         )
         copyBtn.isHidden = true
 
         let dismissBtn = Self.makeSmallUtilityButton(
-            symbolName: "xmark",
-            toolTip: "Dismiss Reply"
+            symbolName: "trash",
+            toolTip: LauncherPresentation.label("清空回复", "Clear replies")
         )
         dismissBtn.isHidden = true
 
@@ -587,6 +679,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         self.dismissReplyButton = dismissBtn
         self.microphoneButton = micBtn
         self.stopButton = stopBtn
+        self.resultButton = resultBtn
         self.layoutContainerView = layoutContainer
         self.promptPlaceholderLabel = placeholder
         self.statusDotView = statusDot
@@ -601,6 +694,8 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             defer: false
         )
 
+        statusIcon.isHidden = true
+        statusIcon.setAccessibilityElement(false)
         mirrorField.owner = self
         self.minSize = Self.minimumPanelSize
         self.maxSize = Self.maximumPanelSize
@@ -609,7 +704,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         self.backgroundColor = .clear
         self.hasShadow = true
         self.level = .statusBar
-        self.sharingType = .none
+        self.sharingType = allowScreenRecording ? .readOnly : .none
         self.collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
@@ -618,7 +713,8 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         ]
         self.isReleasedWhenClosed = false
         self.hidesOnDeactivate = false
-        self.isMovableByWindowBackground = true
+        self.isMovableByWindowBackground = false
+        self.becomesKeyOnlyIfNeeded = true
 
         glass.autoresizingMask = [.width, .height]
         for subview in [
@@ -632,6 +728,8 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             replyToggleBtn,
             micBtn,
             stopBtn,
+            resultBtn,
+            statusIcon,
             divider,
             drawerHeader,
             copyBtn,
@@ -654,6 +752,9 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             menu.addItem(item)
         }
         reselectItem.isHidden = true
+        showInRecordingItem.target = self
+        showInRecordingItem.state = allowScreenRecording ? .on : .off
+        menu.addItem(showInRecordingItem)
         menu.addItem(.separator())
         foldOrbMenuItem.target = self
         menu.addItem(foldOrbMenuItem)
@@ -661,6 +762,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         clearReplyMenuItem.isHidden = true
         menu.addItem(clearReplyMenuItem)
 
+        menu.delegate = self
         layoutContainer.menu = menu
         orb.menu = menu
         orb.toolTip = "点击折叠/展开迷你悬浮球 · 右键限定当前应用"
@@ -682,6 +784,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             self?.toggleOrbCollapse()
         }
         promptEditor.onFocusStateChanged = { [weak self] focused in
+            if focused { self?.onPromptFocus?() }
             self?.updateGlassFocusTint(isFocused: focused)
         }
 
@@ -697,25 +800,31 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         micBtn.action = #selector(handleMicrophoneButtonClicked)
         stopBtn.target = self
         stopBtn.action = #selector(handleStopButtonClicked)
+        resultBtn.target = self
+        resultBtn.action = #selector(handleResultButtonClicked)
+        for field in [status, drawerHeader] {
+            field.target = self
+            field.wantsLayer = true
+            field.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(showResultDetails)))
+        }
 
         updateMicrophoneState(isActive: false)
-        refreshStopButtonAppearance()
-        refreshStatusIndicatorAppearance()
-        layoutCapsuleControls(in: initialRect)
     }
 
     public override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         let clampedSize: NSSize
-        if glassForm == .orb {
-            let targetOrbSize = preferredOrbSize()
-            clampedSize = isApplyingProgrammaticFrame ? frameRect.size : targetOrbSize
+        if isApplyingProgrammaticFrame {
+            clampedSize = frameRect.size
+        } else if glassForm == .orb {
+            clampedSize = preferredOrbSize()
         } else {
             clampedSize = NSSize(
                 width: min(max(frameRect.width, Self.minimumPanelSize.width), Self.maximumPanelSize.width),
                 height: min(max(frameRect.height, Self.minimumPanelSize.height), Self.maximumPanelSize.height)
             )
-            if !isApplyingProgrammaticFrame {
-                userPreferredComposerWidth = clampedSize.width
+            userPreferredComposerWidth = clampedSize.width
+            if glassForm == .expanded, abs(frame.height - clampedSize.height) > 0.5 {
+                userPreferredDrawerHeight = clampedSize.height
             }
         }
         let clampedRect = NSRect(origin: frameRect.origin, size: clampedSize)
@@ -745,6 +854,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     }
 
     public override func orderOut(_ sender: Any?) {
+        cancelMovement()
         orbView.isHidden = true
         super.orderOut(sender)
         onWindowVisibilityChanged?()
@@ -753,6 +863,15 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     public override func resignKey() {
         super.resignKey()
         updateGlassFocusTint(isFocused: false)
+    }
+
+    public func menuWillOpen(_ menu: NSMenu) { trackingMenu = true }
+    public func menuDidClose(_ menu: NSMenu) { trackingMenu = false }
+
+    func relinquishPromptFocus() {
+        guard firstResponder === promptTextView, !trackingMenu, !promptTextView.hasMarkedText() else { return }
+        makeFirstResponder(nil)
+        if isKeyWindow { resignKey() }
     }
 
     // MARK: - Public Presentation & Tri-State GlassForm Transitions
@@ -768,7 +887,17 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     }
 
     public func positionAtTopCenter(of screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) {
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+        if placement != nil {
+            resizeToFitCurrentState()
+            return
+        }
+        let areas = screenAreas()
+        let area = areas.first(where: { $0.frame == screen?.frame }) ?? areas.first
+        let visible = area?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+        orbOnRight = false
+        expandsUp = false
+        topCenterVisibleFrame = visible
+        resizeToFitCurrentState()
         let size = frame.size
         let originX = round(visible.midX - size.width * 0.5)
         let originY = round(visible.maxY - size.height - Self.topSafeMargin)
@@ -828,15 +957,13 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
         if resolvedTarget == .expanded {
             isReplyDrawerCollapsed = false
+            hasUnreadReplyInOrb = false
         } else if resolvedTarget == .collapsed && !transcriptEntries.isEmpty {
             isReplyDrawerCollapsed = true
         }
 
-        if resolvedTarget != .orb {
-            hasUnreadReplyInOrb = false
-        }
-
         glassForm = resolvedTarget
+        refreshDrawerHeaderAndControls()
         foldOrbMenuItem.title = (resolvedTarget == .orb) ? "展开悬浮输入框" : "折叠为迷你悬浮球"
 
         if resolvedTarget == .orb {
@@ -845,19 +972,91 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             if isKeyWindow {
                 resignKey()
             }
-            let orbSize = preferredOrbSize()
-            self.minSize = orbSize
-            applyAnchoredFrame(size: orbSize, preserveHorizontalCenter: true)
-        } else {
-            self.minSize = Self.minimumPanelSize
-            let targetSize = preferredComposerPanelSize(forWidth: userPreferredComposerWidth)
-            applyAnchoredFrame(size: targetSize, preserveHorizontalCenter: true)
-            if focusEditor {
-                focusPromptEditor()
-            }
+        }
+        resizeToFitCurrentState(preserveHorizontalCenter: true)
+        if resolvedTarget != .orb && focusEditor {
+            focusPromptEditor()
         }
         refreshStatusIndicatorAppearance()
         onWindowVisibilityChanged?()
+    }
+
+    // MARK: - Manual placement
+
+    private var manualPosition: (center: CGPoint, area: LauncherPlacement.Area)? {
+        if let drag { return (drag.center ?? drag.initialCenter, drag.area) }
+        guard let placement else { return nil }
+        let areas = screenAreas()
+        guard let area = areas.first(where: { $0.displayID == placement.displayID }) ?? areas.first else { return nil }
+        var center = placement.center(in: area.visibleFrame)
+        if let snap { center.x = snap.from.x + (center.x - snap.from.x) * snap.spring.progress }
+        return (center, area)
+    }
+
+    func cancelMovement() {
+        drag = nil
+        snapLink?.invalidate()
+        snapLink = nil
+        snap = nil
+    }
+
+    func restorePlacement(recenter: Bool = true) {
+        let needsLayout = recenter || placement != nil || drag?.center != nil
+        cancelMovement()
+        if needsLayout { positionAtTopCenter() }
+    }
+
+    @discardableResult
+    func trackDrag(_ event: NSEvent) -> Bool {
+        let point = convertPoint(toScreen: event.locationInWindow)
+        if event.type == .leftMouseDown {
+            let caughtSnap = snap != nil
+            cancelMovement()
+            let areas = screenAreas()
+            guard let area = areas.first(where: { $0.frame.contains(point) }) ?? areas.first else { return false }
+            drag = LauncherPlacement.Drag(start: point, initialCenter: orbCenter, caughtSnap: caughtSnap,
+                                          areas: areas, area: area, samples: [(point.x, event.timestamp)])
+            return false
+        }
+        guard var drag else { return true }
+        let previousDisplay = drag.area.displayID
+        drag.move(to: point, time: event.timestamp)
+        let released = event.type == .leftMouseUp
+        self.drag = released ? nil : drag
+        guard let center = drag.center else {
+            if released && drag.caughtSnap {
+                placement = LauncherPlacement(area: drag.area, orbCenter: drag.initialCenter)
+            }
+            return false
+        }
+        if released {
+            let reduced = reduceMotion()
+            let lateral = abs(point.x - drag.start.x) > abs(point.y - drag.start.y)
+            let target = LauncherPlacement.landing(center: center, velocity: reduced || !lateral ? 0 : drag.velocity,
+                                                   visibleFrame: drag.area.visibleFrame)
+            placement = LauncherPlacement(area: drag.area, orbCenter: target)
+            if !reduced && abs(target.x - center.x) > 0.5 {
+                snap = (center, FlightSpring(show: true), CACurrentMediaTime())
+                let link = displayLink(target: self, selector: #selector(tickSnap))
+                link.add(to: .main, forMode: .common)
+                snapLink = link
+            }
+        }
+        resizeToFitCurrentState(moving: drag.area.displayID == previousDisplay)
+        return true
+    }
+
+    @objc private func tickSnap(_ link: CADisplayLink) {
+        guard let last = snap?.lastTime else { return }
+        snap?.lastTime = link.targetTimestamp
+        advanceSnap(by: link.targetTimestamp - last)
+    }
+
+    func advanceSnap(by dt: TimeInterval) {
+        guard snap != nil else { return }
+        snap?.spring.advance(by: dt * 1.65)
+        if snap?.spring.progress == 1 || reduceMotion() { cancelMovement() }
+        resizeToFitCurrentState(moving: true)
     }
 
     // MARK: - Prompt Input & Submission
@@ -876,17 +1075,17 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     }
 
     public func submitCurrentPrompt() {
-        let trimmed = promptTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return
-        }
-        let clamped = ClientEnvelope.truncateInputTextToUTF16Limit(trimmed)
-        guard !clamped.isEmpty else {
+        guard !promptTextView.hasMarkedText() else { return }
+        let draft = promptTextView.string
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard draft.utf16.count <= LauncherPresentation.inputLimit else {
+            showInputLimit()
             return
         }
 
-        if promptHistory.last != clamped {
-            promptHistory.append(clamped)
+        if promptHistory.last != draft {
+            promptHistory.append(draft)
             if promptHistory.count > Self.maxPromptHistoryEntries {
                 promptHistory.removeFirst(promptHistory.count - Self.maxPromptHistoryEntries)
             }
@@ -897,98 +1096,114 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         setPromptText("")
         makeFirstResponder(nil)
         updateGlassFocusTint(isFocused: false)
-        if isKeyWindow {
-            resignKey()
+        if isKeyWindow { resignKey() }
+        onSubmitPrompt?(trimmed)
+    }
+
+    func showInputLimit() {
+        activity.draftTooLong = true
+        refreshPresentation()
+    }
+
+    func restoreUnsentPrompt(_ text: String) {
+        guard promptText.isEmpty, !promptTextView.hasMarkedText() else { return }
+        if let original = promptHistory.last, original.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+            setPromptText(original)
+        } else {
+            setPromptText(text)
         }
-        onSubmitPrompt?(clamped)
     }
 
     // MARK: - Conversation Transcript & Reply Drawer Management
 
     public func recordUserPrompt(_ text: String) {
-        recordTranscript(role: .user, text: text, isFinal: true)
+        // A deliberate submission starts a new request even when repeating the same words.
+        clearTaskReceipt()
+        lastUserRequest = nil
+        discardPartialSpeech()
+        beginRequest(text)
+        appendTranscript(role: .user, text: text)
     }
 
-    public func finalizeStreamingTranscript(role: TranscriptRole) {
-        if let idx = transcriptEntries.lastIndex(where: { $0.role == role && !$0.isFinal }) {
-            transcriptEntries[idx].isFinal = true
-            rebuildReplyAttributedText(scrollToBottomIfPinned: true)
+    func discardPartialSpeech() {
+        partialSpeech.removeAll()
+    }
+
+    private func beginRequest(_ text: String) {
+        guard lastUserRequest != text else { return }
+        if let receiptRequest, receiptRequest != text {
+            clearTaskReceipt()
+            onDismissTaskReceipt?()
+            refreshPresentation()
         }
+        if activity.receipt == nil {
+            lastReceipt = nil
+        } else {
+            receiptRequest = text
+        }
+        lastUserRequest = text
+        isReplyDrawerCollapsed = false
     }
 
     public func recordTranscript(role: TranscriptRole, text: String, isFinal: Bool) {
+        // Some providers finish a turn with an empty final after a cumulative partial.
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            if isFinal {
-                finalizeStreamingTranscript(role: role)
-            }
-            return
+        if !trimmed.isEmpty { partialSpeech[role] = trimmed }
+        guard isFinal, let final = partialSpeech.removeValue(forKey: role) else { return }
+        if role == .user {
+            beginRequest(final)
+        } else if final != lastReceipt?.text {
+            appendTranscript(role: role, text: final)
         }
+    }
 
-        if let lastIdx = transcriptEntries.indices.last,
-           transcriptEntries[lastIdx].role == role,
-           !transcriptEntries[lastIdx].isFinal {
-            transcriptEntries[lastIdx].text = trimmed
-            transcriptEntries[lastIdx].isFinal = isFinal
-        } else if role == .user,
-                  let lastIdx = transcriptEntries.indices.last,
-                  transcriptEntries[lastIdx].role == .user,
-                  transcriptEntries[lastIdx].text == trimmed {
-            transcriptEntries[lastIdx].isFinal = isFinal
-        } else {
-            transcriptEntries.append(LauncherTranscriptEntry(role: role, text: trimmed, isFinal: isFinal))
-            if transcriptEntries.count > Self.maxStoredTranscriptEntries {
-                transcriptEntries.removeFirst(transcriptEntries.count - Self.maxStoredTranscriptEntries)
-            }
+    private func appendTranscript(role: TranscriptRole, text trimmed: String) {
+        transcriptEntries.append(LauncherTranscriptEntry(role: role, text: trimmed, isFinal: true))
+        if transcriptEntries.count > Self.maxStoredTranscriptEntries {
+            transcriptEntries.removeFirst(transcriptEntries.count - Self.maxStoredTranscriptEntries)
         }
 
         let prefix = (role == .user) ? "You: " : "SkyPilot: "
-        rawStatusText = prefix + trimmed
-        statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(rawStatusText)" : rawStatusText
+        if !activity.notice.isWarning {
+            activity.notice = .none
+            activity.statusText = prefix + trimmed
+        }
         clearReplyMenuItem.isHidden = transcriptEntries.isEmpty
 
         if role == .assistant {
             latestAssistantReply = trimmed
-            isReplyDrawerCollapsed = false
-            if glassForm == .orb {
+            if glassForm == .orb || isReplyDrawerCollapsed {
                 hasUnreadReplyInOrb = true
             } else {
                 glassForm = .expanded
+                hasUnreadReplyInOrb = false
             }
         }
 
-        rebuildReplyAttributedText(scrollToBottomIfPinned: true)
-        refreshDrawerHeaderAndControls()
-        refreshStatusIndicatorAppearance()
-        resizeToFitCurrentState()
+        rebuildReplyAttributedText()
     }
 
     public func toggleReplyDrawer() {
         guard !transcriptEntries.isEmpty else { return }
-        if glassForm == .orb {
-            isReplyDrawerCollapsed = false
-            setGlassForm(.expanded, focusEditor: false)
-            return
-        }
-        isReplyDrawerCollapsed.toggle()
-        glassForm = isReplyDrawerCollapsed ? .collapsed : .expanded
-        refreshDrawerHeaderAndControls()
-        resizeToFitCurrentState()
+        setGlassForm(glassForm == .expanded ? .collapsed : .expanded)
     }
 
     public func clearTranscript() {
+        clearTaskReceipt()
+        discardPartialSpeech()
         transcriptEntries.removeAll()
+        lastUserRequest = nil
+        lastReceipt = nil
         latestAssistantReply = ""
         isReplyDrawerCollapsed = false
         hasUnreadReplyInOrb = false
         clearReplyMenuItem.isHidden = true
         replyTextView.string = ""
+        if activity.notice == .none { activity.statusText = "Ready · ⌥Space to toggle" }
         if glassForm == .expanded {
             glassForm = .collapsed
         }
-        refreshDrawerHeaderAndControls()
-        refreshStatusIndicatorAppearance()
-        resizeToFitCurrentState()
+        refreshPresentation()
     }
 
     @discardableResult
@@ -1020,10 +1235,15 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     // MARK: - Microphone, Activity & Status Updates
 
-    public func updateMicrophoneState(isActive: Bool) {
-        self.isMicrophoneActive = isActive
-        let symbolName = isActive ? "mic.fill" : "mic.slash.fill"
-        Self.applySymbol(symbolName, pointSize: 12.5, weight: .semibold, to: microphoneButton, fallbackTitle: isActive ? "Mic" : "Mute")
+    public func updateMicrophoneState(isActive: Bool, isConnecting: Bool = false) {
+        activity.microphone = isActive ? .listening : (isConnecting ? .connecting : .off)
+        let symbolName = isActive ? "mic.fill" : (isConnecting ? "xmark.circle" : "mic.slash.fill")
+        let label = isActive ? LauncherPresentation.label("关闭麦克风", "Turn off microphone")
+            : (isConnecting ? LauncherPresentation.label("取消连接麦克风", "Cancel microphone connection")
+               : LauncherPresentation.label("打开麦克风", "Turn on microphone"))
+        microphoneButton.toolTip = label
+        microphoneButton.setAccessibilityLabel(label)
+        Self.applySymbol(symbolName, pointSize: 13, weight: .semibold, to: microphoneButton, fallbackTitle: isActive ? "Mic" : "Mute")
 
         if isActive {
             microphoneButton.contentTintColor = NSColor(srgbRed: 0.42, green: 0.92, blue: 1.0, alpha: 1.0)
@@ -1047,59 +1267,148 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         if !isActive {
             orbView.speechLevel = 0.0
         }
-        refreshDrawerHeaderAndControls()
-        refreshStatusIndicatorAppearance()
-        resizeToFitCurrentState()
+        refreshPresentation()
     }
 
     public func updateStatusText(_ text: String) {
-        rawStatusText = text
-        statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(text)" : text
-        refreshDrawerHeaderAndControls()
-        refreshStatusIndicatorAppearance()
-        resizeToFitCurrentState()
+        updateStatusText(text, notice: .none)
     }
 
-    public func updateActivityStatus(status: InteractionStatus, activeTask: String?) {
-        let trimmedTask = activeTask?.trimmingCharacters(in: .whitespacesAndNewlines)
-        activeTaskSummary = (trimmedTask?.isEmpty == false) ? trimmedTask : nil
-        orbView.interactionStatus = status
-        if lastInteractionStatus != status {
-            lastInteractionStatus = status
-            refreshStopButtonAppearance()
-        }
+    func updateStatusText(_ text: String, notice: LauncherPresentation.Notice) {
+        activity.statusText = text
+        activity.notice = notice
+        if notice == .connecting { lastReceipt = nil }
+        refreshPresentation()
+    }
 
-        if let task = activeTaskSummary {
-            rawStatusText = "Working: \(task)"
-            statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(rawStatusText)" : rawStatusText
-        } else if status == .idle, !isCurrentStatusWarningOrError() {
-            // Preserve any visible transcript reply instead of wiping it out on IDLE transition.
-            if transcriptEntries.isEmpty {
-                rawStatusText = "Ready · ⌥Space to toggle"
-                statusLabel.stringValue = singleAppItem.state == .on ? "🔒 \(rawStatusText)" : rawStatusText
+    func updateConfirmation(_ confirming: Bool) {
+        guard activity.confirming != confirming else { return }
+        activity.confirming = confirming
+        refreshPresentation()
+    }
+
+    func clearTaskReceipt() {
+        receiptExpiryTask?.cancel()
+        activity.receipt = nil
+        receiptRequest = nil
+    }
+
+    private func showReceipt(_ result: TaskReceipt) {
+        clearTaskReceipt()
+        // Keep the wire value for deduplication when the gateway acknowledges a local stop.
+        lastReceipt = result
+        // A tool may settle during interim speech, before the final user transcript.
+        if partialSpeech[.user] == nil {
+            receiptRequest = activity.task ?? lastUserRequest
+        }
+        let stopped = result == Self.stoppedReceipt
+        let receipt = stopped ? TaskReceipt(kind: .info, text: LauncherPresentation.label("已停止", "Stopped")) : result
+        activity.receipt = receipt
+        if !stopped {
+            let summary = completedSteps.count > 1 ? completedSteps.joined(separator: " → ") + "\n" : ""
+            appendTranscript(role: .assistant, text: summary + receipt.text)
+        }
+        if isVisible {
+            NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
+                .announcement: receipt.text, .priority: NSAccessibilityPriorityLevel.medium.rawValue
+            ])
+        }
+        if receipt.kind != .paused {
+            let duration: Duration = stopped ? .seconds(1) : .milliseconds(2_200)
+            receiptExpiryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: duration, clock: .continuous)
+                guard !Task.isCancelled, let self else { return }
+                self.activity.receipt = nil
+                self.refreshPresentation()
             }
         }
-
-        refreshDrawerHeaderAndControls()
-        refreshStatusIndicatorAppearance()
-        resizeToFitCurrentState()
     }
 
-    public func updateSpeechAndInteraction(
-        speechLevel: Float,
-        status: InteractionStatus
-    ) {
+    func showStopped() {
+        titleRevealTask?.cancel()
+        activity.startedAt = nil
+        activity.task = nil
+        activity.stage = nil
+        completedSteps.removeAll()
+        discardPartialSpeech()
+        orbView.interactionStatus = .idle
+        showReceipt(Self.stoppedReceipt)
+        refreshPresentation()
+    }
+
+    func pulseShortcut() {
+        if activity.receipt != nil {
+            clearTaskReceipt()
+            refreshPresentation()
+        }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 0.6
+        pulse.toValue = 1.0
+        pulse.duration = 0.16
+        orbView.layer?.add(pulse, forKey: "shortcut")
+    }
+
+    func updateTaskAction(_ kind: DesktopActionKind, commandId: String) {
+        guard activity.task != nil else { return }
+        let step: String
+        switch kind {
+        case .click, .doubleClick, .rightClick: step = LauncherPresentation.label("点击", "Click")
+        case .type: step = LauncherPresentation.label("输入", "Type")
+        case .scroll: step = LauncherPresentation.label("滚动", "Scroll")
+        case .drag: step = LauncherPresentation.label("拖动", "Drag")
+        case .hotkey: step = LauncherPresentation.label("快捷键", "Shortcut")
+        case .authorizeOpen: step = LauncherPresentation.label("打开应用", "Open app")
+        case .inspect: step = LauncherPresentation.label("查看界面", "Inspect screen")
+        default: return
+        }
+        activity.stage = (commandId, step)
+        refreshPresentation()
+    }
+
+    func completeTaskAction(_ commandId: String) {
+        guard let stage = activity.stage, stage.commandId == commandId else { return }
+        guard completedSteps.last != stage.title else { return }
+        completedSteps.append(stage.title)
+        if completedSteps.count > 3 { completedSteps.removeFirst() }
+    }
+
+    public func updateActivityStatus(status: InteractionStatus, activeTask: String?, receipt: TaskReceipt? = nil) {
+        let trimmed = activeTask?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let task = trimmed?.isEmpty == false ? trimmed : nil
+        let working = status == .inProgress || task != nil
+        let starting = working && (activity.startedAt == nil || (task != nil && activity.receipt != nil))
+        if task != nil {
+            clearTaskReceipt()
+            lastReceipt = nil
+        }
+        if !working {
+            titleRevealTask?.cancel()
+            activity.startedAt = nil
+        } else if starting {
+            titleRevealTask?.cancel()
+            activity.startedAt = presentationTime()
+            titleRevealTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: LauncherPresentation.titleDelay, clock: .continuous)
+                guard !Task.isCancelled, let self else { return }
+                self.refreshPresentation()
+            }
+        }
+        if task == nil, let receipt, receipt != lastReceipt {
+            showReceipt(receipt)
+        }
+        if task != activity.task {
+            activity.stage = nil
+            completedSteps.removeAll()
+        }
+        activity.task = task
+        orbView.interactionStatus = working ? .inProgress : .idle
+        refreshPresentation()
+    }
+
+    public func updateSpeechAndInteraction(speechLevel: Float, status: InteractionStatus) {
         orbView.speechLevel = speechLevel
-        orbView.interactionStatus = status
-        if lastInteractionStatus != status {
-            lastInteractionStatus = status
-            if status == .idle {
-                activeTaskSummary = nil
-            }
-            refreshStopButtonAppearance()
-            refreshDrawerHeaderAndControls()
-            refreshStatusIndicatorAppearance()
-            resizeToFitCurrentState()
+        if activity.task == nil, orbView.interactionStatus != status {
+            updateActivityStatus(status: status, activeTask: nil)
         }
     }
 
@@ -1114,10 +1423,8 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     func updateSingleAppMode(_ enabled: Bool) {
         singleAppItem.state = enabled ? .on : .off
         reselectItem.isHidden = !enabled
-        statusLabel.stringValue = enabled ? "🔒 \(rawStatusText)" : rawStatusText
-        refreshDrawerHeaderAndControls()
-        refreshStatusIndicatorAppearance()
-        resizeToFitCurrentState()
+        activity.singleApp = enabled
+        refreshPresentation()
     }
 
     @objc private func toggleSingleApp() {
@@ -1130,6 +1437,14 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
     @objc private func handleToggleOrbModeMenu() {
         toggleOrbCollapse()
+    }
+
+    @objc private func handleToggleScreenRecordingVisibilityMenu() {
+        onToggleScreenRecordingVisibility?()
+    }
+
+    func updateScreenRecordingVisibilityState(_ isVisible: Bool) {
+        showInRecordingItem.state = isVisible ? .on : .off
     }
 
     @objc private func handleSendButtonClicked() {
@@ -1156,6 +1471,22 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         onEmergencyStop?()
     }
 
+    @objc private func handleResultButtonClicked() {
+        guard let result = presentation.result else { return }
+        clearTaskReceipt()
+        refreshPresentation()
+        if result.kind == .paused {
+            onSubmitPrompt?("继续")
+        } else {
+            onDismissTaskReceipt?()
+        }
+    }
+
+    @objc private func showResultDetails() {
+        guard presentation.result != nil else { return }
+        setGlassForm(.expanded)
+    }
+
     // MARK: - Adaptive Layout & Height Measurement
 
     private func resolvedComposerForm() -> LauncherGlassForm {
@@ -1163,22 +1494,19 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     }
 
     private func preferredOrbSize() -> NSSize {
-        let needsActivePill = lastInteractionStatus == .inProgress
-            || isMicrophoneActive
-            || isCurrentStatusWarningOrError()
-        return needsActivePill ? Self.activeOrbPillSize : Self.miniOrbSize
+        var width = presentation.orbWidth
+        if presentation.result != nil {
+            let controls = 1 + (presentation.showsStop ? 1 : 0) + (presentation.showsMicrophone ? 1 : 0)
+            let fixed: CGFloat = 46 + 18 + CGFloat(controls) * 34 + 9
+            // NSTextField's intrinsic width omits the two 2 pt cell insets and pixel rounding.
+            let textWidth = min(144, ceil(statusLabel.intrinsicContentSize.width) + 5)
+            width = max(width, fixed + textWidth)
+        }
+        return NSSize(width: width, height: Self.miniOrbSize.height)
     }
 
     private func shouldShowInlineStatusStrip() -> Bool {
-        guard glassForm == .collapsed else { return false }
-        if singleAppItem.state == .on { return true }
-        if isCurrentStatusWarningOrError() { return true }
-        if lastInteractionStatus == .inProgress || isMicrophoneActive { return true }
-        let lower = rawStatusText.lowercased()
-        if lower.hasPrefix("connecting") || lower == "stopped" || lower.hasPrefix("working:") || lower.hasPrefix("listening") {
-            return true
-        }
-        return false
+        glassForm == .collapsed && presentation.showsTitle
     }
 
     private func computeHeaderActionMetrics(in totalWidth: CGFloat) -> (
@@ -1220,6 +1548,12 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         let editorRight = max(editorX + 80.0, round(leftMostActionX - 10.0))
         let editorWidth = editorRight - editorX
 
+        if orbOnRight {
+            let orb = NSRect(x: totalWidth - orbFrame.maxX, y: orbFrame.minY, width: orbSize, height: orbSize)
+            func buttonX(_ x: CGFloat) -> CGFloat { totalWidth - x - btnSize }
+            return (orb, totalWidth - editorRight, editorWidth, sendX.map(buttonX), toggleX.map(buttonX),
+                    buttonX(micX), buttonX(stopX), btnSize)
+        }
         return (orbFrame, editorX, editorWidth, sendX, toggleX, micX, stopX, btnSize)
     }
 
@@ -1278,28 +1612,53 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             let replyWidth = max(80.0, w - 28.0)
             let naturalReplyH = measuredReplyNaturalHeight(forWidth: replyWidth)
             let replyViewportH = min(Self.maxAutoReplyViewportHeight, naturalReplyH)
-            // 1pt divider + 24pt toolbar + replyViewportH + 11pt bottom margin
-            totalHeight = (topPad + promptViewportH + 10.0) + 1.0 + 24.0 + replyViewportH + 11.0
+            let chrome = topPad + promptViewportH + 10.0 + 4.0 + 28.0 + 2.0 + 10.0
+            totalHeight = max(chrome + Self.minReplyViewportHeight, userPreferredDrawerHeight ?? (chrome + replyViewportH))
         } else if shouldShowInlineStatusStrip() {
-            totalHeight = topPad + promptViewportH + 3.0 + 16.0 + 8.0
+            totalHeight = topPad + promptViewportH + (presentation.result == nil ? 27.0 : 36.0)
         }
 
         let clampedH = min(max(round(totalHeight), Self.minimumPanelSize.height), Self.maximumPanelSize.height)
         return NSSize(width: round(w), height: clampedH)
     }
 
-    private func resizeToFitCurrentState() {
+    private func resizeToFitCurrentState(preserveHorizontalCenter: Bool = false, moving: Bool = false) {
+        let position = manualPosition
         let targetSize: NSSize
-        if glassForm == .orb {
+        if moving {
+            targetSize = frame.size
+        } else if glassForm == .orb {
             targetSize = preferredOrbSize()
             self.minSize = targetSize
         } else {
             self.minSize = Self.minimumPanelSize
-            targetSize = preferredComposerPanelSize(forWidth: userPreferredComposerWidth)
+            let width = position.map { $0.area.visibleFrame.width - 6 } ?? topCenterVisibleFrame.map { $0.width - 12 }
+            var size = preferredComposerPanelSize(forWidth: min(userPreferredComposerWidth, width ?? Self.maximumPanelSize.width))
+            if position == nil, let visible = topCenterVisibleFrame {
+                size.width = min(size.width, visible.width - 6)
+                size.height = min(size.height, visible.height - Self.topSafeMargin - 8)
+            }
+            targetSize = size
         }
 
-        if abs(frame.width - targetSize.width) > 0.5 || abs(frame.height - targetSize.height) > 0.5 {
-            applyAnchoredFrame(size: targetSize, preserveHorizontalCenter: false)
+        if let position {
+            let visible = position.area.visibleFrame
+            let rect = LauncherPlacement.frame(for: glassForm, size: targetSize, orbCenter: position.center, visibleFrame: visible)
+            let right = position.center.x > visible.midX
+            let up = rect.midY > position.center.y
+            let sameSize = frame.size == rect.size
+            if moving && sameSize && right == orbOnRight && up == expandsUp {
+                setFrameOrigin(rect.origin)
+                return
+            }
+            orbOnRight = right
+            expandsUp = up
+            isApplyingProgrammaticFrame = true
+            defer { isApplyingProgrammaticFrame = false }
+            setFrame(rect, display: isVisible)
+            if sameSize { layoutCapsuleControls(in: NSRect(origin: .zero, size: rect.size)) }
+        } else if preserveHorizontalCenter || abs(frame.width - targetSize.width) > 0.5 || abs(frame.height - targetSize.height) > 0.5 {
+            applyAnchoredFrame(size: targetSize, preserveHorizontalCenter: preserveHorizontalCenter)
         } else {
             layoutCapsuleControls(in: NSRect(origin: .zero, size: frame.size))
         }
@@ -1315,10 +1674,10 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             : currentFrame.origin.x
         var newOriginY = round(topY - size.height)
 
-        if let activeScreen = self.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(currentFrame) }) {
-            let visible = activeScreen.visibleFrame
+        if let visible = topCenterVisibleFrame ?? (self.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(currentFrame) }))?.visibleFrame {
             if currentFrame.origin != .zero {
-                newOriginX = min(max(newOriginX, visible.minX + 6.0), max(visible.minX + 6.0, visible.maxX - size.width - 6.0))
+                let margin = min(6, (visible.width - size.width) * 0.5)
+                newOriginX = min(max(newOriginX, visible.minX + margin), visible.maxX - size.width - margin)
                 newOriginY = max(visible.minY + 6.0, min(newOriginY, visible.maxY - size.height - 4.0))
             }
         }
@@ -1338,7 +1697,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             return
         }
 
-        let w = max(Self.minimumPanelSize.width, rawBounds.width)
+        let w = rawBounds.width
         let h = max(Self.minimumPanelSize.height, rawBounds.height)
 
         let targetRadius: CGFloat = h > 72.0 ? 16.0 : 20.0
@@ -1347,17 +1706,18 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         }
 
         let metrics = computeHeaderActionMetrics(in: w)
-        orbView.frame = metrics.orbFrame
+        let headerY = expandsUp ? h - 48 : 0
+        orbView.frame = metrics.orbFrame.offsetBy(dx: 0, dy: headerY)
         statusDotView.frame = NSRect(
-            x: metrics.orbFrame.maxX - 7.5,
-            y: metrics.orbFrame.maxY - 7.5,
+            x: orbView.frame.maxX - 7.5,
+            y: orbView.frame.maxY - 7.5,
             width: 6.5,
             height: 6.5
         )
         statusDotView.layer?.cornerRadius = 3.25
         statusDotView.isHidden = false
 
-        let actionBtnY: CGFloat = 10.0
+        let actionBtnY: CGFloat = headerY + 10.0
         stopButton.isHidden = false
         stopButton.frame = NSRect(x: metrics.stopX, y: actionBtnY, width: metrics.btnSize, height: metrics.btnSize)
         stopButton.layer?.cornerRadius = metrics.btnSize * 0.5
@@ -1389,16 +1749,16 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
         let promptViewportH: CGFloat
         if isDrawerOpen {
-            promptViewportH = min(Self.maxAutoPromptEditorHeight, naturalPromptH)
+            promptViewportH = min(Self.maxAutoPromptEditorHeight, naturalPromptH, max(Self.minPromptEditorHeight, h - 68 - Self.minReplyViewportHeight))
         } else {
-            let reservedBottom: CGFloat = showsInlineStatus ? (3.0 + 16.0 + 8.0) : 12.0
+            let reservedBottom: CGFloat = showsInlineStatus ? (presentation.result == nil ? 27.0 : 36.0) : 12.0
             let availableForPrompt = max(Self.minPromptEditorHeight, h - topPad - reservedBottom)
             promptViewportH = availableForPrompt
         }
 
         let promptFrame = NSRect(
             x: metrics.editorX,
-            y: topPad,
+            y: expandsUp ? h - 12 - promptViewportH : topPad,
             width: metrics.editorWidth,
             height: promptViewportH
         )
@@ -1419,37 +1779,33 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         promptPlaceholderLabel.isHidden = !showPlaceholder
         promptPlaceholderLabel.frame = NSRect(
             x: metrics.editorX + 1.0,
-            y: topPad,
+            y: promptFrame.minY,
             width: max(60.0, metrics.editorWidth - 4.0),
             height: 20.0
         )
 
+        statusLabel.isHidden = !showsInlineStatus
         if showsInlineStatus {
-            statusLabel.isHidden = false
-            statusLabel.frame = NSRect(
-                x: metrics.editorX,
-                y: promptFrame.maxY + 3.0,
-                width: metrics.editorWidth,
-                height: 16.0
-            )
-        } else {
-            statusLabel.isHidden = true
+            let offset: CGFloat = presentation.result == nil ? 11 : 16
+            let midY = expandsUp ? h - topPad - promptViewportH - offset : promptFrame.maxY + offset
+            layoutStatus(statusLabel, from: orbOnRight ? 11 : metrics.editorX,
+                         to: orbOnRight ? orbView.frame.minX - 10 : w - 11, midY: midY, resultOnLeft: orbOnRight)
         }
 
         if isDrawerOpen {
-            let dividerY = promptFrame.maxY + 10.0
+            let dividerY = expandsUp ? promptFrame.minY - 12 : promptFrame.maxY + 10
             drawerDividerView.isHidden = false
             drawerDividerView.frame = NSRect(x: 12.0, y: dividerY, width: max(60.0, w - 24.0), height: 1.0)
 
-            let toolbarY = dividerY + 4.0
-            let utilSize: CGFloat = 22.0
+            let toolbarY = expandsUp ? 10 : dividerY + 4
+            let utilSize: CGFloat = 28.0
             let dismissX = round(w - 12.0 - utilSize)
             dismissReplyButton.isHidden = false
             dismissReplyButton.frame = NSRect(x: dismissX, y: toolbarY, width: utilSize, height: utilSize)
 
             var headerRightEdge = dismissX - 6.0
             if !latestAssistantReply.isEmpty {
-                let copyX = round(dismissX - 4.0 - utilSize)
+                let copyX = round(dismissX - 6.0 - utilSize)
                 copyReplyButton.isHidden = false
                 copyReplyButton.frame = NSRect(x: copyX, y: toolbarY, width: utilSize, height: utilSize)
                 headerRightEdge = copyX - 6.0
@@ -1458,16 +1814,11 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
             }
 
             drawerHeaderLabel.isHidden = false
-            drawerHeaderLabel.frame = NSRect(
-                x: 14.0,
-                y: toolbarY + 3.0,
-                width: max(60.0, headerRightEdge - 14.0),
-                height: 16.0
-            )
+            layoutStatus(drawerHeaderLabel, from: 14.0, to: headerRightEdge, midY: toolbarY + utilSize * 0.5)
 
             let replyY = toolbarY + utilSize + 2.0
             let replyWidth = max(80.0, w - 28.0)
-            let replyViewportH = max(Self.minReplyViewportHeight, h - replyY - 10.0)
+            let replyViewportH = max(Self.minReplyViewportHeight, (expandsUp ? dividerY - 4 : h - 10) - replyY)
             let naturalReplyH = measuredReplyNaturalHeight(forWidth: replyWidth)
 
             replyScrollView.isHidden = false
@@ -1508,7 +1859,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         let isExpandedOrbPill = w > Self.miniOrbSize.width + 20.0
         let orbSize: CGFloat = isExpandedOrbPill ? 30.0 : 36.0
         let orbY = round((h - orbSize) * 0.5)
-        let orbX: CGFloat = isExpandedOrbPill ? 8.0 : round((w - orbSize) * 0.5)
+        let orbX: CGFloat = isExpandedOrbPill ? (orbOnRight ? w - 38 : 8) : round((w - orbSize) * 0.5)
         orbView.frame = NSRect(x: orbX, y: orbY, width: orbSize, height: orbSize)
 
         statusDotView.isHidden = false
@@ -1521,35 +1872,33 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         )
         statusDotView.layer?.cornerRadius = 3.25
 
-        if isExpandedOrbPill {
-            let btnSize: CGFloat = 28.0
-            let btnX = round(w - 9.0 - btnSize)
-            let btnY = round((h - btnSize) * 0.5)
-
-            if lastInteractionStatus == .inProgress {
-                stopButton.isHidden = false
-                microphoneButton.isHidden = true
-                stopButton.frame = NSRect(x: btnX, y: btnY, width: btnSize, height: btnSize)
-                stopButton.layer?.cornerRadius = btnSize * 0.5
-            } else {
-                microphoneButton.isHidden = false
-                stopButton.isHidden = true
-                microphoneButton.frame = NSRect(x: btnX, y: btnY, width: btnSize, height: btnSize)
-                microphoneButton.layer?.cornerRadius = btnSize * 0.5
-            }
-
-            statusLabel.isHidden = false
-            statusLabel.frame = NSRect(
-                x: orbView.frame.maxX + 8.0,
-                y: round((h - 16.0) * 0.5),
-                width: max(48.0, btnX - orbView.frame.maxX - 14.0),
-                height: 16.0
-            )
-        } else {
-            statusLabel.isHidden = true
-            microphoneButton.isHidden = true
-            stopButton.isHidden = true
+        var right = w - 9
+        stopButton.isHidden = !presentation.showsStop
+        microphoneButton.isHidden = !presentation.showsMicrophone
+        for button in [stopButton, microphoneButton] where !button.isHidden {
+            button.frame = NSRect(x: orbOnRight ? w - right : right - 28, y: round(h * 0.5) - 14, width: 28, height: 28)
+            button.layer?.cornerRadius = 14
+            right -= 34
         }
+        statusLabel.isHidden = !presentation.showsTitle
+        if presentation.showsTitle {
+            layoutStatus(statusLabel, from: orbOnRight ? w - right : orbView.frame.maxX + 8,
+                         to: orbOnRight ? orbView.frame.minX - 8 : right, midY: round(h * 0.5), resultOnLeft: orbOnRight)
+        }
+    }
+
+    private func layoutStatus(_ label: NSTextField, from left: CGFloat, to right: CGFloat, midY: CGFloat, resultOnLeft: Bool = false) {
+        var minX = left
+        var maxX = right
+        if !resultButton.isHidden {
+            resultButton.frame = NSRect(x: resultOnLeft ? left : right - 28, y: midY - 14, width: 28, height: 28)
+            if resultOnLeft { minX += 34 } else { maxX -= 34 }
+        }
+        if !statusIcon.isHidden {
+            statusIcon.frame = NSRect(x: minX, y: midY - 7, width: 14, height: 14)
+            minX += 18
+        }
+        label.frame = NSRect(x: minX, y: midY - 8, width: maxX - minX, height: 16)
     }
 
     // MARK: - Formatting, History & Visual State Helpers
@@ -1557,7 +1906,12 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
     private func handlePromptContentUpdated() {
         let isEmpty = promptTextView.string.isEmpty && !promptTextView.hasMarkedText()
         promptPlaceholderLabel.isHidden = !isEmpty
-        resizeToFitCurrentState()
+        if activity.draftTooLong && promptText.utf16.count <= LauncherPresentation.inputLimit {
+            activity.draftTooLong = false
+            refreshPresentation()
+        } else {
+            resizeToFitCurrentState()
+        }
         promptTextView.scrollRangeToVisible(promptTextView.selectedRange())
     }
 
@@ -1617,11 +1971,11 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         }
     }
 
-    private func rebuildReplyAttributedText(scrollToBottomIfPinned: Bool) {
+    private func rebuildReplyAttributedText() {
+        let selection = replyTextView.selectedRange()
         let clipBounds = replyScrollView.contentView.bounds
         let oldDocHeight = replyTextView.frame.height
-        let wasPinnedNearBottom = oldDocHeight <= clipBounds.height + 4.0
-            || clipBounds.maxY >= oldDocHeight - 32.0
+        let wasPinnedNearBottom = clipBounds.maxY >= oldDocHeight - 1.0
 
         let result = NSMutableAttributedString()
         let userLabelFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
@@ -1685,39 +2039,73 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
 
         replyTextView.textStorage?.setAttributedString(result)
 
-        if scrollToBottomIfPinned && wasPinnedNearBottom {
-            let end = result.length
-            if end > 0 {
-                replyTextView.scrollRangeToVisible(NSRange(location: end, length: 0))
-            }
+        if selection.length > 0, NSMaxRange(selection) <= result.length {
+            replyTextView.setSelectedRange(selection)
+        }
+        refreshPresentation()
+        let clip = replyScrollView.contentView
+        let bottom = max(0, replyTextView.frame.height - clip.bounds.height)
+        clip.scroll(to: wasPinnedNearBottom ? NSPoint(x: 0, y: bottom) : clipBounds.origin)
+        replyScrollView.reflectScrolledClipView(clip)
+    }
+
+    private func refreshPresentation() {
+        let wasVisible = presentation.showsTitle
+        refreshDrawerHeaderAndControls()
+        refreshStatusIndicatorAppearance()
+        resizeToFitCurrentState()
+        if !wasVisible, presentation.showsTitle, activity.startedAt != nil, presentation.symbol == nil,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.14
+            (glassForm == .expanded ? drawerHeaderLabel : statusLabel).layer?.add(fade, forKey: "title")
         }
     }
 
     private func refreshDrawerHeaderAndControls() {
-        let chevronSymbol = isReplyDrawerCollapsed ? "chevron.down" : "chevron.up"
-        Self.applySymbol(chevronSymbol, pointSize: 11, weight: .semibold, to: replyToggleButton, fallbackTitle: isReplyDrawerCollapsed ? "▾" : "▴")
+        presentation = LauncherPresentation.resolve(state: activity, now: presentationTime())
+        refreshStopButtonAppearance()
+        let collapsed = glassForm != .expanded
+        let chevronSymbol = collapsed ? "chevron.down" : "chevron.up"
+        let toggle = collapsed ? LauncherPresentation.label("展开回复", "Expand reply") : LauncherPresentation.label("收起回复", "Collapse reply")
+        replyToggleButton.toolTip = toggle
+        replyToggleButton.setAccessibilityLabel(toggle)
+        Self.applySymbol(chevronSymbol, pointSize: 13, weight: .semibold, to: replyToggleButton, fallbackTitle: collapsed ? "▾" : "▴")
 
-        let lockPrefix = singleAppItem.state == .on ? "🔒 " : ""
-        if isCurrentStatusWarningOrError() {
-            drawerHeaderLabel.stringValue = lockPrefix + rawStatusText
-            drawerHeaderLabel.textColor = Self.warningStatusTextColor
-        } else if let task = activeTaskSummary, lastInteractionStatus == .inProgress {
-            drawerHeaderLabel.stringValue = "\(lockPrefix)Working · \(task)"
-            drawerHeaderLabel.textColor = Self.normalStatusTextColor
-        } else if lastInteractionStatus == .inProgress || transcriptEntries.last?.isFinal == false {
-            drawerHeaderLabel.stringValue = "\(lockPrefix)SkyPilot · Replying…"
-            drawerHeaderLabel.textColor = Self.normalStatusTextColor
-        } else if isMicrophoneActive {
-            drawerHeaderLabel.stringValue = "\(lockPrefix)SkyPilot · Listening…"
-            drawerHeaderLabel.textColor = Self.normalStatusTextColor
-        } else {
-            drawerHeaderLabel.stringValue = "\(lockPrefix)SkyPilot"
-            drawerHeaderLabel.textColor = Self.normalStatusTextColor
+        let opening = glassForm == .orb
+        orbView.setAccessibilityLabel(opening ? LauncherPresentation.label("展开输入框", "Open composer") : LauncherPresentation.label("折叠为悬浮球", "Collapse to orb"))
+        orbView.isTaskPaused = activity.receipt?.kind == .paused && !isMicrophoneActive
+        statusLabel.stringValue = presentation.title
+        drawerHeaderLabel.stringValue = presentation.showsTitle ? presentation.title : "SkyPilot"
+        drawerHeaderLabel.textColor = presentation.isWarning ? Self.warningStatusTextColor : Self.normalStatusTextColor
+        let details = LauncherPresentation.label("查看任务结果", "View task result")
+        for field in [statusLabel, drawerHeaderLabel] {
+            field.lineBreakMode = activity.startedAt != nil && presentation.symbol == nil ? .byTruncatingTail : .byTruncatingMiddle
+            field.toolTip = presentation.showsTitle ? presentation.title : nil
+            field.action = presentation.result != nil ? #selector(showResultDetails) : nil
+            field.setAccessibilityRole(presentation.result != nil ? .button : .staticText)
+            field.setAccessibilityLabel(presentation.result != nil ? details : nil)
+        }
+        statusIcon.isHidden = presentation.symbol == nil
+        if let symbol = presentation.symbol {
+            statusIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            statusIcon.contentTintColor = drawerHeaderLabel.textColor
+        }
+        resultButton.isHidden = presentation.result == nil
+        if let result = presentation.result {
+            let resume = result.kind == .paused
+            let label = resume ? LauncherPresentation.label("继续当前任务", "Resume current task")
+                : LauncherPresentation.label("关闭任务结果", "Dismiss task result")
+            resultButton.toolTip = label
+            resultButton.setAccessibilityLabel(label)
+            Self.applySymbol(resume ? "play.fill" : "xmark", pointSize: 13, weight: .medium, to: resultButton, fallbackTitle: resume ? "▶" : "×")
         }
     }
 
     private func refreshStopButtonAppearance() {
-        let isWorking = lastInteractionStatus == .inProgress
+        let isWorking = activity.startedAt != nil || activity.confirming
         if isWorking {
             stopButton.contentTintColor = NSColor(srgbRed: 1.0, green: 0.54, blue: 0.56, alpha: 1.0)
             stopButton.layer?.backgroundColor = NSColor(srgbRed: 0.92, green: 0.20, blue: 0.26, alpha: 0.34).cgColor
@@ -1729,20 +2117,8 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         }
     }
 
-    private func isCurrentStatusWarningOrError() -> Bool {
-        let lower = rawStatusText.lowercased()
-        return lower.contains("error")
-            || lower.contains("permission")
-            || lower.contains("failed")
-            || lower.contains("denied")
-            || lower.contains("required")
-            || lower.contains("unavailable")
-            || lower.contains("重新指定窗口")
-            || lower.hasPrefix("disconnected:")
-    }
-
     private func refreshStatusIndicatorAppearance() {
-        if isCurrentStatusWarningOrError() {
+        if presentation.isWarning {
             statusDotView.layer?.backgroundColor = NSColor(
                 srgbRed: 1.0,
                 green: 0.62,
@@ -1750,7 +2126,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
                 alpha: 0.98
             ).cgColor
             statusLabel.textColor = Self.warningStatusTextColor
-        } else if hasUnreadReplyInOrb && glassForm == .orb {
+        } else if hasUnreadReplyInOrb {
             statusDotView.layer?.backgroundColor = NSColor(
                 srgbRed: 0.32,
                 green: 0.88,
@@ -1758,7 +2134,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
                 alpha: 1.0
             ).cgColor
             statusLabel.textColor = Self.normalStatusTextColor
-        } else if lastInteractionStatus == .inProgress || isMicrophoneActive {
+        } else if activity.startedAt != nil || isMicrophoneActive {
             statusDotView.layer?.backgroundColor = NSColor(
                 srgbRed: 0.22,
                 green: 0.78,
@@ -1879,6 +2255,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         btn.layer?.cornerRadius = 14
         btn.layer?.borderWidth = 1.0
         btn.toolTip = toolTip
+        btn.setAccessibilityLabel(toolTip)
         applySymbol(symbolName, pointSize: pointSize, weight: weight, to: btn, fallbackTitle: "•")
         return btn
     }
@@ -1895,6 +2272,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate {
         btn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
         btn.contentTintColor = NSColor(srgbRed: 0.86, green: 0.91, blue: 0.98, alpha: 0.86)
         btn.toolTip = toolTip
+        btn.setAccessibilityLabel(toolTip)
         applySymbol(symbolName, pointSize: 10.5, weight: .medium, to: btn, fallbackTitle: "×")
         return btn
     }

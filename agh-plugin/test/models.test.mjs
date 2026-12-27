@@ -714,6 +714,52 @@ for (const [provider, endpoint, model, voice] of [
   }
 })
 
+test('Bailian preserves legacy thinking off and sends the selected mode on probes and real turns', async () => {
+  const calls = []
+  const { open, input, key, stateDirectory } = fixture({ fetchImpl(url, options) {
+    calls.push(JSON.parse(options.body))
+    return response()
+  } })
+  const target = 'https://space.cn-beijing.maas.aliyuncs.com/compatible-mode/v1'
+  const manual = { provider: 'aliyun', baseUrl: target, model: 'qwen4-max', reasoningEffort: 'low' }
+  const save = entry => open().save({ ...input, mode: 'manual', revision: open().config().revision, manual: entry })
+  assert.equal(save({ ...manual, keyRef: key('manual', 'aliyun|' + target) }).action, 'saved')
+  const path = join(stateDirectory, 'models.json')
+  const stored = JSON.parse(readFileSync(path, 'utf8'))
+  assert.ok(!Object.hasOwn(stored, 'bailianThinking'))
+  const { live, manual: saved } = stored
+  for (const reasoningEffort of ['low', 'medium', 'high']) {
+    const legacy = { ...input, mode: 'manual', revision: 1, live, manual: { ...saved, reasoningEffort } }
+    writeFileSync(path, JSON.stringify(legacy))
+    assert.equal(open().config().manual.reasoningEffort, 'low')
+    assert.equal((await open().test('cua', new AbortController().signal)).action, 'ok')
+    assert.equal(calls.at(-1).enable_thinking, false)
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), legacy)
+  }
+  for (const reasoningEffort of ['high', 'low']) {
+    assert.equal(save({ ...manual, reasoningEffort }).action, 'saved')
+    assert.equal(open().config().manual.reasoningEffort, reasoningEffort)
+    assert.equal((await open().test('cua', new AbortController().signal)).action, 'ok')
+    await open().snapshot().cuaFactory().nextTurn({ goal: 'test' })
+    for (const body of calls.slice(-2)) {
+      assert.equal(body.enable_thinking, reasoningEffort === 'high')
+      assert.ok(!Object.hasOwn(body, 'reasoning_effort'))
+    }
+    if (reasoningEffort === 'high') {
+      assert.equal(save(input.manual).action, 'saved')
+      assert.deepEqual(open().config().profiles.manual, [{ ...manual, reasoningEffort, hasKey: true }])
+      assert.equal(save({ ...manual, reasoningEffort }).action, 'saved')
+      await open().snapshot().cuaFactory().nextTurn({ goal: 'test' })
+      assert.equal(calls.at(-1).enable_thinking, true)
+    }
+  }
+  assert.ok(!Object.hasOwn(JSON.parse(readFileSync(path, 'utf8')), 'bailianThinking'))
+  assert.equal(save({ ...manual, model: 'qwen3.8-2.4t-a95b', reasoningEffort: 'high' }).action, 'saved')
+  assert.equal(open().config().manual.reasoningEffort, 'low')
+  await open().snapshot().cuaFactory().nextTurn({ goal: 'test' })
+  assert.equal(calls.at(-1).enable_thinking, false)
+})
+
 test('manual transports pin credentials, reject redirects and send only synthetic screenshots for tests', async () => {
   for (const provider of ['openai', 'aliyun', 'gemini']) {
     const requests = []
@@ -751,6 +797,25 @@ test('manual transports pin credentials, reject redirects and send only syntheti
     assert.deepEqual(await models.test('cua', new AbortController().signal), { action: 'failed' })
     const adapter = models.snapshot().cuaFactory()
     await assert.rejects(adapter.nextTurn({ goal: 'error' }), error => !String(error).includes('synthetic-'))
+  }
+})
+
+test('execution model errors expose a fixed diagnostic category without upstream details', async () => {
+  for (const [message, code] of [
+    [{ content: '' }, 'model_empty'],
+    [{ tool_calls: [{ function: { name: 'type', arguments: 'private' } }] }, 'model_invalid_json'],
+    [{ tool_calls: [{ function: { name: 'type', arguments: '{}' } }] }, 'model_invalid_tool'],
+    [null, 'model_incomplete'],
+    [undefined, 'model_request'],
+  ]) {
+    const { models, input } = fixture({ fetchImpl() {
+      if (message === undefined) throw new Error('private upstream failure')
+      return Response.json({ choices: [{ message, finish_reason: message ? 'stop' : 'length' }] })
+    } })
+    input.mode = 'manual'
+    assert.equal(models.save(input).action, 'saved')
+    await assert.rejects(models.snapshot().cuaFactory().nextTurn({ goal: 'private' }),
+      { message: 'SkyPilot execution model request failed', code })
   }
 })
 
@@ -942,3 +1007,20 @@ for (const mode of ['aliyun', 'openai', 'revoked', 'same catalog']) {
     }
   })
 }
+
+test('reuse offers work_step only with the current document context', async () => {
+  const requests = []
+  const { models, input } = fixture({ async *infer(request) {
+    requests.push(request)
+    yield { type: 'text_delta', delta: 'ok' }
+  } })
+  assert.equal(models.save(input).action, 'saved')
+  const adapter = models.snapshot().cuaFactory()
+  await adapter.nextTurn({ goal: 'Create a briefing', workContext: 'current item from section 2' })
+  await adapter.nextTurn({ goal: 'Click' })
+  assert.ok(requests[0].tools.some(t => t.name === 'work_step' && t.parameters.properties.endEvidence))
+  assert.ok(!requests[0].tools.some(t => ['manage_task', 'vfs_memory'].includes(t.name)))
+  assert.match(JSON.stringify(requests[0].messages), /current item from section 2/)
+  assert.doesNotMatch(JSON.stringify(requests[1]), /work_step|current item from section 2/)
+  assert.deepEqual(requests[1].tools.map(t => t.name).filter(n => n === 'manage_task'), ['manage_task'])
+})

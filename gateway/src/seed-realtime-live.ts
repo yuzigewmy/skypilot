@@ -49,6 +49,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
     this.calls.clear();
     let speaking = false;
     let question: string | undefined;
+    let toolQuestion: string | undefined;
     const retiredInputs = new Set<string>();
     let user = "", assistant = "";
     let finalInput = false;
@@ -135,7 +136,9 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
             responseFrame = this.sentFrame;
             question = event.question_id;
             assistant = "";
-            callbacks.onInteractionStatus?.("IN_PROGRESS");
+            if (toolQuestion) callbacks.onInteractionStatus?.("IN_PROGRESS", undefined, question);
+            else callbacks.onInteractionStatus?.("IN_PROGRESS");
+            toolQuestion = undefined;
             break;
           case "response.output_audio.delta":
             if (speaking && typeof event.delta === "string") callbacks.onAudio?.(event.delta);
@@ -166,11 +169,15 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
                 calls.push(call);
               }
             }
-            if (calls.length) callbacks.onToolCall?.(calls);
+            if (calls.length) {
+              toolQuestion = question;
+              callbacks.onToolCall?.(calls);
+            }
             break;
           }
           case "response.canceled":
             if (question) retiredInputs.add(question);
+            toolQuestion = undefined;
             speaking = finalInput = this.hadTool = false;
             cancelCalls();
             callbacks.onInterrupted?.();
@@ -179,7 +186,9 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
           case "response.done":
             if (!speaking) return;
             speaking = false;
-            callbacks.onInteractionStatus?.("IDLE", finalInput && !this.hadTool && ![...this.calls.values()].includes(true));
+            if (toolQuestion) callbacks.onInteractionStatus?.("IDLE", false, toolQuestion);
+            else if (!finalInput && !this.hadTool) callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "late");
+            else callbacks.onInteractionStatus?.("IDLE", finalInput && !this.hadTool && ![...this.calls.values()].includes(true));
             finalInput = this.hadTool = false;
             break;
         }
@@ -231,7 +240,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
 
   sendText(_text: string): void {
     // The speech_text_buffer API speaks supplied text verbatim, not a user question.
-    this.options?.callbacks.onTranscript?.({ role: "assistant", text: "火山实时视听暂不支持文字提问，请使用麦克风。", final: true });
+    this.options?.callbacks.onTranscript?.({ role: "assistant", notice: true, text: "火山实时视听暂不支持文字提问，请使用麦克风。", final: true });
     this.options?.callbacks.onInteractionStatus?.("IDLE", false);
   }
 

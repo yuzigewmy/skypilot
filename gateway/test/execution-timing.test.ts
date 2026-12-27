@@ -197,7 +197,7 @@ it.each(["stale", "timeout", "abort"] as const)("distinguishes %s gateway result
   expect(samples.filter(s => s.stage === "effectUnknown").map(s => s.status))
     .toEqual([{ stale: "skipped_stale", timeout: "timeout", abort: "cancelled_by_user" }[end]]);
   expect(samples.some(s => s.stage === "result" || s.stage === "postFrame")).toBe(false);
-  if (end === "timeout") expect(samples.at(-1)).toMatchObject({ stage: "runEnd", status: "ok", attempt: 2 });
+  if (end === "timeout") expect(samples.at(-1)).toMatchObject({ stage: "runEnd", status: "error", attempt: 2, count: 0 });
 });
 
 it("counts a cancelled preview's late prefix only as a matched receipt", async () => {

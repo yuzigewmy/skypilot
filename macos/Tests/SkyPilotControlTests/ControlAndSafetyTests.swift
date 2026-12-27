@@ -323,6 +323,27 @@ struct ControlAndSafetyTests {
         #expect(attempts == (change == .alreadyFocused || change == .background ? 0 : 1))
     }
 
+    @Test("Document typing stops when focus switches tabs in the same process")
+    func documentFocus() async throws {
+        let backend = MockEventPostingBackend()
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        backend.setOnKeyDown { _ in changed.withLock { $0 = true } }
+        let resolver = WindowTargetResolver(foregroundPID: { 71 }, focusedField: { _ in
+            AXUIElementCreateApplication(changed.withLock { $0 } ? 72 : 71)
+        })
+        let executor = DesktopActionExecutor(
+            backend: backend, periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            windowTargetResolver: resolver, sleepBetweenFrames: false
+        )
+        let fieldID = Int(bitPattern: CFHash(AXUIElementCreateApplication(71)))
+        await DesktopActionExecutor.$requiredDocument.withValue((71, fieldID)) {
+            await #expect(throws: DesktopActionExecutorError.targetOccluded) {
+                try await executor.execute(.type(text: "ab"), in: sampleDisplay) { _, _, _ in }
+            }
+        }
+        #expect(backend.recordedEvents.count == 2)
+    }
+
     @Test("Foreground Unicode key pairs reach the original PID without following app switches", arguments: [true, false])
     func foregroundUnicode(_ switchApp: Bool) async throws {
         let foreground = OSAllocatedUnfairLock(initialState: pid_t(71))

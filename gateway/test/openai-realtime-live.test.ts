@@ -85,6 +85,7 @@ it("pins GA, enables transcription and server VAD, converts PCM and waits for co
   expect(socket.all("response.create")).toHaveLength(1);
   socket.respond("r");
   expect(onUsage).toHaveBeenCalledWith({ total_tokens: 3 });
+  expect(callbacks.onInteractionStatus).toHaveBeenLastCalledWith("IDLE", false, undefined, undefined, "late");
   socket.receive("conversation.item.input_audio_transcription.completed", transcript);
   socket.receive("conversation.item.input_audio_transcription.completed", transcript);
   expect(callbacks.onTranscript).toHaveBeenCalledTimes(1);

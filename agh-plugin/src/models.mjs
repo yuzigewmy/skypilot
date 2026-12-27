@@ -3,7 +3,7 @@ import { Gemini4HydrogenCuaAdapter } from '../../gateway/src/cua-runner.ts'
 import { Gemini4LiveAdapter } from '../../gateway/src/live-session.ts'
 import { OpenAIRealtimeLiveAdapter } from '../../gateway/src/openai-realtime-live.ts'
 import { SeedRealtimeLiveAdapter } from '../../gateway/src/seed-realtime-live.ts'
-import { Gpt62SolCuaAdapter, OPENAI_CUA_TOOLS } from '../../gateway/src/openai-cua.ts'
+import { Gpt62SolCuaAdapter } from '../../gateway/src/openai-cua.ts'
 import { DEFAULT_ALIYUN_TRANSCRIPTION_MODEL, QwenOmniLiveAdapter } from '../../gateway/src/qwen-omni-live.ts'
 import { manualOffWire, modelSettings } from './model-settings.mjs'
 
@@ -26,11 +26,11 @@ function hostMessage({ role, content, tool_call_id, hostCalls, isError }) {
 function reuseAdapter(models, reuse, available) {
   return new Gpt62SolCuaAdapter({
     modelName: reuse.model, requireCompleteResponse: true,
-    async infer([system, ...history], { abortSignal, onStreamStart, onTiming }) {
+    async infer([system, ...history], { abortSignal, onStreamStart, onTiming }, tools) {
       if (!available(reuse)) throw new Error('SkyPilot model unavailable')
       const request = {
         ...reuse, system: system.content, messages: history.map(hostMessage),
-        tools: OPENAI_CUA_TOOLS.map(tool => tool.function),
+        tools: tools.map(tool => tool.function),
       }
       let content = ''
       const calls = []
@@ -82,7 +82,7 @@ function manualAdapter({ provider, model, baseUrl, reasoningEffort }, apiKey, fe
   return new Gpt62SolCuaAdapter({
     modelName: model, apiKey, baseUrl,
     ...(thinkingOff ? { thinkingOff } : { reasoningEffort }),
-    disableThinking: provider === 'aliyun',
+    ...(provider === 'aliyun' ? { bailianThinking: reasoningEffort === 'high' } : { disableThinking: false }),
     requireCompleteResponse: true,
     fetchImpl: (url, options) => fetchImpl(url, { ...options, redirect: 'error' }),
   })
@@ -104,6 +104,7 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
       case 'aliyun':
         return () => new QwenOmniLiveAdapter({
           ...options, wsUrl: live.wsUrl, transcriptionModel: DEFAULT_ALIYUN_TRANSCRIPTION_MODEL,
+          deferToolCancelOnSpeechStart: true,
         })
       case 'gemini':
         return () => new Gemini4LiveAdapter({ ...options, managed: true })
@@ -135,8 +136,14 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
             init.companion.assertActive()
             if (!turn.outputText?.trim() && !turn.calls.length) throw new Error('Empty model reply')
             return turn
-          } catch {
-            throw new Error('SkyPilot execution model request failed')
+          } catch (error) {
+            const message = error?.message
+            const code = error instanceof SyntaxError ? 'model_invalid_json'
+              : message === 'Empty model reply' ? 'model_empty'
+              : ['Incomplete CUA response', 'Incomplete CUA stream', 'Interrupted CUA stream', 'Incomplete Gemini interaction'].includes(message) ? 'model_incomplete'
+              : ['Invalid CUA tool call', 'Invalid CUA arguments', 'Invalid typing text'].includes(message) ? 'model_invalid_tool'
+              : 'model_request'
+            throw Object.assign(new Error('SkyPilot execution model request failed'), { code })
           }
         },
       }

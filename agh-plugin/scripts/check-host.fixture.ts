@@ -235,6 +235,7 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
         baseUrls: expect.arrayContaining(['https://api.openai.com', 'https://api.openai.com/v1']),
         models: expect.arrayContaining(['gpt-5.4', 'gpt-5.4-mini']),
       },
+      { baseUrls: [], models: expect.arrayContaining(['qwen4-max']) },
     ])
     expect(empty).toMatchObject({ revision: 0, live: { hasKey: false }, manual: { hasKey: false } })
     expect(Array.isArray(await client.catalog())).toBe(true)
@@ -286,7 +287,12 @@ it('installs, activates, launches, reconnects, focuses, stops, disables and remo
     expect(readdirSync(credentials)).toEqual([])
     expect(await client.status()).toMatchObject({ configured: false, running: false })
 
-    expect(await client.save({ ...config, revision: 2 })).toEqual({ action: 'saved' })
+    const bailian = {
+      ...config.manual, provider: 'aliyun' as const, model: 'qwen4-max', reasoningEffort: 'high' as const,
+      baseUrl: 'https://sample.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    }
+    expect(await client.save({ ...config, revision: 2, manual: bailian })).toEqual({ action: 'saved' })
+    expect((await client.config()).manual).toMatchObject({ provider: 'aliyun', reasoningEffort: 'high', hasKey: true })
     expect(await client.launch()).toEqual({ action: 'launched' })
     const disabled = once(await native.connect(), 'close')
     expect(approval).not.toHaveBeenCalled()

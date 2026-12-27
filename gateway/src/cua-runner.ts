@@ -1,4 +1,13 @@
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import {
+  type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep,
+  canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
+} from "./document-work.js";
+import {
+  applyGoalScope, canFinishGoal, citedGoalResult, effectKey, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, verifyVisibleEffect, visibleAXTitle, type GoalObservation,
+} from "./goal-progress.js";
+import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
 import { GoogleGenAI, type Interactions } from "@google/genai";
 import { z } from "zod";
@@ -6,18 +15,23 @@ import type { ExecutionPolicy } from "./execution-policy.js";
 import { matchesFirst, MODEL_REFUSAL, prepareFirst, type PreparedFirst } from "./first-call.js";
 import { ExecutionTiming, type CommandTiming, type ModelStage, type RouteKind } from "./execution-timing.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
-import { observePostAction, type ObservationResult, type ObservationTarget } from "./post-action-observation.js";
+import { observePostAction, sameTaskSurface, waitForTaskChange, type ObservationResult, type ObservationTarget } from "./post-action-observation.js";
 import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
-import { browserForBundleId } from "./instant-router.js";
-import { launchMacApplication, launchMacUrl, resolveMacOpen, supportsAuthorizeOpen } from "./macos-open.js";
+import { browserForBundleId, forbidsSubmission, isDesktopActionRequest, isFillWithoutEnter } from "./instant-router.js";
+import {
+  canonicalApplicationName, findSpotlightApplications, isMissingApplication, launchMacApplication, launchMacUrl, launchSpotlightApplication,
+  localizedApplications, resolveMacOpen, spotlightApplication, supportsAuthorizeOpen,
+} from "./macos-open.js";
 import {
   isSymbolicHotkey,
   isMutatingAction,
   NormalizedCoordinateSchema,
   NormalizedPointSchema,
+  NormalizedRectSchema,
   type ApplicationOpenedEnvelope,
+  type CommandDispatch,
   type CommandResultEnvelope,
   type DesktopAction,
   type InputNackEnvelope,
@@ -29,7 +43,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { CUA_INPUT_TOOLS } from "./openai-cua.js";
+import { CUA_INPUT_TOOLS, EVENT_WAIT_TOOL, GOAL_STEP_TOOL, OPENAI_CUA_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
 import { annotationTargetDescription, clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export interface CuaFunctionCall {
@@ -57,11 +71,14 @@ export interface CuaTurnRequest {
   regroundAfterPointer?: { goal: string };
   awaitStreamDrain?: boolean;
   promptMetadata?: string;
+  workContext?: string;
+  verifyGoal?: boolean;
   previousInteractionId?: string;
   screenshot?: CuaScreenshot;
   functionResults?: CuaFunctionResult[];
   abortSignal?: AbortSignal;
   onStreamStart?: () => void;
+  onRetry?: () => void;
   onFirstCandidate?: (call: CuaFunctionCall) => void;
   onTiming?: (stage: ModelStage, ordinal?: number) => void;
   onToolPreview?: (preview: ToolPreview) => void;
@@ -101,10 +118,10 @@ export type CuaAbortReason =
   | "tool_cancelled"
   | "teardown";
 
-const DEFAULT_CUA_SYSTEM_INSTRUCTION = [
+const DEFAULT_CUA_SYSTEM_INSTRUCTION = (workContext?: string) => [
   "You are SkyPilot's macOS background GUI automation specialist powered by Gemini 4 Hydrogen.",
   "All screen coordinates use integer normalized 0..1000 space (0,0 top-left; 1000,1000 bottom-right).",
-  "Use vfs_memory and manage_task to read or update persistent user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
+  workContext ? WORK_INSTRUCTION : "Use vfs_memory and manage_task to read or update persistent user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
   "Always include a concise, accurate 'intent' string describing what UI control you are interacting with and why.",
   "Never interact with password managers, system authentication prompts, or destructive actions without clear intent.",
   "When the user's requested goal is satisfied on screen, stop calling tools and summarize what you completed.",
@@ -166,12 +183,12 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
   public readonly modelName: string;
   private readonly ai: Pick<GoogleGenAI, "interactions">;
   private environment: "desktop" | "browser";
-  private readonly systemInstruction: string;
+  private readonly systemInstruction?: string;
 
   public constructor(options: Gemini4HydrogenCuaAdapterOptions = {}) {
     this.modelName = options.modelName ?? "gemini-4-hydrogen";
     this.environment = options.environment ?? "desktop";
-    this.systemInstruction = options.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION;
+    this.systemInstruction = options.systemInstruction;
     this.ai =
       options.client ??
       new GoogleGenAI({
@@ -180,7 +197,14 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
   }
 
   public async nextTurn(request: CuaTurnRequest): Promise<CuaTurnResponse> {
-    const input = this.buildInput(request);
+    const contextTools: Interactions.Tool[] = request.workContext
+      ? [{ type: "function", ...WORK_STEP_TOOL }]
+      : request.verifyGoal ? [...GEMINI_CUA_MEMORY_TOOLS, { type: "function", ...GOAL_STEP_TOOL }] : GEMINI_CUA_MEMORY_TOOLS;
+    if (request.workContext || request.verifyGoal) contextTools.push({ type: "function", ...EVENT_WAIT_TOOL });
+    const instruction = this.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION(request.workContext);
+    const input = this.buildInput(request.workContext
+      ? { ...request, promptMetadata: [request.promptMetadata, request.workContext].filter(Boolean).join("\n") }
+      : request);
     const reqOptions = request.abortSignal ? { signal: request.abortSignal } : undefined;
 
     let interaction: Interactions.Interaction;
@@ -188,7 +212,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
       interaction = await this.ai.interactions.create(
         {
           model: this.modelName,
-          system_instruction: this.systemInstruction,
+          system_instruction: instruction,
           ...(request.previousInteractionId
             ? { previous_interaction_id: request.previousInteractionId }
             : {}),
@@ -202,7 +226,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
                 this.environment,
               ),
             },
-            ...GEMINI_CUA_MEMORY_TOOLS,
+            ...contextTools,
             ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, ...tool })),
           ],
         },
@@ -211,11 +235,12 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
     } catch (error) {
       // Graceful fallback to "browser" environment if the caller's API tier restricts "desktop".
       if (this.environment === "desktop" && isUnsupportedEnvironmentError(error)) {
+        request.onRetry?.();
         this.environment = "browser";
         interaction = await this.ai.interactions.create(
           {
             model: this.modelName,
-            system_instruction: this.systemInstruction,
+            system_instruction: instruction,
             ...(request.previousInteractionId
               ? { previous_interaction_id: request.previousInteractionId }
               : {}),
@@ -229,7 +254,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
                   "browser",
                 ),
               },
-              ...GEMINI_CUA_MEMORY_TOOLS,
+              ...contextTools,
               ...CUA_INPUT_TOOLS.map((tool) => ({ type: "function" as const, ...tool })),
             ],
           },
@@ -508,6 +533,7 @@ const typeArguments = z.object({
   x: z.union([NormalizedCoordinateSchema, pointPair]).optional(),
   y: NormalizedCoordinateSchema.optional(),
   point: z.union([NormalizedPointSchema, pointPair]).optional(),
+  expected_result: z.string().optional(),
   press_enter: z.boolean().optional(),
   pressEnter: z.boolean().optional(),
   clear_before_typing: z.boolean().optional(),
@@ -751,7 +777,9 @@ function mapCuaCallToDesktopActionsInner(
         actions,
         intent,
         safetyDecision,
-        ...(actions.length === 0 ? { unsupportedReason: "Invalid " + name + " arguments" } : {}),
+        ...(actions.length === 0 ? { unsupportedReason: name === "hold"
+          ? "Invalid hold arguments. Supply x, y and a button or non-empty keys."
+          : "Invalid " + name + " arguments" } : {}),
       };
     }
 
@@ -1015,6 +1043,14 @@ function isBrowser(frame: RecordedFrame, tree?: string): boolean {
     /^TREE:\nAX(?:Window|Application) "(?:Safari|Google Chrome|Firefox|Microsoft Edge|Brave Browser|Arc)\b/i.test(tree ?? "");
 }
 
+function currentPullRequest(tree: string): string | undefined {
+  // Only browser chrome or the page title can identify a destination. Links and form values belong to the document.
+  const chrome = tree.split(/^\s*AXWebArea\b/m, 1)[0]!;
+  const address = chrome.match(/^\s*AX(?:TextField|ComboBox|SearchField) "(?:Address(?: Bar| and Search Bar)?|Location|Smart Search Field|Search or enter website name|地址栏|智能搜索栏)" value="([^"]+)"/im)?.[1];
+  if (address) return address.split(/[?#]/, 1)[0]?.match(/\/pull\/(\d+)(?:\/|$)/)?.[1];
+  return tree.match(/^\s*AX(?:Window|WebArea) "[^"\n]*\b(?:PR|pull request)\s*#(\d+)\b/im)?.[1];
+}
+
 function browserChanges(before: string, after: string, point?: NormalizedPoint): string[] {
   const hints: string[] = [];
   const address = (tree: string) => tree.match(/^\s*AX(?:TextField|ComboBox|SearchField)\b[^\n]*(?:address|location|smart search|search or enter|地址|网址|智能搜索|url)[^\n]*value="([^"]+)"/im)?.[1];
@@ -1035,9 +1071,33 @@ function browserChanges(before: string, after: string, point?: NormalizedPoint):
   return hints;
 }
 
+export type UserReference = "pointer" | "selection" | "here" | "destination";
+
+// Classify the user's words, never an inspect tool argument or text they want typed.
+export function requestedReference(request: string): UserReference | undefined {
+  const text = request.trim().replace(/[“「"『][^”」"』]*[”」"』]/gu, "").replace(/[。！？.!?]+$/u, "");
+  if (/^(?:请)?(?:帮我)?(?:输入|键入|填入|搜索|清除|删除|复制|剪切|(?:please )?(?:type|enter|search|select|clear|delete|copy|cut)\b)/iu.test(text)) return;
+  const pointing = /(?:鼠标|光标|指针)(?:当前|现在|正|所)?(?:指[向着的]|停|悬|下|处|位置|所在)|我(?:正|所|在)?指(?:的|向|着)|\b(?:(?:under|near|at) (?:my|the) (?:mouse|pointer|cursor)|I(?:'m| am)? pointing (?:at|to)|am I pointing at)\b/iu;
+  const target = /(?:点击|点一下|双击|按下|(?:^|[，,]\s*)(?:请)?(?:帮我)?点|\bclick )\s*([^，,。.!?（(]+)/iu.exec(request)?.[1];
+  if (target && !/^(?:这|here\b|this\b)/iu.test(target) && !pointing.test(target)) return;
+  if (/拖[动拽]?(?:到(?:那[里儿边]|那一?个)去?|过去)吧?$|\bdrag .+ (?:to )?there$/iu.test(text)) return "destination";
+  if (/^(?:请)?(?:告诉我)?我选中?了什么$|^what did I select$/iu.test(text)) return "selection";
+  const selection = /我?(?:现在|当前|刚才|这段)?(?:选[中取]|我选|所选|划选|选区中?)(?:了?的)?[这那]?(?:段[落话]?|句[子话]?|行|文字|文本|内容)|\b(?:(?:the |my )?selected (?:text|passage|paragraph|content|line|sentence)|(?:my|the) selection|(?:what|text) I (?:have )?selected)\b/iu.exec(text);
+  if (selection) {
+    const before = text.slice(0, selection.index).trim();
+    const after = text.slice(selection.index + selection[0].length).trim();
+    const action = /^(?:请|帮我|把|将)*$/u.test(before) ? after : (before + " " + after).trim();
+    if (/^(?:请|帮我|麻烦|能否|请问)*(?:解释|总结|概括|描述|朗?读|是?什么(?:意思)?|翻译(?:\s*[成为].+)?)(?:一下)?$/u.test(action) ||
+        /^(?:please )?(?:explain|summarize|read|describe|what (?:does mean|is)|translate(?: in(?:to)? .+)?)$/iu.test(action)) return "selection";
+  }
+  if (pointing.test(text)) return "pointer";
+  if (/(?:^|点击|点一下|解释|看[看下]|帮我看)(?:这里|这儿|这个)(?:是什么|是啥|什么意思|怎么用|按钮|图标)?$|\b(?:click here|what(?:'s| is) (?:this|here))$/iu.test(text)) return "here";
+}
+
 export function formatSkydivePromptMetadata(params: {
   frame: RecordedFrame;
   cursorPosition: NormalizedPoint | null;
+  userPoint?: NormalizedPoint;
   heldModifiers?: string[];
   recentCommands: string[];
   visualChanged?: boolean;
@@ -1056,6 +1116,9 @@ export function formatSkydivePromptMetadata(params: {
       : "AI cursor position: not yet positioned on screen",
   ];
 
+  if (params.userPoint) {
+    lines.push(`User pointer position: (${params.userPoint.x}, ${params.userPoint.y}). Use this for the user's pointing gesture. Named controls take priority. Never infer the user's position from the AI cursor.`);
+  }
   lines.push("Held modifiers: " + (params.heldModifiers?.join("+") || "none"));
   if (isBrowser(params.frame, params.initialAxSnapshot)) {
     lines.push("In a multi-tab browser, use ⌘W to close one page. ⌘Q quits the entire browser.");
@@ -1106,7 +1169,7 @@ export function formatSkydivePromptMetadata(params: {
 
   if (params.visualChanged === false) {
     lines.push(
-      "Visual change since previous frame: minimal/unchanged — the target window or control may not have activated or the click missed slightly. Call inspect_active_window to read exact @(x,y) element coordinates or use a keyboard shortcut rather than blindly repeating the exact same click.",
+      "Visual change since previous frame: minimal/unchanged. Check the result and focus. Use inspect_active_window for exact @(x,y) coordinates before adjusting the action. Never blindly repeat it.",
     );
   }
 
@@ -1169,6 +1232,8 @@ export interface DispatchActionCallbacks {
     intent?: string;
     userConfirmed?: boolean;
     requiredBundleId?: string;
+    documentCheck?: CommandDispatch["documentCheck"];
+    onDispatched?: (commandId: string) => void;
     signal: AbortSignal;
   }) => Promise<CommandResultEnvelope>;
   dispatchConfirmAndAwaitDecision: (params: {
@@ -1183,6 +1248,7 @@ export interface DispatchActionCallbacks {
 
 export interface CuaRunnerOptions {
   readonly execution?: ExecutionPolicy;
+  confirmActions?: boolean;
   adapter: CuaModelAdapter;
   fence: CausalFrameFence;
   callbacks: DispatchActionCallbacks;
@@ -1194,13 +1260,143 @@ export interface CuaRunnerOptions {
   autoInspectOnStart?: boolean;
 }
 
+export const unverifiedAction = "未观察到操作结果，未重复执行";
+
+export interface TaskReceipt {
+  kind: "success" | "info" | "paused" | "error";
+  text: string;
+  commandId?: string;
+}
+
+type OpenResult = Pick<CommandResultEnvelope, "status" | "detail"> & { receipt?: TaskReceipt; searchStopped?: true };
+
+function applicationReceipt(appName: string, frame: RecordedFrame | null, snapshot?: string): TaskReceipt {
+  const app = localizedApplications.get(appName);
+  // AXWindowInspector prefixes the root with the owning app and bundle before the document title.
+  const owner = snapshot?.match(/^TREE:\nAX(?:Window|Application) "[^"\n—]+ \(([\w-]+(?:\.[\w-]+)+)\)(?: — |")/)?.[1];
+  const noWindow = snapshot?.match(/^\[(?:no_window_on_display|no_frontmost_application|frontmost_is_skypilot)\]/);
+  if (app && !noWindow && !frame?.isPeekingDisplay && frame?.frontmostBundleId?.toLowerCase() === app.bundleId.toLowerCase() &&
+      (!owner || owner.toLowerCase() === app.bundleId.toLowerCase())) {
+    return { kind: "success", text: `${app.title}已打开` };
+  }
+  return { kind: "info", text: `已请求打开${app?.title ?? appName}` };
+}
+
+export function pressesEnter(action: DesktopAction): boolean {
+  if (action.kind === "type") return action.pressEnter === true;
+  return (action.kind === "hotkey" || action.kind === "hold") &&
+    (action.keys ?? []).some(key => key.split("+").some(part => /^(?:enter|return|kp_enter|numpadenter)$/i.test(part.trim())));
+}
+
+function actionReceipt(action: DesktopAction, commandId: string, clickOnly: boolean): TaskReceipt | undefined {
+  switch (action.kind) {
+    case "click":
+    case "double_click":
+    case "right_click":
+      return { kind: clickOnly ? "success" : "info", text: "已点击" };
+    case "type":
+      return { kind: "info", text: action.pressEnter ? "已输入，已按回车" : "已填写，尚未提交", commandId };
+    case "hold":
+    case "hotkey":
+      if (pressesEnter(action)) return { kind: "info", text: "已按回车" };
+      return action.kind === "hotkey" ? { kind: "info", text: "已按快捷键" } : undefined;
+    case "drag":
+      return { kind: "info", text: "已拖动" };
+    case "scroll":
+      return { kind: "info", text: "已滚动" };
+  }
+}
+
+function focusedField(tree: string) {
+  const fields = [...tree.matchAll(/^(?:\+ )? *(AX(?:TextField|TextArea|SearchField|ComboBox)(?: "[^"\n]*")?)(?: value="([^"\n]*)")? [^\n]*\[focused\](?: \[selected\])?( @\(\d+,\d+\))?/gm)];
+  if (!fields.length) {
+    const identity = /^The focused UI element is (AX\w+(?: "[^"\n]*")?(?: @\(\d+,\d+\))?)$/m.exec(tree)?.[1];
+    return { identity, value: undefined };
+  }
+  if (fields.length !== 1) return;
+  const [, label, value, position = ""] = fields[0]!;
+  return { identity: label + position, value };
+}
+
+function navigationChanged(before: string, after: string, visited: Set<string>): boolean {
+  const states = (tree: string) => tree.split("\n").flatMap(row => {
+    const title = visibleAXTitle(row);
+    if (!title) return [];
+    const field = row.match(/ value="[^"]*"/)?.[0] ?? "";
+    return [(title + field + (row.includes("[focused]") ? " [focused]" : "")).replace(/\d+/g, "#")];
+  });
+  for (const state of states(before)) visited.add(state);
+  const current = states(after);
+  const changed = current.some(state => !visited.has(state));
+  for (const state of current) visited.add(state);
+  return changed;
+}
+
+function isSearchNavigation(action: DesktopAction, intent = "", tree?: string): boolean {
+  if (!pressesEnter(action) && action.kind !== "click" && action.kind !== "double_click") return false;
+  if (/发送|回复|提交(?:表单|订单)|支付|删除|发布|\b(?:send|reply|pay|delete|publish)\b/iu.test(intent)) return false;
+  const search = /搜索|检索|查询|\b(?:search|query)\b/iu;
+  if (!pressesEnter(action)) return search.test(intent);
+  const field = focusedField(tree ?? "")?.identity ?? "";
+  return field.startsWith("AXSearchField") || /^(?:AXTextField|AXComboBox)/.test(field) && search.test(field) ||
+    !field.startsWith("AXTextArea") && search.test(intent);
+}
+
 export interface CuaRunOutcome extends Record<string, unknown> {
+  executed?: boolean;
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
   reason?: "post_action_frame_timeout";
   summary: string;
+  receipt?: TaskReceipt;
   stepsExecuted: number;
   skippedStaleCount: number;
 }
+
+// Local to the current request. A successful tool response alone does not imply completion.
+export interface DesktopTaskProgress {
+  work?: DocumentWork;
+  goal: string;
+  currentStep?: string;
+  remaining?: string[];
+  lastVerified?: string;
+  verifiedItems?: Set<string>;
+  facts?: Set<string>;
+  stepLimit?: number;
+  requests?: number;
+  retries?: number;
+  activeMs?: number;
+  budgetStartMs?: number;
+  steering?: string;
+  scope?: { instruction: string; total: number; keys?: string[] };
+  completed?: boolean;
+  paused?: "takeover" | "step_limit" | "uncertain" | "document_check" | "goal_check" | "stalled" | "active_time" | "waiting";
+  openedApp?: string;
+  openedUrl?: boolean;
+  lastCommand?: string;
+  confirmedCommands?: string[];
+  scrollDeltaY?: number;
+  submitted?: boolean;
+  lastEdit?: { text: string; field?: string; ref?: string; expected: string; point?: NormalizedPoint; frameId: number;
+    target?: DesktopTaskProgress["target"] };
+  pendingEffect?: { commandId: string; frameId: number; expected?: string; recipient?: string; target?: DesktopTaskProgress["target"] };
+  target?: { bundleId?: string; displayGeneration: number; displayId?: number; lineageId?: string };
+}
+
+function hasWaitLabel(snapshot: string | undefined, label: string, region: NormalizedRect): boolean {
+  return snapshot?.split("\n").some(row => {
+    if (/^\s*- /.test(row)) return false; // A removed AX diff entry is no longer visible.
+    const point = row.match(/@\((\d+),\s*(\d+)\)/);
+    if (point && (+point[1]! < region.x1 || +point[1]! > region.x2 || +point[2]! < region.y1 || +point[2]! > region.y2)) return false;
+    return row.replace(/^TREE:\s*/, "").split('"').some(text => text.trim() === label);
+  }) ?? false;
+}
+
+const WaitCondition = z.object({
+  expected: z.string().trim().min(1),
+  region: NormalizedRectSchema.strict().refine(r => r.x1 < r.x2 && r.y1 < r.y2),
+  label: z.string().trim().min(1).optional(),
+  next: z.string().trim().min(1),
+}).strict();
 
 export class CuaRunner {
   public readonly ax = new SemanticResolver();
@@ -1212,16 +1408,18 @@ export class CuaRunner {
   private readonly freshFrameTimeoutMs: number;
   private readonly postActionFrameWaitMs: number;
   private readonly confirmTimeoutMs: number;
+  private readonly confirmActions: boolean;
   private readonly maxWaitMs: number;
   private readonly autoInspectOnStart: boolean;
 
   private activeAbortController: AbortController | null = null;
   private pointerRecovery?: PointerRecovery;
   private observation?: AbortController;
+  private taskWait?: AbortController;
   private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
-  private partialTypedText?: string;
+  private partialTypedText?: { goal: string; text: string; field?: string | null };
   private previewReceipt?: Promise<void>;
   private holdCleanup?: Promise<void>;
   private unsettledRuns = 0;
@@ -1236,6 +1434,7 @@ export class CuaRunner {
     this.freshFrameTimeoutMs = options.freshFrameTimeoutMs ?? 3000;
     this.postActionFrameWaitMs = options.postActionFrameWaitMs ?? 650;
     this.confirmTimeoutMs = options.confirmTimeoutMs ?? 10000;
+    this.confirmActions = options.confirmActions ?? true;
     const cmdTimeout = options.commandTimeoutMs ?? 15000;
     this.maxWaitMs = Math.max(0, Math.min(10_000, cmdTimeout - 1000));
     this.autoInspectOnStart = options.autoInspectOnStart ?? false;
@@ -1270,10 +1469,22 @@ export class CuaRunner {
   public notifyNack(nack: InputNackEnvelope): void {
     this.ax.invalidate();
     this.observation?.abort(nack.scope);
+    if (this.taskWait) {
+      this.activeAbortController?.abort(nack.scope);
+      return;
+    }
     if (this.pointerRecovery?.interrupt(nack)) return;
     if (nack.scope === "escape" || this.streamGeneration !== undefined || this.routineTarget) {
       this.activeAbortController?.abort(nack.scope);
     }
+  }
+
+  public get isWaiting(): boolean {
+    return !!this.taskWait;
+  }
+
+  public interruptWait(reason: "steering" | "unsupported" = "steering"): void {
+    this.taskWait?.abort(reason);
   }
 
   public stopPointerRecovery(): void {
@@ -1291,10 +1502,11 @@ export class CuaRunner {
     recovery?: PointerRecovery,
     checkStream?: () => void,
     onUncertainEffect?: () => void,
-  ): Promise<Pick<CommandResultEnvelope, "status" | "detail">> {
+  ): Promise<OpenResult> {
     const browser = browserForBundleId(basisFrame.activeBrowser ?? basisFrame.frontmostBundleId);
     const { appName, url } = resolveMacOpen(args, browser);
     const action = { kind: "authorize_open", appName: appName ?? "Default Browser" } as const;
+    const revision = this.fence.getLatestNackRevision();
     const valid = () => this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed;
     if (!valid()) return { status: "skipped_stale" };
     this.ax.invalidate();
@@ -1303,23 +1515,116 @@ export class CuaRunner {
         action, basisFrame, signal, onTiming,
         ...((onUncertainEffect || recovery?.guardsWrites) && { onUncertainEffect: onUncertainEffect ?? recovery!.uncertain }),
       });
-      if (status !== "ok") return { status, detail };
+      if (status !== "ok") {
+        return { status, detail: detail ?? (!url && status === "blocked_safety" ? "当前应用范围或安全限制不允许打开此应用" : undefined) };
+      }
     }
     recovery?.checkPermission();
     checkStream?.();
     if (signal.aborted) return { status: "cancelled_by_user" };
     if (!valid()) return { status: "skipped_stale" };
     if (url) await launchMacUrl(url, appName);
-    else await launchMacApplication(action.appName);
+    else {
+      try {
+        await launchMacApplication(action.appName);
+      } catch (error) {
+        if (!supportsAuthorizeOpen(basisFrame) || !isMissingApplication(error, action.appName)) throw error;
+        const result = await this.openWithSpotlight(action.appName, basisFrame, signal, () => {
+          recovery?.checkPermission();
+          checkStream?.();
+          return valid() && revision === this.fence.getLatestNackRevision() && this.callbacks.isActive?.() !== false;
+        }, onUncertainEffect ?? (recovery?.guardsWrites ? recovery.uncertain : undefined));
+        if (result.status !== "ok") {
+          if (result.status === "cancelled_by_user" || result.status === "blocked_safety") {
+            return { status: result.status, detail: result.detail };
+          }
+          const detail = result.detail ?? "暂时没找到这个应用";
+          return { status: result.status, detail, searchStopped: true, receipt: { kind: "error", text: detail } };
+        }
+      }
+    }
     if (basisFrame.supportsApplicationOpened && !signal.aborted && valid()) {
       this.callbacks.applicationOpened?.(appName ? { type: "application.opened", appName } :
         { type: "application.opened", urlScheme: url!.startsWith("https:") ? "https" : "http" });
     }
-    return { status: "ok" };
+    return url ? { status: "ok" } : { status: "ok", receipt: applicationReceipt(action.appName, this.getValidLatestFrame()) };
+  }
+
+  private async openWithSpotlight(
+    appName: string, frame: RecordedFrame, signal: AbortSignal, current: () => boolean, onUncertainEffect?: () => void,
+  ): Promise<OpenResult> {
+    const stale = { status: "skipped_stale", detail: "聚焦搜索已中断" } as const;
+    const missing = { status: "error", detail: "暂时没找到这个应用" } as const;
+    const ambiguous = { status: "error", detail: "找到多个同名应用，请选择要打开的应用" } as const;
+    const paths = await findSpotlightApplications(appName);
+    if (signal.aborted) return { status: "cancelled_by_user" };
+    const latest = this.getValidLatestFrame();
+    if (!latest || latest.activeDisplayId !== frame.activeDisplayId || latest.isPeekingDisplay || !current()) return stale;
+    if (paths.length > 1) return ambiguous;
+    if (paths[0]) {
+      await launchSpotlightApplication(paths[0]);
+      return { status: "ok" };
+    }
+    frame = latest;
+    const send = async (action: DesktopAction): Promise<Pick<CommandResultEnvelope, "status" | "detail" | "actionCompletedAtNtpMs">> => {
+      if (signal.aborted) return { status: "cancelled_by_user" };
+      if (!current() || this.getValidLatestFrame()?.frameId !== frame.frameId) return stale;
+      if (action.kind === "type" && (isDeniedCommand(action.text) || isHighRiskIntent(action).highRisk)) {
+        return { status: "blocked_safety", detail: "无法在聚焦中安全输入此名称" };
+      }
+      this.ax.invalidate();
+      return this.callbacks.dispatchAndAwaitResult({
+        action, basisFrame: frame, signal, onUncertainEffect,
+        requiredBundleId: action.kind === "hotkey" ? undefined : frame.frontmostBundleId,
+      });
+    };
+    let action: DesktopAction = { kind: "hotkey", keys: ["Spotlight"] };
+    for (const step of ["field", "results"]) {
+      if (step === "results" || frame.frontmostBundleId?.toLowerCase() !== "com.apple.spotlight") {
+        const result = await send(action);
+        if (result.status !== "ok") return result;
+        if (signal.aborted) return { status: "cancelled_by_user" };
+        if (!current()) return stale;
+        if (result.actionCompletedAtNtpMs !== undefined) {
+          this.afterAction = { frameId: frame.frameId, completedAtNtpMs: result.actionCompletedAtNtpMs };
+        }
+        const next = await this.waitForNewerValidFrame(frame.frameId, this.freshFrameTimeoutMs, signal);
+        if (!next || !current() || signal.aborted || next.isPeekingDisplay || next.activeDisplayId !== frame.activeDisplayId) return stale;
+        if (next.frontmostBundleId?.toLowerCase() !== "com.apple.spotlight") return missing;
+        frame = next;
+      }
+      const inspected = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+        action: { kind: "inspect", localOnly: true }, basisFrame: frame, signal,
+      }));
+      if (inspected.status !== "ok") return inspected;
+      const snapshot = this.ax.current(this.getValidLatestFrame());
+      if (!snapshot || snapshot.frameId !== frame.frameId || snapshot.bundleId !== frame.frontmostBundleId) return stale;
+      if (step === "field") {
+        const fields = snapshot.controls.filter(c => c.role === "AXSearchField" ||
+          (c.role === "AXTextField" && /^(?:Spotlight(?: Search)?|聚焦(?:搜索)?)$/i.test(c.title)));
+        if (fields.length !== 1 || !fields[0]?.enabled) return missing;
+        const { x1, y1, x2, y2 } = fields[0].bounds;
+        action = { kind: "type", text: appName, clearFirst: true, pressEnter: false,
+          point: { x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) } };
+      } else {
+        const point = spotlightApplication(appName, inspected.axSnapshot ?? "", snapshot.controls);
+        if (point === "ambiguous") return ambiguous;
+        if (!point) return missing;
+        action = { kind: "double_click", point };
+      }
+    }
+    return send(action);
   }
 
   public run(params: {
     goal: string;
+    userReference?: UserReference | null;
+    referenceIsCurrent?: () => boolean;
+    onModelRequest?: () => void;
+    onTaskWait?: (phase: "waiting" | "still_waiting") => boolean;
+    onOperation?: (event: { stage: string; tool?: string; action?: string; status?: string; reason?: string;
+      target?: string; bodyFocused?: boolean; step?: number }) => void;
+    progress?: DesktopTaskProgress;
     allowPointerRecovery?: boolean;
     allowRenderWaitCredit?: boolean;
     routine?: RoutineCommand;
@@ -1349,8 +1654,20 @@ export class CuaRunner {
     const abortController = new AbortController();
     this.activeAbortController = abortController;
     this.routineTarget = params.routine ? {} : undefined;
-    this.streamGeneration = undefined;
     const { signal } = abortController;
+    const task = params.progress;
+    const work = task?.work;
+    const log = params.onOperation;
+    const skipped = (reason: string) => log?.({ stage: "tool.skipped", reason });
+    // Document work stays interruptible between model calls, including while a command is in flight.
+    this.streamGeneration = work ? this.fence.getCurrentDisplayGeneration() ?? undefined : undefined;
+    const currentGoal = () => params.afterFrameId === undefined ? task?.goal ?? params.goal : params.goal;
+    const userGoal = task?.goal ?? params.goal;
+    const priorApp = task?.openedUrl || task?.openedApp;
+    const tracking = () => !!task && !work && params.afterFrameId === undefined && requiresGoalVerification(task.goal, priorApp);
+    const resuming = task?.paused;
+    if (task && resuming === "active_time") task.budgetStartMs = task.activeMs;
+    if (task) task.paused = undefined;
     let preview: {
       id: string;
       action: ToolPreview["action"];
@@ -1375,7 +1692,21 @@ export class CuaRunner {
       }
     }
 
-    const maxSteps = Math.max(1, Math.min(50, Math.round(params.maxSteps ?? 12)));
+    const sustained = () => !!work || tracking();
+    const maxSteps = () => {
+      const explicit = params.maxSteps ?? task?.stepLimit;
+      return explicit === undefined ? sustained() ? Infinity : reviewInterval : Math.max(1, Math.min(50, Math.round(explicit)));
+    };
+    let progressCount = task ? recordProgress(task) : 0;
+    let checkpoint = progressCount;
+    let stalls = 0;
+    let correction: { action: DesktopAction; observed: boolean } | undefined;
+    const visited = new Set<string>();
+    let transitions = 0;
+    let openingViews = !resuming && tracking() ? new Set<string>() : undefined;
+    let inspecting = false;
+    const timeSpent = () => (task?.activeMs ?? 0) - (task?.budgetStartMs ?? 0);
+    const timeNotice = "模型执行时间已达 10 分钟";
     const visualChange = (before: RecordedFrame, after: RecordedFrame) =>
       before.displayGeneration !== after.displayGeneration || before.frontmostBundleId !== after.frontmostBundleId ||
       this.fence.changedSince(before.frameId) ||
@@ -1386,14 +1717,14 @@ export class CuaRunner {
       : undefined;
     const visual = this.execution?.visualOverlap && !params.routine && params.afterFrameId === undefined &&
       this.adapter.routeKind !== "live";
-    const uncertain = visual ? () => abortController.abort("uncertain_effect") : undefined;
+    const uncertain = visual || work ? () => abortController.abort("uncertain_effect") : undefined;
     const checkVisual = visual ? () => {
       if (this.activeAbortController !== abortController || this.callbacks.isActive?.() === false) {
         abortController.abort("teardown");
       }
       signal.throwIfAborted();
     } : undefined;
-    const prepare = this.execution?.prepareFirst && !params.routine && params.afterFrameId === undefined &&
+    const prepare = this.execution?.prepareFirst && !work && !params.routine && params.afterFrameId === undefined &&
       (this.adapter.routeKind ?? "manual") === "manual";
     // A superseded task may still be waiting for a command, confirmation or held-input cleanup.
     const trackWait = this.execution?.prepareFirst && this.execution.creditRenderWait;
@@ -1404,6 +1735,8 @@ export class CuaRunner {
     let stepsExecuted = 0;
     let skippedStaleCount = 0;
     let heldFrame: RecordedFrame | undefined;
+    let movedWhileHeld = false;
+    let invalidHoldRound: number | undefined;
     let heldModifiers: string[] = [];
     const releaseHeldInputs = async (): Promise<void> => {
       if (!heldFrame) return;
@@ -1413,6 +1746,7 @@ export class CuaRunner {
         action: { kind: "release" },
         signal: new AbortController().signal,
       });
+      log?.({ stage: "automation.gesture", action: "release", status: result.status, reason: "cleanup" });
       if (result.status === "ok") {
         heldFrame = undefined;
         heldModifiers = [];
@@ -1429,6 +1763,10 @@ export class CuaRunner {
         await this.holdCleanup;
         signal.throwIfAborted();
       }
+      const pause = (summary: string): CuaRunOutcome => {
+        task!.paused = task!.submitted ? "uncertain" : "takeover";
+        return { status: "skipped_stale", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
+      };
       const initialFrame = params.afterFrameId === undefined
         ? await this.waitForValidFrame(this.freshFrameTimeoutMs, signal)
         : await this.waitForNewerValidFrame(params.afterFrameId, this.freshFrameTimeoutMs, signal);
@@ -1442,6 +1780,7 @@ export class CuaRunner {
             skippedStaleCount,
           };
         }
+        if (work && resuming) return pause("还没看到最新画面，请切回原文档后继续");
         return {
           status: "error",
           summary: "No valid screen capture frame available to start desktop automation.",
@@ -1451,6 +1790,12 @@ export class CuaRunner {
       }
       let basisFrame: RecordedFrame = initialFrame;
       signal.throwIfAborted();
+      const original = resuming && task?.target;
+      const relocate = original && work?.destination.ref;
+      if (original && (basisFrame.isPeekingDisplay || original.displayGeneration !== basisFrame.displayGeneration ||
+          original.displayId !== basisFrame.activeDisplayId || !relocate && original.bundleId !== basisFrame.frontmostBundleId)) {
+        return pause("请切回原来的窗口后继续");
+      }
       timing?.mark("basisSelected");
       const routine = params.routine && new SavedRoutine(params.routine, this.taskStore!, initialFrame);
       if (routine) {
@@ -1465,32 +1810,195 @@ export class CuaRunner {
         }
       };
       let cursorPosition: NormalizedPoint | null = null;
-      const recentConfirmedCommands: string[] = [];
+      const recentConfirmedCommands = task?.confirmedCommands?.slice() ?? [];
+      const rememberCommand = (command: string) => {
+        if (!task) return;
+        task.lastCommand = command;
+        task.confirmedCommands = [...(task.confirmedCommands ?? []), command].slice(-6);
+      };
       let guiActionsExecuted = 0;
       let consecutiveMemoryOnlyTurns = 0;
       let consecutiveRefusals = 0;
+      let progress: TaskReceipt | undefined;
+      let heldReceipt: TaskReceipt | undefined;
+      let failure: TaskReceipt | undefined;
+      let openedApp: { name: string; receipt: TaskReceipt } | undefined;
+      const openGoal = () => canonicalApplicationName(/^(?:打开 *|open +)(.+?) *[。！.!]?$/i.exec(currentGoal().trim())?.[1] ?? "");
+      const openedReceipt = (name: string) => {
+        const receipt = applicationReceipt(name, this.getValidLatestFrame());
+        if (name !== openGoal()) receipt.kind = "info";
+        return receipt;
+      };
+      if (task?.openedApp) openedApp = { name: task.openedApp, receipt: openedReceipt(task.openedApp) };
+      const progressSummary = () => [progress?.text, failure?.text].filter(Boolean).join("。") || "未执行桌面操作";
+      const hasFollowUp = /[，,；;]|然后|再|并|提交|发送|\b(?:then|and|submit|send)\b/i.test(currentGoal());
+      const clickOnly = !hasFollowUp && !/打开|\bopen\b/i.test(currentGoal()) &&
+        /^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/i.test(currentGoal().trim());
+      const requestedPR = currentGoal().match(/\b(?:PR|pull request)\b(?:\s*#?\s*(\d+)\b)?/i);
+      let reportActionOnly = clickOnly || !!requestedPR ||
+        /页面|网页|链接|搜索结果|提交|发送|回车|https?:\/\/|\b(?:page|website|link|result|submit|send)\b/i.test(currentGoal()) ||
+        (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
+      let documentPause: string | undefined;
+      let goalView: GoalObservation | undefined;
+      let lastSubmission: DesktopTaskProgress["pendingEffect"];
+      let unobservedSubmission: DesktopTaskProgress["pendingEffect"];
+      let resultLabels: string[] | undefined;
+      const goalFact = (label?: string) => [task?.target?.bundleId, task?.target?.lineageId, label].join(":");
+      let waiting: { start: number; notified: boolean } | undefined;
+      let resumedEdit = resuming && !work ? task?.lastEdit : undefined;
+      let appliedGoal = currentGoal();
+      const finish = (reply?: string): CuaRunOutcome => {
+        const counts = { stepsExecuted, skippedStaleCount };
+        if (task?.paused === "active_time") return { status: "ok", summary: timeNotice, receipt: { kind: "paused", text: timeNotice }, ...counts };
+        if (routine) return { status: "ok", summary: routine.finish(), ...counts };
+        if (failure) return { status: "error", summary: progressSummary(), receipt: failure, ...counts };
+        if (work && task) {
+          if (documentPause) return pause(documentPause);
+          if (task.steering && !nextWorkStep(work)) {
+            task.completed = false;
+            task.paused = "step_limit";
+            const summary = "已核对写入内容，补充要求还待处理";
+            return { status: "ok", summary, receipt: { kind: "paused", text: summary }, ...counts };
+          }
+          const receipt = workReceipt(work);
+          task.completed = receipt.kind !== "paused";
+          if (!task.completed) task.paused = task.submitted ? "uncertain" : "document_check";
+          return { status: "ok", summary: receipt.text, receipt, ...counts };
+        }
+        if (task && tracking()) {
+          const verified = task.completed === true && !steeringChanged();
+          if (!verified) {
+            task.completed = false;
+            task.paused = task.submitted ? "uncertain" : "goal_check";
+            const summary = [task.lastVerified ?? progress?.text ?? "未执行桌面操作", task.remaining?.join("、") || "尚未确认最终结果"].filter(Boolean).join("，");
+            return { status: "ok", summary, receipt: { kind: "paused", text: summary }, ...counts };
+          }
+          const summary = task.lastVerified!;
+          return { status: "ok", summary, receipt: { kind: "success", text: summary }, ...counts };
+        }
+        if (task) task.completed = !!task.lastCommand;
+        if (openedApp && progress === openedApp.receipt) progress = openedReceipt(openedApp.name);
+        if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(currentGoal())) {
+          const receipt = applicationReceipt(openGoal(), this.getValidLatestFrame(), initialAxSnapshot);
+          if (receipt.kind === "success") return { status: "ok", summary: receipt.text, receipt, ...counts };
+          // A completed model turn can be a no-op, including an already populated field.
+          const summary = "未执行桌面操作";
+          return { status: "ok", executed: false, summary, receipt: { kind: "info", text: summary }, ...counts };
+        }
+        const summary = progress && reportActionOnly ? progress.text : reply ?? progress?.text ??
+          (guiActionsExecuted ? "桌面操作已结束" : "未执行桌面操作");
+        return { status: "ok", summary, ...(progress && { receipt: progress }), ...counts };
+      };
 
       checkVisual?.();
-      let initialAxSnapshot: string | undefined;
-      if (!routine && this.autoInspectOnStart && !signal.aborted) {
-        initialAxSnapshot = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing);
+      let initialInspect: CommandResultEnvelope | undefined;
+      const reference = routine || resuming ? undefined : params.userReference === undefined
+        ? requestedReference(userGoal) : params.userReference ?? undefined;
+      const clarify = (summary: string): CuaRunOutcome => ({
+        status: "skipped_stale", summary, receipt: { kind: "info", text: summary }, stepsExecuted, skippedStaleCount,
+      });
+      if (reference === "destination" || params.userReference === null && requestedReference(params.goal) === "destination") {
+        return clarify("请说明要拖到哪里");
       }
+      const partial = !work && resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText : undefined;
+      let prefix = partial?.text;
+      let localSnapshot: string | undefined;
+      const readDocument = async (writeCommandId?: string) => {
+        const check = await this.callbacks.dispatchAndAwaitResult({
+          basisFrame, action: { kind: "inspect", localOnly: true }, signal,
+          documentCheck: writeCommandId ? { writeCommandId } : {},
+        });
+        signal.throwIfAborted();
+        return check.status === "ok" ? check.document : undefined;
+      };
+      let edit: { requested: string; remaining: string; commandId: string } | undefined;
+      if (prefix && partial) {
+        // A takeover may have finished the edit. This local read is never sent to the model.
+        const inspection = await this.tryFastInspectSnapshot(basisFrame, signal, 550, true, timing);
+        signal.throwIfAborted();
+        const field = focusedField(inspection?.axSnapshot ?? "");
+        const value = field?.value;
+        const requested = /(?:输入(?!框)|键入|填入|填写|填|type +|enter +)[ “「"]*([^，。！？,;；!?\n”」"]+)/i.exec(userGoal)?.[1]
+          ?.replace(/(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)$/, "").trim();
+        if (!inspection || (partial.field !== undefined && partial.field !== field?.identity) ||
+            !value?.startsWith(prefix) || !requested?.startsWith(value) || this.getValidLatestFrame()?.frameId !== basisFrame.frameId) {
+          return pause("无法核实原输入框或已有内容，已停止输入");
+        }
+        localSnapshot = inspection.axSnapshot;
+        edit = { requested, remaining: requested.slice(value.length), commandId: inspection.commandId };
+      } else if (!routine && (reference || this.autoInspectOnStart) && !signal.aborted) {
+        if (!reference || params.referenceIsCurrent?.() !== false) {
+          initialInspect = await this.tryFastInspectSnapshot(basisFrame, signal, 550, false, timing, reference);
+        }
+        if (reference && initialInspect?.status !== "ok") {
+          signal.throwIfAborted();
+          return clarify(initialInspect?.detail ?? (reference === "selection" ? "请重新选择要解释的内容" : "请指出具体的对象"));
+        }
+      }
+      const initialAxSnapshot = initialInspect?.axSnapshot;
+      if (original?.lineageId && !relocate && work?.pending?.kind !== "create" &&
+          this.ax.current(basisFrame)?.lineageId !== original.lineageId) {
+        return pause("请切回原来的窗口后继续");
+      }
+      if (resuming && task && initialAxSnapshot) recheckSelection(task, initialAxSnapshot);
+      if (resumedEdit && !prefix && task) {
+        const field = focusedField(initialAxSnapshot ?? "");
+        if (!resumedEdit.field || field?.identity !== resumedEdit.field || field.value !== resumedEdit.expected ||
+            basisFrame.frameId <= resumedEdit.frameId || resumedEdit.target?.bundleId !== basisFrame.frontmostBundleId ||
+            resumedEdit.target?.lineageId !== this.ax.current(basisFrame)?.lineageId) {
+          return pause("无法核实原输入框或已有内容，已停止输入");
+        }
+        if (resumedEdit.ref && (await readDocument())?.ref !== resumedEdit.ref) return pause("请切回原文档后继续");
+        if (!tracking() && !task.steering) {
+          task.lastVerified = "已核对上次输入";
+          task.completed = true;
+          return { status: "ok", summary: task.lastVerified, receipt: { kind: "info", text: task.lastVerified }, stepsExecuted, skippedStaleCount };
+        }
+      }
+      if (edit?.remaining === "") {
+        this.partialTypedText = undefined;
+        if (!tracking() && !task!.steering) {
+          task!.completed = true;
+          const summary = "已有内容，尚未提交";
+          return { status: "ok", summary, receipt: { kind: "info", text: summary, commandId: edit.commandId }, stepsExecuted, skippedStaleCount };
+        }
+        prefix = edit.requested;
+        resumedEdit = task!.lastEdit = { text: prefix, expected: prefix, field: partial?.field ?? undefined,
+          target: task!.target, frameId: basisFrame.frameId };
+        edit = undefined;
+      }
+      let previousEdit = resumedEdit;
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
-      let lastAXText: string | undefined;
+      let lastAXText = localSnapshot;
+      let observedTree: string | undefined;
       let observedAX = false;
-      const observeAX = (text?: string) => {
+      const rememberPartial = (text: string) => {
+        // Keep the legacy fallback only when no initial inspection was requested.
+        const field = observedAX && lastAXText ? focusedField(lastAXText)?.identity : partial?.field;
+        this.partialTypedText = { goal: userGoal, text, field: field ?? (this.autoInspectOnStart || observedAX ? null : undefined) };
+      };
+      let checkBrowser = false;
+      const observeAX = (inspection?: CommandResultEnvelope) => {
+        const text = inspection?.axSnapshot;
+        observedTree = text?.startsWith("TREE:") ? text : undefined;
         if (!text) return;
         observedAX = true;
         if (text === "[unchanged]") return;
-        if (visual) lastAXText = text;
+        lastAXText = text;
         // The client's canonical baseline excludes focus and selection footers.
         const tree = text.split(/\n(?:The focused UI element is |Selected text: )/, 1)[0];
+        if (checkBrowser && requestedPR && axTree && tree?.startsWith("TREE:") && tree !== axTree && isBrowser(basisFrame, tree)) {
+          const id = currentPullRequest(tree);
+          if (id && (!requestedPR[1] || id === requestedPR[1]) && currentPullRequest(axTree) !== id) {
+            progress = { kind: hasFollowUp ? "info" : "success", text: `已打开 PR #${id}`, commandId: inspection.commandId };
+          }
+        }
         if (text.startsWith("DIFF:") || (axTree && tree !== axTree)) clicks.length = 0;
         axTree = text.startsWith("TREE:") ? tree : undefined;
       };
-      observeAX(initialAxSnapshot);
-      if (!axTree && isBrowser(basisFrame, initialAxSnapshot) && initialAxSnapshot &&
+      observeAX(initialInspect);
+      if (!reference && !axTree && isBrowser(basisFrame, initialAxSnapshot) && initialAxSnapshot &&
           (initialAxSnapshot === "[unchanged]" || initialAxSnapshot.startsWith("DIFF:"))) {
         observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
         signal.throwIfAborted();
@@ -1520,7 +2028,69 @@ export class CuaRunner {
       let first: PreparedFirst | undefined;
       let checkStream: (() => void) | undefined;
       let turnLineage: string | undefined;
-      const nextTurn = async (request: CuaTurnRequest): Promise<CuaTurnResponse> => {
+      let appliedSteering: string | undefined;
+      // A reply can arrive while the model is still deciding to wait. Retain boxes only until its decision.
+      const duringDecision: Pick<RecordedFrame, "changedRect" | "busyAnimation">[] = [];
+      let leftTarget = false;
+      const rememberChange = (frame: RecordedFrame) => {
+        if (this.getValidLatestFrame()?.frameId !== frame.frameId) return;
+        if (!sameTaskSurface(frame, basisFrame)) leftTarget = true;
+        else if (frame.changedRect) {
+          duringDecision.push({ changedRect: frame.changedRect, busyAnimation: frame.busyAnimation });
+        }
+      };
+      let awaitingInput: boolean | undefined;
+      const steeringChanged = (dispatched = false) =>
+        task?.steering !== appliedSteering || work?.awaitingInput !== awaitingInput ||
+        appliedGoal !== currentGoal() && !(dispatched && task?.currentStep === appliedGoal && !tracking());
+      let document: WorkObservation | undefined;
+      let verifiedCount = work?.verified.length;
+      let createFrom: string | undefined;
+      let beforeDocumentAction: RecordedFrame | undefined;
+      const inspectDocument = async (work: DocumentWork) => {
+        const { pending, destination, source } = work;
+        const returning = document ? document.ref === source.ref : resuming;
+        const lastWrite = !pending && (returning || destination.recheck) ? destination.lastWrite : undefined;
+        const writeCommandId = pending?.kind === "write" ? pending.commandId : lastWrite?.commandId;
+        const changed = beforeDocumentAction ? visualChange(beforeDocumentAction, basisFrame)
+          : pending?.frameId !== undefined && this.fence.changedSince(pending.frameId);
+        const current = await readDocument(writeCommandId);
+        document = current && { ...current, bundleId: basisFrame.frontmostBundleId };
+        // A blank tab first seen after a takeover cannot be attributed to our create command.
+        if (pending?.kind === "create" && pending.revision !== this.fence.getLatestNackRevision()) {
+          documentPause = "无法确认本次新建的空白文档，请检查已打开的文档";
+          return;
+        }
+        if (resuming && basisFrame === initialFrame && source.ref && !destination.ref && !pending &&
+            (document?.ref !== source.ref || source.bundleId !== document?.bundleId)) {
+          documentPause = "请切回原来的资料后继续";
+          return;
+        }
+        if (destination.ref) {
+          const documentBundle = document?.ref === destination.ref ? destination.bundleId :
+            document?.ref === source.ref ? source.bundleId : undefined;
+          if (!document || !documentBundle || documentBundle !== basisFrame.frontmostBundleId ||
+              basisFrame.isPeekingDisplay || basisFrame.activeDisplayId !== initialFrame.activeDisplayId) {
+            documentPause = "请切回原来的资料或目标文档后继续";
+            return;
+          }
+          if (document.ref === source.ref) {
+            destination.recheck = false;
+            if (!nextWorkStep(work)) destination.recheck = true;
+          } else if (!destination.lastWrite && !pending) {
+            if (document.empty === false) documentPause = "新建文档已有内容，未继续写入";
+            if (returning) destination.recheck = document.empty === undefined;
+          } else if (lastWrite && !recheckDocumentWrite(work, document)) {
+            documentPause = "上一段内容已变化，未继续写入";
+            return;
+          }
+        }
+        if (document && pending?.frameId !== undefined && basisFrame.frameId > pending.frameId) {
+          document = { ...document, commandId: pending.commandId, changed };
+          verifyDocumentAction(work, document);
+        }
+      };
+      const nextTurn = async (request: CuaTurnRequest, inspected = false): Promise<CuaTurnResponse | undefined> => {
         if (routine) {
           signal.throwIfAborted();
           // A local replay can resolve controls without making a model request.
@@ -1556,13 +2126,57 @@ export class CuaRunner {
             ? this.ax.current(basisFrame)?.lineageId : undefined;
         }
         const revision = this.fence.getLatestNackRevision();
+        if (work && task) {
+          if (!inspected) {
+            await inspectDocument(work);
+            log?.(documentProgress(work, document));
+          }
+          if (documentPause || !nextWorkStep(work) && !task.steering) return;
+          // A completed item is the only safe boundary for dropping the old tool history.
+          if (verifiedCount !== work.verified.length && !work.pending && !heldFrame) {
+            verifiedCount = work.verified.length;
+            recentConfirmedCommands.length = 0;
+            task.confirmedCommands = [];
+            request = {
+              goal: task.goal, promptMetadata: metadataForTurn({ frame: basisFrame, cursorPosition, recentCommands: [] }),
+              screenshot: { dataBase64: basisFrame.jpegBase64, mimeType: "image/jpeg" }, abortSignal: signal,
+            };
+          }
+          request.workContext = workContext(work, task.goal, document, task.openedApp);
+        }
+        // Moving a held pointer invalidates the AX cache. Keep the origin window until the drop.
+        if (task && !(heldFrame && task.target?.lineageId && sameTaskSurface(basisFrame, heldFrame))) task.target = {
+          bundleId: basisFrame.frontmostBundleId, displayGeneration: basisFrame.displayGeneration,
+          displayId: basisFrame.activeDisplayId, lineageId: this.ax.current(basisFrame)?.lineageId,
+        };
         const attempt = recovery?.begin(basisFrame, revision, this.ax.current(basisFrame));
         let accepted = false;
-        const expired = () => visual && (accepted || this.activeAbortController !== abortController);
+        const expired = () => accepted || this.activeAbortController !== abortController;
         let guard: (() => void) | undefined;
         let candidate: PreparedFirst | null | undefined;
+        awaitingInput = work?.awaitingInput;
+        appliedSteering = task?.steering;
+        const revised = appliedGoal !== currentGoal();
+        appliedGoal = currentGoal();
+        if (task && (tracking() || revised)) {
+          request.promptMetadata = [tracking() ? goalContext(task, !request.goal) : "Updated goal: " + appliedGoal, request.promptMetadata].join("\n");
+          request.verifyGoal = tracking();
+        }
+        const retry = () => {
+          if (task) task.retries = (task.retries ?? 0) + 1;
+          log?.({ stage: "model.retry" });
+        };
+        if (request.regroundAfterPointer) retry();
+        if (task) task.requests = (task.requests ?? 0) + 1;
+        params.onModelRequest?.();
+        const startedAt = performance.now();
         const pending = this.adapter.nextTurn({
           ...request,
+          onRetry: () => {
+            if (task) task.requests = (task.requests ?? 0) + 1;
+            retry();
+          },
+          ...(appliedSteering && { promptMetadata: `User clarification for this task: ${appliedSteering}\n${request.promptMetadata ?? ""}` }),
           ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
           ...(timing && { onTiming: timing.beginAttempt() }),
           ...(prepare && { onFirstCandidate: (call: CuaFunctionCall) => {
@@ -1593,11 +2207,13 @@ export class CuaRunner {
             }
           },
           onToolPreview: ({ op, action, intent }) => {
-            if (signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
+            if (reference === "selection" || inspecting || task?.pendingEffect || previousEdit && action.kind === "type" || signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
+            // Only a ready command checks requiredBundleId on the client.
+            if (action.kind === "type" && (work || resuming || tracking() && focusedField(lastAXText ?? "")?.identity?.startsWith("AXTextArea") || openedApp && localizedApplications.has(openedApp.name))) return;
             guard?.();
             checkVisual?.();
             if (op === "begin") {
-              if (preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
+              if (steeringChanged() || preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
                   !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
               const id = `cmd_${crypto.randomUUID()}`;
               recovery?.checkActive();
@@ -1612,7 +2228,7 @@ export class CuaRunner {
               this.previewReceipt = result.then(reply => {
                 this.previewReceipt = undefined;
                 recordOcclusion(reply);
-                if (reply.partialTypedText !== undefined) this.partialTypedText = reply.partialTypedText;
+                if (reply.partialTypedText !== undefined) rememberPartial(reply.partialTypedText);
                 if (!preview?.ready || reply.status === "skipped_stale" ||
                     (recovery?.guardsWrites && (reply.status !== "ok" || reply.partialTypedText !== undefined))) {
                   abortController.abort("preview_rejected");
@@ -1633,10 +2249,17 @@ export class CuaRunner {
             }
           },
         });
+        duringDecision.length = 0;
+        leftTarget = false;
+        if (work || request.verifyGoal) this.frameListeners.add(rememberChange);
+        const timed = (attempt && recovery ? recovery.wait(pending) : pending).finally(() => {
+          this.frameListeners.delete(rememberChange);
+          if (task) task.activeMs = (task.activeMs ?? 0) + performance.now() - startedAt;
+        });
         let turn: CuaTurnResponse | undefined;
         if (attempt && recovery) {
           try {
-            turn = await recovery.wait(pending);
+            turn = await timed;
           } catch (error) {
             // A plugin can redact the provider error. Only our own pointer cancellation permits a retry.
             if (!attempt.movement) throw error;
@@ -1644,6 +2267,11 @@ export class CuaRunner {
           attempt.closed = true;
           recovery.checkActive();
           if (attempt.movement) {
+            if (task && timeSpent() >= activeTimeBudget) {
+              task.paused = "active_time";
+              log?.({ stage: "automation.limit", reason: "active_time", step: stepIdx + 1 });
+              return;
+            }
             basisFrame = await recovery.verify(
               attempt, () => this.getValidLatestFrame(),
               after => this.waitForNewerValidFrame(after, this.freshFrameTimeoutMs, signal),
@@ -1652,6 +2280,10 @@ export class CuaRunner {
               }),
             );
             recovery.checkActive();
+            if (stepIdx + 1 >= maxSteps()) {
+              abortController.abort("pointer");
+              signal.throwIfAborted();
+            }
             stepIdx += 1;
             // verify matched the recovery frame's local window against this exact target.
             if (visual) turnLineage = attempt.target?.lineageId;
@@ -1661,9 +2293,9 @@ export class CuaRunner {
             const screenshot = { dataBase64: basisFrame.jpegBase64, mimeType: "image/jpeg" } as const;
             return nextTurn({
               ...request,
-              regroundAfterPointer: { goal: params.goal },
+              regroundAfterPointer: { goal: currentGoal() },
               promptMetadata: formatSkydivePromptMetadata({
-                ...context, frame: basisFrame, initialAxSnapshot: undefined, sawStaleInterruption: true,
+                ...context, frame: basisFrame, initialAxSnapshot: undefined, userPoint: undefined, sawStaleInterruption: true,
                 memoryContext: context.memoryContext ?? (bootstrapMemory || undefined),
               }),
               ...(request.screenshot && { screenshot }),
@@ -1675,7 +2307,7 @@ export class CuaRunner {
             });
           }
         } else {
-          turn = await pending;
+          turn = await timed;
         }
         accepted = true;
         if (prepare) {
@@ -1688,18 +2320,20 @@ export class CuaRunner {
           if (first && (turn!.unverifiedFirst || !matchesFirst(first, turn!.calls[0]))) first = undefined;
         }
         checkVisual?.();
-        if (!preview && !signal.aborted) this.streamGeneration = undefined;
+        if (!work && !preview && !signal.aborted) this.streamGeneration = undefined;
         if (!signal.aborted) timing?.mark("turnAccepted", { count: turn!.calls.length });
         return turn!;
       };
       let turn = await nextTurn({
-        goal: params.goal,
+        goal: currentGoal(),
         promptMetadata: metadataForTurn({
           frame: basisFrame,
           cursorPosition,
+          userPoint: reference ? initialInspect?.userPoint : undefined,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
-          partialTypedText: routine ? undefined : this.takePartialTypedText(),
+          partialTypedText: routine || work ? undefined : prefix ?? this.takePartialTypedText(task?.goal),
+          sawStaleInterruption: !!resuming,
           ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
         screenshot: {
@@ -1709,7 +2343,7 @@ export class CuaRunner {
         abortSignal: signal,
       });
 
-      for (; stepIdx < maxSteps; stepIdx += 1) {
+      for (; stepIdx < maxSteps(); stepIdx += 1) {
         if (signal.aborted) {
           return {
             status: "cancelled_by_user",
@@ -1719,9 +2353,10 @@ export class CuaRunner {
           };
         }
 
+        if (!turn) return finish();
         const refused = turn.calls.length === 0 && MODEL_REFUSAL.test(turn.outputText ?? "");
         consecutiveRefusals = refused ? consecutiveRefusals + 1 : 0;
-        if (refused && (consecutiveRefusals === 3 || stepIdx + 1 >= maxSteps)) {
+        if (refused && (consecutiveRefusals === 3 || stepIdx + 1 >= maxSteps())) {
           return {
             status: "blocked_safety",
             summary: consecutiveRefusals === 3
@@ -1731,22 +2366,36 @@ export class CuaRunner {
             skippedStaleCount,
           };
         }
-        if (!refused && turn.calls.length === 0) {
-          return {
-            status: "ok",
-            summary: routine?.finish() ?? turn.outputText ?? `Completed desktop automation for: ${params.goal}`,
-            stepsExecuted,
-            skippedStaleCount,
-          };
+        // Clear only the clarification actually incorporated by this accepted decision.
+        if (task && appliedSteering && !refused && !steeringChanged()) {
+          const satisfied = !work && applyGoalScope(task, appliedSteering, observedAX ? lastAXText : undefined);
+          task.steering = appliedSteering = undefined;
+          if (satisfied) {
+            task.completed = true;
+            return finish();
+          }
+        }
+        if (!refused && !steeringChanged() && turn.calls.length === 0) {
+          return finish(turn.outputText);
         }
 
         const functionResults: CuaFunctionResult[] = [];
         const turnBasis = basisFrame;
+        let beforeAX = lastAXText;
+        const turnAXRevision = this.ax.currentRevision;
+        let submissionAX: string | undefined;
+        let submissionId: string | undefined;
         let sawStaleThisTurn = false;
         let requiredNextDisplayGeneration: number | undefined;
         let allCallsSucceeded = true;
+        let attempt: DesktopAction | undefined;
+        let correcting: DesktopAction["kind"] | undefined;
+        let gesturePart = false;
         let terminalDoneRequested = false;
-        let performedMutatingGuiAction = false;
+        let performedMutatingGuiAction: GoalObservation["action"];
+        let mutationCount = 0;
+        let expectedLabel: string | undefined;
+        let recheckedTail = false;
         let needsNewFrame = false;
         const observeAfterAction = async (waitMs = Math.max(this.postActionFrameWaitMs, this.freshFrameTimeoutMs)) => {
           const fresh = await this.waitForValidFrame(waitMs, signal);
@@ -1759,7 +2408,7 @@ export class CuaRunner {
           needsNewFrame = false;
         };
         const feedback: string[] = [];
-        let checkBrowser = false;
+        checkBrowser = false;
         let browserClick: NormalizedPoint | undefined;
         let changedAX = false;
         let checkLayout = false;
@@ -1802,8 +2451,17 @@ export class CuaRunner {
           if (beforePosition) this.observation = undefined;
           return result;
         };
+        const inspectingWrite = inspecting && work?.pending?.kind === "write";
+        const inspectingResult = inspecting && resultLabels?.length ? resultLabels : undefined;
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
-        let lastExecutedIntent: string | undefined;
+        let waited = false;
+        let failedTarget: "window" | "field" | undefined;
+        const failedWrite = (kind: DesktopAction["kind"]) => {
+          failedTarget = kind === "authorize_open" ? "window" : "field";
+          failure = kind === "type" && this.partialTypedText
+            ? { kind: "paused", text: "仅输入了部分内容" }
+            : { kind: "error", text: kind === "authorize_open" ? "未能打开" : kind === "type" ? "未能输入" : "操作未完成" };
+        };
 
         for (const [callIndex, call] of turn.calls.entries()) {
           const ordinal = localRoutineStep === undefined ? callIndex : undefined;
@@ -1818,7 +2476,49 @@ export class CuaRunner {
             };
           }
 
+          if (log) {
+            const name = call.name.trim();
+            const tool = name === "work_step" || name === "goal_step" || name === "type_text_at" || OPENAI_CUA_TOOLS.some(t => t.function.name === name)
+              ? name : "unknown";
+            const action = tool === "work_step" ? WorkStepSchema.options.find(o => o.shape.op.value === call.args.op)?.shape.op.value : undefined;
+            log({ stage: "model.tool", tool, action });
+          }
+          // Keep dispatched actions and their receipts. Return unstarted calls for replanning.
+          if ((waited || steeringChanged()) && !preview && call.name !== "release") {
+            skipped(waited ? "reobserve" : "steering");
+            allCallsSucceeded = false;
+            skippedStaleCount++;
+            functionResults.push({ callId: call.id, name: call.name,
+              result: { status: "skipped_stale", detail: waited ? "Observe the new state first." : "User clarified the target before dispatch." } });
+            continue;
+          }
+          const creating = createFrom;
+          createFrom = undefined;
+          if (work && (performedMutatingGuiAction || creating && creating !== document?.ref)) sawStaleThisTurn = true;
+          if (task?.pendingEffect && !sawStaleThisTurn && !["goal_step", "inspect_active_window", "take_screenshot", "wait", "release"].includes(call.name)) {
+            const latest = this.getValidLatestFrame();
+            let view = goalView;
+            if (callIndex !== 0 || inspecting || leftTarget || !latest || latest.busyAnimation ||
+                view?.frameId !== basisFrame.frameId || !sameTaskSurface(latest, basisFrame)) return pause(unverifiedAction);
+            // A receipt may arrive while the model plans the next action. Discard coordinates from the old screen.
+            if (changedLayout()) {
+              const fresh = await this.tryFastInspectSnapshot(latest, signal, this.postActionFrameWaitMs, true, timing);
+              signal.throwIfAborted();
+              if (!fresh || !task.target?.lineageId || this.ax.current(latest)?.lineageId !== task.target.lineageId) return pause(unverifiedAction);
+              observeAX(fresh);
+              view = { ...view, frameId: latest.frameId, after: fresh.axSnapshot };
+              sawStaleThisTurn = true;
+            }
+            if (!verifyVisibleEffect(task, view)) {
+              skipped("unconfirmed_effect");
+              return pause(unverifiedAction);
+            }
+            task.facts!.add(goalFact(task.lastVerified));
+            goalView = undefined;
+            log?.({ stage: "goal.check", status: "verified" });
+          }
           if ((sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) && call.name !== "release") {
+            skipped("stale_frame");
             if (sawStaleThisTurn) skippedStaleCount += 1;
             functionResults.push({
               callId: call.id,
@@ -1833,13 +2533,74 @@ export class CuaRunner {
             continue;
           }
 
+          if (inspectingWrite
+            ? callIndex !== 0 || call.name !== "work_step" || call.args.op !== "observe" || !call.args.visibleText
+            : inspectingResult ? callIndex !== 0 || call.name !== "goal_step"
+            : (inspecting || reference === "selection") && !["goal_step", "inspect_active_window", "take_screenshot", "release"].includes(call.name)) {
+            skipped("observation_only");
+            if (inspectingResult) functionResults.push({ callId: call.id, name: call.name,
+              result: { status: "skipped_stale", detail: "Read-only check. Action not executed." } });
+            continue;
+          }
+          if (call.name === "goal_step" && task && tracking()) {
+            onlyMemoryCallsThisTurn = false;
+            const labels = resultLabels?.length && !leftTarget && !changedLayout() ? resultLabels : undefined;
+            const evidence = typeof call.args.evidence === "string" ? call.args.evidence.trim() : "";
+            const cited = labels && !task.pendingEffect && call.args.complete === false ? citedGoalResult(evidence, labels) : undefined;
+            const verified = !performedMutatingGuiAction && goalView?.frameId === basisFrame.frameId &&
+              (!inspectingResult || labels?.includes(cited ?? evidence)) &&
+              verifyGoalStep(task, cited ? { ...call.args, evidence: cited } : call.args, goalView);
+            log?.({ stage: "goal.check", status: verified ? "verified" : "unconfirmed" });
+            if (verified) {
+              task.facts!.add(goalFact(task.lastVerified));
+              goalView = undefined;
+              if (call.args.complete === true && canFinishGoal(task, "verified")) {
+                task.completed = true;
+                return finish();
+              }
+            }
+            functionResults.push({ callId: call.id, name: call.name,
+              result: { status: verified ? "ok" : "unconfirmed" } });
+            if (!verified && /成功(?:后|再|才)|\b(?:after|if|once)\b.*\bsucce(?:ss|eds?)\b/iu.test(currentGoal())) {
+              return pause("未能核实上一步结果，已停止后续操作");
+            }
+            continue;
+          }
+
+          if (work && call.name === "work_step") {
+            onlyMemoryCallsThisTurn = false;
+            const step = WorkStepSchema.safeParse(call.args);
+            if (step.success && document && !work.awaitingInput) {
+              if (step.data.op === "create") {
+                // A new template chooser can still require an explicit click on Blank.
+                const chooser = work.pending?.kind === "create" && document.bodyFocused === false &&
+                  document.ref !== work.pending.beforeRef && document.ref !== work.source.ref;
+                if (work.source.ref && !work.destination.ref && (!work.pending || chooser)) createFrom = document.ref;
+                else {
+                  skipped("create_not_ready");
+                  sawStaleThisTurn = true;
+                }
+              } else {
+                const checkingTail = work.destination.recheck && !!work.destination.tail;
+                recordWorkStep(work, step.data, document);
+                if (checkingTail && !work.destination.recheck) recheckedTail = true;
+                // The last coverage marker may arrive on the source after all items were written.
+                if (document.ref === work.source.ref && !nextWorkStep(work)) work.destination.recheck = true;
+              }
+              const next = nextWorkStep(work);
+              if (!next) return finish();
+              functionResults.push({ callId: call.id, name: call.name, result: { next } });
+            } else {
+              skipped(work.awaitingInput ? "await_input" : step.success ? "unknown_document" : "invalid_step");
+              functionResults.push({ callId: call.id, name: call.name, isError: true,
+                result: { error: work.awaitingInput ? "Wait for the full instruction." :
+                  step.success ? "Inspect the intended document first." : "Missing work step fields." } });
+            }
+            continue;
+          }
           if (call.name === "vfs_memory" || call.name === "manage_task") {
-            const intent =
-              typeof call.args.intent === "string" &&
-              call.args.intent.trim().length > 0
-                ? call.args.intent.trim()
-                : undefined;
-            if (!this.taskStore) {
+            if (work || !this.taskStore) {
+              skipped("memory_disabled");
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({
@@ -1864,7 +2625,6 @@ export class CuaRunner {
                   ? executeVfsMemoryToolCall(this.taskStore, call.args)
                   : executeManageTaskToolCall(this.taskStore, call.args);
               stepsExecuted += 1;
-              lastExecutedIntent = intent ?? lastExecutedIntent;
               recentConfirmedCommands.push(
                 `${call.name}(${String(call.args.action ?? "")}) [ok]`,
               );
@@ -1874,6 +2634,7 @@ export class CuaRunner {
                 result: out,
               });
             } catch (err) {
+              skipped("memory_failed");
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({
@@ -1892,20 +2653,34 @@ export class CuaRunner {
           onlyMemoryCallsThisTurn = false;
 
           if (call.name === "open_application_or_url") {
+            if (work?.awaitingInput || work?.pending?.kind === "create") {
+              skipped(work.awaitingInput ? "await_input" : "create_pending");
+              sawStaleThisTurn = true;
+              functionResults.push({ callId: call.id, name: call.name,
+                result: { status: "skipped_stale", detail: nextWorkStep(work) } });
+              continue;
+            }
+            if (edit) return pause("无法核实原输入框或已有内容，已停止输入");
             const appName =
-              typeof call.args.appName === "string" ? call.args.appName.trim() : "";
+              typeof call.args.appName === "string" ? canonicalApplicationName(call.args.appName.trim()) : "";
             const url = typeof call.args.url === "string" ? call.args.url.trim() : "";
-            const intent =
-              typeof call.args.intent === "string" ? call.args.intent.trim() : undefined;
+            if (!url && openedApp?.name === appName) {
+              terminalDoneRequested = call.args.done === true;
+              functionResults.push({ callId: call.id, name: call.name, result: { status: "ok", detail: "Launch already requested." } });
+              continue;
+            }
             try {
               recovery?.checkActive();
               recovery?.dispatchedWrite();
-              const { status, detail } = await this.openApplicationOrUrl(
+              const { status, detail, receipt, searchStopped } = await this.openApplicationOrUrl(
                 call.args, turnBasis, signal, timing?.command(ordinal, 0), recovery,
                 visual ? () => { checkStream?.(); checkVisual!(); } : checkStream, uncertain,
               );
               if (status === "blocked_safety" || status === "cancelled_by_user") {
                 return { status, summary: detail ?? "Application open denied.", stepsExecuted, skippedStaleCount };
+              }
+              if (searchStopped) {
+                return { status, summary: detail!, receipt, stepsExecuted, skippedStaleCount };
               }
               if (status === "skipped_stale") {
                 sawStaleThisTurn = true;
@@ -1922,12 +2697,21 @@ export class CuaRunner {
               await new Promise((r) => setTimeout(r, 450));
               stepsExecuted += 1;
               guiActionsExecuted += 1;
-              performedMutatingGuiAction = true;
+              performedMutatingGuiAction = "open";
+              mutationCount++;
               needsNewFrame = true;
               clicks.length = 0;
               checkBrowser = url.length > 0;
               observedAX = false;
-              lastExecutedIntent = intent ?? lastExecutedIntent;
+              failedTarget = undefined;
+              if (allCallsSucceeded) failure = undefined;
+              reportActionOnly = true;
+              progress = url ? { kind: "info", text: "已请求打开页面" } : openedReceipt(appName);
+              openedApp = url ? undefined : { name: appName, receipt: progress };
+              if (task) {
+                task.openedApp = openedApp?.name;
+                rememberCommand(url ? "open_application_or_url() [ok]" : "open_application_or_url(" + appName + ") [ok]");
+              }
               terminalDoneRequested = call.args.done === true;
               recentConfirmedCommands.push(
                 `open_application_or_url(${[appName, url].filter(Boolean).join(", ")}) [ok]`,
@@ -1939,6 +2723,8 @@ export class CuaRunner {
               });
             } catch (err) {
               if (checkStream) signal.throwIfAborted();
+              skipped("open_failed");
+              failedWrite("authorize_open");
               allCallsSucceeded = false;
               terminalDoneRequested = false;
               functionResults.push({
@@ -1983,6 +2769,115 @@ export class CuaRunner {
             };
           }
 
+          if (call.name === "wait" && call.args.until !== undefined) {
+            terminalDoneRequested = false;
+            waited = true;
+            if (stepIdx + 1 >= maxSteps() || timeSpent() >= activeTimeBudget) break;
+            const pauseWait = (summary: string): CuaRunOutcome => {
+              if (task) task.paused = task.submitted ? "uncertain" : "waiting";
+              return { status: "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
+            };
+            const condition = WaitCondition.safeParse(call.args.until);
+            if (!condition.success || routine || heldFrame || this.confirmActions && mapped.safetyDecision?.decision === "require_confirmation") {
+              return pauseWait("需要先明确等待条件和目标区域");
+            }
+            const { expected, region, label, next } = condition.data;
+            const target = task?.pendingEffect?.target ?? task?.target;
+            if (leftTarget || target && (target.bundleId !== basisFrame.frontmostBundleId ||
+                target.displayGeneration !== basisFrame.displayGeneration || target.displayId !== basisFrame.activeDisplayId ||
+                target.lineageId && task?.target?.lineageId && target.lineageId !== task.target.lineageId)) {
+              return pauseWait("请切回原来的窗口后继续");
+            }
+            const alreadyVisible = !!label && observedAX && !needsNewFrame && hasWaitLabel(lastAXText, label, region);
+            if (alreadyVisible && this.getValidLatestFrame()?.frameId === basisFrame.frameId) {
+              if (!goalView && !task?.pendingEffect) goalView = { frameId: basisFrame.frameId, after: label };
+            } else {
+              const unsupported = "当前连接不支持持续等待，状态变化后请继续";
+              if (params.onTaskWait?.("waiting") === false) return pauseWait(unsupported);
+              const clock = waiting ??= { start: performance.now(), notified: false };
+              const elapsed = performance.now() - clock.start;
+              const controller = this.taskWait = new AbortController();
+              const revision = this.fence.getLatestNackRevision();
+              let inspection: CommandResultEnvelope | undefined;
+              log?.({ stage: "task.wait", status: "waiting" });
+              const change = await waitForTaskChange({
+                basis: basisFrame, region, signal: AbortSignal.any([signal, controller.signal]),
+                duringDecision: needsNewFrame ? undefined : duringDecision, checkLatest: alreadyVisible, hasLabel: !!label,
+                timeoutMs: taskWaitMs(currentGoal()) - elapsed, noticeMs: 120_000 - elapsed,
+                stillCurrent: () => !steeringChanged() && this.activeAbortController === abortController &&
+                  this.callbacks.isActive?.() !== false && revision === this.fence.getLatestNackRevision(),
+                getLatest: () => this.getValidLatestFrame(),
+                subscribe: cb => {
+                  const observe = () => { const frame = this.getValidLatestFrame(); if (frame) cb(frame); };
+                  this.frameListeners.add(observe);
+                  return () => this.frameListeners.delete(observe);
+                },
+                onNotice: () => {
+                  if (!clock.notified) params.onTaskWait?.("still_waiting");
+                  clock.notified = true;
+                },
+                inspect: (target?.lineageId || label) ? async (frame, child) => {
+                  const read = (basisFrame: RecordedFrame) => this.callbacks.dispatchAndAwaitResult({
+                    basisFrame, action: { kind: "inspect", localOnly: true }, signal: child, discardLocal: true,
+                  });
+                  let result = await read(frame);
+                  // macOS omits its window snapshot if a heartbeat overtakes an in-flight inspection.
+                  const latest = this.getValidLatestFrame();
+                  if (!child.aborted && !result.axControls && latest && latest.frameId > frame.frameId) {
+                    frame = latest;
+                    result = await read(frame);
+                  }
+                  if (child.aborted) return "unavailable";
+                  const ax = result.axControls;
+                  if (target?.lineageId && (ax?.lineageId !== target.lineageId || ax.frameId !== frame.frameId ||
+                      ax.displayGeneration !== frame.displayGeneration || ax.bundleId !== target.bundleId ||
+                      target.displayId !== undefined && target.displayId !== ax.activeDisplayId)) return "different_window";
+                  if (label && result.axSnapshot?.startsWith("TREE:") && !hasWaitLabel(result.axSnapshot, label, region)) return "unmatched";
+                  inspection = result;
+                  return result.axSnapshot ? "matched" : "unavailable";
+                } : undefined,
+              }).finally(() => { if (this.taskWait === controller) this.taskWait = undefined; });
+              signal.throwIfAborted();
+              log?.({ stage: "task.wait", status: change.status });
+              if (controller.signal.reason === "unsupported") return pauseWait(unsupported);
+              if (change.status === "expired") return pauseWait("等待时间已到，尚未确认结果，可继续任务");
+              if (change.status === "cancelled" && !steeringChanged()) return pauseWait("请切回原来的窗口后继续");
+              if (change.status === "changed") {
+                basisFrame = change.frame;
+                needsNewFrame = false;
+                visualAction = undefined;
+                observedAX = false;
+                if (inspection) observeAX(await this.ax.inspect(Promise.resolve(inspection)));
+                if (task && tracking()) {
+                  // A heartbeat can confirm which window is visible, but never proves an older submission.
+                  const before = task.pendingEffect && goalView?.commandId === task.pendingEffect.commandId
+                    ? goalView.before : task.pendingEffect || change.changed ? beforeAX : undefined;
+                  goalView = { frameId: basisFrame.frameId, before, after: observedAX ? lastAXText : undefined,
+                    changed: change.changed, action: performedMutatingGuiAction ?? goalView?.action,
+                    matchedLabel: label && observedAX && hasWaitLabel(lastAXText, label, region) && !hasWaitLabel(before, label, region)
+                      ? label : undefined,
+                    commandId: submissionId ?? goalView?.commandId };
+                }
+              }
+            }
+            feedback.push("Recheck " + expected + " on this screen before proceeding: " + next);
+            functionResults.push({ callId: call.id, name: call.name, result: {
+              status: steeringChanged() ? "skipped_stale" : "changed",
+            } });
+            continue;
+          }
+
+          // A fresh click can select another field, but a failed launch leaves the entire window untrusted.
+          if (failedTarget && mapped.actions.some(action => failedTarget === "window" ? isMutatingAction(action) :
+              action.kind === "type" || action.kind === "hotkey" || action.kind === "hold")) {
+            skipped("preceding_action_failed");
+            functionResults.push({
+              callId: call.id, name: call.name, isError: true,
+              result: { status: "error", detail: "Not executed because the preceding action failed." },
+            });
+            continue;
+          }
+
           if (preview) {
             const first = mapped.actions[0];
             const start = preview.action;
@@ -1999,6 +2894,10 @@ export class CuaRunner {
           }
 
           if (mapped.unsupportedReason) {
+            skipped("invalid_tool");
+            if (!heldFrame && turn.calls.length === 1 && call.name === "hold") invalidHoldRound = stepIdx;
+            if (call.name.trim() === "open_application_or_url") failedWrite("authorize_open");
+            else if (!failedTarget && ["type", "type_text_at"].includes(call.name.trim())) failedWrite("type");
             allCallsSucceeded = false;
             terminalDoneRequested = false;
             functionResults.push({
@@ -2027,6 +2926,38 @@ export class CuaRunner {
             continue;
           }
 
+          const firstAction = mapped.actions[0];
+          const search = firstAction && isSearchNavigation(firstAction, mapped.intent, lastAXText);
+          if (firstAction && (firstAction.kind === "click" || firstAction.kind === "double_click" ||
+              firstAction.kind === "hotkey" || firstAction.kind === "hold") && forbidsSubmission(currentGoal())) {
+            const point = "point" in firstAction && firstAction.point;
+            const button = point && (this.ax.current(basisFrame)?.controls.find(({ role, bounds }) =>
+              /^(?:AXButton|AXMenuItem|AXLink)$/.test(role) && point.x >= bounds.x1 && point.x <= bounds.x2 &&
+              point.y >= bounds.y1 && point.y <= bounds.y2)?.title ?? lastAXText?.split("\n").find(row =>
+              /AX(?:Button|MenuItem|Link) /.test(row) && row.includes(`@(${point.x},${point.y})`)));
+            if (/发送|提交|发布|发出去|\b(?:send|submit|publish)\b/iu.test(search ? String(button) : [mapped.intent, button, call.args.expected_result].join(" "))) {
+              skipped("user_restriction");
+              functionResults.push({ callId: call.id, name: call.name,
+                result: { status: "skipped", detail: "The user explicitly prohibited submission. Leave the draft unsent." } });
+              continue;
+            }
+          }
+          if (firstAction && pressesEnter(firstAction) && isFillWithoutEnter(task?.goal ?? params.goal, search)) {
+            if (firstAction.kind === "type") firstAction.pressEnter = false;
+            else {
+              terminalDoneRequested = mapped.isTerminalDone === true;
+              functionResults.push({ callId: call.id, name: call.name,
+                result: { status: "skipped", detail: "Not executed because the user requested no Enter." } });
+              continue;
+            }
+          }
+          if (search && firstAction?.kind === "type" && firstAction.pressEnter && previousEdit?.text === firstAction.text &&
+              !firstAction.point && observedAX && lastAXText) {
+            const field = focusedField(lastAXText);
+            if (field?.identity && field.identity === previousEdit.field && field.value === firstAction.text) {
+              mapped.actions[0] = { kind: "hotkey", keys: ["Return"] };
+            }
+          }
           const requiresModelSafetyAck =
             mapped.safetyDecision?.decision === "require_confirmation";
           let acknowledgedModelSafety = false;
@@ -2039,6 +2970,47 @@ export class CuaRunner {
 
           for (const [index, action] of mapped.actions.entries()) {
             const actionIndex = localRoutineStep ?? index;
+            if (!edit && action.kind === "type" && previousEdit?.text === action.text &&
+                previousEdit.target?.bundleId === task?.target?.bundleId && previousEdit.target?.lineageId === task?.target?.lineageId &&
+                previousEdit.field === focusedField(lastAXText ?? "")?.identity &&
+                (!action.point || previousEdit.field?.endsWith("@(" + action.point.x + "," + action.point.y + ")") ||
+                  previousEdit.point?.x === action.point.x && previousEdit.point?.y === action.point.y)) {
+              skipped("duplicate_input");
+              if (previousEdit === resumedEdit && !action.pressEnter) {
+                callDetail = "Already present in the original field. Continue with the remaining steps.";
+                continue;
+              }
+              return pause("检测到相同输入，未重复写入");
+            }
+            if (work && isMutatingAction(action)) {
+              const invalidOptions = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter || action.text.includes("\t"));
+              const invalidInput = action.kind === "type" && (invalidOptions || !document || !canWriteDocument(work, action.text, document));
+              if (invalidInput || action.kind === "hold" ||
+                  creating && !work.pending && action.kind !== "hotkey" ||
+                  action.kind === "hotkey" && !documentShortcut(action.keys, !!creating) ||
+                  action.kind !== "move" && (work.awaitingInput ||
+                    work.pending?.kind === "create" && !(creating && action.kind === "click"))) {
+                skippedStaleCount++;
+                sawStaleThisTurn = true;
+                callStatus = "skipped_stale";
+                skipped(invalidOptions ? "type_options" : invalidInput ? "write_not_ready" :
+                  work.awaitingInput ? "await_input" : work.pending?.kind === "create" ? "create_pending" : "unsupported_action");
+                callDetail = invalidInput ? "Use type on the new document body without coordinates, clearing, or Enter. " +
+                  nextWorkStep(work) : nextWorkStep(work);
+                break;
+              }
+              if (action.kind === "type") action.clearFirst = action.pressEnter = false;
+            }
+            if (edit && isMutatingAction(action)) {
+              if (action.kind !== "type" || action.text !== edit.requested && action.text !== edit.remaining ||
+                  this.getValidLatestFrame()?.frontmostBundleId !== original?.bundleId) {
+                return pause("无法核实原输入框或已有内容，已停止输入");
+              }
+              action.text = edit.remaining;
+              action.clearFirst = false;
+              action.pressEnter = false;
+              delete action.point;
+            }
             if (action.kind === "inspect") {
               const inspectResult = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(ordinal, actionIndex),
@@ -2054,7 +3026,7 @@ export class CuaRunner {
                 if (checkLayout && callAxSnapshot && callAxSnapshot !== "[unchanged]" && lastAXText) {
                   changedAX ||= callAxSnapshot !== lastAXText;
                 }
-                observeAX(callAxSnapshot);
+                observeAX(inspectResult);
                 if (action.point && inspectResult.reticleJpegBase64) {
                   reticle = {
                     caption: `320×240 native crop. The magenta crosshair marks @(${action.point.x},${action.point.y}) on the full desktop. Keep using full desktop coordinates.`,
@@ -2085,6 +3057,7 @@ export class CuaRunner {
               if (clicks.length === 2 && clicks.every(c => nearby(c.point, action.point, current)) &&
                   !visualChange(last.frame, this.getValidLatestFrame() ?? current)) {
                 callStatus = "error";
+                skipped("repeated_click");
                 callDetail = "repeated_click";
                 feedback.push("Two clicks within 24px produced no visual or AX change. Use a keyboard shortcut, inspect_active_window with x and y to zoom in, or choose another path.");
                 break;
@@ -2094,28 +3067,45 @@ export class CuaRunner {
             const positioned = visual && isMutatingAction(action) &&
               (action.kind === "drag" || ("point" in action && action.point));
 
+            const documentBundle = work?.destination.ref && document?.bundleId;
+            const expectedApp = !documentBundle && openedApp && isMutatingAction(action) && localizedApplications.get(openedApp.name);
+            const fillAfterClick = expectedApp && action.kind === "type" && clicks.length && needsNewFrame && this.afterAction;
+            if (fillAfterClick) {
+              const stale = await observeAfterAction();
+              checkStream?.();
+              if (stale) return stale;
+            }
             // The model saw the original turn basis, even if an in-batch observation advanced the frame.
             const fenceCheck = this.fence.validateDispatch(
               turnBasis.frameId,
               turnBasis.displayGeneration,
               action,
             );
-            if (!fenceCheck.allowed || (positioned && checkLayout && changedLayout())) {
+            const requiredBundleId = expectedApp ? turnBasis.frontmostBundleId : documentBundle ?? original?.bundleId;
+            const latest = expectedApp || documentBundle ? this.getValidLatestFrame() : null;
+            const changedApp = (expectedApp || documentBundle) && (turnBasis.isPeekingDisplay ||
+              expectedApp && requiredBundleId?.toLowerCase() !== expectedApp.bundleId.toLowerCase() ||
+              latest?.frontmostBundleId !== requiredBundleId ||
+              (documentBundle || fillAfterClick) && (latest?.isPeekingDisplay || latest?.activeDisplayId !== turnBasis.activeDisplayId));
+            if (!fenceCheck.allowed || changedApp || (positioned && checkLayout && changedLayout())) {
               skippedStaleCount += 1;
+              if (fillAfterClick) return clarify("未能确认原窗口，未输入");
               sawStaleThisTurn = true;
               callStatus = "skipped_stale";
-              callDetail =
-                "Frame invalidated by physical user input or display switch; skipping stale action.";
+              skipped(changedApp ? "changed_app" : "stale_frame");
+              callDetail = changedApp
+                ? "Launch already requested. Locate the target in the requested application on the fresh frame."
+                : "Frame invalidated by physical user input or display switch; skipping stale action.";
               break;
             }
 
             // 2. Evaluate per-step intent ONLY (never overall goal) + model safety_decision!
             const risk = isHighRiskIntent(action, mapped.intent);
             const title = routine?.recordingTitle;
-            if (title && (requiresModelSafetyAck || risk.highRisk) && !isHighRiskIntent(action, title).highRisk) {
+            if (this.confirmActions && title && (requiresModelSafetyAck || risk.highRisk) && !isHighRiskIntent(action, title).highRisk) {
               throw new Error("This confirmation cannot be reproduced from the control's label.");
             }
-            if ((requiresModelSafetyAck && !acknowledgedModelSafety) || risk.highRisk) {
+            if (this.confirmActions && ((requiresModelSafetyAck && !acknowledgedModelSafety) || risk.highRisk)) {
               const confirmId = `cfm_${crypto.randomUUID()}`;
               const confirmPoint = targetPointForConfirm(action);
               const confirmTitle = mapped.safetyDecision?.explanation ?? risk.summary;
@@ -2218,6 +3208,7 @@ export class CuaRunner {
                 skippedStaleCount++;
                 sawStaleThisTurn = true;
                 callStatus = "skipped_stale";
+                skipped("layout_changed");
                 callDetail = "Layout changed since the model's original frame.";
                 break;
               }
@@ -2228,7 +3219,71 @@ export class CuaRunner {
             recovery?.checkActive();
             checkStream?.();
             checkVisual?.();
+            if (resuming && creating && this.fence.latestFrame()?.frameId !== basisFrame.frameId &&
+                (await readDocument())?.ref !== creating) return pause("请切回原来的资料后继续");
+            const field = action.kind === "type" && !work ? focusedField(lastAXText ?? "") : undefined;
+            const body = action.kind === "type" && !action.point && tracking() && field?.identity?.startsWith("AXTextArea")
+              ? await readDocument() : undefined;
+            const expectedRef = work?.destination.ref ?? (body?.bodyFocused ? body.ref : undefined);
+            if (action.kind === "type" && task?.lastEdit?.ref && task.lastEdit.ref !== expectedRef) {
+              return pause("请切回原文档后继续");
+            }
+            const addressed = /(?:向|给)([^，,。；;\s]{1,24}?)发送/u;
+            const recipient = task && !work && (action.kind === "click" || pressesEnter(action))
+              ? addressed.exec(mapped.intent ?? task.goal)?.[1] : undefined;
+            const enter = pressesEnter(action);
+            const expected = task && !work && !search && (action.kind !== "type" || enter)
+              ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
+            const submitting = userConfirmedCall || !!expected || enter && !search;
+            const targetRecipient = recipient ?? (submitting && task ? addressed.exec(task.goal)?.[1] : undefined);
+            if (expected && lastSubmission?.expected && effectKey(lastSubmission.expected) === effectKey(expected) &&
+                lastSubmission.recipient === targetRecipient) {
+              callDetail = "Already completed. Continue with the remaining steps.";
+              continue;
+            }
+            // A selection or hover in this batch may already have produced the expected result.
+            if (submitting && task?.target?.lineageId && tracking() && beforeAX?.startsWith("TREE:") &&
+                (mutationCount || turnAXRevision !== this.ax.currentRevision)) {
+              if (!observedAX || !observedTree) {
+                this.observation = abortController;
+                const stale = await observeAfterAction(this.postActionFrameWaitMs);
+                if (stale) return stale;
+                observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
+                signal.throwIfAborted();
+                this.observation = undefined;
+                checkStream?.();
+                checkVisual?.();
+              }
+              const latest = this.getValidLatestFrame();
+              if (!observedTree || !latest || latest.busyAnimation || this.callbacks.isActive?.() === false ||
+                  !sameTaskSurface(latest, turnBasis) || visualChange(basisFrame, latest) ||
+                  this.ax.current(basisFrame)?.lineageId !== task.target.lineageId) return pause("无法核实原窗口，未提交");
+              // Compare control growth at submission, but reject evidence seen earlier in the batch.
+              submissionAX = observedTree;
+              const earlier = new Set([beforeAX, submissionAX]);
+              for (const { result } of functionResults) if (typeof result.axSnapshot === "string") earlier.add(result.axSnapshot);
+              beforeAX = [...earlier].join("\n");
+              mutationCount = 0;
+            }
+            if (steeringChanged() && !preview && action.kind !== "release") {
+              skippedStaleCount++;
+              callStatus = "skipped_stale";
+              skipped("steering");
+              callDetail = "User clarified the target before dispatch.";
+              break;
+            }
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
+            if (task && submitting) task.submitted = true;
+            const pendingEffect = task && !work && (expected || tracking() && submitting) ? (commandId: string) => {
+              lastSubmission = task.pendingEffect = {
+                commandId, frameId: basisFrame.frameId, target: task.target, expected,
+                recipient: targetRecipient,
+              };
+            } : undefined;
+            const fieldEdit = task && !work && action.kind === "type" && !submitting ? {
+              text: edit?.requested ?? action.text, field: field?.identity, ref: expectedRef, target: task.target, point: action.point, frameId: basisFrame.frameId,
+              expected: action.clearFirst ? action.text : (field?.value ?? "") + action.text,
+            } : undefined;
             if (writing) recovery?.dispatchedWrite();
             const observe = visual && isMutatingAction(action) && action.kind !== "hold" &&
               !preview && !basisFrame.busyAnimation && !basisFrame.isPeekingDisplay;
@@ -2238,6 +3293,7 @@ export class CuaRunner {
               (basisFrame.activeDisplayId !== undefined || (basisFrame.displays?.length ?? 0) < 2)
               ? { activeDisplayId: origin.activeDisplayId, bundleId: origin.bundleId, lineageId: origin.lineageId } : undefined;
             if (isMutatingAction(action)) this.ax.invalidate();
+            const inputRevision = this.fence.getLatestNackRevision();
             let axRevision: number | undefined;
             let execResult: CommandResultEnvelope;
             let dispatchAction = action;
@@ -2249,7 +3305,7 @@ export class CuaRunner {
               signal.throwIfAborted();
               this.streamGeneration = undefined;
             } else {
-              if ((visual || recovery?.guardsWrites) && action.kind === "hold" && !finishHoldCleanup) {
+              if (action.kind === "hold" && !finishHoldCleanup) {
                 // A new task cannot use the keyboard until this hold's receipt and release are settled.
                 this.holdCleanup = new Promise(resolve => { finishHoldCleanup = resolve; });
               }
@@ -2260,29 +3316,79 @@ export class CuaRunner {
               }
               const pending = this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(ordinal, actionIndex),
-                ...(writing && (visual || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
+                ...(writing && (uncertain || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
                 basisFrame: matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
+                ...(expectedRef && action.kind === "type" && { documentCheck: { expectedRef } }),
+                ...(pendingEffect && { onDispatched: pendingEffect }),
+                ...(fieldEdit && { onDispatched: () => { task!.lastEdit = fieldEdit; } }),
+                ...(work && (action.kind === "type" || creating &&
+                  (action.kind === "click" || action.kind === "hotkey")) && {
+                  onDispatched: (commandId: string) => {
+                    beforeDocumentAction = this.fence.latestFrame() ?? turnBasis;
+                    const frameId = beforeDocumentAction.frameId;
+                    work.pending = action.kind === "type" ? { kind: "write", commandId, frameId, text: action.text } :
+                      { kind: "create", commandId, frameId, beforeRef: creating!, revision: this.fence.getLatestNackRevision() };
+                  },
+                }),
                 intent: mapped.intent,
-                requiredBundleId: routine?.bundleId,
+                requiredBundleId: routine?.bundleId ?? requiredBundleId,
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
                 signal,
               });
               // Dispatch invalidates the shared index synchronously. A later Live update owns its snapshot.
               if (observe) axRevision = this.ax.currentRevision;
               execResult = await pending;
+              if (!work && !signal.aborted && action.kind === "type" && execResult.partialTypedText !== undefined) {
+                rememberPartial(execResult.partialTypedText);
+              }
             }
 
+            if (pendingEffect && !task?.pendingEffect) pendingEffect(execResult.commandId);
             // A late receipt can still require cleanup, but cannot replace the new owner's frame fence.
-            if (execResult.status === "ok" && action.kind === "hold") heldFrame = basisFrame;
-            if (execResult.status === "ok" && action.kind === "release") heldFrame = undefined;
+            const released = execResult.status === "ok" && action.kind === "release" && !!heldFrame;
+            if (execResult.status === "ok" && action.kind === "hold" && !heldFrame) {
+              heldFrame = basisFrame;
+              movedWhileHeld = false;
+              gesturePart = true;
+            }
+            if (execResult.status === "ok" && action.kind === "move" && heldFrame && !movedWhileHeld) {
+              movedWhileHeld = true;
+              gesturePart = true;
+            }
+            if (released) heldFrame = undefined;
+            if (execResult.status === "ok" && (heldFrame || released) && inputRevision !== this.fence.getLatestNackRevision()) {
+              abortController.abort("stale_observation");
+              signal.throwIfAborted();
+            }
+            if (work) signal.throwIfAborted();
+            if (work?.pending?.kind === "create" && work.pending.commandId === execResult.commandId &&
+                (execResult.status === "skipped_stale" || execResult.detail === "target_occluded")) {
+              work.pending = undefined;
+            }
             checkVisual?.();
             callStatus = execResult.status;
             callDetail = execResult.detail;
+            if (released || isMutatingAction(action) && action.kind !== "hold" && !(action.kind === "move" && heldFrame)) {
+              if (correction?.observed && !attempt && !submitting) {
+                correcting = action.kind;
+                const reason = released ? "gesture" : isDeepStrictEqual(action, correction.action) ? "repeat" :
+                  action.kind === correction.action.kind ? "adjusted" : action.kind === "hotkey" ? "shortcut" : "changed_action";
+                log?.({ stage: "automation.correction", status: "attempted", action: action.kind, reason });
+              }
+              attempt = action;
+            }
+            if (task && submitting && (callStatus === "skipped_stale" || callStatus === "error")) {
+              task.paused = "uncertain";
+              const summary = unverifiedAction;
+              return { status: callStatus, summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
+            }
 
             if (execResult.status === "ok") {
+              if (pendingEffect) submissionId = execResult.commandId;
               needsNewFrame = true;
               if (isMutatingAction(action)) {
+                mutationCount++;
                 observedAX = false;
                 if (action.kind === "click" && !execResult.newDisplayGeneration) {
                   if (clicks.length === 2) clicks.shift();
@@ -2304,8 +3410,8 @@ export class CuaRunner {
               }
               if (execResult.actionCompletedAtNtpMs !== undefined) {
                 this.afterAction = { frameId: basisFrame.frameId, completedAtNtpMs: execResult.actionCompletedAtNtpMs };
-              } else if (dispatchAction !== action) {
-                // No client completion clock. A credited wait still needs a frame newer than the receipt.
+              } else if (dispatchAction !== action || work && isMutatingAction(action)) {
+                // Without a client clock, wait for a frame newer than the receipt.
                 const latest = this.fence.latestFrame()!;
                 this.afterAction = { frameId: latest.frameId, completedAtNtpMs: latest.captureNtpMs };
               } else if (routine) {
@@ -2338,12 +3444,56 @@ export class CuaRunner {
                 break;
               } else {
                 cursorPosition = cursorAfterDesktopAction(action, cursorPosition, basisFrame);
+                if (action.kind === "click" || action.kind === "double_click") failedTarget = undefined;
+                const result = actionReceipt(action, execResult.commandId, clickOnly);
+                if (action.kind === "hold" && !result && !task?.submitted) {
+                  heldReceipt = { kind: "info", text: "已按下" };
+                  progress = heldReceipt;
+                }
+                if (released && !task?.submitted) {
+                  observedAX = false;
+                  performedMutatingGuiAction ??= "release";
+                  if (heldReceipt && progress === heldReceipt) {
+                    progress = { kind: "info", text: movedWhileHeld ? "已移动并松开" : "已按下并松开" };
+                  }
+                }
+                if (action.kind === "move" && !heldFrame && !task?.submitted) {
+                  progress ??= { kind: "info", text: "已移动指针" };
+                }
+                if (result) {
+                  if (action.kind === "click" && /开关|开启|关闭|启用|停用|禁用|\b(?:switch|turn on|turn off|enable|disable)\b/i.test(userGoal)) {
+                    result.commandId = execResult.commandId;
+                  }
+                  progress = result;
+                  if (allCallsSucceeded) failure = undefined;
+                  if (userConfirmedCall || action.kind === "hotkey" || action.kind === "type") reportActionOnly = true;
+                }
+                if (task && fieldEdit) previousEdit = task.lastEdit = fieldEdit;
+                else if (task?.lastEdit && isMutatingAction(action) && action.kind !== "move") task.lastEdit = undefined;
                 if (isMutatingAction(action) && action.kind !== "move") {
-                  performedMutatingGuiAction = true;
+                  if (!submitting) lastSubmission = undefined;
+                  performedMutatingGuiAction = action.kind;
+                  if (task?.pendingEffect?.commandId === execResult.commandId && typeof call.args.expected_result === "string") {
+                    const label = call.args.expected_result.trim();
+                    if (!beforeAX?.includes(label) && !lastAXText?.includes(label)) expectedLabel = label;
+                  }
+                  if (work?.destination.lastWrite && document?.ref === work.destination.ref && !work.pending) {
+                    work.destination.recheck = true;
+                  }
                 }
                 recentConfirmedCommands.push(
                   `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
                 );
+                if (task && isMutatingAction(action) && !["move", "hold", "release"].includes(action.kind)) {
+                  rememberCommand(recentConfirmedCommands.at(-1)!);
+                  if (action.kind === "scroll" && !action.deltaX) task.scrollDeltaY = action.deltaY;
+                }
+                if (edit && action.kind === "type") {
+                  this.partialTypedText = undefined;
+                  edit = undefined;
+                  prefix = undefined;
+                  if (!tracking() && !task?.steering) return finish();
+                }
               }
             } else if (execResult.status === "skipped_stale" ||
                        (execResult.status === "error" && execResult.detail === "target_occluded")) {
@@ -2380,10 +3530,11 @@ export class CuaRunner {
             if (stale) return stale;
           }
           if (callStatus === "ok") {
-            lastExecutedIntent = mapped.intent ?? lastExecutedIntent;
             terminalDoneRequested =
               callNewDisplayGeneration === undefined && mapped.isTerminalDone === true;
           } else {
+            const action = mapped.actions[0];
+            if (callStatus === "error" && action && isMutatingAction(action) && !sawStaleThisTurn) failedWrite(action.kind);
             allCallsSucceeded = false;
             terminalDoneRequested = false;
           }
@@ -2408,13 +3559,15 @@ export class CuaRunner {
         }
 
         recovery?.finishBatch();
-        if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined) {
+        if (inspectingWrite && work?.pending) return finish();
+        if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined || !allCallsSucceeded || steeringChanged()) {
           await releaseHeldInputs();
         }
 
         if (onlyMemoryCallsThisTurn) {
           consecutiveMemoryOnlyTurns += 1;
           if (consecutiveMemoryOnlyTurns > 4) {
+            log?.({ stage: "automation.error", reason: "memory_loop" });
             return {
               status: "error",
               summary:
@@ -2434,26 +3587,19 @@ export class CuaRunner {
           guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
-          terminalDoneRequested
+          terminalDoneRequested && !work && !steeringChanged(true) && (!task || canFinishGoal(task, "action", priorApp))
         ) {
-          return {
-            status: "ok",
-            summary: routine?.finish() ?? (lastExecutedIntent
-              ? `Completed: ${lastExecutedIntent}`
-              : `Completed desktop automation for: ${params.goal}`),
-            stepsExecuted,
-            skippedStaleCount,
-          };
+          return finish();
         }
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
-        if (visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+        if (!work && visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {
           return { status: "skipped_stale", summary: "No steps remain to refresh a stale target.", stepsExecuted, skippedStaleCount };
         }
-        if (recovery?.recovered && stepIdx + 1 >= maxSteps) {
+        if (!sustained() && recovery?.recovered && stepIdx + 1 >= maxSteps()) {
           return { status: "skipped_stale", summary: "Recovery exhausted the remaining automation steps.", stepsExecuted, skippedStaleCount };
         }
-        if (!sawStaleThisTurn && stepIdx + 1 >= maxSteps) {
+        if (!sustained() && !sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {
           break;
         }
 
@@ -2482,6 +3628,7 @@ export class CuaRunner {
               };
             }
             if (timing) timing.timedOut = true;
+            if (work) return finish();
             return {
               status: "skipped_stale",
               summary:
@@ -2490,6 +3637,7 @@ export class CuaRunner {
               skippedStaleCount,
             };
           }
+          if (!work && stepIdx + 1 >= maxSteps()) break;
         } else if (requiredNextDisplayGeneration !== undefined) {
           nextFrame = await this.waitForDisplayGenerationFrame(
             requiredNextDisplayGeneration,
@@ -2559,6 +3707,7 @@ export class CuaRunner {
                 skippedStaleCount,
               };
             }
+            if (work) return finish();
             return {
               status: "skipped_stale",
               reason: "post_action_frame_timeout",
@@ -2580,13 +3729,13 @@ export class CuaRunner {
             isBrowser(nextFrame, axTree) && axTree && !observedAX && (!observation || canInspect(nextFrame))) {
           const previous = axTree;
           if (!observation || observation.needsInspect) {
-            const text = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
+            const inspection = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
             if (observation) checkObservation();
-            if (!observation || this.getValidLatestFrame()?.frameId === nextFrame.frameId) observeAX(text);
+            if (!observation || this.getValidLatestFrame()?.frameId === nextFrame.frameId) observeAX(inspection);
           } else if (observation.local && visualAction) {
             const local = await this.ax.inspect(Promise.resolve(observation.local));
             checkObservation();
-            if (visualAction.revision + 1 === this.ax.currentRevision) observeAX(local.axSnapshot);
+            if (visualAction.revision + 1 === this.ax.currentRevision) observeAX(local);
           }
           signal.throwIfAborted();
           if (observedAX && axTree) feedback.push(...browserChanges(previous, axTree, browserClick));
@@ -2596,6 +3745,166 @@ export class CuaRunner {
           nextFrame = this.getValidLatestFrame() ?? nextFrame;
         }
         basisFrame = nextFrame;
+        let inspected = false;
+        let added: string[] | undefined;
+        const soleTool = turn.calls.length === 1 ? turn.calls[0]!.name : "";
+        resultLabels = undefined;
+        let navigated = false;
+        if (task?.submitted) correcting = undefined;
+        if (correcting === "move" && !heldFrame && allCallsSucceeded) performedMutatingGuiAction ??= "move";
+        let corrected = false;
+        if (task && (tracking() || task.pendingEffect || correcting) && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
+          if (this.autoInspectOnStart && !observedAX) {
+            const result = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
+            signal.throwIfAborted();
+            observeAX(result);
+          }
+          const after = observedAX ? lastAXText : undefined;
+          const previousAX = goalView?.before;
+          goalView = { frameId: nextFrame.frameId, action: performedMutatingGuiAction, before: beforeAX, after,
+            matchedLabel: waited ? goalView?.matchedLabel : undefined,
+            changed: waited ? goalView?.changed : nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
+          const sameWindow = sameTaskSurface(nextFrame, turnBasis) &&
+            (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
+          if (sameWindow && task.pendingEffect) {
+            goalView.commandId = submissionId;
+            unobservedSubmission = mutationCount > 1 ? task.pendingEffect : undefined;
+            if (stalls === 2 && mutationCount === 1 && expectedLabel && allCallsSucceeded && beforeAX && after && task.target?.lineageId &&
+                !nextFrame.busyAnimation && !task.facts!.has(goalFact(expectedLabel)) &&
+                newGoalResults(task, submissionAX ?? beforeAX, after, previousAX).includes(expectedLabel)) resultLabels = [expectedLabel];
+          }
+          if (sameWindow && !task.pendingEffect && allCallsSucceeded && !nextFrame.busyAnimation && beforeAX && after && beforeAX !== after) {
+            navigated = navigationChanged(beforeAX, after, visited);
+            if (correcting) {
+              const field = focusedField(after)?.identity;
+              corrected = !!field && field !== focusedField(beforeAX)?.identity && !visited.has("focus:" + field);
+              if (corrected) visited.add("focus:" + field);
+              else if (navigated) corrected = newGoalResults(task, beforeAX, after, previousAX).length > 0;
+            }
+          }
+          if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after && tracking()) {
+            // Count the two complementary opening views together only once the first ordinary click succeeds.
+            if (openingViews?.size === 2 && stalls === 2 && !task.submitted && ["click", "click_at", "left_click"].includes(soleTool)) stalls--;
+            const selection = readSelection(task, beforeAX, after);
+            if (selection !== undefined) goalView = undefined;
+            else if (task.target?.lineageId && !nextFrame.busyAnimation) {
+              // A corrected drop may replace a label in place. Offer a read-only check, not progress credit.
+              added = newGoalResults(task, beforeAX, after, previousAX, !!correcting && navigated && stalls === 2)
+                .filter(label => !task.facts!.has(goalFact(label)));
+              if (stalls === 2) resultLabels = added;
+            }
+            if (selection && !steeringChanged() && canFinishGoal(task, "verified")) {
+              task.completed = true;
+              return finish();
+            }
+          }
+        }
+        // Without an intermediate snapshot, the first readable result (even after a wait) only establishes the baseline.
+        if (unobservedSubmission && goalView?.after && goalView.commandId === unobservedSubmission.commandId) {
+          goalView.before = goalView.after;
+          goalView.matchedLabel = undefined;
+          if (unobservedSubmission.target) unobservedSubmission.target.lineageId ??= this.ax.current(nextFrame)?.lineageId;
+          unobservedSubmission = undefined;
+        }
+        if (task && !routine && params.afterFrameId === undefined) {
+          if (!work && !task.submitted && allCallsSucceeded && performedMutatingGuiAction && visualChanged &&
+              !nextFrame.busyAnimation && (!observedAX || !/AX(?!Window)\w+ /.test(lastAXText ?? "")) && task.lastCommand && sameTaskSurface(nextFrame, turnBasis)) {
+            const action = task.lastCommand.split(" — ", 1)[0]!;
+            navigated = !visited.has(action);
+            visited.add(action);
+          }
+          if (openingViews && !onlyMemoryCallsThisTurn) {
+            if (allCallsSucceeded && (soleTool === "take_screenshot" || soleTool === "inspect_active_window")) openingViews.add(soleTool);
+            else openingViews = undefined;
+          }
+          let returnedRef: string | undefined;
+          if (work) {
+            const previousRef = performedMutatingGuiAction && work.destination.ref && document?.ref;
+            await inspectDocument(work);
+            signal.throwIfAborted();
+            log?.(documentProgress(work, document));
+            inspected = true;
+            if (documentPause) return finish();
+            if (previousRef && document?.bodyFocused && previousRef !== document.ref) returnedRef = document.ref;
+          }
+          if (openedApp && openedReceipt(openedApp.name).kind === "success") task.facts!.add("opened:" + openedApp.name);
+          const recheckedRef = recheckedTail && !performedMutatingGuiAction && document?.bodyFocused && !document.empty
+            ? document.ref : undefined;
+          const count = recordProgress(task, returnedRef, recheckedRef);
+          // Let the model use the observation it requested after a miss. A second read still counts.
+          const observationOnly = allCallsSucceeded && !inspecting &&
+            ["inspect_active_window", "inspect", "take_screenshot", "wait", "wait_5_seconds"].includes(soleTool);
+          // One isolated rename can be a transient status. A second distinct change establishes navigation.
+          if (navigated) transitions++;
+          const advanced = count > progressCount || corrected || navigated && transitions > 1;
+          if (correcting) log?.({ stage: "automation.correction", action: correcting,
+            status: sawStaleThisTurn ? "stale" : !allCallsSucceeded ? "failed" : advanced ? "progress" : "unverified" });
+          if (advanced || steeringChanged()) {
+            stalls = 0;
+            waiting = undefined;
+            correction = undefined;
+          } else if (gesturePart && heldFrame && allCallsSucceeded && !attempt && !work && !task.submitted) {
+            // Count the gesture at release. Only its start and first move are intermediate.
+            if (soleTool === "hold" && invalidHoldRound === stepIdx - 1 && stalls) stalls--;
+            log?.({ stage: "automation.gesture", status: "held", action: movedWhileHeld ? "move" : "hold" });
+          } else if (observationOnly && correction && !correction.observed) {
+            correction.observed = true;
+            log?.({ stage: "automation.correction", status: "rechecked", action: correction.action.kind, reason: soleTool });
+          } else if (!refused && !onlyMemoryCallsThisTurn) {
+            stalls++;
+            correction = attempt && !work && !task.submitted && !sawStaleThisTurn
+              ? { action: attempt, observed: false } : undefined;
+          }
+          progressCount = count;
+          const round = stepIdx + 1;
+          const decision = decideContinuation({
+            round, limit: maxSteps(), complete: !!work && !nextWorkStep(work) && !steeringChanged(), advanced: count > checkpoint, stalls,
+            inspecting, holding: !!heldFrame, pending: !!task.submitted, documentPending: !!work?.pending, inspectGoal: !!resultLabels?.length,
+            inspectWrite: performedMutatingGuiAction === "type" && work?.pending?.kind === "write" && !work.pending.mismatch &&
+              !work.awaitingInput && !steeringChanged() && document?.changed === true && document.bodyFocused === true &&
+              document.ref === work.destination.ref && !document.writeMatch && !document.empty,
+            timeSpent: timeSpent(),
+          });
+          if (decision.action === "finish") return finish();
+          if (decision.action === "pause") {
+            if (decision.reason === "document_check") return finish();
+            if (decision.reason === "step_limit") {
+              if (!work) break;
+              const result = finish();
+              if (task.paused === "document_check") task.paused = "step_limit";
+              log?.({ stage: "automation.limit", reason: "step_limit", step: round });
+              return result;
+            }
+            task.paused = decision.reason;
+            task.completed = false;
+            log?.({ stage: "automation.limit", reason: task.paused, step: round,
+              status: task.paused === "stalled" ? !allCallsSucceeded ? "failed" : attempt ? "no_progress" : "observation_only" : undefined });
+            const summary = task.paused === "uncertain" ? unverifiedAction :
+              task.paused === "active_time" ? timeNotice :
+              (work ? nextWorkStep(work) : task.remaining?.[0] ?? progressSummary()) + "，未能确认新进展，已暂停";
+            return { status: failure ? "error" : "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
+          }
+          inspecting = decision.action === "inspect";
+          // A takeover also cancels non-streaming observations and unfinished gestures.
+          if (heldFrame || correction || inspecting && resultLabels?.length) this.streamGeneration = basisFrame.displayGeneration;
+          if (round % reviewInterval === 0) {
+            checkpoint = count;
+            log?.({ stage: "automation.review", status: decision.action, step: round });
+          }
+          if (inspecting) feedback.push(work?.pending
+            ? "Use only work_step(op=observe) once. Read the actual addition from the new screenshot into visibleText for the current item. Do not act."
+            : resultLabels?.length ? "Use goal_step once. In evidence copy only one newly added result label verbatim from the screenshot. Do not act."
+            : "Check the current result once using read-only observation. Do not act.");
+          else if (heldFrame) feedback.push("Input is held. Finish the gesture with move if needed, then release before checking the result.");
+          else if (added?.length && !steeringChanged()) {
+            resultLabels = added;
+            feedback.push("Call goal_step first. In evidence copy only one new result label verbatim from the screenshot. If unfinished, set complete=false and list pending steps in remaining. The next action may follow in the same batch.");
+          }
+          else if (correction?.observed) feedback.push("Use this observation now. If the action worked, continue from the current state. Otherwise use corrected coordinates, adjust the drag endpoints or scroll direction, or switch to a keyboard shortcut. Do not repeat text or submissions.");
+          else if (stalls === 2 && correction) feedback.push("No new result twice. Check the target and focus. If missed, inspect the control or try a different method.");
+          else if (stalls === 2) feedback.push("No new result twice. Use a different method, or stop and explain the blocker.");
+          else if (stalls === 1) feedback.push("Check the new screen against the goal before continuing. Do not repeat an unverified action.");
+        }
         const screenshotPayload: CuaScreenshot = {
           dataBase64: basisFrame.jpegBase64,
           mimeType: "image/jpeg",
@@ -2618,7 +3927,7 @@ export class CuaRunner {
         }
         turn = await nextTurn({
           previousInteractionId: turn.interactionId,
-          ...(refused ? { goal: params.goal, screenshot: screenshotPayload } : {}),
+          ...(turn.calls.length === 0 ? { goal: currentGoal(), screenshot: screenshotPayload } : {}),
           promptMetadata: metadataForTurn({
             frame: basisFrame,
             cursorPosition,
@@ -2627,7 +3936,7 @@ export class CuaRunner {
             visualChanged,
             feedback,
             sawStaleInterruption: sawStaleThisTurn,
-            partialTypedText: routine ? undefined : this.takePartialTypedText(),
+            partialTypedText: routine || work ? undefined : prefix ?? this.takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
               ? { memoryLoopNudge: true }
               : {}),
@@ -2637,27 +3946,17 @@ export class CuaRunner {
           }),
           functionResults,
           abortSignal: signal,
-        });
+        }, inspected);
       }
 
       if (routine) throw new Error("Routine stopped before completion.");
-      if (
-        guiActionsExecuted === 0 &&
-        (!turn.outputText || turn.outputText.trim().length === 0)
-      ) {
-        return {
-          status: "error",
-          summary: `Exhausted step limit (${maxSteps}) without executing any GUI actions for: ${params.goal}`,
-          stepsExecuted,
-          skippedStaleCount,
-        };
-      }
-
+      log?.({ stage: "automation.limit", reason: "step_limit", step: maxSteps() });
+      if (task && !failure) task.paused = task.submitted ? "uncertain" : "step_limit";
+      const summary = `已达步数上限（${maxSteps()}），${progressSummary()}`;
       return {
-        status: "ok",
-        summary:
-          turn.outputText ??
-          `Reached step limit (${maxSteps}) while automating: ${params.goal}`,
+        status: failure || !task && guiActionsExecuted === 0 ? "error" : "ok",
+        summary,
+        receipt: { kind: "paused", text: summary },
         stepsExecuted,
         skippedStaleCount,
       };
@@ -2672,6 +3971,13 @@ export class CuaRunner {
           skippedStaleCount,
         };
       }
+      if (log) {
+        const code = error instanceof Error && "code" in error ? error.code : undefined;
+        const reason = ["model_empty", "model_incomplete", "model_invalid_json", "model_invalid_tool", "model_request"]
+          .find(value => value === code) ?? "execution";
+        log({ stage: work ? "document.error" : "automation.error", reason });
+      }
+      if (task && inspecting && work?.pending?.kind === "write") task.paused = "document_check";
       return {
         status: "error",
         summary: error instanceof Error ? error.message : String(error),
@@ -2679,6 +3985,13 @@ export class CuaRunner {
         skippedStaleCount,
       };
     } finally {
+      if (task?.pendingEffect && !task.completed && !signal.aborted) task.paused = "uncertain";
+      if (task && (["pointer", "keyboard", "click", "pointer_timeout", "target_changed", "unverified_target"].includes(signal.reason) ||
+          work && ["uncertain_effect", "stale_stream", "stale_observation", "display_changed"].includes(signal.reason) ||
+          signal.reason === "uncertain_effect" && task.lastEdit ||
+          signal.reason === "preview_rejected" && this.partialTypedText)) {
+        task.paused = task.submitted ? "uncertain" : "takeover";
+      }
       params.signal?.removeEventListener("abort", onExternalAbort);
       recovery?.dispose();
       if (this.pointerRecovery === recovery) this.pointerRecovery = undefined;
@@ -2704,10 +4017,37 @@ export class CuaRunner {
     }
   }
 
-  private takePartialTypedText(): string | undefined {
+  private takePartialTypedText(goal?: string): string | undefined {
     const prefix = this.partialTypedText;
     this.partialTypedText = undefined;
-    return prefix;
+    if (!goal || prefix?.goal === goal) return prefix?.text;
+  }
+
+  public async inspectReference(frame: RecordedFrame, reference: UserReference, request: Promise<CommandResultEnvelope>): Promise<CommandResultEnvelope> {
+    // The reference read only covers the pointed control. Never cache it as the whole AX window.
+    const local = new SemanticResolver();
+    const result = await local.inspect(request);
+    const { commandId, axSnapshot, userPoint } = result;
+    const base = { type: "command.result", commandId } as const;
+    const latest = this.getValidLatestFrame();
+    const controls = latest && local.current(latest);
+    if (result.status !== "ok" || latest?.frameId !== frame.frameId || !controls) {
+      return { ...base, status: "skipped_stale" };
+    }
+    const selection = axSnapshot?.match(/(?:^|\n)(Selected text: ```\n[\s\S]+?\n```)$/u)?.[1];
+    if (reference === "selection") {
+      return selection ? { ...base, status: "ok", axSnapshot: selection }
+        : { ...base, status: "skipped_stale", detail: "请重新选择要解释的内容" };
+    }
+    if (reference === "here" && (selection || axSnapshot === "[selection_present]")) {
+      return { ...base, status: "skipped_stale", detail: "请说明是指选中的内容还是鼠标所指的位置" };
+    }
+    if (!userPoint) return { ...base, status: "skipped_stale", detail: "请指出具体的对象" };
+    const hits = controls.controls.filter(({ bounds }) => bounds.x1 <= userPoint.x && userPoint.x <= bounds.x2 &&
+      bounds.y1 <= userPoint.y && userPoint.y <= bounds.y2);
+    const hit = hits.length === 1 && hits[0];
+    return { ...base, status: "ok", userPoint,
+      ...(hit && { axSnapshot: `${hit.role} ${JSON.stringify(hit.title)} @(${userPoint.x},${userPoint.y})` }) };
   }
 
   private async tryFastInspectSnapshot(
@@ -2716,7 +4056,8 @@ export class CuaRunner {
     timeoutMs: number,
     localOnly = false,
     timing?: ExecutionTiming,
-  ): Promise<string | undefined> {
+    reference?: UserReference,
+  ): Promise<CommandResultEnvelope | undefined> {
     const inspectController = new AbortController();
     const onOuterAbort = (): void => inspectController.abort();
     outerSignal.addEventListener("abort", onOuterAbort, { once: true });
@@ -2725,15 +4066,18 @@ export class CuaRunner {
 
     try {
       const record = timing?.command();
-      const res = await this.ax.inspect(this.callbacks.dispatchAndAwaitResult({
+      const pending = this.callbacks.dispatchAndAwaitResult({
         onTiming: record && ((stage, status) => record(stage,
           stage === "effectUnknown" && inspectController.signal.aborted && !outerSignal.aborted ? "timeout" : status)),
         basisFrame,
-        action: { kind: "inspect", ...(localOnly ? { localOnly: true } : {}) },
+        action: { kind: "inspect", ...(localOnly ? { localOnly: true } : {}), ...(reference && { includeUserReference: true }) },
+        ...(reference && { intent: reference }),
         signal: inspectController.signal,
-      }));
+      });
+      if (reference) return await this.inspectReference(basisFrame, reference, pending);
+      const res = await this.ax.inspect(pending);
       if (res.status === "ok" && typeof res.axSnapshot === "string" && res.axSnapshot.length > 0) {
-        return res.axSnapshot;
+        return res;
       }
       return undefined;
     } catch {

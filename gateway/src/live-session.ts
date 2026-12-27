@@ -27,15 +27,17 @@ export const SKYPILOT_LIVE_SYSTEM_INSTRUCTION = [
   "   - Call clear_screen_annotations once old callouts are no longer relevant.",
   "2. ACCESSIBILITY INSPECTION (when small text, dense menus, or URLs need exact inspection):",
   "   - Call inspect_active_window to read the pruned macOS Accessibility tree of the frontmost window.",
+  "   - For questions about the user's pointer or selected text, call inspect_active_window. Use only this turn's userPoint or selected text. Never infer the user's pointer from the AI cursor. Respect named controls first. Ask to reselect missing text, clarify conflicting references, and never guess a drag endpoint.",
   "3. BACKGROUND DUAL-CURSOR AUTOMATION (when the user asks you to click, type, navigate, or execute a multi-step GUI workflow for them):",
   "   - For purely launching an app or opening a known http(s) URL, call open_application_or_url directly.",
   "   - When asked to click, type, search or perform a GUI workflow, call run_desktop_automation in the same turn, even for one action. Preserve exact app names, URLs, queries, button titles and text to type verbatim in goal.",
+  "   - When and only when the user requests a new document based on source material, call run_desktop_automation with deliverable. Do not use manage_task or vfs_memory for this work.",
   "   - Never promise to act or retry without making the tool call. Wait for the result before claiming success. If you cannot act, briefly explain why.",
   "   - After skipped_stale, a requested retry must check the current screen and complete only the unfinished work. Never repeat existing input or retry a cancelled or blocked action.",
   "4. PERSISTENT MEMORY & TASK CHECKPOINTS:",
   "   - Call vfs_memory to read, write, append, search, or patch durable user preferences (preferences.md) and task notes (notes.md, task<N>/<slug>.md).",
   "   - Call manage_task (activate, pause, dismiss, finish) to track multi-step user tasks.",
-  "Keep spoken responses warm, concise, and immediately actionable.",
+  "Act directly without repeating the request or narrating steps. Return only a concise final answer, a necessary clarification, or a result supported by the tool response.",
 ].join("\n");
 
 export type LiveFrameBasis = Pick<RecordedFrame, "frameId" | "displayGeneration" | "captureNtpMs">;
@@ -45,6 +47,15 @@ export interface LiveToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+}
+
+export function documentDeliverable(call: LiveToolCall) {
+  const value = call.args.deliverable;
+  if (call.name === "run_desktop_automation" && value && typeof value === "object" &&
+      "source" in value && typeof value.source === "string" && value.source.trim() &&
+      "destination" in value && typeof value.destination === "string" && value.destination.trim()) {
+    return { source: value.source, destination: value.destination };
+  }
 }
 
 // Managed providers can only dispatch calls for tools offered on this connection.
@@ -64,21 +75,28 @@ export function validatedLiveCall(
 }
 
 export interface LiveToolResponseItem {
+  replayed?: boolean;
   id: string;
   name: string;
   response: Record<string, unknown>;
 }
 
 export interface LiveAdapterCallbacks {
+  hasActiveDesktopTask?: () => boolean;
   onReady?: () => void;
   onAudio?: (pcm24Base64: string, playbackId?: string) => void;
   onTranscript?: (event: {
     role: "user" | "assistant";
     text: string;
     final: boolean;
+    stabilizedText?: string;
+    completedWithoutTools?: true;
+    afterDesktopTool?: true;
+    notice?: true;
   }) => void;
   onInterrupted?: (replacementText?: string) => void;
-  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean) => void;
+  // A provider can correlate a tool-bearing response's IDLE with the next response's start.
+  onInteractionStatus?: (status: "IN_PROGRESS" | "IDLE", completedWithoutTools?: boolean, toolQuestionId?: string, inspectOnly?: boolean, answer?: "discard" | "late") => void;
   onToolCall?: (calls: LiveToolCall[]) => void;
   onToolCallCancellation?: (ids: string[]) => void;
   onSessionResumptionUpdate?: (handle: string | undefined) => void;
@@ -105,7 +123,9 @@ export interface LiveModelAdapter {
   sendAudio(pcm16Base64: string, sampleRate?: number): Promise<void> | void;
   sendAudioEnd(): Promise<void> | void;
   readonly primeScreenOnConnect?: boolean;
+  readonly supportsTaskWait?: boolean;
   acknowledgePlayback?(playbackId: string): void;
+  cancelActiveToolCalls?(preserveResponse?: boolean): void;
   sendVideoFrame(jpegBase64: string, mimeType?: string, basis?: LiveFrameBasis): Promise<void> | void;
   sendText(text: string): Promise<void> | void;
   sendToolResponse(responses: LiveToolResponseItem[]): Promise<void> | void;
@@ -639,7 +659,9 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         if (this.managed) {
           // With async reasoning, a Talker turnComplete alone may precede a tool call.
           const pending = Array.from(this.calls.values()).includes(true);
-          callbacks.onInteractionStatus?.("IDLE", this.userTranscriptFinal && !this.suppressRetry && !pending);
+          const withoutTools = this.userTranscriptFinal && !this.suppressRetry && !pending;
+          if (msg.toolCall || pending) callbacks.onInteractionStatus?.("IDLE", withoutTools, undefined, undefined, "discard");
+          else callbacks.onInteractionStatus?.("IDLE", withoutTools);
           this.userTranscriptFinal = this.suppressRetry = false;
           if (!msg.toolCall) this.turnFrame = undefined;
         } else {
@@ -777,6 +799,7 @@ export class LiveSessionSupervisor {
   private sendChain: Promise<void> = Promise.resolve();
   private idleTimer: NodeJS.Timeout | null = null;
   private supervisorEpoch = 0;
+  private textRevision = 0;
   private resumptionHandle: string | undefined;
   private modelInProgress = false;
   private permanentlyClosed = false;
@@ -790,6 +813,10 @@ export class LiveSessionSupervisor {
 
   public get modelName(): string {
     return this.adapter?.modelName ?? this.modelNameCache;
+  }
+
+  public get supportsTaskWait(): boolean {
+    return this.adapter?.supportsTaskWait === true;
   }
 
   public async start(options: LiveConnectOptions): Promise<void> {
@@ -846,6 +873,12 @@ export class LiveSessionSupervisor {
     this.adapter?.acknowledgePlayback?.(playbackId);
   }
 
+  public cancelActiveToolCalls(preserveResponse?: boolean): void {
+    // A stop or a local shortcut can overtake a prompt still queued on sendChain.
+    if (!preserveResponse) this.textRevision++;
+    this.adapter?.cancelActiveToolCalls?.(preserveResponse);
+  }
+
   public async sendVideoFrame(
     jpegBase64: string,
     mimeType = "image/jpeg",
@@ -867,9 +900,10 @@ export class LiveSessionSupervisor {
   }
 
   public async sendText(text: string): Promise<void> {
+    const revision = this.textRevision;
     await this.enqueueOutbound(async () => {
       const active = await this.ensureActiveAdapter();
-      if (!active) {
+      if (!active || (active.cancelActiveToolCalls && revision !== this.textRevision)) {
         return;
       }
       this.resetIdleWatchdog();
@@ -941,6 +975,7 @@ export class LiveSessionSupervisor {
       !this.permanentlyClosed && this.supervisorEpoch === epoch;
 
     const wrappedCallbacks: LiveAdapterCallbacks = {
+      hasActiveDesktopTask: () => isCurrentEpoch() && !!baseOptions.callbacks.hasActiveDesktopTask?.(),
       onReady: () => {
         if (!isCurrentEpoch()) {
           return;
@@ -968,7 +1003,7 @@ export class LiveSessionSupervisor {
         this.modelInProgress = false;
         baseOptions.callbacks.onInterrupted?.(replacementText);
       },
-      onInteractionStatus: (status, completedWithoutTools) => {
+      onInteractionStatus: (status, completedWithoutTools, toolQuestionId, inspectOnly, answer) => {
         if (!isCurrentEpoch()) {
           return;
         }
@@ -976,7 +1011,7 @@ export class LiveSessionSupervisor {
         if (this.modelInProgress) {
           this.resetIdleWatchdog();
         }
-        baseOptions.callbacks.onInteractionStatus?.(status, completedWithoutTools);
+        baseOptions.callbacks.onInteractionStatus?.(status, completedWithoutTools, toolQuestionId, inspectOnly, answer);
       },
       onToolCall: (calls) => {
         if (!isCurrentEpoch()) {

@@ -269,6 +269,73 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
 
 // MARK: - Session Coordinator
 
+/// Only the current operation and one unambiguous local target can produce a card.
+private struct ReceiptTarget: Sendable {
+    typealias Operation = (id: String, point: CGPoint?, query: String?)
+    enum Evidence: Sendable {
+        case searchField(Int)
+        case confirmed(id: String, summary: String, label: String)
+    }
+    let anchor: CGRect
+    let evidence: Evidence
+
+    static func isSensitive(_ text: String) -> Bool {
+        text.range(of: #"密码|口令|验证码|校验码|安全(?:代)?码|动态码|一次性代码|密钥|令牌|私钥|银行卡|信用卡|身份证|password|passcode|otp|pin\b|secret|token|api.?key|(?:verification|security|one.time).?code|credit.?card|[•●]|删除|(?<!不要)(?<!别)(?<!不用)(?:发送|提交)|\b(?:send|submit|delete)\b"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func requestedQuery(_ text: String, in goal: String) -> Bool {
+        guard (1...24).contains(text.count), text.allSatisfy({ $0.isLetter || $0 == " " }),
+              !isSensitive(goal) else { return false }
+        return goal.range(of: #"(?:输入(?!框)|键入|填入|填写|填|type +|enter +)[ “「"]*"# + text + #"(?:[”」"，,。！？;；.!?]|(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)|$)"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func match(
+        _ node: RawAXNode, at frame: CGRect, elementID: Int, goal: String, commandID: String,
+        action: Operation?, localOnly: Bool
+    ) -> Self? {
+        guard node.isEnabled else { return nil }
+        let title = node.title ?? ""
+        let evidence: Evidence
+        switch node.role {
+        case "AXSearchField", "AXTextField", "AXComboBox":
+            let name = title + " " + (node.identifier ?? "")
+            guard goal.range(of: #"输入|键入|填|type |enter "#, options: [.regularExpression, .caseInsensitive]) != nil,
+                  node.role == "AXSearchField" || name.localizedCaseInsensitiveContains("search") || name.contains("搜索"),
+                  !isSensitive(name) else { return nil }
+            if node.isFocused, action?.point.map(frame.contains) ?? true,
+               let value = node.value, requestedQuery(value, in: goal) {
+                if let action, action.query == value {
+                    evidence = .confirmed(id: action.id, summary: "已填写，尚未提交", label: "已填入「\(value)」\n未提交")
+                } else if action == nil && localOnly {
+                    evidence = .confirmed(id: commandID, summary: "已有内容，尚未提交", label: "已有「\(value)」")
+                } else { return nil }
+            } else {
+                evidence = .searchField(elementID)
+            }
+        case "AXSwitch", "AXCheckBox":
+            guard let action, action.query == nil, let point = action.point, frame.contains(point),
+                  !title.isEmpty, !isSensitive(title) else { return nil }
+            func requested(_ verbs: String) -> Bool {
+                let name = NSRegularExpression.escapedPattern(for: title)
+                let pattern = #"(?:^|[，,])\s*(?:请)?(?:帮我)?(?:please )?(?:"# + verbs + #")\s*"# + name + #"(?:开关| switch)?\s*[。.!！]?$"#
+                return goal.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            let on = requested("开启|打开|启用|turn on|enable")
+            let off = requested("关闭|停用|禁用|turn off|disable")
+            guard on != off, node.value == (on ? "1" : "0") else { return nil }
+            evidence = .confirmed(id: action.id, summary: "已点击", label: on ? "已开启" : "已关闭")
+        case "AXHeading":
+            guard action?.query == nil, goal.firstMatch(of: /(?i)(?:^|[^a-z])(?:PR|pull request)(?:$|[^a-z])/) != nil,
+                  let number = (node.title ?? node.value)?.firstMatch(of: /#([0-9]+)\b/)?.1 else { return nil }
+            evidence = .confirmed(id: commandID, summary: "已打开 PR #\(number)", label: "已打开 #\(number)")
+        default: return nil
+        }
+        return Self(anchor: frame, evidence: evidence)
+    }
+}
+
 /// Orchestrates the closed-loop SkyPilot runtime across:
 /// - Gateway WebSocket (`/v1/session`)
 /// - Self-excluding `ScreenStreamCapturer` (`LauncherPanel`, `AgentCursorPanel`, `DesktopAnnotationOverlay`)
@@ -279,6 +346,7 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
 public final class SessionCoordinator: ObservableObject {
     public static let defaultGatewayURL = URL(string: "ws://127.0.0.1:8787/v1/session")!
     public static let sendSystemAudioDefaultsKey = "skypilot.sendSystemAudio"
+    public static let showInScreenRecordingsDefaultsKey = "skypilot.showInScreenRecordings"
     private static let singleAppDefaultsKey = "skypilot.singleAppMode"
     private static let reselectMessage = "采集已停止，请右键胶囊重新指定窗口"
     public static let systemAudioVolumeDefaultsKey = "skypilot.systemAudioVolume"
@@ -328,6 +396,19 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var latestTranscript: String = ""
     @Published public private(set) var statusMessage: String = "Disconnected"
     @Published public private(set) var lastSessionErrorMessage: String?
+    @Published public private(set) var isScreenRecordingPermissionRequired: Bool = false
+    /// Temporary toggle allowing external screen recorders (QuickTime / macOS Screenshot / OBS)
+    /// to capture SkyPilot's floating orb, launcher, AI cursor, and overlays while still self-excluding by
+    /// `CGWindowID` from SkyPilot's own AI model screen stream.
+    /// macOS WindowServer enforces a one-way `.readOnly -> .none` ratchet per CGSWindow, so enabling triggers
+    /// a seamless 200ms companion relaunch with windows born `.readOnly`; disabling downgrades in-place immediately.
+    @Published public var isVisibleInScreenRecordings: Bool = false {
+        didSet {
+            guard isVisibleInScreenRecordings != oldValue else { return }
+            handleScreenRecordingVisibilityChanged()
+        }
+    }
+    var onRelaunchForWindowSharingRequired: (@MainActor () -> Void)?
     @Published public private(set) var currentDisplayGeometry: DisplayGeometry
     @Published public private(set) var currentDisplayGeneration: Int = 0
     @Published public private(set) var currentMultiDisplayLayout: MultiDisplayLayout?
@@ -373,6 +454,23 @@ public final class SessionCoordinator: ObservableObject {
     var targetGeometry: @MainActor (SingleAppTarget) -> DisplayGeometry? = { $0.currentGeometry() }
     var foregroundPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     var isTopmost: (pid_t, CGPoint, CGWindowID?) -> Bool = WindowTargetResolver.isTopmost
+    var userPointer: @MainActor () -> CGPoint? = { nil }
+    var referenceWindow: @MainActor () -> (pid: pid_t, id: CGWindowID, bounds: CGRect)? = { nil }
+    private struct UserReference {
+        let id = UUID()
+        let window: (pid: pid_t, id: CGWindowID, bounds: CGRect)
+        let point: CGPoint?
+        let fromSpeech: Bool
+    }
+    private var editorReference: UserReference?
+    private var userReference: UserReference?
+    private var transcribingUser = false
+    typealias DocumentWrite = (ref: String, offset: Int?, text: String)
+    var documentInspector: @Sendable (pid_t, CGWindowID?, DocumentWrite?, DisplayGeometry) -> DocumentInspection? = {
+        DocumentInspection.capture(pid: $0, windowID: $1, write: $2,
+                                   privateTitles: SafetyGuard.privateBrowsingTitleMarkers, activeDisplay: $3)
+    }
+    private var documentWrite: (commandID: String, frameID: Int, write: DocumentWrite)?
     var scopedInspector: @Sendable (String?, String?, DisplayGeometry, SingleAppTarget) -> AXWindowInspector.Inspection = {
         AXWindowInspector.inspectFrontmostApplicationWithBaseline(
             previousSnapshot: $0, previousLineageID: $1, activeDisplay: $2, target: $3
@@ -395,6 +493,7 @@ public final class SessionCoordinator: ObservableObject {
     private var lastSystemAudioDrainInstant: ContinuousClock.Instant?
     private var systemAudioEnvelopeFFT = SpeechEnvelopeFFT()
     private var microphoneCaptureGeneration: UInt64 = 0
+    private var pendingMicrophoneStart: UInt64?
     private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
 
     private var outboundQueue: [(ClientEnvelope, DisplayGeometry?)] = []
@@ -407,7 +506,13 @@ public final class SessionCoordinator: ObservableObject {
     private var lastExcludedSyncState = ExcludedWindowSyncState()
     private var lastAXTreeBaseline: String?
     private var lastAXLineageID: String?
+    private var receiptAction: ReceiptTarget.Operation?
+    private var receiptTarget: ReceiptTarget?
+    private var awaitingTaskReceipt = false
+    private var receiptWindow: (owner: String, lineage: String)?
+    private var receiptInspectionID: String?
     private var lastModelCursorCGPoint: CGPoint?
+    private var cursorCommandID: String?
     private var pendingThumbnailPeek: (displayID: UInt32, frame: CapturedScreenFrame?)?
     private var lastEscapeInterruptionUptime: TimeInterval = -.infinity
     private let lastInterruptionScopeLock = OSAllocatedUnfairLock<InterruptionScope?>(initialState: nil)
@@ -478,17 +583,23 @@ public final class SessionCoordinator: ObservableObject {
         resolvedMixer.isEnabled = initialSystemAudioEnabled
         resolvedMixer.systemAudioVolume = initialSystemAudioVolume
 
+        let initialVisibleInRecordings = userDefaults.bool(forKey: Self.showInScreenRecordingsDefaultsKey)
+
         self.isCompanion = companion != nil
         self.gatewayURL = resolvedURL
         self.isSystemAudioEnabled = initialSystemAudioEnabled
         self.systemAudioVolume = initialSystemAudioVolume
+        self.isVisibleInScreenRecordings = initialVisibleInRecordings
         self.desktopGeometry = resolvedGeometry
         self.currentDisplayGeometry = resolvedGeometry
-        self.launcherPanel = launcherPanel ?? LauncherPanel()
+        self.launcherPanel = launcherPanel ?? LauncherPanel(allowScreenRecording: initialVisibleInRecordings)
         self.permissionGuide = PermissionGuideController()
-        self.composerFlight = ComposerFlightController(launcher: self.launcherPanel)
-        self.cursorPanel = cursorPanel ?? AgentCursorPanel()
-        self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay()
+        self.composerFlight = ComposerFlightController(
+            launcher: self.launcherPanel,
+            allowScreenRecording: initialVisibleInRecordings
+        )
+        self.cursorPanel = cursorPanel ?? AgentCursorPanel(allowScreenRecording: initialVisibleInRecordings)
+        self.annotationOverlay = annotationOverlay ?? DesktopAnnotationOverlay(allowScreenRecording: initialVisibleInRecordings)
         self.canvasWindows = DesktopCanvasWindows(desktop: self.annotationOverlay)
         self.frameFence = frameFence
         self.screenAudioMixer = resolvedMixer
@@ -527,6 +638,10 @@ public final class SessionCoordinator: ObservableObject {
             }
         }
         self.installHardwareEventTap = installHardwareEventTap
+        if installHardwareEventTap {
+            userPointer = { CGEvent(source: nil)?.location }
+            referenceWindow = AXWindowInspector.referenceWindow
+        }
         self.localConfirmTimeoutMs = max(500, localConfirmTimeoutMs)
 
         let voiceRef = self.voiceEngine
@@ -570,6 +685,7 @@ public final class SessionCoordinator: ObservableObject {
     private func changeScope(to scope: CaptureScope) {
         restartAfterScopeChange = scope != .awaitingSelection && (hasActiveSession || restartAfterScopeChange)
         scopeRevision += 1
+        clearUserReference()
         let revision = scopeRevision
         captureScope = scope
         isSessionActive = false
@@ -643,7 +759,7 @@ public final class SessionCoordinator: ObservableObject {
     private func promptForSelection() {
         statusMessage = Self.reselectMessage
         lastSessionErrorMessage = statusMessage
-        launcherPanel.updateStatusText(statusMessage)
+        launcherPanel.updateStatusText(statusMessage, notice: .warning)
     }
 
     private func validScope(for geometry: DisplayGeometry? = nil) -> Bool {
@@ -678,20 +794,18 @@ public final class SessionCoordinator: ObservableObject {
         }
         let revision = scopeRevision
         let endpoint = gatewayURL
-        guard let localGateway, localGateway.manages(endpoint) else {
-            await closeSession()
-            return try await openSession(revision: revision)
-        }
-        // A prompt or microphone request during cold startup joins the same WebSocket session.
-        if let pendingGatewaySession, !pendingGatewaySession.isCancelled, !isSessionActive {
+        // Both local and companion transports become active before session.start is sent.
+        if let pendingGatewaySession, !pendingGatewaySession.isCancelled {
             return try await pendingGatewaySession.value
         }
         await closeSession()
         guard revision == scopeRevision else { throw CancellationError() }
         statusMessage = "Connecting…"
-        launcherPanel.updateStatusText(statusMessage)
+        launcherPanel.updateStatusText(statusMessage, notice: .connecting)
         let pending = Task {
-            try await localGateway.ensureReady(for: endpoint)
+            if let localGateway, localGateway.manages(endpoint) {
+                try await localGateway.ensureReady(for: endpoint)
+            }
             try await openSession(revision: revision)
         }
         pendingGatewaySession = pending
@@ -705,7 +819,7 @@ public final class SessionCoordinator: ObservableObject {
         } catch {
             if pendingGatewaySession == pending, revision == scopeRevision {
                 statusMessage = pending.isCancelled ? "Disconnected" : "Connection failed: \(error.localizedDescription)"
-                launcherPanel.updateStatusText(statusMessage)
+                launcherPanel.updateStatusText(statusMessage, notice: pending.isCancelled ? .none : .warning)
             }
             throw error
         }
@@ -787,9 +901,6 @@ public final class SessionCoordinator: ObservableObject {
         observeFocusRouting()
         let transport = transportFactory()
         self.activeTransport = transport
-        self.statusMessage = "Connecting…"
-        self.launcherPanel.updateStatusText(statusMessage)
-
         do {
             try await transport.connect(
                 url: gatewayURL,
@@ -814,10 +925,10 @@ public final class SessionCoordinator: ObservableObject {
             guard revision == scopeRevision else { throw CancellationError() }
             if self.lastSessionErrorMessage == nil && !self.isConnected {
                 self.statusMessage = "Connecting…"
-                self.launcherPanel.updateStatusText("Connecting…")
+                self.launcherPanel.updateStatusText("Connecting…", notice: .connecting)
             }
         } catch {
-            if revision == scopeRevision { await closeSession() }
+            if revision == scopeRevision { await closeSession(cancelPending: false) }
             throw error
         }
 
@@ -841,6 +952,7 @@ public final class SessionCoordinator: ObservableObject {
                 }
             )
             guard revision == scopeRevision else { throw CancellationError() }
+            self.isScreenRecordingPermissionRequired = false
             if !isSessionActive || (!isConnected && lastSessionErrorMessage != nil) {
                 await screenCapturer.stop()
             }
@@ -850,11 +962,13 @@ public final class SessionCoordinator: ObservableObject {
                 changeScope(to: .awaitingSelection)
                 throw ScreenStreamCaptureError.singleAppUnavailable
             }
+            self.isScreenRecordingPermissionRequired = true
             // Keep WebSocket session alive (voice & text prompts remain operational even before TCC Screen Recording is granted).
             if isSessionActive && lastSessionErrorMessage == nil {
                 self.statusMessage = "Screen Recording permission required"
-                self.launcherPanel.updateStatusText(statusMessage)
+                self.launcherPanel.updateStatusText(statusMessage, notice: .warning)
                 if installHardwareEventTap {
+                    permissionGuide.request()
                     startLivePermissionRecoveryLoop(continuation: continuation)
                 }
             }
@@ -887,8 +1001,9 @@ public final class SessionCoordinator: ObservableObject {
                             continuation.yield(.capturedFrame(frame))
                         }
                     )
+                    self.isScreenRecordingPermissionRequired = false
                     if self.isSessionActive && self.lastSessionErrorMessage == nil {
-                        self.statusMessage = "Ready · ⌥Space to toggle"
+                        self.statusMessage = self.isMicrophoneActive ? "Listening…" : "Ready · ⌥Space to toggle"
                         self.launcherPanel.updateStatusText(self.statusMessage)
                     }
                     return
@@ -906,8 +1021,8 @@ public final class SessionCoordinator: ObservableObject {
         await closeSession()
     }
 
-    private func closeSession() async {
-        if let pendingGatewaySession {
+    private func closeSession(cancelPending: Bool = true) async {
+        if cancelPending, let pendingGatewaySession {
             pendingGatewaySession.cancel()
             self.pendingGatewaySession = nil
             statusMessage = "Disconnected"
@@ -933,6 +1048,7 @@ public final class SessionCoordinator: ObservableObject {
     ) async {
         isSessionActive = false
         canvasWindows.closeAll()
+        clearUserReference()
         cancelAllInFlightCommandTasks()
         actionExecutor.emergencyReleaseAllHeldInputs()
         cursorPanel.resolveActiveConfirmation(approved: false)
@@ -979,12 +1095,16 @@ public final class SessionCoordinator: ObservableObject {
         closingSession = nil
 
         isConnected = false
+        isScreenRecordingPermissionRequired = false
         interactionStatus = .idle
+        documentWrite = nil
         activeTaskDescription = nil
+        awaitingTaskReceipt = false
         lastExcludedSyncState = ExcludedWindowSyncState()
-        launcherPanel.updateSpeechAndInteraction(speechLevel: 0.0, status: .idle)
+        launcherPanel.clearTaskReceipt()
+        launcherPanel.updateActivityStatus(status: .idle, activeTask: nil)
         statusMessage = finalStatusMessage
-        launcherPanel.updateStatusText(finalStatusMessage)
+        launcherPanel.updateStatusText(finalStatusMessage, notice: cancelEventLoop ? .none : .warning)
     }
 
     public func shutdown() async {
@@ -1003,6 +1123,31 @@ public final class SessionCoordinator: ObservableObject {
 
     // MARK: - User Controls (Launcher, Prompt, Microphone, Emergency Stop)
 
+    private func clearUserReference(endSpeech: Bool = true) {
+        editorReference = nil
+        userReference = nil
+        if endSpeech { transcribingUser = false }
+    }
+
+    private func sampleUserReference(fromSpeech: Bool = false) -> UserReference? {
+        guard let window = referenceWindow() else { return nil }
+        if let target = captureScope.target, target.pid != window.pid || target.windowID != window.id { return nil }
+        let point = userPointer().flatMap { point in
+            window.bounds.contains(point) && !launcherAndConfirmationRects.contains(where: { $0.contains(point) }) &&
+                isTopmost(window.pid, point, window.id) ? point : nil
+        }
+        return UserReference(window: window, point: point, fromSpeech: fromSpeech)
+    }
+
+    private func currentReference(_ sample: UserReference, in display: DisplayGeometry, selection: Bool) -> Bool {
+        guard userReference?.id == sample.id, let window = referenceWindow(), window == sample.window else { return false }
+        if selection { return true }
+        guard let point = sample.point,
+              CGRect(x: display.originX, y: display.originY, width: display.widthPoints, height: display.heightPoints).contains(point)
+        else { return false }
+        return isTopmost(window.pid, point, window.id)
+    }
+
     public func toggleLauncher() {
         composerFlight.toggle()
         refreshExcludedWindowsIfNeeded()
@@ -1013,75 +1158,118 @@ public final class SessionCoordinator: ObservableObject {
         refreshExcludedWindowsIfNeeded()
     }
 
+    private func reportInputFailure(_ notice: LauncherPresentation.Notice, message: String) {
+        guard launcherPanel.notice != .warning else { return }
+        statusMessage = message
+        launcherPanel.updateStatusText(message, notice: notice)
+    }
+
+    private func clearInputFailure(_ source: LauncherPresentation.Notice? = nil) {
+        let notice = launcherPanel.notice
+        guard notice == .microphoneFailure || notice == .sendFailure,
+              source == nil || source == notice else { return }
+        statusMessage = isConnected ? "Connected · Ready" : "Connecting…"
+        launcherPanel.updateStatusText(statusMessage, notice: isConnected ? .none : .connecting)
+    }
+
     public func submitTextPrompt(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let clamped = ClientEnvelope.truncateInputTextToUTF16Limit(trimmed)
-        guard !clamped.isEmpty else { return }
+        guard text.utf16.count <= LauncherPresentation.inputLimit else {
+            launcherPanel.showInputLimit()
+            return
+        }
+        clearReceiptTarget()
+        userReference = editorReference
+        editorReference = nil
+        transcribingUser = false
 
-        if isSessionActive {
-            launcherPanel.recordUserPrompt(clamped)
-            sendOutboundAsync(.inputText(text: clamped))
+        if isSessionActive && pendingGatewaySession == nil {
+            clearInputFailure()
+            clearTransientLiveUpstreamErrorIfNeeded()
+            launcherPanel.recordUserPrompt(trimmed)
+            sendOutboundAsync(.inputText(text: trimmed))
             return
         }
 
-        guard captureScope != .awaitingSelection else { return promptForSelection() }
+        guard captureScope != .awaitingSelection else {
+            launcherPanel.restoreUnsentPrompt(trimmed)
+            return promptForSelection()
+        }
         let revision = scopeRevision
         Task { @MainActor [weak self] in
-            guard let self, self.scopeRevision == revision else { return }
+            guard let self else { return }
+            guard self.scopeRevision == revision else {
+                self.launcherPanel.restoreUnsentPrompt(trimmed)
+                return
+            }
             do {
-                if !self.isSessionActive {
+                if !self.isSessionActive || self.pendingGatewaySession != nil {
                     try await self.startSession()
                 }
                 guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
+                    self.launcherPanel.restoreUnsentPrompt(trimmed)
                     return
                 }
-                self.launcherPanel.recordUserPrompt(clamped)
-                self.sendOutboundAsync(.inputText(text: clamped))
+                self.launcherPanel.recordUserPrompt(trimmed)
+                self.sendOutboundAsync(.inputText(text: trimmed))
             } catch {
-                guard revision == self.scopeRevision else { return }
+                self.launcherPanel.restoreUnsentPrompt(trimmed)
+                guard revision == self.scopeRevision, !(error is CancellationError) else { return }
                 let errText = self.lastSessionErrorMessage
                     ?? "Connection failed: \(error.localizedDescription)"
                 self.statusMessage = errText
-                self.launcherPanel.updateStatusText(errText)
+                self.launcherPanel.updateStatusText(errText, notice: .warning)
             }
         }
     }
 
     public func toggleMicrophone() {
+        if pendingMicrophoneStart != nil {
+            pendingMicrophoneStart = nil
+            launcherPanel.updateMicrophoneState(isActive: false)
+            return
+        }
         if isMicrophoneActive {
             stopMicrophoneCapture(sendAudioEnd: true)
             return
         }
 
-        if isSessionActive {
+        if isSessionActive && pendingGatewaySession == nil {
             do {
                 try startMicrophoneCapture()
             } catch {
-                statusMessage = "Microphone unavailable: \(error.localizedDescription)"
-                launcherPanel.updateStatusText(statusMessage)
+                reportInputFailure(.microphoneFailure, message: "Microphone unavailable: \(error.localizedDescription)")
             }
             return
         }
 
         guard captureScope != .awaitingSelection else { return promptForSelection() }
         let revision = scopeRevision
+        microphoneCaptureGeneration &+= 1
+        let request = microphoneCaptureGeneration
+        pendingMicrophoneStart = request
+        launcherPanel.updateMicrophoneState(isActive: false, isConnecting: true)
         Task { @MainActor [weak self] in
-            guard let self, self.scopeRevision == revision else { return }
+            guard let self else { return }
+            defer {
+                if self.pendingMicrophoneStart == request {
+                    self.pendingMicrophoneStart = nil
+                    if !self.isMicrophoneActive { self.launcherPanel.updateMicrophoneState(isActive: false) }
+                }
+            }
+            guard self.scopeRevision == revision else { return }
             do {
-                if !self.isSessionActive {
+                if !self.isSessionActive || self.pendingGatewaySession != nil {
                     try await self.startSession()
                 }
-                guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
-                    return
-                }
+                guard self.pendingMicrophoneStart == request, revision == self.scopeRevision,
+                      self.isSessionActive, self.lastSessionErrorMessage == nil else { return }
                 try self.startMicrophoneCapture()
             } catch {
-                guard revision == self.scopeRevision else { return }
-                let errText = self.lastSessionErrorMessage
-                    ?? "Connection failed: \(error.localizedDescription)"
-                self.statusMessage = errText
-                self.launcherPanel.updateStatusText(errText)
+                guard self.pendingMicrophoneStart == request, revision == self.scopeRevision,
+                      !(error is CancellationError) else { return }
+                self.reportInputFailure(.microphoneFailure, message: "Microphone unavailable: \(error.localizedDescription)")
             }
         }
     }
@@ -1106,7 +1294,19 @@ public final class SessionCoordinator: ObservableObject {
                     }
                     if self.voiceEngine.isEchoSuppressionActive {
                         self.screenAudioMixer.flush()
-                        self.launcherPanel.orbView.speechLevel = 0.0
+                        if !self.voiceEngine.isHardwareEchoCancellationActive {
+                            self.launcherPanel.orbView.speechLevel = 0.0
+                            return
+                        }
+                        self.launcherPanel.orbView.speechLevel = level
+                        if self.isSessionActive, !pcm16Data.isEmpty {
+                            self.sendOutboundAsync(
+                                .mediaAudio(
+                                    pcm16Base64: pcm16Data.base64EncodedString(),
+                                    sampleRate: 16_000
+                                )
+                            )
+                        }
                         return
                     }
 
@@ -1138,11 +1338,12 @@ public final class SessionCoordinator: ObservableObject {
             throw error
         }
 
+        clearInputFailure(.microphoneFailure)
         launcherPanel.updateMicrophoneState(isActive: true)
-        launcherPanel.updateStatusText("Listening…")
     }
 
     public func stopMicrophoneCapture(sendAudioEnd: Bool = true) {
+        pendingMicrophoneStart = nil
         let wasActive = isMicrophoneActive
         microphoneCaptureGeneration &+= 1
         voiceEngine.stopCapture()
@@ -1160,6 +1361,27 @@ public final class SessionCoordinator: ObservableObject {
 
     public func toggleSystemAudio() {
         isSystemAudioEnabled.toggle()
+    }
+
+    public func toggleScreenRecordingVisibility() {
+        isVisibleInScreenRecordings.toggle()
+    }
+
+    private func handleScreenRecordingVisibilityChanged() {
+        launcherPanel.updateScreenRecordingVisibilityState(isVisibleInScreenRecordings)
+        if isVisibleInScreenRecordings {
+            userDefaults.set(true, forKey: Self.showInScreenRecordingsDefaultsKey)
+            if launcherPanel.sharingType == .none {
+                onRelaunchForWindowSharingRequired?()
+            }
+        } else {
+            userDefaults.removeObject(forKey: Self.showInScreenRecordingsDefaultsKey)
+            launcherPanel.sharingType = .none
+            composerFlight.overlay.sharingType = .none
+            cursorPanel.sharingType = .none
+            annotationOverlay.sharingType = .none
+            canvasWindows.setSharingType(.none)
+        }
     }
 
     public func setSystemAudioVolume(_ volume: Float) {
@@ -1299,6 +1521,8 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func emergencyStop() {
+        awaitingTaskReceipt = false
+        launcherPanel.clearTaskReceipt()
         lastInterruptionScopeLock.withLock { $0 = .escape }
         actionExecutor.emergencyReleaseAllHeldInputs()
         voiceEngine.flushPlaybackImmediately()
@@ -1313,7 +1537,7 @@ public final class SessionCoordinator: ObservableObject {
                 .humanInterruption(.escape, observedAtNtpMs: Self.currentNtpMilliseconds())
             )
         }
-        launcherPanel.updateStatusText(captureScope == .awaitingSelection ? Self.reselectMessage : "Stopped")
+        if captureScope == .awaitingSelection { promptForSelection() } else { launcherPanel.showStopped() }
     }
 
     // MARK: - Self-Excluding Window ID Management
@@ -1388,6 +1612,9 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     func applicationActivated(pid: pid_t?) {
+        clearReceiptTarget(keepLauncherReceipt: true)
+        clearUserReference(endSpeech: false)
+        if let pid, pid != getpid() { launcherPanel.relinquishPromptFocus() }
         guard isSessionActive, let expected = captureScope.target?.pid ?? activeRoutinePID, expected != pid else { return }
         actionExecutor.emergencyReleaseAllHeldInputs()
         cancelAllInFlightCommandTasks()
@@ -1399,8 +1626,7 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
-    private func refreshFocusRouting(frontmostPID: pid_t? = nil) {
-        guard isSessionActive else { return }
+    private var launcherAndConfirmationRects: [CGRect] {
         var rects: [CGRect] = []
         if launcherPanel.isVisible && !launcherPanel.ignoresMouseEvents {
             let frame = launcherPanel.frame
@@ -1410,6 +1636,12 @@ public final class SessionCoordinator: ObservableObject {
         if let pill = cursorPanel.activeConfirmPillScreenFrame {
             rects.append(pill)
         }
+        return rects
+    }
+
+    private func refreshFocusRouting(frontmostPID: pid_t? = nil) {
+        guard isSessionActive else { return }
+        var rects = launcherAndConfirmationRects
         for panel in [annotationOverlay] + canvasWindows.canvases.values where panel.isVisible {
             let content = panel.contentRect(forFrameRect: panel.frame)
             let height = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
@@ -1425,6 +1657,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func syncConfirmationGateWithCursorPanel() {
+        launcherPanel.updateConfirmation(cursorPanel.activeConfirmationID != nil)
         refreshFocusRouting()
         if cursorPanel.activeConfirmationID != nil,
            let pillFrame = cursorPanel.activeConfirmPillScreenFrame {
@@ -1482,8 +1715,18 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func ingestCapturedFrameNow(_ frame: CapturedScreenFrame, peekCommandId: String? = nil) async {
+        if isScreenRecordingPermissionRequired {
+            isScreenRecordingPermissionRequired = false
+            if lastSessionErrorMessage == nil {
+                let recoveredStatus = isMicrophoneActive ? "Listening…" : "Connected · Ready"
+                statusMessage = recoveredStatus
+                launcherPanel.updateStatusText(recoveredStatus)
+            }
+        }
         lastRecordedFrameId = frame.frameId
         if currentDisplayGeneration != frame.displayGeneration || currentDisplayGeometry != frame.geometry {
+            clearReceiptTarget()
+            if currentDisplayGeneration > 0 { clearUserReference(endSpeech: false) }
             interruptStream(.skippedStale, "Display changed during preview.")
         }
         currentMultiDisplayLayout = frame.multiDisplayLayout
@@ -1520,6 +1763,16 @@ public final class SessionCoordinator: ObservableObject {
             )))
         }
         let foreground = captureScope == .desktop ? frontmostBundleId() : captureScope.target?.bundleIdentifier
+        if captureScope == .desktop, let previous = recentApplications.first, foreground != previous {
+            clearReceiptTarget(keepLauncherReceipt: true)
+        } else if let change = frame.changedRect, receiptWindow != nil {
+            let rect = frame.multiDisplayLayout?.projectCompositeRectToActiveDisplayLocal(change) ?? change
+            let changed = CoordinateMapper.toScreenRect(rect, in: frame.geometry)
+            if receiptTarget?.anchor.intersects(changed) == true ||
+                annotationOverlay.taskReceiptAnchor?.intersects(OverlayCoordinateSpace.cgRectToOverlayLocal(changed, in: frame.geometry)) == true {
+                clearReceiptTarget()
+            }
+        }
         recordForeground(foreground)
         let browsers = captureScope == .desktop ? recentApplications : [foreground].compactMap { $0 }
         sendOutboundAsync(
@@ -1550,12 +1803,18 @@ public final class SessionCoordinator: ObservableObject {
         observedAtNtpMs: Int64
     ) async {
         lastInterruptionScopeLock.withLock { $0 = scope }
+        if scope == .click {
+            launcherPanel.relinquishPromptFocus()
+            editorReference = sampleUserReference()
+        }
         invalidatedFrameId = screenCapturer.invalidatePendingFrames()
         let (status, detail) = resolveInterruptionCommandStatus()
         interruptStream(status, detail)
-        cancelAllInFlightCommandTasks()
+        cancelAllInFlightCommandTasks(keepVisibleReceipt: scope == .pointer)
 
         if scope == .escape {
+            awaitingTaskReceipt = false
+            clearUserReference()
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if nowUptime - lastEscapeInterruptionUptime <= 0.5 {
                 annotationOverlay.apply(.clearAnnotations(targetId: nil), in: currentDisplayGeometry)
@@ -1613,12 +1872,18 @@ public final class SessionCoordinator: ObservableObject {
             if !wasConnected && !isMicrophoneActive {
                 screenAudioMixer.flush()
             }
-            statusMessage = "Connected (\(modelLive)) · Ready"
-            launcherPanel.updateStatusText(statusMessage)
+            if isScreenRecordingPermissionRequired {
+                statusMessage = "Screen Recording permission required"
+                launcherPanel.updateStatusText(statusMessage, notice: .warning)
+            } else {
+                statusMessage = "Connected (\(modelLive)) · Ready"
+                launcherPanel.updateStatusText(statusMessage)
+            }
             updateSystemOnlyAudioDrainLoopState()
 
         case let .voiceAudio(pcm24Base64, playbackId):
             if let pcmData = Data(base64Encoded: pcm24Base64), !pcmData.isEmpty {
+                clearTransientLiveUpstreamErrorIfNeeded()
                 if let playbackId, let continuation = eventContinuation {
                     // A late completion belongs to this session's stream, never its successor.
                     voiceEngine.enqueuePlaybackPCM24(pcmData) {
@@ -1632,22 +1897,41 @@ public final class SessionCoordinator: ObservableObject {
 
         case let .voiceTranscript(role, text, isFinal):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                if isFinal {
-                    launcherPanel.finalizeStreamingTranscript(role: role)
+            if role == .user {
+                if !transcribingUser, !trimmed.isEmpty {
+                    editorReference = nil
+                    userReference = sampleUserReference(fromSpeech: true)
+                    transcribingUser = true
                 }
-                break
+                if isFinal { transcribingUser = false }
             }
-            latestTranscript = trimmed
+            if !trimmed.isEmpty {
+                clearTransientLiveUpstreamErrorIfNeeded()
+                if role == .user && isFinal { clearInputFailure() }
+            }
             launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
+            if role == .assistant && isFinal { latestTranscript = launcherPanel.latestAssistantReply }
 
         case .voiceInterrupted:
+            transcribingUser = false
+            launcherPanel.discardPartialSpeech()
+            if userReference?.fromSpeech == true { userReference = nil }
             voiceEngine.flushPlaybackImmediately()
 
-        case let .sessionStatus(status, activeTask):
+        case let .sessionStatus(status, activeTask, receipt):
+            if let activeTask, activeTask != activeTaskDescription {
+                awaitingTaskReceipt = true
+                clearReceiptTarget()
+                cursorPanel.cancelReturn()
+            }
             interactionStatus = status
+            if let receipt, receipt.kind != .paused { documentWrite = nil }
             activeTaskDescription = activeTask
-            launcherPanel.updateActivityStatus(status: status, activeTask: activeTask)
+            launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt)
+            if activeTask == nil {
+                if awaitingTaskReceipt, let receipt, receipt.text != "已停止" { presentReceipt(receipt) }
+                awaitingTaskReceipt = false
+            }
 
         case let .commandDispatch(payload):
             await handleCommandDispatch(payload)
@@ -1657,6 +1941,7 @@ public final class SessionCoordinator: ObservableObject {
                 $0.name == (name ?? "Default Browser") && $0.deadline > .now
             }) else { return }
             let id = authorizedOpens.remove(at: index).commandId
+            launcherPanel.completeTaskAction(id)
             inFlightCommandTasks[id] = Task { @MainActor in
                 defer { inFlightCommandTasks.removeValue(forKey: id) }
                 // /usr/bin/open can return before the launched app exposes an AX window.
@@ -1669,14 +1954,17 @@ public final class SessionCoordinator: ObservableObject {
             }
 
         case let .sessionError(code, message):
-            actionExecutor.emergencyReleaseAllHeldInputs()
-            cancelAllInFlightCommandTasks()
+            let isNonFatalLiveWarning = isConnected && code == "LIVE_UPSTREAM_ERROR"
+            if !isNonFatalLiveWarning {
+                actionExecutor.emergencyReleaseAllHeldInputs()
+                cancelAllInFlightCommandTasks()
+            }
             let formatted = code == "MISSING_API_KEY" && localGateway?.ownsBundledSession(at: gatewayURL) == true
                 ? "Set API key in ~/Library/Application Support/SkyPilot/gateway.env"
                 : "Error [\(code)]: \(message)"
             lastSessionErrorMessage = formatted
             statusMessage = formatted
-            launcherPanel.updateStatusText(formatted)
+            launcherPanel.updateStatusText(formatted, notice: .warning)
             if !isConnected {
                 stopMicrophoneCapture(sendAudioEnd: false)
                 stopSystemOnlyAudioDrainLoop()
@@ -1686,10 +1974,33 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func clearTransientLiveUpstreamErrorIfNeeded() {
+        guard lastSessionErrorMessage?.contains("[LIVE_UPSTREAM_ERROR]") == true else { return }
+        lastSessionErrorMessage = nil
+        if isScreenRecordingPermissionRequired {
+            statusMessage = "Screen Recording permission required"
+            launcherPanel.updateStatusText(statusMessage, notice: .warning)
+            return
+        }
+        if activeTaskDescription != nil {
+            statusMessage = LauncherPresentation.label("正在处理…", "Working…")
+        } else {
+            statusMessage = isMicrophoneActive ? "Listening…" : "Connected · Ready"
+        }
+        launcherPanel.updateStatusText(statusMessage)
+    }
+
     private func handleCommandDispatch(_ payload: CommandDispatchPayload) async {
         let revision = scopeRevision
         if completedStreamIDs.contains(payload.commandId),
            payload.op != .cancelled || activeStream?.begin.commandId != payload.commandId { return }
+        if payload.documentCheck != nil, payload.action.kind == .type, payload.op != .cancelled {
+            guard payload.op == .ready, activeStream == nil,
+                  case let .type(text, nil, false, false) = payload.action, !text.contains("\t") else {
+                sendOutboundAsync(.commandResult(commandId: payload.commandId, status: .blockedSafety))
+                return
+            }
+        }
         if let current = activeStream {
             if current.begin.commandId == payload.commandId {
                 if payload.op == .cancelled {
@@ -1729,6 +2040,11 @@ public final class SessionCoordinator: ObservableObject {
 
         // 1. Server cancellation handling.
         if payload.op == .cancelled {
+            if payload.commandId == cursorCommandID {
+                cursorCommandID = nil
+                cursorPanel.dismissCursor()
+            }
+            if payload.commandId == receiptAction?.id { clearReceiptTarget() }
             authorizedOpens.removeAll { $0.commandId == payload.commandId }
             if case let .confirm(confirmId, _, _, _) = payload.action {
                 cursorPanel.cancelConfirmation(confirmId: confirmId)
@@ -1762,6 +2078,12 @@ public final class SessionCoordinator: ObservableObject {
             currentDisplayGeneration: currentDisplayGeneration
         )
         guard !Task.isCancelled else { return }
+        if payload.action.fenceCategory == .mutating && payload.action.kind != .move {
+            annotationOverlay.dismissTaskReceipt()
+            receiptInspectionID = nil
+            receiptAction = nil
+            if payload.action.kind != .type { receiptTarget = nil }
+        }
         if payload.op == .begin && (payload.action.kind == .type || payload.action.kind == .ink) {
             guard fenceDecision == .allow, lastRecordedFrameId > 0, payload.basisFrameId <= lastRecordedFrameId else {
                 rejectStream(payload, .skippedStale, "No current image for preview.")
@@ -1868,7 +2190,7 @@ public final class SessionCoordinator: ObservableObject {
             }
             syncConfirmationGateWithCursorPanel()
 
-        case let .inspect(localOnly, point):
+        case let .inspect(localOnly, point, includeUserReference):
             guard payload.op == .ready else { return }
             let commandId = payload.commandId
             let baseline = self.lastAXTreeBaseline
@@ -1885,12 +2207,62 @@ public final class SessionCoordinator: ObservableObject {
                 return
             }
             let foreground = target == nil ? frontmostBundleId() : target?.bundleIdentifier
+            if localOnly, let check = payload.documentCheck {
+                guard generation == payload.displayGeneration, frameId == payload.basisFrameId,
+                      frameId > invalidatedFrameId, multiLayout?.isPeekingDisplay != true,
+                      let pid = foregroundPID(), target == nil || target?.pid == pid, let foreground,
+                      !SafetyGuard.blockedBundleIDs.contains(where: { $0.caseInsensitiveCompare(foreground) == .orderedSame }) else {
+                    sendOutboundAsync(.commandResult(commandId: commandId, status: .skippedStale))
+                    return
+                }
+                let write = documentWrite.flatMap {
+                    $0.commandID == check.writeCommandId && frameId > $0.frameID ? $0.write : nil
+                }
+                let document = documentInspector(pid, target?.windowID, write, targetDisplay)?.observation
+                sendOutboundAsync(.commandResult(CommandResultPayload(
+                    commandId: commandId, status: .ok, document: document
+                )), geometry: targetDisplay)
+                return
+            }
+            let reference = includeUserReference ? userReference : nil
+            let kind = payload.intent ?? "pointer"
+            if includeUserReference {
+                guard !localOnly, point == nil, let reference, let foreground,
+                      generation == payload.displayGeneration, frameId == payload.basisFrameId, frameId > invalidatedFrameId,
+                      !SafetyGuard.blockedBundleIDs.contains(where: { $0.caseInsensitiveCompare(foreground) == .orderedSame }),
+                      currentReference(reference, in: targetDisplay, selection: kind == "selection") else {
+                    sendOutboundAsync(.commandResult(commandId: commandId, status: .skippedStale))
+                    return
+                }
+            }
+            launcherPanel.updateTaskAction(.inspect, commandId: commandId)
+            let goal = activeTaskDescription
+            let action = receiptAction
+            if !includeUserReference { receiptInspectionID = commandId }
+            let match = OSAllocatedUnfairLock(initialState: (count: 0, target: ReceiptTarget?.none))
 
             let inspectTask = Task { @MainActor [weak self] in
                 guard !Task.isCancelled else { return }
                 let result = await Task.detached(priority: .userInitiated) {
-                    if let target { return inspectTarget(baseline, lineageID, targetDisplay, target) }
-                    return inspector(baseline, lineageID, targetDisplay, multiLayout)
+                    func inspect() -> AXWindowInspector.Inspection {
+                        if let target { return inspectTarget(baseline, lineageID, targetDisplay, target) }
+                        return inspector(baseline, lineageID, targetDisplay, multiLayout)
+                    }
+                    if let reference {
+                        return AXWindowInspector.$userReference.withValue((
+                            reference.window.pid, reference.window.bounds, kind == "selection" ? nil : reference.point, kind,
+                            SafetyGuard.privateBrowsingTitleMarkers
+                        ), operation: inspect)
+                    }
+                    guard let goal, !ReceiptTarget.isSensitive(goal) else { return inspect() }
+                    return AXWindowInspector.withReceiptObserver({ node, frame, id in
+                        guard let candidate = ReceiptTarget.match(node, at: frame, elementID: id, goal: goal,
+                                                                 commandID: commandId, action: action, localOnly: localOnly) else { return }
+                        match.withLock {
+                            $0.count += 1
+                            $0.target = $0.count == 1 ? candidate : nil
+                        }
+                    }, operation: inspect)
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 var reticle: Data?
@@ -1905,7 +2277,7 @@ public final class SessionCoordinator: ObservableObject {
                     self.sendOutboundAsync(.commandResult(commandId: commandId, status: .skippedStale))
                     return
                 }
-                if !localOnly, result.newTreeBaseline.hasPrefix("TREE:\n") {
+                if !localOnly, !includeUserReference, result.newTreeBaseline.hasPrefix("TREE:\n") {
                     self.lastAXTreeBaseline = result.newTreeBaseline
                     self.lastAXLineageID = result.lineageID
                 }
@@ -1918,6 +2290,42 @@ public final class SessionCoordinator: ObservableObject {
                         frameId: frameId, displayGeneration: generation, activeDisplayId: targetDisplay.id,
                         lineageId: String(lineage.hashValue, radix: 16), bundleId: result.bundleId, controls: controls
                     )
+                }
+                if let reference {
+                    guard let snapshot, snapshot.bundleId == foreground,
+                          !SafetyGuard.privateBrowsingTitleMarkers.contains(where: { result.lineageID?.localizedCaseInsensitiveContains($0) == true }),
+                          self.currentReference(reference, in: targetDisplay, selection: kind == "selection") else {
+                        self.sendOutboundAsync(.commandResult(commandId: commandId, status: .skippedStale))
+                        return
+                    }
+                    let userPoint = kind == "selection" ? nil : reference.point.map {
+                        self.compositeNormalizedModelCursorPoint(for: $0, in: targetDisplay)
+                    }
+                    self.sendOutboundAsync(.commandResult(CommandResultPayload(
+                        commandId: commandId, status: .ok, axSnapshot: result.wireOutput,
+                        axControls: snapshot, userPoint: userPoint
+                    )), geometry: targetDisplay)
+                    return
+                }
+                let current = self.receiptInspectionID == commandId
+                let changedWindow = self.receiptWindow.map { $0.lineage != snapshot?.lineageId } ?? false
+                if current { self.receiptInspectionID = nil }
+                if current && changedWindow { self.annotationOverlay.dismissTaskReceipt() }
+                if current, let goal, self.activeTaskDescription == goal, self.receiptAction?.id == action?.id {
+                    self.receiptTarget = nil
+                    if let snapshot, let owner = snapshot.bundleId, owner == foreground,
+                       !SafetyGuard.blockedBundleIDs.contains(where: { $0.caseInsensitiveCompare(owner) == .orderedSame }),
+                       !SafetyGuard.privateBrowsingTitleMarkers.contains(where: { result.lineageID?.localizedCaseInsensitiveContains($0) == true }) {
+                        self.receiptWindow = (owner, snapshot.lineageId)
+                        self.receiptTarget = match.withLock { $0.target }
+                        // A new page can identify its own heading, never a field or switch from the previous window.
+                        if changedWindow, let action {
+                            self.receiptAction = nil
+                            if case let .confirmed(id, _, _) = self.receiptTarget?.evidence, id == action.id {
+                                self.receiptTarget = nil
+                            }
+                        }
+                    }
                 }
                 self.sendOutboundAsync(.commandResult(CommandResultPayload(
                     commandId: commandId, status: .ok,
@@ -2030,7 +2438,7 @@ public final class SessionCoordinator: ObservableObject {
                         axSnapshot: nil
                     )
                 )
-                launcherPanel.updateStatusText("Accessibility permission required (/Applications/SkyPilot.app)")
+                launcherPanel.updateStatusText("Accessibility permission required (/Applications/SkyPilot.app)", notice: .warning)
                 return
             }
 
@@ -2116,7 +2524,7 @@ public final class SessionCoordinator: ObservableObject {
                         commandId: commandId,
                         action: action,
                         in: displaySnapshot,
-                        routine: routine
+                        documentCheck: payload.documentCheck, routine: routine
                     )
                 }
                 inFlightCommandTasks[commandId] = confirmTask
@@ -2130,7 +2538,7 @@ public final class SessionCoordinator: ObservableObject {
                         commandId: commandId,
                         action: action,
                         in: displaySnapshot,
-                        routine: routine
+                        documentCheck: payload.documentCheck, routine: routine
                     )
                 }
                 inFlightCommandTasks[commandId] = execTask
@@ -2240,6 +2648,7 @@ public final class SessionCoordinator: ObservableObject {
         var gate = decision
         var literal = ""
         let sent = stream.sent
+        launcherPanel.updateTaskAction(.type, commandId: id)
         defer {
             if activeStream === stream {
                 target?.setBackgroundRouting(false, on: inputMonitor)
@@ -2247,6 +2656,8 @@ public final class SessionCoordinator: ObservableObject {
                 completedStreamIDs.insert(id)
                 if let interruption = stream.interruption { result = interruption }
                 if isSessionActive {
+                    finishCursor(for: id, action: .type, status: result.0)
+                    if result.0 == .ok { recordReceiptAction(id, .type(text: literal, point: point)) }
                     sendOutboundAsync(.commandResult(CommandResultPayload(
                         commandId: id, status: result.0, detail: result.1,
                         partialTypedText: result.0 == .ok ? nil : sent.withLock { $0 },
@@ -2318,6 +2729,7 @@ public final class SessionCoordinator: ObservableObject {
                             didType: { character in sent.withLock { $0.append(character) } }
                         ) { [weak self] position, angle, pressed in
                             guard let self else { return }
+                            self.cursorCommandID = id
                             self.lastModelCursorCGPoint = position
                             self.ensureCursorPanelVisible()
                             self.cursorPanel.updateCursor(cgPoint: position, angleDegrees: angle, isPressed: pressed)
@@ -2355,6 +2767,67 @@ public final class SessionCoordinator: ObservableObject {
 
     // MARK: - Control Action Execution & Local Confirmation Helpers
 
+    private func clearReceiptTarget(keepLauncherReceipt: Bool = false) {
+        receiptInspectionID = nil
+        receiptAction = nil
+        receiptTarget = nil
+        if !keepLauncherReceipt || receiptWindow != nil { annotationOverlay.dismissTaskReceipt() }
+        receiptWindow = nil
+    }
+
+    private func recordReceiptAction(_ id: String, _ action: DesktopAction, verifiedFieldID: Int? = nil) {
+        guard let goal = activeTaskDescription else { return }
+        let previous = receiptTarget
+        receiptTarget = nil
+        switch action {
+        case let .type(text, point, false, _) where ReceiptTarget.requestedQuery(text, in: goal):
+            let location = point.map { CoordinateMapper.toScreenPoint($0, in: currentDisplayGeometry) }
+            receiptAction = (id, location, text)
+            if let previous, case let .searchField(fieldID) = previous.evidence, fieldID == verifiedFieldID,
+               let location, previous.anchor.contains(location) {
+                receiptTarget = ReceiptTarget(anchor: previous.anchor, evidence: .confirmed(
+                    id: id, summary: "已填写，尚未提交", label: "已填入「\(text)」\n未提交"
+                ))
+            }
+        case let .click(point, .left, _):
+            receiptAction = (id, CoordinateMapper.toScreenPoint(point, in: currentDisplayGeometry), nil)
+        default: break
+        }
+    }
+
+    private func presentReceipt(_ receipt: TaskReceipt) {
+        defer {
+            receiptAction = nil
+            receiptTarget = nil
+            if annotationOverlay.taskReceiptAnchor == nil { receiptWindow = nil }
+        }
+        let display = currentDisplayGeometry
+        let avoiding = launcherAndConfirmationRects.map { OverlayCoordinateSpace.cgRectToOverlayLocal($0, in: display) }
+        if receipt.kind == .success || receipt.kind == .info, let target = receiptTarget, let window = receiptWindow,
+           case let .confirmed(id, summary, label) = target.evidence,
+           id == receipt.commandId, summary == receipt.text {
+            if let scoped = captureScope.target {
+                guard scoped.bundleIdentifier == window.owner, scoped.pid == foregroundPID() else { return }
+            } else if frontmostBundleId() != window.owner { return }
+            annotationOverlay.showTaskReceipt(
+                TaskReceipt(kind: receipt.kind, text: label, commandId: id),
+                anchor: OverlayCoordinateSpace.cgRectToOverlayLocal(target.anchor, in: display),
+                avoiding: avoiding
+            )
+        }
+        if annotationOverlay.taskReceiptAnchor == nil, launcherPanel.isVisible, !launcherPanel.ignoresMouseEvents,
+           let launcher = avoiding.first {
+            // A task-level result belongs to the launcher, not the changing pixels underneath it.
+            receiptWindow = nil
+            annotationOverlay.showTaskReceipt(receipt, anchor: launcher, avoiding: avoiding)
+        }
+        if annotationOverlay.taskReceiptAnchor != nil && !annotationOverlay.isVisible {
+            annotationOverlay.orderFrontRegardless()
+            refreshExcludedWindowsIfNeeded()
+            refreshFocusRouting()
+        }
+    }
+
     private func typingBundleId(for action: DesktopAction) -> String? {
         guard case .type(_, nil, _, _) = action else { return nil }
         return frontmostBundleId()
@@ -2379,6 +2852,7 @@ public final class SessionCoordinator: ObservableObject {
         reason: String,
         in display: DisplayGeometry
     ) async -> Bool {
+        if isCompanion { return true }
         ensureCursorPanelVisible()
         let fallbackCenter = CGPoint(
             x: display.originX + display.widthPoints * 0.5,
@@ -2473,6 +2947,7 @@ public final class SessionCoordinator: ObservableObject {
         commandId: String,
         action: DesktopAction,
         in display: DisplayGeometry,
+        documentCheck: DocumentCheck? = nil,
         routine: RoutineTarget? = nil
     ) async {
         guard action.kind == .release || permitsInput(action, in: display, routine: routine) else {
@@ -2489,11 +2964,13 @@ public final class SessionCoordinator: ObservableObject {
             ))
             return
         }
+        launcherPanel.updateTaskAction(action.kind, commandId: commandId)
         if let routine { activeRoutinePID = routine.pid }
         defer { if routine != nil { activeRoutinePID = nil } }
         var actionCompletedAtNtpMs: Int64?
         let status: CommandResultStatus
         let detail: String?
+        let readback = action.kind == .type && receiptTarget != nil ? OSAllocatedUnfairLock<Int?>(initialState: nil) : nil
 
         do {
             // The gateway opens the application only after receiving an approved result.
@@ -2502,9 +2979,22 @@ public final class SessionCoordinator: ObservableObject {
                     ensureCursorPanelVisible()
                 }
                 let target = scopedInputTarget ?? routine?.pid.map { (pid: $0, windowID: nil) }
-                try await DesktopActionExecutor.$requiredTarget.withValue(target) {
+                var document: (pid: pid_t, fieldID: Int)?
+                if let documentCheck, case let .type(text, _, _, _) = action {
+                    guard let pid = foregroundPID(), let ref = documentCheck.expectedRef,
+                          let current = documentInspector(pid, target?.windowID, nil, display),
+                          current.observation.ref == ref, current.observation.bodyFocused else {
+                        throw DesktopActionExecutorError.targetOccluded
+                    }
+                    document = (pid, current.fieldID)
+                    documentWrite = current.offset.map { (commandId, lastRecordedFrameId, (ref, $0, text)) }
+                }
+                try await DesktopActionExecutor.$requiredDocument.withValue(document) {
+                 try await DesktopActionExecutor.$verifiedFieldID.withValue(readback) {
+                  try await DesktopActionExecutor.$requiredTarget.withValue(target) {
                     try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
                         guard let self else { return }
+                        self.cursorCommandID = commandId
                         self.lastModelCursorCGPoint = point
                         self.cursorPanel.updateCursor(
                             cgPoint: point,
@@ -2514,6 +3004,8 @@ public final class SessionCoordinator: ObservableObject {
                         let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
                         self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
                     }
+                  }
+                 }
                 }
                 actionCompletedAtNtpMs = Self.currentNtpMilliseconds()
                 if action.kind != .move && action.kind != .wait {
@@ -2549,6 +3041,10 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
         guard isSessionActive else { return }
+        finishCursor(for: commandId, action: action.kind, status: status)
+        if status == .ok && (action.kind == .type || action.kind == .click) {
+            recordReceiptAction(commandId, action, verifiedFieldID: readback?.withLock { $0 })
+        }
         if status == .ok, case let .authorizeOpen(name) = action {
             // A failed open has no completion notice. Allow the gateway's 5s timeout plus transit.
             authorizedOpens.removeAll { $0.deadline <= .now }
@@ -2560,6 +3056,9 @@ public final class SessionCoordinator: ObservableObject {
         )))
 
         if status == .ok && action.kind != .authorizeOpen {
+            if action.kind == .scroll || action.kind == .hotkey {
+                launcherPanel.pulseShortcut()
+            }
             let continuation = self.eventContinuation
             let settleMs: Int
             switch action {
@@ -2580,7 +3079,10 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
-    private func cancelAllInFlightCommandTasks(except preservedID: String? = nil) {
+    private func cancelAllInFlightCommandTasks(except preservedID: String? = nil, keepVisibleReceipt: Bool = false) {
+        cursorCommandID = nil
+        cursorPanel.dismissCursor()
+        if !keepVisibleReceipt { clearReceiptTarget() }
         authorizedOpens.removeAll()
         interruptStream(.cancelledByUser, "Interrupted preview.")
         for (commandId, task) in inFlightCommandTasks where commandId != preservedID {
@@ -2875,9 +3377,33 @@ public final class SessionCoordinator: ObservableObject {
                     frame.sentAtNtpMs = Self.currentNtpMilliseconds()
                     next = .mediaFramePayload(frame)
                 }
-                try? await transport.send(next)
+                do {
+                    try await transport.send(next)
+                    if case .inputText = next, revision == self.scopeRevision, !Task.isCancelled {
+                        self.clearInputFailure(.sendFailure)
+                    }
+                } catch {
+                    if case .inputText = next, revision == self.scopeRevision, !Task.isCancelled {
+                        self.reportInputFailure(.sendFailure, message: "Send failed: \(error.localizedDescription)")
+                    }
+                }
             }
         }
+    }
+
+    private func finishCursor(for commandID: String, action: DesktopActionKind, status: CommandResultStatus) {
+        if status == .ok && action != .authorizeOpen { launcherPanel.completeTaskAction(commandID) }
+        guard cursorCommandID == commandID else { return }
+        cursorCommandID = nil
+        guard status == .ok else {
+            cursorPanel.dismissCursor()
+            return
+        }
+        // Explicit pointing, orientation and held input stay in place.
+        guard action != .move, action != .angle, action != .hold else { return }
+        let visible = launcherPanel.isVisible && !launcherPanel.ignoresMouseEvents && !launcherPanel.orbView.isHidden
+        cursorPanel.returnCursor(to: visible ? launcherPanel.orbCenter : nil,
+                                 in: launcherPanel.screen?.frame ?? .zero, reduceMotion: launcherPanel.reduceMotion())
     }
 
     private func ensureCursorPanelVisible() {
@@ -2899,8 +3425,16 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func wireLauncherCallbacks() {
+        launcherPanel.onPromptFocus = { [weak self] in
+            guard let self, let sample = self.sampleUserReference() else { return }
+            // A click on the editor should retain the last desktop landing from this window.
+            if sample.point != nil || self.editorReference?.window.id != sample.window.id {
+                self.editorReference = sample
+            }
+        }
         permissionGuide.onWindowsChanged = { [weak self] in self?.refreshExcludedWindowsIfNeeded() }
         launcherPanel.onSetSingleAppMode = { [weak self] enabled in self?.setSingleAppMode(enabled) }
+        launcherPanel.onToggleScreenRecordingVisibility = { [weak self] in self?.toggleScreenRecordingVisibility() }
         launcherPanel.onSubmitPrompt = { [weak self] text in
             self?.submitTextPrompt(text)
         }
@@ -2910,7 +3444,14 @@ public final class SessionCoordinator: ObservableObject {
         launcherPanel.onEmergencyStop = { [weak self] in
             self?.emergencyStop()
         }
+        launcherPanel.onDismissTaskReceipt = { [weak self] in self?.clearReceiptTarget() }
+        annotationOverlay.onClearAll = { [weak self] in self?.clearReceiptTarget() }
+        composerFlight.onMotionInterrupted = { [weak self] name in
+            self?.cursorPanel.cancelReturn()
+            if name == NSApplication.didChangeScreenParametersNotification { self?.clearReceiptTarget() }
+        }
         launcherPanel.onWindowVisibilityChanged = { [weak self] in
+            if self?.launcherPanel.isVisible != true { self?.cursorPanel.cancelReturn() }
             self?.refreshExcludedWindowsIfNeeded()
             self?.refreshFocusRouting()
         }
