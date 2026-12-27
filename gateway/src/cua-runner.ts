@@ -2394,6 +2394,7 @@ export class CuaRunner {
           if (beforePosition) this.observation = undefined;
           return result;
         };
+        const inspectingWrite = inspecting && work?.pending?.kind === "write";
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
         let waited = false;
         let failedTarget: "window" | "field" | undefined;
@@ -2456,7 +2457,9 @@ export class CuaRunner {
             skipped("unconfirmed_effect");
             return pause("请先确认上一步是否已提交");
           }
-          if ((inspecting || reference === "selection") && !["goal_step", "inspect_active_window", "take_screenshot", "release"].includes(call.name)) {
+          if (inspectingWrite
+            ? callIndex !== 0 || call.name !== "work_step" || call.args.op !== "observe" || !call.args.visibleText
+            : (inspecting || reference === "selection") && !["goal_step", "inspect_active_window", "take_screenshot", "release"].includes(call.name)) {
             skipped("observation_only");
             continue;
           }
@@ -3368,6 +3371,7 @@ export class CuaRunner {
         }
 
         recovery?.finishBatch();
+        if (inspectingWrite && work?.pending) return finish();
         if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined || !allCallsSucceeded) {
           await releaseHeldInputs();
         }
@@ -3599,6 +3603,9 @@ export class CuaRunner {
           const decision = decideContinuation({
             round, limit: maxSteps(), complete: !!work && !nextWorkStep(work) && !steeringChanged(), advanced: count > checkpoint, stalls,
             inspecting, pending: !!task.submitted, documentPending: !!work?.pending,
+            inspectWrite: performedMutatingGuiAction === "type" && work?.pending?.kind === "write" && !work.pending.mismatch &&
+              !work.awaitingInput && !steeringChanged() && document?.changed === true && document.bodyFocused === true &&
+              document.ref === work.destination.ref && !document.writeMatch && !document.empty,
             timeSpent: timeSpent(),
           });
           if (decision.action === "finish") return finish();
@@ -3624,7 +3631,9 @@ export class CuaRunner {
             checkpoint = count;
             log?.({ stage: "automation.review", status: decision.action, step: round });
           }
-          if (inspecting) feedback.push("Check the current result once using read-only observation. Do not act.");
+          if (inspecting) feedback.push(work?.pending
+            ? "Use only work_step(op=observe) once. Read the actual addition from the new screenshot into visibleText for the current item. Do not act."
+            : "Check the current result once using read-only observation. Do not act.");
           else if (stalls === 2) feedback.push("No new result twice. Use a different method, or stop and explain the blocker.");
           else if (stalls === 1) feedback.push("Check the new screen against the goal before continuing. Do not repeat an unverified action.");
         }
@@ -3700,6 +3709,7 @@ export class CuaRunner {
           .find(value => value === code) ?? "execution";
         log({ stage: work ? "document.error" : "automation.error", reason });
       }
+      if (task && inspecting && work?.pending?.kind === "write") task.paused = "document_check";
       return {
         status: "error",
         summary: error instanceof Error ? error.message : String(error),

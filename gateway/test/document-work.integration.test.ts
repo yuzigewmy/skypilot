@@ -30,7 +30,8 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   const pendingAtDispatch: boolean[] = [];
   let frameId = 0;
   let script: (CuaFunctionCall | CuaFunctionCall[])[] = [];
-  let whileThinking: ((request: CuaTurnRequest) => void) | undefined;
+  let whileThinking: { at: number; run: (request: CuaTurnRequest) => void } | undefined;
+  const visual: { document: { ref?: string; bodyFocused?: boolean; empty?: boolean }; drop?: boolean } = { document: {} };
   const updatePreview = vi.fn();
   const runner = new CuaRunner({
     fence, autoInspectOnStart: true, postActionFrameWaitMs: 1, freshFrameTimeoutMs: pointerAt ? 1000 : 50,
@@ -47,8 +48,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
           runner.notifyNack(nack);
           capture();
         }
-        whileThinking?.(request);
-        whileThinking = undefined;
+        if (whileThinking?.at === requests.length) whileThinking.run(request);
         const call = script.shift();
         return { interactionId: String(requests.length), calls: call ? [call].flat() : [], outputText: call ? undefined : "完成" };
       },
@@ -61,7 +61,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
         onDispatched?.(result.commandId);
         if (action.kind === "inspect" && action.localOnly && documentCheck) {
           const document = { ref: tab, bodyFocused: tab === "A" || tab === "B" };
-          if (fault === "visual") return { ...result, document };
+          if (fault === "visual") return { ...result, document: { ...document, ...visual.document } };
           if (insert && insert.id === documentCheck.writeCommandId && insert.ref === tab) {
             const added = documents[tab].slice(insert.offset);
             const writeMatch = added === insert.text ? "full" :
@@ -98,7 +98,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
           expectedRefs.push(documentCheck?.expectedRef);
           pendingAtDispatch.push(progress.work?.pending?.commandId === result.commandId);
           insert = { id: result.commandId, ref: tab, text: action.text, offset: documents[tab].length };
-          if (fault !== "drop") documents[tab] += fault === "prefix" && !insert.offset
+          if (fault !== "drop" && !visual.drop) documents[tab] += fault === "prefix" && !insert.offset
             ? action.text.slice(0, 2) : action.text;
           if (fault === "takeover" && !insert.offset) {
             const nack = { type: "input.nack", revision: 1, scope: "click", latestValidFrameId: frameId + 1,
@@ -126,7 +126,8 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   capture();
   return {
     progress, requests, onOperation, actions, documents, apps, expectedRefs, pendingAtDispatch, capture, updatePreview,
-    onRequest(fn: (request: CuaTurnRequest) => void) { whileThinking = fn; },
+    visual,
+    onRequest(run: (request: CuaTurnRequest) => void, at = requests.length + 1) { whileThinking = { at, run }; },
     switchTab(next: keyof typeof documents = "B") { tab = next; capture(); },
     run(plan: (CuaFunctionCall | CuaFunctionCall[])[], maxSteps?: number) {
       script = [...plan];
@@ -839,6 +840,95 @@ describe("document turn budget", () => {
     expect(d.requests).toHaveLength(5);
     expect(result.receipt?.kind).toBe("paused");
     expect(d.progress.paused).toBe("stalled");
+  });
+
+  const visualWrite = [
+    materials, readItem("A", first), step({ op: "create" }), create, step({ op: "observe", blank: true }),
+    append(first), step({ op: "observe", item: "A", visibleText: first }),
+    toSource, readItem("B", second), toTarget, step({ op: "observe", visibleEnd: first }), append("\n" + second),
+  ];
+  const observed = step({ op: "observe", item: "B", visibleText: second });
+
+  it("checks the changed target once after a visual write on turn 12", async () => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    const result = await d.run([...visualWrite, observed]);
+    expect(d.requests).toHaveLength(13);
+    expect(d.requests[12]!.promptMetadata).toMatch(/work_step.*observe/);
+    expect(d.requests[12]!.functionResults![0]!.screenshot?.dataBase64)
+      .toBe(Buffer.from("A/" + first + "\n" + second).toString("base64"));
+    expect(d.progress.work?.verified).toMatchObject([{ item: "A" }, { item: "B", evidence: "visual" }]);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(result.receipt?.kind).toBe("success");
+  });
+
+  it.each(["wrong text", "wrong operation", "partial", "replay", "empty"])("ends the single visual check on %s", async mode => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    const check = mode === "replay" ? [append(second), create, toSource] : mode === "empty" ? []
+      : mode === "partial" ? step({ op: "observe", item: "B", visibleStart: "\n许宁", visibleEnd: "未定。" })
+      : [mode === "wrong operation" ? materials : step({ op: "observe", item: "B", visibleText: first }), observed];
+    const result = await d.run([...visualWrite, check, observed]);
+    expect(d.requests).toHaveLength(13);
+    expect(d.progress.work?.pending?.kind).toBe("write");
+    expect(d.actions.filter(a => a.kind !== "inspect").map(a => a.kind)).toEqual(["hotkey", "type", "click", "click", "type"]);
+    expect(d.documents.A).toBe(first + "\n" + second);
+    expect(result.receipt?.kind).toBe("paused");
+  });
+
+  it("retains the unresolved write and the provider error if the check fails", async () => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    d.onRequest(() => { throw new Error("unavailable"); }, 13);
+    const result = await d.run([...visualWrite, observed]);
+    expect(result).toMatchObject({ status: "error", summary: "unavailable" });
+    expect(d.progress.paused).toBe("document_check");
+    expect(d.progress.work?.pending?.kind).toBe("write");
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+  });
+
+  it("drops the rest of the check batch before continuing to another item", async () => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    const all = step({ ...materials.args, items: ["A", "B", "C"] });
+    await d.run([all, ...visualWrite.slice(1), [observed, toSource, create, append(second)], toSource]);
+    expect(d.requests).toHaveLength(15);
+    expect(JSON.parse(d.requests[13]!.workContext!)).toMatchObject({ active: "destination", verified: ["A", "B"] });
+    expect(JSON.parse(d.requests[14]!.workContext!).active).toBe("source");
+    expect(d.actions.filter(a => a.kind === "click")).toHaveLength(3);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+  });
+
+  it.each(["limit", "time", "stalled", "unfocused", "empty", "source", "unchanged"])("does not extend turn 12 on %s", async mode => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    d.onRequest(() => {
+      if (mode === "time") d.progress.activeMs = 600_000;
+      if (mode === "unfocused") d.visual.document.bodyFocused = false;
+      if (mode === "empty") d.visual.document.empty = true;
+      if (mode === "source") d.visual.document.ref = "source";
+      if (mode === "unchanged") d.visual.drop = true;
+    }, 12);
+    const plan: (CuaFunctionCall | CuaFunctionCall[])[] = [...visualWrite];
+    if (mode === "stalled") {
+      plan.splice(2, 2, [step({ op: "create" }), create]);
+      plan.splice(10, 0, view);
+    }
+    const result = await d.run([...plan, observed], mode === "limit" ? 12 : undefined);
+    expect(d.requests).toHaveLength(12);
+    expect(d.progress.work?.pending?.kind).toBe("write");
+    expect(result.receipt?.kind).toBe("paused");
+  });
+
+  it("honors a takeover during the visual check without retrying the write", async () => {
+    const d = desktop("visual", undefined, 13);
+    d.progress.work = createDocumentWork(deliverable);
+    d.switchTab("source");
+    const result = await d.run([...visualWrite, observed, append(second)]);
+    expect(result.status).toBe("cancelled_by_user");
+    expect(d.requests).toHaveLength(13);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(d.progress.work.pending?.kind).toBe("write");
   });
 
   it("pauses on an unverified write at turn 12 and never replays it on resume", async () => {

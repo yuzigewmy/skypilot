@@ -9,10 +9,9 @@ type Decision = { action: "finish" | "continue" | "inspect" } |
 
 export function decideContinuation(state: {
   complete: boolean; round: number; limit: number; advanced: boolean; stalls: number;
-  inspecting: boolean; pending: boolean; documentPending: boolean; timeSpent: number;
+  inspecting: boolean; pending: boolean; documentPending: boolean; inspectWrite: boolean; timeSpent: number;
 }): Decision {
   if (state.complete) return { action: "finish" };
-  if (state.documentPending && state.round % reviewInterval === 0) return { action: "pause", reason: "document_check" };
   if (state.round >= state.limit || state.timeSpent >= activeTimeBudget || state.stalls >= 3 ||
       state.inspecting && !state.advanced) {
     if (state.pending) return { action: "pause", reason: "uncertain" };
@@ -21,7 +20,10 @@ export function decideContinuation(state: {
     if (state.timeSpent >= activeTimeBudget) return { action: "pause", reason: "active_time" };
     return { action: "pause", reason: "stalled" };
   }
-  if (state.round % reviewInterval === 0 && !state.advanced) return { action: "inspect" };
+  if (state.round % reviewInterval === 0) {
+    if (state.documentPending) return state.inspectWrite ? { action: "inspect" } : { action: "pause", reason: "document_check" };
+    if (!state.advanced) return { action: "inspect" };
+  }
   return { action: "continue" };
 }
 
