@@ -123,17 +123,24 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
   const intent = request.replace(delegation, "").replace(/^(?:再|先|依次|按顺序|只)?\s*/u, "")
     .replace(/[吗呢嘛]?[。！!.?？]*$/u, "");
   if (documentGuidance.test(intent)) return "guidance";
-  if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|(?:不要|别|不用)(?:帮我)?操作|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(intent)) return "guidance";
+  if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|(?:不要|别|不用)(?:[帮替]我)?(?:实际|做?任何)?操作|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(intent)) return "guidance";
   if (/^(?:我?(?:刚才|刚刚|已经|之前|昨天|不需要|不想)|告诉我|解释|口头回复|\b(?:explain|tell me|i (?:already|just))\b)|(?:点击|打开|输入|提交|保存)(?:了|过)|(?:失败|了|等一下|等等)$/iu.test(intent)) return "guidance";
 
   // Use the positive instruction for routing only. The executor still receives the complete request.
-  const command = intent.split(restriction, 1)[0]!.replace(/[，,。；;\s]*(?:但|先)?$/u, "");
+  let command = intent.split(restriction, 1)[0]!.replace(/[，,。；;\s]*(?:但|先)?$/u, "");
   if (isDocumentRequest(command) || isFieldEntryRequest(text)) return "act";
   if (/^只(?:做|写|整理|保留|处理|要)\s*(?:第|前|后|最后|\d)/u.test(request) && !/[，,。；;]/u.test(command)) return "steer";
   if (text.length < 2 || text.length > 160 || /[\r\n]/.test(text)) return "answer";
   if (/^(?:介绍|总结|概括|分析|翻译|读一下|念一下|讲讲|说说|看看|看一下|推荐|(?:把|将).*(?:解释|翻译|总结|概括)|\b(?:summarize|describe|translate|read aloud|what's on)\b)/iu.test(command)) return "answer";
   if (/圈出|标出|框出|指出来|指给我看|用箭头|\b(?:circle|highlight|annotate|point out)\b/iu.test(command) ||
       /^(?:(?:清空|清除|删除|移除|擦掉)(?:(?:所有|全部|刚才|之前|当前|屏幕上)的?)*(?:批注|标注|标记)|(?:clear|remove) (?:all |the )?annotations?)$/iu.test(command)) return "annotate";
+
+  const continued = command.startsWith("继续") && (delegated || /^(?:请你?|你)继续/u.test(text));
+  if (continued) {
+    if (/[?？]|[吗呢么嘛][，,。；;]/u.test(intent) || intent.split(/[，,。；;]\s*/u).some(part =>
+      /^我(?:自己)?来(?:操作|接手|吧?$)/u.test(part) || isAbortOrCorrectionSpeech(part.replace(/^先/u, "")))) return "guidance";
+    command = command.replace(/^继续[，,\s]*/u, "").replace(delegation, "");
+  }
 
   // Match short spoken verbs only at the start of an instruction with a target.
   if (!/[，,。；;！？!?]|怎样|还是|什么|等一下|等等|了$/u.test(command) &&
@@ -142,7 +149,7 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
   // Require an imperative or a target/location before the verb. A mention in ordinary prose is insufficient.
   if (/^(?:(?:在|往|向|用|从|把|将|对|到|去|按|直接|[左右][上下]角|这个窗口)[^，,。；;]*?[，,]?\s*)?(?:点击|点一下|点开|双击|右键|长按|按住|按下|按一下|打开|启动|关闭|关掉|退出|最小化|最大化|切换|切到|转到|前往|跳转到|访问|进入|搜索(?!结果|引擎)|搜一下|查一下|查找|输入|键入|填入|填写|粘贴|复制|剪切|删除|清空|选中|选择|勾选|下拉|滚动|往下|往上|向下|向上|翻页|刷新|后退|前进|新建|创建|保存|提交|发送|确认|登录|下载|上传|拖拽|拖动|拖到|移到|悬停|改名|重命名|移动|压缩|更新|修改|归类|分类|分组|排序|归档)(?!了|过|的|框|栏|法|失败)/u.test(command) ||
       /^(?:click|double[- ]click|right[- ]click|tap|press|open|launch|close|quit|switch to|go to|navigate to|visit|search|look up|type|enter|fill|paste|copy|delete|clear|select|scroll|refresh|reload|new tab|save|submit|send|drag|hover)\b/iu.test(command)) return "act";
-  if (delegated && /^(?:(?:下|玩|打)[一两三四五六七八九十\d]*(?:盘|局|轮|场)|(?:做完|完成|填完|处理完|整理)(?:这|那|当前|剩下|第|已?选中).+)/u.test(command)) return "act";
+  if ((delegated || continued) && /^(?:(?:下|玩|打)完?[这那]?[一两三四五六七八九十\d]*(?:盘|局|轮|场)|(?:做完|完成|填完|处理完|整理)(?:这|那|当前|剩下|剩余|第|已?选中).+)/u.test(command)) return "act";
   if (delegated && /^(?:处理|弄|搞定|操作)(?:一下)?(?:这个|那个|它)?$/u.test(command)) return "clarify";
   if (classifyTaskInterjection(text) === "steer") return "steer";
   return restriction.test(intent) || /告诉我/u.test(intent) ? "guidance" : "answer";

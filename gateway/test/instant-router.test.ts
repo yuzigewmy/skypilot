@@ -85,6 +85,43 @@ describe("InstantRouter", () => {
     expect(isGuidanceOnly(text)).toBe(false);
   });
 
+  it.each([
+    "请继续下完这盘人机中国象棋，你执下方红棋。每次先看清当前选中状态，已有选中就直接点合法落点，不要重复点选。自己选择走法，通过右边的棋谱核对结果，等电脑应手，轮到红方再走，直到明确胜负或和棋。只点棋盘，不悔棋、不使用提示、不认输、不开新局。",
+    "请继续填写剩余表格，不要点提交", "请继续处理完这批文件，不要修改原件",
+    "请你继续，点击第二项，不要保存", "请继续完成剩余任务，不要发送", "帮我继续整理选中的文件，不要删除原件",
+    "能帮我继续填写剩下的表格吗？", "继续填写剩下的表格，不要点提交",
+    "继续填写剩余表格，提交由我来", "继续填写表格，最后提交我自己来", "继续帮我填完这张表，可以吗？",
+    "请继续填写表格，提交由我来", "请继续填写表格，不要重复操作",
+  ])("keeps explicit continuation requests actionable: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(false);
+    expect(resolveInputDisposition(text)).toBe("act");
+  });
+
+  it.each([
+    ["继续", "steer"], ["接着", "steer"], ["停一下", "stop"], ["请停止操作", "stop"],
+    ["请继续说完这段话", "answer"], ["请继续讲完这个故事，不要操作", "answer"],
+    ["请继续说明填写步骤", "answer"], ["请继续评论这份报告", "answer"],
+    ["继续下完这盘棋真不容易", "answer"], ["继续下这场雨，很烦", "answer"], ["继续处理完这批文件真不容易", "answer"],
+    ["我来继续处理完这批文件", "answer"], ["我自己继续填写剩余表格，不要帮忙", "answer"],
+    ["请不要继续填写剩余表格", "answer"], ["请继续，不要点击提交", "answer"],
+    ["继续处理完这批文件会怎样？", "answer"], ["请继续填写剩余表格吗？", "answer"],
+    ["请继续处理完", "answer"], ["请继续读完这本书", "answer"],
+  ] as const)("keeps non-action continuations on their original route: %s", (text, expected) => {
+    expect(resolveInputDisposition(text)).toBe(expected);
+  });
+
+  it.each([
+    "请继续填写剩余表格，我自己来，不要点击提交", "请继续填写表格吗，不要提交",
+    "请继续填写表格？不要点提交", "请继续打开文件，不要操作",
+    "帮我继续整理选中的文件，我自己来，不要删除", "帮我继续处理完这批文件吗，不要提交",
+    "请继续填写表格，不要替我操作", "请继续填写表格，不要填了，我来接手",
+    "请继续点击提交，别点，我来操作", "请继续介绍刚才的流程，不要打开应用",
+    "请继续填写表格，先别动",
+    "请继续填写表格，不要填了，我自己来吧", "请继续填写表格，不要实际操作", "请继续填写表格，先不要做任何操作",
+  ])("blocks a conflicting tool on a continuation question or takeover: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(true);
+  });
+
   it.each(["只要第三项，不要保存", "只做前三项", "只保留第 1、3 项，不要发送"])(
     "keeps a scope refinement available to the existing task: %s", text => {
       expect(resolveInputDisposition(text)).toBe("steer");
