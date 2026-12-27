@@ -923,9 +923,17 @@ describe("document turn budget", () => {
 
   it("checks the changed target once after a visual write on turn 12", async () => {
     const d = workDesktop("visual");
+    d.progress.goal += "，每项一行";
     d.switchTab("source");
     const result = await d.run([...visualWrite, observed]);
     expect(d.requests).toHaveLength(13);
+    const writing = d.requests[11]!.workContext!;
+    expect(writing).toContain('"text":"\\n本项正文"');
+    expect(JSON.parse(writing).append.rule).toMatch(/type\.text.*每项一行.*上行末.*已在新行.*单独.*回车/);
+    expect(d.requests.filter(r => JSON.parse(r.workContext!).append)).toEqual([d.requests[11]]);
+    expect(d.actions.filter(a => a.kind === "type")).toMatchObject([
+      { text: first, pressEnter: false }, { text: "\n" + second, pressEnter: false },
+    ]);
     expect(d.requests[12]!.promptMetadata).toMatch(/work_step.*observe/);
     expect(d.requests[12]!.functionResults![0]!.screenshot?.dataBase64)
       .toBe(Buffer.from("A/" + first + "\n" + second).toString("base64"));

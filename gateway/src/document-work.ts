@@ -324,6 +324,9 @@ export function workContext(work: DocumentWork, goal: string, observed?: WorkObs
     created: !!destination.ref, scope, current,
     verified: verified.map(v => v.item), pending: pending?.kind,
     active, bodyFocused: observed?.bodyFocused, empty: observed?.empty,
+    append: stage === "document.write" && active === "destination" && observed?.bodyFocused && verified.length && current?.offset === 0
+      ? { rule: "按用户最新要求将分隔符写入 type.text，不能只写在 intent 里。若每项一行且光标在上行末，按例加换行。已在新行则不加，禁止单独按回车。",
+          example: { text: "\n本项正文" } } : undefined,
     next: switchTo ? `先通过界面切回${switchTo}。work_step 不会切换界面。确认新画面后，${next}` : next,
   });
 }
