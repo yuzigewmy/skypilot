@@ -1303,6 +1303,7 @@ function focusedField(tree: string) {
 }
 
 export interface CuaRunOutcome extends Record<string, unknown> {
+  executed?: boolean;
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
   reason?: "post_action_frame_timeout";
   summary: string;

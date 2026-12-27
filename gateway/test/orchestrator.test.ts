@@ -2218,8 +2218,8 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       live.callbacks!.onToolCall!([{ id: "private", name: "run_desktop_automation", args: {
         goal, ...(value !== undefined && { deliverable: value }),
       } }]);
-      expect(operations).toContainEqual({ stage: "live.tool", tool: "run_desktop_automation", turn: 1, status: state });
-      expect(operations).toContainEqual({ stage: "automation.start", source: "live", turn: 1, status: mode, reason: basis });
+      expect(operations).toContainEqual({ stage: "live.tool", tool: "run_desktop_automation", turn: 1, requestId: 1, status: state });
+      expect(operations).toContainEqual({ stage: "automation.start", source: "live", turn: 1, requestId: 1, runId: 1, round: 0, status: mode, reason: basis });
       expect(JSON.stringify(operations)).not.toMatch(/private|会议|纪要|第一项|文档/);
     });
 
@@ -2241,7 +2241,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(called.mock.calls[0]![0].progress?.work).toBeDefined();
       expect(called.mock.calls[0]![0].goal).toBe(request);
       expect(operations).toContainEqual({
-        stage: "automation.start", source: "action_check", turn: 1, status: "document", reason: "request",
+        stage: "automation.start", source: "action_check", turn: 1, requestId: 1, runId: 1, round: 0, status: "document", reason: "request",
       });
       run("late", "写总结");
       expect(called).toHaveBeenCalledTimes(1);
@@ -2363,6 +2363,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         await inspect();
         expect((await oneReceipt()).receipt?.kind).toBe("paused");
         expect(calls.mock.calls[1]![0].promptMetadata).toContain(edit);
+        expect(operations).toContainEqual(expect.objectContaining({ stage: "task.input", status: "steer", requestId: 3, runId: 1 }));
         say("继续");
         say("继续");
         await inspect();
@@ -2371,7 +2372,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(calls.mock.calls[2]![0].goal).toBe(original);
         expect(calls.mock.calls[2]![0].workContext).toContain(deliverable.destination);
         expect(operations.filter(e => "stage" in e && e.stage === "automation.start")).toMatchObject([
-          { status: "document", reason: "deliverable" }, { status: "document", reason: "resume" },
+          { status: "document", reason: "deliverable", runId: 1 }, { status: "document", reason: "resume", runId: 2 },
         ]);
       });
 
@@ -2418,7 +2419,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(called).toHaveBeenCalledTimes(1);
       expect(live.toolResponses.flat().map(r => r.response.status)).toEqual([status, status]);
       expect(live.toolResponses.flat().map(r => r.replayed)).toEqual([undefined, true]);
-      expect(operations).toContainEqual({ stage: "live.replay", turn: 1, tool: "run_desktop_automation", status });
+      expect(operations).toContainEqual({ stage: "live.replay", turn: 1, requestId: 1, tool: "run_desktop_automation", status });
       expect(JSON.stringify(operations)).not.toContain("private");
 
       say("点击第一个结果");
@@ -2467,7 +2468,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(operations).toContainEqual(expect.objectContaining({
         stage: "document.source", turn: 1, target: "other", bodyFocused: false, step: 0,
       }));
-      expect(operations).toContainEqual({ stage: "model.tool", turn: 1, tool: "click" });
+      expect(operations).toContainEqual({ stage: "model.tool", turn: 1, requestId: 1, runId: 1, round: 1, tool: "click" });
       expect(JSON.stringify(operations)).not.toContain(original);
     });
 
@@ -2507,6 +2508,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       say(original);
       expect(progress.goal).toBe(original);
       expect(progress.work?.awaitingInput).toBeFalsy();
+      expect(operations).toContainEqual({ stage: "task.input", status: "transcript", turn: 1, requestId: 1, runId: 1 });
     });
 
     it("keeps a replacement separate from an unfinished document transcript", () => {
@@ -2750,6 +2752,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       ] });
       run("zoom", "放大");
       say("放大");
+      expect(operations).toContainEqual({ stage: "task.input", status: "transcript", turn: 1, requestId: 1, runId: 1 });
       const command = await client.waitFor("command.dispatch");
       client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
       await waitForCondition(() => live.toolResponses.length === 1);
@@ -3805,6 +3808,51 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(cua.requests).toHaveLength(mode === "ok" ? 1 : 0);
       });
 
+    it("reports a paused ordinary task at the requested limit across the tool, card and log", async () => {
+      let round = 0;
+      vi.spyOn(cua, "nextTurn").mockImplementation(async () => hit(50 + 40 * ++round, false));
+      say("按顺序点击列表中的项目，最多执行12步");
+      run("limit", "按顺序点击列表中的项目，最多执行12步", 12);
+      for (let i = 1; i <= 12; i++) {
+        const click = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: click.commandId, status: "ok", actionCompletedAtNtpMs: 2000 + 20 * i });
+        client.send({ ...frame, frameId: i + 1, captureNtpMs: 2010 + 20 * i, jpegBase64: "row" + i });
+      }
+      expect((await oneReceipt()).receipt?.kind).toBe("paused");
+      expect(live.toolResponses.flat()[0]?.response.status).toBe("paused");
+      expect(operations).toContainEqual(expect.objectContaining({
+        stage: "automation.result", status: "paused", step: 12, requestId: 1, runId: 1, round: 12,
+      }));
+    });
+
+    it.each(["error", "blocked_safety", "cancelled_by_user"] as const)("preserves a real %s despite an unexecuted result", async status => {
+      vi.spyOn(CuaRunner.prototype, "run").mockResolvedValue({
+        status, executed: false, summary: "private", stepsExecuted: 0, skippedStaleCount: 0,
+      });
+      say("点击第一个结果");
+      run("job", "点击第一个结果");
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(live.toolResponses.flat()[0]?.response.status).toBe(status);
+      expect(operations).toContainEqual(expect.objectContaining({ stage: "automation.result", status }));
+    });
+
+    it("keeps dispatch identifiers through steering and settles one late Live tool", async () => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+      say("点击第一个结果");
+      live.callbacks!.onInteractionStatus!("IDLE", false);
+      run("late", "点击第一个结果");
+      const click = await client.waitFor("command.dispatch");
+      say("嗯");
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+      await oneReceipt();
+      expect(operations.filter(e => "stage" in e && ["command.dispatch", "command.result", "task.input", "automation.result"].includes(String(e.stage)))).toMatchObject([
+        { stage: "command.dispatch", requestId: 1, runId: 1, round: 1 },
+        { stage: "task.input", requestId: 2, runId: 1, status: "ack" },
+        { stage: "command.result", requestId: 1, runId: 1, round: 1 },
+        { stage: "automation.result", requestId: 1, runId: 1, round: 1 },
+      ]);
+    });
+
     it("records only diagnostic stages for a recovered action, never content", async () => {
       vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
       live.callbacks!.onInterrupted!();
@@ -3861,7 +3909,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         { turn: 1, source: "speech" }, { turn: 2, source: "speech" }, { turn: 3, source: "speech" },
       ]);
       expect(operations.filter(e => "stage" in e && e.stage === "cancel")).toEqual([
-        { stage: "cancel", turn: 3, reason: "pointer" },
+        { stage: "cancel", turn: 3, requestId: 3, reason: "pointer" },
       ]);
     });
 

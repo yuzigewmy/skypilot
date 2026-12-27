@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -90,6 +91,7 @@ interface GatewaySessionModels {
 
 export interface GatewayServerOptions {
   onOperation?: (event: {
+    requestId?: number; runId?: number; round?: number;
     stage: string; turn: number; source?: string; tool?: string; action?: string;
     status?: string; reason?: string; step?: number; target?: string; bodyFocused?: boolean;
   }) => void;
@@ -425,6 +427,7 @@ type LiveTurn = {
   reference?: TurnReference;
   toolFirst: boolean;
   joinedInput?: number;
+  runId?: number;
   repliedInput?: number;
   ended?: boolean;
   browser?: string;
@@ -452,9 +455,14 @@ function documentRoute(request?: string, call?: LiveToolCall) {
   } };
 }
 
+function executionStatus({ status, receipt, executed }: { status: string; receipt?: TaskReceipt; executed?: boolean }) {
+  if (status !== "ok") return status;
+  if (receipt?.kind === "paused") return "paused";
+  return executed === false ? "not_executed" : status;
+}
+
 function desktopToolResponse({ receipt, searchStopped, executed, ...response }: InstantResult & { executed?: boolean }) {
-  if (receipt?.kind === "paused" && response.status === "ok") return { ...response, status: "paused" };
-  return executed === false ? { ...response, status: "not_executed" } : response;
+  return { ...response, status: executionStatus({ status: response.status, receipt, executed }) };
 }
 
 function openReceipt(result: InstantResult): TaskReceipt {
@@ -493,6 +501,8 @@ class GatewaySessionConnection {
   private interimReference?: TurnReference;
   private interimAborted = false;
   private inputTurn = 0;
+  private runSequence = 0;
+  private readonly executionContext = new AsyncLocalStorage<{ requestId: number; runId: number; round: number }>();
   private speechPending = false;
   private pendingAnswer?: { text: string; late?: boolean };
   private takeoverTurn?: number;
@@ -551,7 +561,8 @@ class GatewaySessionConnection {
     this.execution = params.execution && { ...params.execution };
     this.ws = params.ws;
     this.managed = params.managed;
-    this.onOperation = params.onOperation;
+    const record = params.onOperation;
+    this.onOperation = record && (event => record({ requestId: event.turn, ...event }));
     this.taskStore = params.taskStore;
     this.createCuaAdapter = params.cuaFactory;
     this.requireGeminiApiKey = params.requireGeminiApiKey;
@@ -978,6 +989,8 @@ class GatewaySessionConnection {
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
     const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
     const finish = this.beginAutomation(turn.goal);
+    const run = { requestId: inputTurn, runId: ++this.runSequence, round: 0 };
+    turn.runId = run.runId;
     let receipt: TaskReceipt | undefined;
     const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
     if (source === "action_check" && !turn.result) route = documentRoute(params.goal);
@@ -988,15 +1001,18 @@ class GatewaySessionConnection {
       turn.joinedInput = inputTurn;
     }
     this.onOperation?.({
-      stage: "automation.start", turn: inputTurn, source, status: progress.work ? "document" : "ordinary",
+      stage: "automation.start", turn: inputTurn, ...run, source, status: progress.work ? "document" : "ordinary",
       reason: route?.basis ?? (turn.result ? "resume" : "none"),
     });
     const reference = this.currentReference();
-    const execution = this.ensureCuaRunner().runner.run({
-      onModelRequest: () => this.onOperation?.({ stage: "model.request", turn: inputTurn }),
-      onOperation: this.onOperation && (event => this.onOperation?.({ ...event, turn: inputTurn })),
+    const execution = this.executionContext.run(run, () => this.ensureCuaRunner().runner.run({
+      onModelRequest: () => {
+        run.round++;
+        this.onOperation?.({ stage: "model.request", turn: inputTurn, ...run });
+      },
+      onOperation: this.onOperation && (event => this.onOperation?.({ ...event, turn: inputTurn, ...run })),
       ...params, progress, referenceIsCurrent: () => this.currentReference() === reference,
-    }, timing);
+    }, timing));
     const taskPromise = progress.work ? execution.then((outcome): CuaRunOutcome => {
       if (progress.paused !== "takeover") return outcome;
       const receipt = outcome.receipt ?? { kind: "paused", text: "已暂停" };
@@ -1005,10 +1021,9 @@ class GatewaySessionConnection {
     turn.result = this.activeAutomationPromise = taskPromise;
     try {
       const outcome = await taskPromise;
-      const documentPaused = progress.work && outcome.status === "ok" && outcome.receipt?.kind === "paused";
+      const status = executionStatus(outcome);
       this.onOperation?.({
-        stage: "automation.result", turn: inputTurn, step: outcome.stepsExecuted,
-        status: documentPaused ? "paused" : outcome.executed === false ? "not_executed" : outcome.status, reason: outcome.reason,
+        stage: "automation.result", turn: inputTurn, ...run, step: outcome.stepsExecuted, status, reason: outcome.reason,
       });
       if (this.liveTurn === turn && !params.signal?.aborted) {
         receipt = desktopReceipt(outcome, progress);
@@ -1025,7 +1040,7 @@ class GatewaySessionConnection {
         }
       }
       this.pushTrace({
-        kind: "automation.result", callId, status: outcome.status,
+        kind: "automation.result", callId, status,
         stepsExecuted: outcome.stepsExecuted, skippedStaleCount: outcome.skippedStaleCount,
         reason: outcome.reason,
       });
@@ -1221,7 +1236,7 @@ class GatewaySessionConnection {
         if (work) this.pendingContinuationSteering = undefined;
         if (input === "steer") turn.progress!.steering = text;
         turn.joinedInput = this.inputTurn;
-        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, status: input });
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId, status: input });
         return true;
       }
     }
@@ -1231,7 +1246,7 @@ class GatewaySessionConnection {
       if (resume && turn?.result) {
         if (turn.progress?.work) this.pendingContinuationSteering = undefined;
         turn.joinedInput = this.inputTurn;
-        this.onOperation?.({ stage: "task.input", turn: this.inputTurn,
+        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId,
           status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
       }
       if (turn?.progress?.paused === "uncertain") {
@@ -1911,7 +1926,11 @@ class GatewaySessionConnection {
             if (role === "user") {
               if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
               else if (!this.speechInvalidated || (!completedWithoutTools && this.inspectedTurn !== this.inputTurn) || isAbortOrCorrectionSpeech(text)) {
+                const pending = this.liveTurn?.toolFirst ? this.liveTurn : undefined;
                 this.handleLiveTranscript(text, afterDesktopTool);
+                if (pending?.runId && pending === this.liveTurn && !pending.toolFirst) {
+                  this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: pending.runId, status: "transcript" });
+                }
                 if (this.pendingAnswer?.late) this.finishLiveAnswer();
                 if (completedWithoutTools) this.checkMissedRequest(true);
               }
@@ -2435,6 +2454,7 @@ class GatewaySessionConnection {
     // Native cancellation also releases held input. Drop only a speculative read's local waiter.
     const discardLocal = params.discardLocal && params.action.kind === "inspect" && params.action.localOnly;
     const turn = this.inputTurn;
+    const run = { ...this.executionContext.getStore() };
     const result = await new Promise<CommandResultEnvelope>((resolve) => {
       const cleanupAbort = (): void => {
         params.signal?.removeEventListener("abort", onAbort);
@@ -2523,7 +2543,7 @@ class GatewaySessionConnection {
       });
 
       params.signal?.addEventListener("abort", onAbort, { once: true });
-      this.onOperation?.({ stage: "command.dispatch", turn, action: params.action.kind });
+      this.onOperation?.({ stage: "command.dispatch", turn, ...run, action: params.action.kind });
       params.onDispatched?.(commandId);
 
       this.sendEnvelope({
@@ -2540,7 +2560,7 @@ class GatewaySessionConnection {
         action: params.action,
       });
     });
-    this.onOperation?.({ stage: "command.result", turn, action: params.action.kind, status: result.status });
+    this.onOperation?.({ stage: "command.result", turn, ...run, action: params.action.kind, status: result.status });
     if (reference && this.currentReference() !== reference) return { type: "command.result", commandId, status: "skipped_stale" };
     return result;
   }
