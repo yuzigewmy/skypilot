@@ -1267,6 +1267,40 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       },
     );
 
+    it.each(["require_confirmation", "allow", "block"])("does not ask for a second decision on managed actions (%s)", async decision => {
+      const live = new MockLiveAdapter();
+      const cua = new ScriptedCuaAdapter([() => ({
+        interactionId: "reply", calls: [{ id: "click", name: "click", args: {
+          x: 120, y: 250, intent: decision === "allow" ? "Send message" : "点击按钮",
+          safety_decision: { decision }, done: true,
+        } }],
+      })]);
+      gateway = createGatewayServer({ ...options, dbPath: ":memory:", liveFactory: () => live, cuaFactory: () => cua });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        client.send({ type: "media.frame", frameId: 1, captureNtpMs: 2000, displayGeneration: 1,
+          widthPx: 1440, heightPx: 900, jpegBase64: "before", frontmostBundleId: "test.app" });
+        await waitForCondition(() => live.videoFrames.length === 1);
+        live.callbacks!.onToolCall!([{ id: "run", name: "run_desktop_automation", args: { goal: "点击按钮" } }]);
+        const initial = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: initial.commandId, status: "ok", axSnapshot: 'TREE:\nAXWindow "Test"' });
+        if (decision === "block") {
+          await waitForCondition(() => live.toolResponses.length === 1);
+          expect(live.toolResponses[0]![0]!.response.status).toBe("blocked_safety");
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        } else {
+          const action = await client.waitFor("command.dispatch");
+          expect(action.action.kind).toBe("click");
+          expect(action.userConfirmed).toBeUndefined();
+          client.send({ type: "command.result", commandId: action.commandId, status: "ok" });
+        }
+      } finally {
+        await client.close();
+      }
+    });
+
     it.each(["speech", "text", "pending ASR"])("retires a late Qwen tool when typed input takes a local shortcut (%s)", async mode => {
       const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
       const receive = (type: string, fields = {}) => socket.emit("message", Buffer.from(JSON.stringify({ type, ...fields })));

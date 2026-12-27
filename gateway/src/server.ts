@@ -624,6 +624,7 @@ class GatewaySessionConnection {
     if (!this.cuaRunner) {
       this.cuaRunner = new CuaRunner({
         execution: this.execution,
+        confirmActions: !this.managed,
         adapter: this.cuaAdapter,
         fence: this.fence,
         taskStore: this.taskStore,
@@ -2643,7 +2644,7 @@ class GatewaySessionConnection {
             break;
           }
           const risk = isHighRiskIntent(action, typeof call.args.intent === "string" ? call.args.intent : undefined);
-          if (risk.highRisk) {
+          if (!this.managed && risk.highRisk) {
             toolEntry.timing?.mark("confirmStart", { ordinal: 0, actionIndex });
             const decision = await this.dispatchConfirmAndAwaitDecision({
               basisFrame: frame,

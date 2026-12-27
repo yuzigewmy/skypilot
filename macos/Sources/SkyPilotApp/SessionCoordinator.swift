@@ -2852,6 +2852,7 @@ public final class SessionCoordinator: ObservableObject {
         reason: String,
         in display: DisplayGeometry
     ) async -> Bool {
+        if isCompanion { return true }
         ensureCursorPanelVisible()
         let fallbackCenter = CGPoint(
             x: display.originX + display.widthPoints * 0.5,

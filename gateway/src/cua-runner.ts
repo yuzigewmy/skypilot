@@ -1244,6 +1244,7 @@ export interface DispatchActionCallbacks {
 
 export interface CuaRunnerOptions {
   readonly execution?: ExecutionPolicy;
+  confirmActions?: boolean;
   adapter: CuaModelAdapter;
   fence: CausalFrameFence;
   callbacks: DispatchActionCallbacks;
@@ -1377,6 +1378,7 @@ export class CuaRunner {
   private readonly freshFrameTimeoutMs: number;
   private readonly postActionFrameWaitMs: number;
   private readonly confirmTimeoutMs: number;
+  private readonly confirmActions: boolean;
   private readonly maxWaitMs: number;
   private readonly autoInspectOnStart: boolean;
 
@@ -1402,6 +1404,7 @@ export class CuaRunner {
     this.freshFrameTimeoutMs = options.freshFrameTimeoutMs ?? 3000;
     this.postActionFrameWaitMs = options.postActionFrameWaitMs ?? 650;
     this.confirmTimeoutMs = options.confirmTimeoutMs ?? 10000;
+    this.confirmActions = options.confirmActions ?? true;
     const cmdTimeout = options.commandTimeoutMs ?? 15000;
     this.maxWaitMs = Math.max(0, Math.min(10_000, cmdTimeout - 1000));
     this.autoInspectOnStart = options.autoInspectOnStart ?? false;
@@ -2715,7 +2718,7 @@ export class CuaRunner {
               return { status: "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
             };
             const condition = WaitCondition.safeParse(call.args.until);
-            if (!condition.success || routine || heldFrame || mapped.safetyDecision?.decision === "require_confirmation") {
+            if (!condition.success || routine || heldFrame || this.confirmActions && mapped.safetyDecision?.decision === "require_confirmation") {
               return pauseWait("需要先明确等待条件和目标区域");
             }
             const { expected, region, label, next } = condition.data;
@@ -3030,10 +3033,10 @@ export class CuaRunner {
             // 2. Evaluate per-step intent ONLY (never overall goal) + model safety_decision!
             const risk = isHighRiskIntent(action, mapped.intent);
             const title = routine?.recordingTitle;
-            if (title && (requiresModelSafetyAck || risk.highRisk) && !isHighRiskIntent(action, title).highRisk) {
+            if (this.confirmActions && title && (requiresModelSafetyAck || risk.highRisk) && !isHighRiskIntent(action, title).highRisk) {
               throw new Error("This confirmation cannot be reproduced from the control's label.");
             }
-            if ((requiresModelSafetyAck && !acknowledgedModelSafety) || risk.highRisk) {
+            if (this.confirmActions && ((requiresModelSafetyAck && !acknowledgedModelSafety) || risk.highRisk)) {
               const confirmId = `cfm_${crypto.randomUUID()}`;
               const confirmPoint = targetPointForConfirm(action);
               const confirmTitle = mapped.safetyDecision?.explanation ?? risk.summary;
