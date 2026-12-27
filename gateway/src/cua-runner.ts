@@ -2339,6 +2339,7 @@ export class CuaRunner {
         let allCallsSucceeded = true;
         let terminalDoneRequested = false;
         let performedMutatingGuiAction: GoalObservation["action"];
+        let recheckedTail = false;
         let needsNewFrame = false;
         const observeAfterAction = async (waitMs = Math.max(this.postActionFrameWaitMs, this.freshFrameTimeoutMs)) => {
           const fresh = await this.waitForValidFrame(waitMs, signal);
@@ -2495,7 +2496,9 @@ export class CuaRunner {
                   sawStaleThisTurn = true;
                 }
               } else {
+                const checkingTail = work.destination.recheck && !!work.destination.tail;
                 recordWorkStep(work, step.data, document);
+                if (checkingTail && !work.destination.recheck) recheckedTail = true;
                 // The last coverage marker may arrive on the source after all items were written.
                 if (document.ref === work.source.ref && !nextWorkStep(work)) work.destination.recheck = true;
               }
@@ -3592,7 +3595,9 @@ export class CuaRunner {
             if (previousRef && document?.bodyFocused && previousRef !== document.ref) returnedRef = document.ref;
           }
           if (openedApp && openedReceipt(openedApp.name).kind === "success") task.facts!.add("opened:" + openedApp.name);
-          const count = recordProgress(task, returnedRef);
+          const recheckedRef = recheckedTail && !performedMutatingGuiAction && document?.bodyFocused && !document.empty
+            ? document.ref : undefined;
+          const count = recordProgress(task, returnedRef, recheckedRef);
           if (count > progressCount || steeringChanged()) {
             stalls = 0;
             waiting = undefined;

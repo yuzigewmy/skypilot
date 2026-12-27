@@ -28,7 +28,7 @@ export function decideContinuation(state: {
 }
 
 // Keep identities, not screenshots or the steps the model intends to perform.
-export function recordProgress(task: DesktopTaskProgress, returnedRef?: string): number {
+export function recordProgress(task: DesktopTaskProgress, returnedRef?: string, recheckedRef?: string): number {
   const seen = task.facts ??= new Set<string>();
   const work = task.work;
   if (work) {
@@ -43,10 +43,11 @@ export function recordProgress(task: DesktopTaskProgress, returnedRef?: string):
       seen.add("target:" + destination.ref);
       const write = "write:" + destination.ref + ":";
       for (const item of verified) seen.add(write + item.item);
-      if (returnedRef && !work.pending && !work.awaitingInput && !scope.reselect) {
+      if ((returnedRef || recheckedRef) && !work.pending && !work.awaitingInput && !scope.reselect) {
         const needed = current && !current.missing && !current.revise ? destination : source;
         const item = current?.item ?? (scope.selectedIds ?? scope.items).find(id => !seen.has(write + id));
         if (item && returnedRef === needed.ref) seen.add("return:" + returnedRef + ":" + item);
+        if (needed === destination && recheckedRef === destination.ref) seen.add("recheck:" + recheckedRef + ":" + item);
       }
     }
   }

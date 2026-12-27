@@ -7,6 +7,8 @@ import type { DesktopAction } from "../src/protocol.js";
 const goal = "打开会议记录，新建一份文档，写入两条行动项";
 const first = "林青周三前交初稿。";
 const second = "许宁复核，日期未定。";
+const compact = "记录本：采购数量12本，小计金额96元。";
+const spaced = "记录本：采购数量 12 本，小计金额 96 元。";
 const notes = "决议 A：林青负责初稿，周三截止。决议 B：许宁复核，尚未定日期。";
 const unrelated = "原有周报";
 const open = { id: "open", name: "double_click", args: { x: 200, y: 300 } };
@@ -705,8 +707,6 @@ describe("verified document delivery", () => {
     expect(context.next).not.toContain(first);
   });
 
-  const compact = "记录本：采购数量12本，小计金额96元。";
-  const spaced = "记录本：采购数量 12 本，小计金额 96 元。";
   it.each([[compact, spaced], [spaced, compact]] as const)(
     "distinguishes automatic spacing from actual spaces without revealing the expected text (%s)", async (text, wrong) => {
       const d = workDesktop("visual");
@@ -867,12 +867,59 @@ describe("document turn budget", () => {
     expect(d.progress.paused).toBe("stalled");
   });
 
-  const visualWrite = [
-    materials, readItem("A", first), step({ op: "create" }), create, step({ op: "observe", blank: true }),
-    append(first), step({ op: "observe", item: "A", visibleText: first }),
-    toSource, readItem("B", second), toTarget, step({ op: "observe", visibleEnd: first }), append("\n" + second),
+  const beforeTail = (text: string) => [
+    materials, readItem("A", text), step({ op: "create" }), create, step({ op: "observe", blank: true }),
+    append(text), step({ op: "observe", item: "A", visibleText: text }), toSource, readItem("B", second), toTarget,
   ];
+  const visualWrite = [...beforeTail(first), step({ op: "observe", visibleEnd: first }), append("\n" + second)];
   const observed = step({ op: "observe", item: "B", visibleText: second });
+  const blockedOnTail = [...beforeTail(compact), step({ op: "observe", visibleEnd: spaced }), append("错误写入")];
+  const recheck = step({ op: "observe", visibleEnd: compact });
+
+  it("continues after correcting the tail on turn 13 following a rejected write", async () => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    const result = await d.run([...blockedOnTail, recheck, append("\n" + second), observed]);
+    expect(d.requests).toHaveLength(15);
+    expect(d.documents.A).toBe(compact + "\n" + second);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect([...d.progress.facts!].join("\n")).not.toContain(compact);
+    expect(result.receipt?.kind).toBe("success");
+  });
+
+  it("stalls after switching away and rechecking the same tail for the same item again", async () => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    await d.run([...blockedOnTail, recheck, toSource, toTarget, recheck, append(second)]);
+    expect(d.requests).toHaveLength(16);
+    expect(d.progress.paused).toBe("stalled");
+    expect(d.expectedRefs).toEqual(["A"]);
+  });
+
+  it("does not count reconfirming a blank target as a verified tail", async () => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    const blank = step({ op: "observe", blank: true });
+    await d.run([...start, blank, toSource, toTarget, view, view, blank, append(first)]);
+    expect(d.requests).toHaveLength(10);
+    expect(d.progress.paused).toBe("stalled");
+    expect(d.expectedRefs).toEqual([]);
+  });
+
+  it.each(["wrong", "unfocused", "empty", "source", "limit"])("stops at the tail recheck on %s", async mode => {
+    const d = workDesktop("visual");
+    d.switchTab("source");
+    d.onRequest(() => {
+      if (mode === "unfocused") d.visual.document.bodyFocused = false;
+      if (mode === "empty") d.visual.document.empty = true;
+      if (mode === "source") d.visual.document.ref = "source";
+    }, 13);
+    const check = mode === "wrong" ? step({ op: "observe", visibleEnd: spaced }) : recheck;
+    await d.run([...blockedOnTail, check, append(second)], mode === "limit" ? 13 : undefined);
+    expect(d.requests).toHaveLength(13);
+    expect(d.progress.paused).toBe(mode === "limit" ? "step_limit" : "stalled");
+    expect(d.expectedRefs).toEqual(["A"]);
+  });
 
   it("checks the changed target once after a visual write on turn 12", async () => {
     const d = workDesktop("visual");
@@ -936,8 +983,8 @@ describe("document turn budget", () => {
     }, 12);
     const plan: (CuaFunctionCall | CuaFunctionCall[])[] = [...visualWrite];
     if (mode === "stalled") {
-      plan.splice(2, 2, [step({ op: "create" }), create]);
-      plan.splice(10, 0, view);
+      plan.splice(0, 4, [materials, readItem("A", first)], [step({ op: "create" }), create]);
+      plan.splice(9, 0, view, view);
     }
     const result = await d.run([...plan, observed], mode === "limit" ? 12 : undefined);
     expect(d.requests).toHaveLength(12);
