@@ -604,7 +604,7 @@ it.each(["sent", "unrelated", "other window", "same batch", "opponent", "navigat
     d.show(11);
     await tick(8);
     if (d.turns[1]) {
-      expect(progress.pendingEffect?.commandId).toBe("command-1");
+      expect(progress.pendingEffect?.commandId).toBe(navigation ? undefined : "command-1");
       d.turns[1].resolve(reply(call("goal_step", { evidence: label, complete: false }), click(400, false)));
       d.show(12);
       await tick(8);

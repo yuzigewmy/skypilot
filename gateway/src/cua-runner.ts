@@ -532,6 +532,7 @@ const typeArguments = z.object({
   x: z.union([NormalizedCoordinateSchema, pointPair]).optional(),
   y: NormalizedCoordinateSchema.optional(),
   point: z.union([NormalizedPointSchema, pointPair]).optional(),
+  expected_result: z.string().optional(),
   press_enter: z.boolean().optional(),
   pressEnter: z.boolean().optional(),
   clear_before_typing: z.boolean().optional(),
@@ -1324,6 +1325,16 @@ function navigationChanged(before: string, after: string, visited: Set<string>):
   const changed = current.some(state => !visited.has(state));
   for (const state of current) visited.add(state);
   return changed;
+}
+
+function isSearchNavigation(action: DesktopAction, intent = "", tree?: string): boolean {
+  if (!pressesEnter(action) && action.kind !== "click" && action.kind !== "double_click") return false;
+  if (/发送|回复|提交(?:表单|订单)|支付|删除|发布|\b(?:send|reply|pay|delete|publish)\b/iu.test(intent)) return false;
+  const search = /搜索|检索|查询|\b(?:search|query)\b/iu;
+  if (!pressesEnter(action)) return search.test(intent);
+  const field = focusedField(tree ?? "")?.identity ?? "";
+  return field.startsWith("AXSearchField") || /^(?:AXTextField|AXComboBox)/.test(field) && search.test(field) ||
+    !field.startsWith("AXTextArea") && search.test(intent);
 }
 
 export interface CuaRunOutcome extends Record<string, unknown> {
@@ -2882,6 +2893,7 @@ export class CuaRunner {
           }
 
           const firstAction = mapped.actions[0];
+          const search = firstAction && isSearchNavigation(firstAction, mapped.intent, lastAXText);
           if (firstAction && (firstAction.kind === "click" || firstAction.kind === "double_click" ||
               firstAction.kind === "hotkey" || firstAction.kind === "hold") && forbidsSubmission(currentGoal())) {
             const point = "point" in firstAction && firstAction.point;
@@ -2889,20 +2901,27 @@ export class CuaRunner {
               /^(?:AXButton|AXMenuItem|AXLink)$/.test(role) && point.x >= bounds.x1 && point.x <= bounds.x2 &&
               point.y >= bounds.y1 && point.y <= bounds.y2)?.title ?? lastAXText?.split("\n").find(row =>
               /AX(?:Button|MenuItem|Link) /.test(row) && row.includes(`@(${point.x},${point.y})`)));
-            if (/发送|提交|发布|发出去|\b(?:send|submit|publish)\b/iu.test([mapped.intent, button, call.args.expected_result].join(" "))) {
+            if (/发送|提交|发布|发出去|\b(?:send|submit|publish)\b/iu.test(search ? String(button) : [mapped.intent, button, call.args.expected_result].join(" "))) {
               skipped("user_restriction");
               functionResults.push({ callId: call.id, name: call.name,
                 result: { status: "skipped", detail: "The user explicitly prohibited submission. Leave the draft unsent." } });
               continue;
             }
           }
-          if (firstAction && pressesEnter(firstAction) && isFillWithoutEnter(task?.goal ?? params.goal)) {
+          if (firstAction && pressesEnter(firstAction) && isFillWithoutEnter(task?.goal ?? params.goal, search)) {
             if (firstAction.kind === "type") firstAction.pressEnter = false;
             else {
               terminalDoneRequested = mapped.isTerminalDone === true;
               functionResults.push({ callId: call.id, name: call.name,
                 result: { status: "skipped", detail: "Not executed because the user requested no Enter." } });
               continue;
+            }
+          }
+          if (search && firstAction?.kind === "type" && firstAction.pressEnter && previousEdit?.text === firstAction.text &&
+              !firstAction.point && observedAX && lastAXText) {
+            const field = focusedField(lastAXText);
+            if (field?.identity && field.identity === previousEdit.field && field.value === firstAction.text) {
+              mapped.actions[0] = { kind: "hotkey", keys: ["Return"] };
             }
           }
           const requiresModelSafetyAck =
@@ -3178,8 +3197,10 @@ export class CuaRunner {
             const addressed = /(?:向|给)([^，,。；;\s]{1,24}?)发送/u;
             const recipient = task && !work && (action.kind === "click" || pressesEnter(action))
               ? addressed.exec(mapped.intent ?? task.goal)?.[1] : undefined;
-            const expected = task && !work ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
-            const submitting = userConfirmedCall || pressesEnter(action) || !!expected;
+            const enter = pressesEnter(action);
+            const expected = task && !work && !search && (action.kind !== "type" || enter)
+              ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
+            const submitting = userConfirmedCall || !!expected || enter && !search;
             // A selection or hover in this batch may already have produced the expected result.
             if (submitting && task?.target?.lineageId && tracking() && beforeAX?.startsWith("TREE:") &&
                 (mutationCount || turnAXRevision !== this.ax.currentRevision)) {
