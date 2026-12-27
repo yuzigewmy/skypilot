@@ -34,15 +34,22 @@ export function isFieldEntryRequest(raw: string): boolean {
     /^(?:please )?(?:type|enter) [\w\p{L}][\w\p{L} .-]* (?:in|into) (?:the )?[\w\p{L} .-]*(?:field|text box|search box|search bar|address bar)[.!]?$/iu.test(text);
 }
 
-export function isFillWithoutEnter(text: string): boolean {
-  return /输入|键入|填|粘贴|\b(?:type|enter|fill|paste)\s+/iu.test(text) &&
-    /(?:(?:别|不要|不用|先不)\s*(?:按下?|敲)?\s*(?:回车|提交|发送|enter|return)(?:键)?|\b(?:do not|don['’]?t|without)\s+(?:(?:press(?:ing)?|hit(?:ting)?)\s+(?:enter|return)|submit(?:ting)?|send(?:ing)?))(?=$|[\s，,。.!！；;])/iu.test(text);
+const quotedText = /[“「"][^”」"]*[”」"]/gu;
+
+export function forbidsSubmission(text: string): boolean {
+  const instruction = text.replace(/(点击?|按下?)\s*[“「"](提交|发送|发布)[”」"]/gu, "$1$2").replace(quotedText, "内容");
+  return /(?:别|不要|不用|不|禁止|无需|勿)\s*(?:点击?|按下?)?\s*(?:提交|发送|发出去|发布|发(?=$|[\s，,。.!！；;]))|\b(?:do not|don['’]?t|without|never)\s+(?:submit(?:ting)?|send(?:ing)?|publish(?:ing)?)\b/iu.test(instruction);
+}
+
+export function isFillWithoutEnter(text: string, search = false): boolean {
+  return !search && forbidsSubmission(text) ||
+    /(?:(?:别|不要|不用|不|禁止|无需|勿)\s*(?:按下?|敲)?\s*(?:回车|enter|return)(?:键)?|\b(?:do not|don['’]?t|without)\s+(?:press(?:ing)?|hit(?:ting)?)\s+(?:enter|return))(?=$|[\s，,。.!！；;]|发送|提交)/iu.test(text.replace(quotedText, "内容"));
 }
 
 export const correction = /^(?:(?:不对|不是这个|改成|换一?个|wrong one)\s*[，,。！!\s]+\S|算了[，,。！!\s]+(?:换成|改成)\s*(\S.*))/iu;
 
 export function isAbortOrCorrectionSpeech(raw: string): boolean {
-  const text = raw.trim();
+  const text = raw.trim().replace(quotedText, "内容");
   if (!text) return false;
   return /^(?:停|停下|(?:请)?停止(?:当前)?(?:操作|任务)?|停一?下|别动|别点|别操作|不要了?|不对|不是这个|算了|取消|等一?下|等等|慢着|重来|换一?个|改成)(?:[，,。！!\s]|$)/u.test(text) ||
     /(?:先别点|不要点了|点错了|停一?下|马上停止)/u.test(text) ||
@@ -115,7 +122,7 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
   if (isAbortOrCorrectionSpeech(text)) return correction.test(text) ? "steer" : "stop";
   if (isBareContinuation(text)) return "steer";
 
-  const unquoted = text.replace(/[“「"][^”」"]*[”」"]/gu, "内容");
+  const unquoted = text.replace(quotedText, "内容");
   const replacement = unquoted.split(inlineCorrection).at(-1)!;
   if (replacement !== unquoted) return classifyInput(replacement) === "act" ? "act" : "guidance";
   const request = unquoted
@@ -129,7 +136,8 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
   const intent = (delegated || text.startsWith("请")) && /^(?:把|将).+了$/u.test(phrase)
     ? phrase.slice(0, -1).replace(/关$/u, "关闭") : phrase.replace(/[吗呢嘛]$/u, "");
   // A later clause can withdraw the whole request before we route its positive part.
-  if (intent.split(/[，,。；;！!]\s*/u).some(part =>
+  if (/^(?:点击|点一下|双击|点第).+(?:别|不要)点$/u.test(intent) ||
+      /(?:别|不要)点了?\s*我(?:自己)?来(?:操作|接手|吧)?$/u.test(intent) || intent.split(/[，,。；;！!]\s*/u).some(part =>
     /^我(?:自己)?来(?:操作|接手|吧?$)/u.test(part) || isAbortOrCorrectionSpeech(part.replace(/^先/u, "")))) return "guidance";
   if (documentGuidance.test(intent) || /(?:不要|别|不用)(?:[帮替]我)?(?:实际|做?任何)?操作/u.test(intent)) return "guidance";
   // A question can be the search text or the follow-up to an explicit action.

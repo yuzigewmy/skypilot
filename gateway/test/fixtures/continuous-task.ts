@@ -1,7 +1,7 @@
 import { CuaRunner, type CuaFunctionCall, type CuaTurnRequest, type DesktopTaskProgress,
   type DispatchActionCallbacks } from "../../src/cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "../../src/frame-fence.js";
-import type { CommandResultEnvelope, NormalizedPoint } from "../../src/protocol.js";
+import type { AXControl, CommandResultEnvelope, NormalizedPoint } from "../../src/protocol.js";
 
 type Command = Parameters<DispatchActionCallbacks["dispatchAndAwaitResult"]>[0];
 type Screen = { app: string; window: string; labels: string[] };
@@ -19,6 +19,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
   decide: (screen: T, request: CuaTurnRequest) => CuaFunctionCall[];
   apply: (action: Command["action"], id: string) => void | "error" | Promise<void>;
   tree?: () => string;
+  controls?: AXControl[];
   document?: (id?: string) => CommandResultEnvelope["document"];
 }) {
   const fence = new CausalFrameFence();
@@ -50,7 +51,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
           const { app, window, labels } = desktop.view();
           return { ...result, axSnapshot: desktop.tree?.() ?? "TREE:\n" + labels.map(s => 'AXStaticText "' + s + '" @(500,500)').join("\n"),
             axControls: { frameId: basisFrame.frameId, displayGeneration: 1, activeDisplayId: 1,
-              bundleId: app, lineageId: window, controls: [] } };
+              bundleId: app, lineageId: window, controls: desktop.controls ?? [] } };
         }
         actions.push(command);
         onDispatched?.(commandId);

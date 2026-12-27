@@ -4,11 +4,13 @@ import {
   classifyTaskInterjection,
   extractCompletedLeadingClause,
   extractTargetLabelHint,
+  forbidsSubmission,
   isAbortOrCorrectionSpeech,
   isContinuationSpeech,
   isDesktopActionRequest,
   isDocumentRequest,
   isFieldEntryRequest,
+  isFillWithoutEnter,
   isGuidanceOnly,
   resolveInputDisposition,
 } from "../src/instant-router.js";
@@ -36,6 +38,7 @@ describe("InstantRouter", () => {
 
   it.each([
     "点击提交，别点，我来操作", "点击第一个结果，算了，取消", "点击第一个结果，算了，别动",
+    "点击提交别点我来操作", "点击提交 别点 我自己来", "点击提交别点了我来接手", "点击提交别点",
     "点击第一个结果，停", "点击第一个结果，我自己来，不要点击", "打开地图，先别动",
   ])("blocks both the early action and any tool or fallback after withdrawal: %s", text => {
     expect(isGuidanceOnly(text)).toBe(true);
@@ -43,6 +46,26 @@ describe("InstantRouter", () => {
     expect(extractCompletedLeadingClause(text)).toBeUndefined();
     expect(extractTargetLabelHint(text)).toBeUndefined();
   });
+
+  it.each(["别发", "先别发", "不要发", "不发送", "不要点“发送”", "别按「提交」"])(
+    "keeps a draft unsent without blocking the preceding search: %s", restriction => {
+      const text = "搜索好友，在聊天框输入到家了，" + restriction;
+      expect(forbidsSubmission(text)).toBe(true);
+      expect(isFillWithoutEnter(text)).toBe(true);
+      expect(isFillWithoutEnter(text, true)).toBe(false);
+    });
+
+  it.each(["搜索好友，不要回车", "搜索上海，别按回车键", "搜索好友，不要按回车发送", "Find them without pressing Enter"])(
+    "still honors an explicit no-Enter request during search: %s", text => {
+      expect(isFillWithoutEnter(text, true)).toBe(true);
+    });
+
+  it.each(["输入“先别点我来操作”", "搜索“先别发”", "输入「不要按回车」", "搜索不要发票的原因", "搜索如何区分不同发票", "搜索离别点"])(
+    "keeps quoted or unrelated text out of action restrictions: %s", text => {
+      expect(isDesktopActionRequest(text)).toBe(true);
+      expect(forbidsSubmission(text)).toBe(false);
+      expect(isFillWithoutEnter(text)).toBe(false);
+    });
 
   it.each([
     "打开地图，不对，打开微信", "点击第一个，不对，点击第二个", "点击第一项，不是这个，点击第二项",

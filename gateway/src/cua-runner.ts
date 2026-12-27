@@ -18,7 +18,7 @@ import { observePostAction, sameTaskSurface, waitForTaskChange, type Observation
 import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
-import { browserForBundleId, isDesktopActionRequest, isFillWithoutEnter } from "./instant-router.js";
+import { browserForBundleId, forbidsSubmission, isDesktopActionRequest, isFillWithoutEnter } from "./instant-router.js";
 import {
   canonicalApplicationName, findSpotlightApplications, isMissingApplication, launchMacApplication, launchMacUrl, launchSpotlightApplication,
   localizedApplications, resolveMacOpen, spotlightApplication, supportsAuthorizeOpen,
@@ -2863,6 +2863,20 @@ export class CuaRunner {
           }
 
           const firstAction = mapped.actions[0];
+          if (firstAction && (firstAction.kind === "click" || firstAction.kind === "double_click" ||
+              firstAction.kind === "hotkey" || firstAction.kind === "hold") && forbidsSubmission(currentGoal())) {
+            const point = "point" in firstAction && firstAction.point;
+            const button = point && (this.ax.current(basisFrame)?.controls.find(({ role, bounds }) =>
+              /^(?:AXButton|AXMenuItem|AXLink)$/.test(role) && point.x >= bounds.x1 && point.x <= bounds.x2 &&
+              point.y >= bounds.y1 && point.y <= bounds.y2)?.title ?? lastAXText?.split("\n").find(row =>
+              /AX(?:Button|MenuItem|Link) /.test(row) && row.includes(`@(${point.x},${point.y})`)));
+            if (/发送|提交|发布|发出去|\b(?:send|submit|publish)\b/iu.test([mapped.intent, button, call.args.expected_result].join(" "))) {
+              skipped("user_restriction");
+              functionResults.push({ callId: call.id, name: call.name,
+                result: { status: "skipped", detail: "The user explicitly prohibited submission. Leave the draft unsent." } });
+              continue;
+            }
+          }
           if (firstAction && pressesEnter(firstAction) && isFillWithoutEnter(task?.goal ?? params.goal)) {
             if (firstAction.kind === "type") firstAction.pressEnter = false;
             else {
