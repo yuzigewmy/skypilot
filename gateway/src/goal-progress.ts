@@ -74,7 +74,7 @@ export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): st
     !!task.remaining?.length && "Remaining: " + task.remaining.join(" / "),
     task.pendingEffect && "Confirm the previous commit using goal_step before acting. Expected: " + (task.pendingEffect.expected ?? "visible confirmation"),
     "For an external result or another participant use wait(until), then verify on the new screen.",
-    "Continue to the full outcome. Use goal_step with a new visible result, never a click or a plan. Set complete only after verifying the final result.",
+    "Continue to the full outcome. In goal_step quote a new visible result verbatim, never a click or a plan. Set complete only after verifying the final result.",
   ].filter(Boolean).join("\n");
 }
 
@@ -192,7 +192,12 @@ function matchesFinalTarget(task: DesktopTaskProgress, evidence: string, action:
       !/已导出|导出.{0,12}(?:完成|成功)|\b(?:exported|export complete)\b|\.[a-z0-9]{2,5}\b/iu.test(evidence)) return false;
   const identified = task.lastVerified?.match(/^([^：:]+)[：:]\s*(.+)/u);
   if (identified && steps.some(step => step.includes(identified[1]!)) && !evidence.includes(identified[2]!)) return false;
-  const target = last.match(/(?:查看|告诉我|找到|显示|打开|点击|搜索|选择|\b(?:show|tell me|find|open|click|search for|select)\b)\s*(.+)/iu)?.[1];
+  const until = last.match(/(?:直到|\buntil\b)\s*(?:出现|显示|看到)?\s*([^。.!?！？]+)/iu)?.[1];
+  if (until && /[暂尚还]未|未到|未分|未完成|未就绪|等待|\b(?:not|waiting)\b/iu.test(evidence)) return false;
+  if (until && /终局|胜负|\bgame over\b/iu.test(until)) {
+    return /终局|对局结束|比赛结束|获胜|胜利|负于|(?<!胜)[胜负][!！。]?$|平局|和棋|\b(?:game over|won|lost|draw)\b/iu.test(evidence);
+  }
+  const target = until ?? last.match(/(?:查看|告诉我|找到|显示|打开|点击|搜索|选择|\b(?:show|tell me|find|open|click|search for|select)\b)\s*(.+)/iu)?.[1];
   if (!target) return true;
   const number = target.match(/\d+/)?.[0];
   if (number && !evidence.match(/\d+/g)?.includes(number)) return false;
@@ -218,12 +223,26 @@ function confirmedEffect(expected: string | undefined, evidence: string): boolea
   return evidence.toLowerCase().includes(pastTense[label] ?? label);
 }
 
+function usableResult(evidence: string): boolean {
+  return !/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence) &&
+    !/^(?:倒计时|countdown|time left)?\s*\d+(?::\d+)*\s*(?:秒|s)?$/iu.test(evidence);
+}
+
+// A newly added label is a candidate for a read-only check, not a verified fact.
+export function newGoalResults(task: DesktopTaskProgress, before: string, after: string, previous?: string) {
+  if (!before.startsWith("TREE:") || !after.startsWith("TREE:") || selectionCount(task.goal) && !selectionComplete(task)) return [];
+  const labels = (tree: string) => [...tree.matchAll(/^ *AX\w+ "([^"\n]+)"/gm)].map(m => m[1]!.trim());
+  const visible = labels(after);
+  if (visible.length <= labels(before).length) return [];
+  const transient = /处理中|请稍候|\b(?:processing|please wait)\b|^(?:倒计时|countdown|time left)?[\p{N}\p{P}\p{Sm}\s]+(?:秒|s)?$/iu;
+  return visible.filter(label => !transient.test(label) && usableResult(label) && !before.includes(label) && !previous?.includes(label));
+}
+
 export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
   const evidence = typeof args.evidence === "string" && args.evidence.trim();
   if (!evidence || view.matchedLabel !== evidence && view.before?.includes(evidence)) return false;
-  if (/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence)) return false;
+  if (!usableResult(evidence)) return false;
   if (!task.pendingEffect && selectionCount(task.goal) && !selectionComplete(task)) return false;
-  if (/^(?:倒计时|countdown|time left)?\s*\d+(?::\d+)*(?:秒|s)?$/iu.test(evidence)) return false;
   if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
   const changed = view.changed;
   const anchored = changed && typeof args.x === "number" && typeof args.y === "number" &&

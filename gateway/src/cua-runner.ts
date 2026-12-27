@@ -4,7 +4,7 @@ import {
   canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  applyGoalScope, canFinishGoal, goalContext, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
+  applyGoalScope, canFinishGoal, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
@@ -1799,6 +1799,8 @@ export class CuaRunner {
         (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
       let documentPause: string | undefined;
       let goalView: GoalObservation | undefined;
+      let resultLabels: string[] | undefined;
+      const goalFact = (label?: string) => [task?.target?.bundleId, task?.target?.lineageId, label].join(":");
       let waiting: { start: number; notified: boolean } | undefined;
       let resumedEdit = resuming && !work ? task?.lastEdit : undefined;
       let appliedGoal = currentGoal();
@@ -2396,6 +2398,7 @@ export class CuaRunner {
           return result;
         };
         const inspectingWrite = inspecting && work?.pending?.kind === "write";
+        const inspectingResult = inspecting && resultLabels?.length ? resultLabels : undefined;
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
         let waited = false;
         let failedTarget: "window" | "field" | undefined;
@@ -2460,17 +2463,22 @@ export class CuaRunner {
           }
           if (inspectingWrite
             ? callIndex !== 0 || call.name !== "work_step" || call.args.op !== "observe" || !call.args.visibleText
+            : inspectingResult ? callIndex !== 0 || call.name !== "goal_step"
             : (inspecting || reference === "selection") && !["goal_step", "inspect_active_window", "take_screenshot", "release"].includes(call.name)) {
             skipped("observation_only");
+            if (inspectingResult) functionResults.push({ callId: call.id, name: call.name,
+              result: { status: "skipped_stale", detail: "Read-only check. Action not executed." } });
             continue;
           }
           if (call.name === "goal_step" && task && tracking()) {
             onlyMemoryCallsThisTurn = false;
             const verified = !performedMutatingGuiAction && goalView?.frameId === basisFrame.frameId &&
+              (!inspectingResult || !leftTarget && !changedLayout() &&
+                typeof call.args.evidence === "string" && inspectingResult.includes(call.args.evidence.trim())) &&
               verifyGoalStep(task, call.args, goalView);
             log?.({ stage: "goal.check", status: verified ? "verified" : "unconfirmed" });
             if (verified) {
-              task.facts!.add([task.target?.bundleId, task.target?.lineageId, task.lastVerified].join(":"));
+              task.facts!.add(goalFact(task.lastVerified));
               goalView = undefined;
               if (call.args.complete === true && canFinishGoal(task, "verified")) {
                 task.completed = true;
@@ -3561,6 +3569,7 @@ export class CuaRunner {
         }
         basisFrame = nextFrame;
         let inspected = false;
+        resultLabels = undefined;
         if (task && tracking() && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
             const result = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
@@ -3568,6 +3577,7 @@ export class CuaRunner {
             observeAX(result);
           }
           const after = observedAX ? lastAXText : undefined;
+          const previousAX = goalView?.before;
           goalView = { frameId: nextFrame.frameId, action: performedMutatingGuiAction, before: beforeAX, after,
             matchedLabel: waited ? goalView?.matchedLabel : undefined,
             changed: waited ? goalView?.changed : nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
@@ -3577,6 +3587,9 @@ export class CuaRunner {
           if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after) {
             const selection = readSelection(task, beforeAX, after);
             if (selection !== undefined) goalView = undefined;
+            else if (stalls === 2 && task.target?.lineageId && !nextFrame.busyAnimation) {
+              resultLabels = newGoalResults(task, beforeAX, after, previousAX).filter(label => !task.facts!.has(goalFact(label)));
+            }
             if (selection && !steeringChanged() && canFinishGoal(task, "verified")) {
               task.completed = true;
               return finish();
@@ -3607,7 +3620,7 @@ export class CuaRunner {
           const round = stepIdx + 1;
           const decision = decideContinuation({
             round, limit: maxSteps(), complete: !!work && !nextWorkStep(work) && !steeringChanged(), advanced: count > checkpoint, stalls,
-            inspecting, pending: !!task.submitted, documentPending: !!work?.pending,
+            inspecting, pending: !!task.submitted, documentPending: !!work?.pending, inspectGoal: !!resultLabels?.length,
             inspectWrite: performedMutatingGuiAction === "type" && work?.pending?.kind === "write" && !work.pending.mismatch &&
               !work.awaitingInput && !steeringChanged() && document?.changed === true && document.bodyFocused === true &&
               document.ref === work.destination.ref && !document.writeMatch && !document.empty,
@@ -3632,12 +3645,15 @@ export class CuaRunner {
             return { status: failure ? "error" : "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
           }
           inspecting = decision.action === "inspect";
+          // A takeover must cancel the read-only check even for adapters without onStreamStart.
+          if (inspecting && resultLabels?.length) this.streamGeneration = basisFrame.displayGeneration;
           if (round % reviewInterval === 0) {
             checkpoint = count;
             log?.({ stage: "automation.review", status: decision.action, step: round });
           }
           if (inspecting) feedback.push(work?.pending
             ? "Use only work_step(op=observe) once. Read the actual addition from the new screenshot into visibleText for the current item. Do not act."
+            : resultLabels?.length ? "Use goal_step once. Quote one newly added result label verbatim from the screenshot. Do not act."
             : "Check the current result once using read-only observation. Do not act.");
           else if (stalls === 2) feedback.push("No new result twice. Use a different method, or stop and explain the blocker.");
           else if (stalls === 1) feedback.push("Check the new screen against the goal before continuing. Do not repeat an unverified action.");

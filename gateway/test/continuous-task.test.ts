@@ -201,6 +201,126 @@ describe("continuous desktop tasks", () => {
     expect(game.moves).toHaveLength(11);
   });
 
+  const transientLabels = ["倒计时 59秒", "+2", "2", "２", "٢", "00:04.9", "4.0", "1,000", "倒计时 ４.９ 秒",
+    "处理中", "请稍候", "Processing", "Please wait"];
+  function buildList(mode: string) {
+    const click = (x: number) => call("click", { x, y: 240 });
+    const items = ["清单甲", "清单乙"];
+    let round = 0, stage = 0;
+    const labels = () => {
+      if (stage === 3) return ["预览已打开"];
+      if (stage === 2 && transientLabels.includes(mode)) return ["目录", mode];
+      if (stage === 2 && mode !== "pixels" || mode === "bounce" && !stage) return ["目录", ...items];
+      return ["目录"];
+    };
+    const d = replay({ goal: "选择目录，生成清单，最后打开预览" }, {
+      view: () => ({ app: "offline.catalog", window: stage === 2 && mode === "window" ? "other" : "list", labels: labels() }),
+      tree: () => "TREE:\n" + labels().map(label => '  AXButton "' + label + '"').join("\n") +
+        '\n  AXTextField value="' + stage + '"',
+      decide(screen) {
+        switch (++round) {
+          case 1: return [call("inspect_active_window", {})];
+          case 2: return [click(100)];
+          case 3: return [mode === "pending" ? call("click", { x: 200, y: 240, expected_result: items[0] }) : click(200)];
+          case 4:
+            if (mode === "stop") d.controller.abort("escape");
+            if (mode === "takeover") d.takeover();
+            if (mode === "switch") d.show({ frontmostBundleId: "other" });
+            if (mode === "replay") return [click(200), verify(items[0]!)];
+            if (mode === "wrong") return [verify("错误的清单"), verify(items[0]!)];
+            if (mode === "partial") return [verify("清单")];
+            return [verify(screen.labels[1]!), click(200)];
+          case 5: return [click(300)];
+          case 6: return [verify(screen.labels[0]!, true)];
+          default: return [];
+        }
+      },
+      apply(action) {
+        if (action.kind !== "click" || action.point.x !== (stage + 1) * 100) throw new Error("Unexpected dispatch");
+        stage++;
+        if (stage === 2 && mode === "time") d.progress.activeMs = 600_000;
+        if (stage === 2 && mode === "error") return "error";
+      },
+    });
+    return d;
+  }
+
+  it("checks a newly added result once after inspection and two clicks, then resumes only after verification", async () => {
+    const d = buildList("complete");
+    const done = d.run();
+    await tick(100);
+    expect((await done).receipt?.kind).toBe("success");
+    expect(d.requests).toHaveLength(6);
+    expect(d.requests[3]!.promptMetadata).toMatch(/goal_step.*verbatim/i);
+    expect(JSON.stringify(d.requests[3])).not.toMatch(/AXButton|清单甲|清单乙/);
+    expect(d.requests[4]!.promptMetadata).toContain("清单甲");
+    expect(d.requests[4]!.functionResults).toMatchObject([
+      { name: "goal_step", result: { status: "ok" } }, { name: "click", result: { status: "skipped_stale" } },
+    ]);
+    expect(d.actions).toHaveLength(3);
+  });
+
+  it.each(["replay", "wrong", "partial", "stop", "takeover", "switch"])("ends the read-only result check on %s", async mode => {
+    const d = buildList(mode);
+    const done = d.run();
+    await tick(10_000);
+    const result = await done;
+    expect(d.requests).toHaveLength(4);
+    expect(d.actions).toHaveLength(2);
+    expect(d.progress.lastVerified).toBeUndefined();
+    if (mode === "stop" || mode === "takeover") expect(result.status).toBe("cancelled_by_user");
+    else expect(d.progress.paused).toBe("stalled");
+  });
+
+  it.each([...transientLabels, "pixels", "bounce", "window", "pending", "time", "limit", "error"])(
+    "does not extend the third stalled turn for %s", async mode => {
+      const d = buildList(mode);
+      const done = d.run(mode === "limit" ? 3 : undefined);
+      await tick(100);
+      expect((await done).receipt?.kind).toBe("paused");
+      expect(d.requests).toHaveLength(3);
+      expect(d.actions).toHaveLength(2);
+      expect(d.progress.lastVerified).toBeUndefined();
+    });
+
+  it.each([
+    [goal, "炮二平五", false],
+    [goal, "本局胜率 63%", false],
+    [goal, "第 4 手，等待对方", false],
+    [goal, "暂未分胜负", false],
+    [goal, "尚未到终局", false],
+    [goal, "等待终局", false],
+    [goal, "红胜", true],
+    [goal, "黑负", true],
+    ["继续比赛，直到明确胜负或和棋。只在比赛区域操作", "和棋", true],
+    ["继续比赛，直到明确胜负或和棋。只在比赛区域操作", "第一轮", false],
+    ["继续检查，直到出现已完成", "批次甲", false],
+    ["继续检查，直到出现已完成", "出现新条目", false],
+    ["点击刷新直到出现已完成", "已刷新", false],
+    ["点击刷新直到出现已完成", "已完成", true],
+    ["Click Refresh until ready", "Refreshed", false],
+    ["Click Refresh until ready", "Ready", true],
+    ["继续检查，直到出现已完成", "已完成", true],
+    ["Continue until ready", "Batch A", false],
+    ["Continue until ready", "Not ready", false],
+    ["Continue until ready", "Ready", true],
+  ] as const)("checks the requested end state of %s against %s", async (goal, label, complete) => {
+    let clicks = 0, round = 0;
+    const d = replay({ goal }, {
+      view: () => ({ app: "offline.progress", window: "results", labels: clicks === 2 ? ["记录", label] : ["记录"] }),
+      decide() {
+        if (++round === 1) return [call("inspect_active_window", {})];
+        if (round < 4) return [call("click", { x: round * 100, y: 240 })];
+        return [verify(label, true)];
+      },
+      apply() { clicks++; },
+    });
+    const result = await d.run();
+    expect(result.receipt?.kind).toBe(complete ? "success" : "paused");
+    expect(d.requests).toHaveLength(4);
+    expect(clicks).toBe(2);
+  });
+
   it("matches each queued export to its own output before starting the next", async () => {
     const names = Array.from({ length: 14 }, (_, i) => "chart-" + (i + 1) + ".png");
     const queued: string[] = [], files: string[] = [];
