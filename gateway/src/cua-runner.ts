@@ -3577,15 +3577,18 @@ export class CuaRunner {
           }
         }
         if (task && !routine && params.afterFrameId === undefined) {
+          let returnedRef: string | undefined;
           if (work) {
+            const previousRef = performedMutatingGuiAction && work.destination.ref && document?.ref;
             await inspectDocument(work);
             signal.throwIfAborted();
             log?.(documentProgress(work, document));
             inspected = true;
             if (documentPause) return finish();
+            if (previousRef && document?.bodyFocused && previousRef !== document.ref) returnedRef = document.ref;
           }
           if (openedApp && openedReceipt(openedApp.name).kind === "success") task.facts!.add("opened:" + openedApp.name);
-          const count = recordProgress(task);
+          const count = recordProgress(task, returnedRef);
           if (count > progressCount || steeringChanged()) {
             stalls = 0;
             waiting = undefined;

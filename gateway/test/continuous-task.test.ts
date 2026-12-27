@@ -294,6 +294,46 @@ describe("continuous desktop tasks", () => {
     expect(d.reviews).toEqual([12]);
   });
 
+  it.each([["complete", 16], ["bounce", 13], ["unfocused", 10], ["unchanged", 10]] as const)(
+    "counts a verified return to the document needed for the next item once (%s)", async (mode, rounds) => {
+      const work = createDocumentWork({ source: "资料", destination: "摘录" });
+      const text = { source: "甲乙", draft: "" };
+      let tab: keyof typeof text = "source";
+      const step = (op: string, args = {}) => call("work_step", { op, ...args });
+      const source = step("source", { location: "首页", selectedIds: ["甲", "乙"] });
+      const read = (item: string) => step("read", { item, location: "首页", facts: item });
+      const write = (text: string) => call("type", { text, clear_before_typing: false, press_enter: false });
+      const toSource = call("click", { x: 200, y: 50 });
+      const toDraft = call("click", { x: 700, y: 50 });
+      // The first write is visually verified on turn 7. Two mistaken reads in the
+      // draft precede the genuine return to the source on turn 10.
+      const plan = [
+        source, read("甲"), step("create"), call("hotkey", { keys: ["Command", "N"] }),
+        step("observe", { blank: true }), write("甲"), step("observe", { item: "甲", visibleText: "甲" }),
+        source, read("乙"), toSource,
+        ...(mode === "bounce" ? [toDraft, toSource, toDraft] : [
+          read("乙"), source, source, toDraft,
+          [step("observe", { visibleEnd: "甲" }), write("乙")], step("observe", { item: "乙", visibleText: "乙" }),
+        ]),
+      ];
+      const d = replay({ goal: "摘录两项到新文档", work }, {
+        view: () => ({ app: "offline.editor", window: tab, labels: [text[tab]] }),
+        decide: () => plan.splice(0, 1).flat(),
+        apply(action) {
+          if (action.kind === "hotkey") tab = "draft";
+          if (action.kind === "type") text[tab] += action.text;
+          if (action.kind === "click" && mode !== "unchanged") tab = action.point.x === 200 ? "source" : "draft";
+        },
+        document: () => ({ ref: tab, bodyFocused: !(mode === "unfocused" && tab === "source" && text.draft) }),
+      });
+      const result = await d.run();
+      expect(d.requests, result.summary).toHaveLength(rounds);
+      expect(d.progress.paused).toBe(mode === "complete" ? undefined : "stalled");
+      expect(result.receipt?.kind).toBe(mode === "complete" ? "success" : "paused");
+      expect(text).toEqual({ source: "甲乙", draft: mode === "complete" ? "甲乙" : "甲" });
+    },
+  );
+
   it.each(["early done", "default", "explicit 18", "all failed"])("checks fourteen distinct controls with %s", async mode => {
     const boxes = Array.from({ length: 14 }, (_, i) => ({ x: 150 + 40 * i, selected: false }));
     const failed = mode === "all failed";
