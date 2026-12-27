@@ -799,6 +799,7 @@ export class LiveSessionSupervisor {
   private sendChain: Promise<void> = Promise.resolve();
   private idleTimer: NodeJS.Timeout | null = null;
   private supervisorEpoch = 0;
+  private textRevision = 0;
   private resumptionHandle: string | undefined;
   private modelInProgress = false;
   private permanentlyClosed = false;
@@ -873,6 +874,8 @@ export class LiveSessionSupervisor {
   }
 
   public cancelActiveToolCalls(preserveResponse?: boolean): void {
+    // A stop or a local shortcut can overtake a prompt still queued on sendChain.
+    if (!preserveResponse) this.textRevision++;
     this.adapter?.cancelActiveToolCalls?.(preserveResponse);
   }
 
@@ -897,9 +900,10 @@ export class LiveSessionSupervisor {
   }
 
   public async sendText(text: string): Promise<void> {
+    const revision = this.textRevision;
     await this.enqueueOutbound(async () => {
       const active = await this.ensureActiveAdapter();
-      if (!active) {
+      if (!active || (active.cancelActiveToolCalls && revision !== this.textRevision)) {
         return;
       }
       this.resetIdleWatchdog();

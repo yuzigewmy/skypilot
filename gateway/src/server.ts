@@ -1525,6 +1525,8 @@ class GatewaySessionConnection {
     this.trackFieldRequest(text);
     this.trackActionRequest(action ? undefined : text);
     if (!action) return false;
+    // Local text shortcuts skip Live.sendText, which normally retires the prior response.
+    if (!speech) this.supervisor.cancelActiveToolCalls();
     this.startInstant(action, next, timing);
     return true;
   }
@@ -1877,6 +1879,7 @@ class GatewaySessionConnection {
         const routine = parseRoutineCommand(msg.text);
         const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
         if (routine) {
+          this.supervisor.cancelActiveToolCalls();
           this.trackFieldRequest();
           this.trackActionRequest();
           this.clearTurn();

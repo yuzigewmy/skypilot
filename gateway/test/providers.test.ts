@@ -8,6 +8,7 @@ import {
   hasMeaningfulFrameChange,
 } from "../src/cua-runner.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
+import { LiveSessionSupervisor } from "../src/live-session.js";
 import {
   Gpt62SolCuaAdapter,
   OPENAI_CUA_TOOLS,
@@ -698,6 +699,31 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.done("new");
     expect(q.idle).toEqual([true]);
     q.adapter.close();
+  });
+
+  it("drops queued Qwen text on cancellation but sends the next request", async () => {
+    const ws = new FakeRealtimeSocket();
+    const supervisor = new LiveSessionSupervisor({ liveFactory: () => new QwenOmniLiveAdapter({
+      apiKey: "fixture", webSocketFactory: () => {
+        queueMicrotask(() => {
+          ws.emit("open");
+          ws.serverEmit({ type: "session.created" });
+          ws.serverEmit({ type: "session.updated" });
+        });
+        return ws;
+      },
+    }) });
+    try {
+      await supervisor.start({ callbacks: {} });
+      const old = supervisor.sendText("点击第一项");
+      supervisor.cancelActiveToolCalls();
+      await Promise.all([old, supervisor.sendText("点击第二项")]);
+      expect(ws.sentPayloads.filter(p => p.type === "conversation.item.create")).toMatchObject([
+        { item: { content: [{ text: "点击第二项" }] } },
+      ]);
+    } finally {
+      await supervisor.close();
+    }
   });
 
   it("does not resume old Qwen speech after a typed replacement", async () => {

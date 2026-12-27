@@ -5,6 +5,7 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
 import { OpenAIRealtimeLiveAdapter } from "../src/openai-realtime-live.js";
+import { QwenOmniLiveAdapter } from "../src/qwen-omni-live.js";
 import { SeedRealtimeLiveAdapter } from "../src/seed-realtime-live.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import { TaskCheckpointStore } from "../src/task-store.js";
@@ -1265,6 +1266,59 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         }
       },
     );
+
+    it.each(["speech", "text", "pending ASR"])("retires a late Qwen tool when typed input takes a local shortcut (%s)", async mode => {
+      const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+      const receive = (type: string, fields = {}) => socket.emit("message", Buffer.from(JSON.stringify({ type, ...fields })));
+      const tools: string[] = [];
+      gateway = createGatewayServer({
+        ...options, dbPath: ":memory:", onOperation: event => { if (event.stage === "live.tool") tools.push(event.tool!); },
+        liveFactory: () => new QwenOmniLiveAdapter({ apiKey: "fixture", deferToolCancelOnSpeechStart: true, webSocketFactory: () => {
+          queueMicrotask(() => { socket.emit("open"); receive("session.created"); receive("session.updated"); });
+          return socket;
+        } }),
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      const flush = async () => { client.ws.ping(); await once(client.ws, "pong"); };
+      const goal = "点击第一个搜索结果";
+      const speak = (item_id: string) => {
+        for (const event of ["speech_started", "speech_stopped", "committed"]) receive("input_audio_buffer." + event, { item_id });
+      };
+      const final = (item_id: string) => receive("conversation.item.input_audio_transcription.completed", { item_id, transcript: goal });
+      const done = (id: string) => receive("response.done", { response: { id, status: "completed", output: [{
+        type: "function_call", call_id: id, name: "run_desktop_automation", arguments: JSON.stringify({ goal: "单击列表最上面的搜索结果" }),
+      }] } });
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, displayGeneration: 1,
+          widthPx: 1440, heightPx: 900, jpegBase64: "before" } as const;
+        client.send(frame);
+        if (mode === "text") client.send({ type: "input.text", text: goal });
+        else speak("old");
+        await flush();
+        if (mode === "speech") final("old");
+        receive("response.created", { response: { id: "old" } });
+        if (mode === "pending ASR") done("old");
+        client.send({ type: "input.nack", scope: "keyboard", revision: 1, observedAtNtpMs: 110, latestValidFrameId: 1 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 200 });
+        client.send({ type: "input.text", text: "往下滚" });
+        const scroll = await client.waitFor("command.dispatch");
+        expect(scroll.action.kind).toBe("scroll");
+        client.send({ type: "command.result", commandId: scroll.commandId, status: "ok" });
+        await flush();
+        if (mode === "pending ASR") final("old");
+        else done("old");
+        expect(tools).toEqual([]);
+        speak("new");
+        final("new");
+        receive("response.created", { response: { id: "new" } });
+        done("new");
+        expect(tools).toEqual(["run_desktop_automation"]);
+      } finally {
+        await client.close();
+      }
+    });
 
     it("keeps the replacement field request when typing interrupts a pending OpenAI screenshot", async () => {
       const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });

@@ -497,7 +497,6 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.hasAudioForNextImage = false;
     // In `server_vad` mode, committing an empty or <100ms buffer throws an upstream error.
     if (this.uncommittedAudioBytes >= MIN_COMMITTABLE_AUDIO_BYTES) {
-      if (this.speech === null || (this.speech?.stopped && !this.userSpeaking && !this.vadCommitPending)) this.speech = undefined;
       this.uncommittedAudioBytes = 0;
       this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("aud_commit"),
@@ -828,9 +827,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           this.hasAudioForNextImage = false;
           break;
         }
-        // sendAudioEnd can commit an input without a preceding server VAD start.
+        // Keep the old turn stopped until the server acknowledges a manual mic commit.
+        const manual = !this.userSpeaking && !this.vadCommitPending && (this.speech === null || this.speech?.stopped);
         const newItem = itemId && this.speech?.itemId && this.speech.itemId !== itemId;
-        if (newItem || this.speech === undefined || (!this.awaitingUserResponse && this.speech?.final)) {
+        if (manual || newItem || this.speech === undefined || (!this.awaitingUserResponse && this.speech?.final)) {
           this.speech = { itemId, interruptedResponse: this.responseInProgress };
           this.awaitingUserResponse = true;
           callbacks.onInterrupted?.();
