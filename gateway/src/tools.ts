@@ -236,6 +236,12 @@ export const DOCUMENT_DELIVERABLE: Schema = {
   required: ["source", "destination"],
 };
 
+// These can help with a request but cannot replace a requested desktop action.
+export function isAuxiliaryLiveTool(name: string): boolean {
+  return name === "inspect_active_window" || name === "manage_task" || name === "vfs_memory" ||
+    LIVE_DRAWING_TOOLS.some(tool => tool.name === name);
+}
+
 export const LIVE_COPILOT_TOOLS: FunctionDeclaration[] = [
   ...LIVE_DRAWING_TOOLS,
   {

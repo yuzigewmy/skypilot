@@ -90,32 +90,59 @@ export function isDocumentRequest(raw: string): boolean {
     /写|整理|概括|汇总|复制|放进|放到|生成|\b(?:write|copy|turn|compile)\b/iu.test(text);
 }
 
-export function isDesktopActionRequest(raw: string): boolean {
+const delegation = /^(?:(?:能不能|可不可以|能|可以)?(?:帮我|替我|给我)|麻烦你?(?:帮我)?|(?:can|could|would|will) you (?:please )?(?:help me )?)/iu;
+const restriction = /不要|别|不用|无需|禁止|勿|不能|不允许|不需要|没有|\b(?:do not|don['’]?t|never)\b/iu;
+
+type InputDisposition = "answer" | "act" | "annotate" | "steer" | "stop" | "clarify";
+
+function classifyInput(raw: string): InputDisposition | "guidance" {
   const text = raw.trim();
-  if (text.length < 2 || text.length > 160 || /[\r\n]/.test(text)) return false;
-  if (isAbortOrCorrectionSpeech(text)) return false;
-  if (/[?？]$|(?:吗|呢|么|嘛)[。！!.]*$/u.test(text)) return false;
-  if (/(?:怎么|如何|为什么|为啥|是什么|哪个是|在哪里|在哪儿|能不能告诉我|\b(?:how to|how do i|what is|why is|where is|can you explain)\b)/iu.test(text)) {
-    return false;
-  }
-  if (/^(?:请)?(?:帮我)?(?:介绍|解释|总结|概括|分析|翻译|读一下|念一下|讲讲|说说|告诉我|看看.*有什么|看一下.*是什么|\b(?:explain|summarize|describe|translate|read aloud|what's on)\b)/iu.test(text)) {
-    return false;
-  }
-  if (/(?:圈出|标出|框出|指出来|指给我看|用箭头|\b(?:circle|highlight|annotate|point out)\b)/iu.test(text)) {
-    return false;
-  }
-  if (/(?:不要|别|不用|无需|禁止)\s*(?:点|点击|打开|输入|键入|填入|关闭|动|操作)/u.test(text) ||
-      /\b(?:do not|don'?t|never)\s+(?:click|open|type|enter|close|press|scroll)\b/iu.test(text)) {
-    return false;
-  }
+  if (isAbortOrCorrectionSpeech(text)) return correction.test(text) ? "steer" : "stop";
+  if (isBareContinuation(text) || classifyTaskInterjection(text) === "steer") return "steer";
+
+  const request = text.replace(/[“「"][^”」"]*[”」"]/gu, "内容")
+    .replace(/^(?:(?:然后|接着|继续|顺便|再|先|then\b|next\b|and then\b)[，,\s]*)?(?:please\s+|请?你?)(?:先|再)?\s*/iu, "")
+    .replace(/^(?:不要|别|不用|无需)[^，,。；;]*?(?:[，,；;]\s*|(?=直接(?:把|将)))/u, "");
+  const delegated = delegation.test(request);
+  // A polite request can end in a question mark. Instructions and reports still require no action.
+  if (!delegated && /[?？]$|[吗呢么嘛][。！!.]*$/u.test(text)) return "guidance";
+  const intent = request.replace(delegation, "").replace(/^(?:再|先|依次|按顺序|只)?\s*/u, "")
+    .replace(/[吗呢嘛]?[。！!.?？]*$/u, "");
+  if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|(?:不要|别|不用)(?:帮我)?操作|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(intent)) return "guidance";
+  if (/^(?:我?(?:刚才|刚刚|已经|之前|昨天|不需要|不想)|告诉我|解释|口头回复|\b(?:explain|tell me|i (?:already|just))\b)|(?:点击|打开|输入|提交|保存)(?:了|过)|(?:失败|了|等一下|等等)$/iu.test(intent)) return "guidance";
+
+  // Use the positive instruction for routing only. The executor still receives the complete request.
+  const command = intent.split(restriction, 1)[0]!.replace(/[，,。；;\s]*(?:但|先)?$/u, "");
+  if (isDocumentRequest(command) || isFieldEntryRequest(text)) return "act";
+  if (/^只(?:做|写|整理|保留|处理|要)\s*(?:第|前|后|最后|\d)/u.test(request) && !/[，,。；;]/u.test(command)) return "steer";
+  if (text.length < 2 || text.length > 160 || /[\r\n]/.test(text)) return "answer";
+  if (/^(?:介绍|总结|概括|分析|翻译|读一下|念一下|讲讲|说说|看看|看一下|推荐|(?:把|将).*(?:解释|翻译|总结|概括)|\b(?:summarize|describe|translate|read aloud|what's on)\b)/iu.test(command)) return "answer";
+  if (/圈出|标出|框出|指出来|指给我看|用箭头|\b(?:circle|highlight|annotate|point out)\b/iu.test(command) ||
+      /^(?:(?:清空|清除|删除|移除|擦掉)(?:(?:所有|全部|刚才|之前|当前|屏幕上)的?)*(?:批注|标注|标记)|(?:clear|remove) (?:all |the )?annotations?)$/iu.test(command)) return "annotate";
+
   // Match short spoken verbs only at the start of an instruction with a target.
-  const command = text.replace(/^(?:(?:然后|接着|继续|顺便|再)[，,\s]*)?(?:请)?(?:帮我|替我|麻烦你?)?(?:再|先)?\s*/u, "")
-    .replace(/[。！!.]+$/u, "");
   if (!/[，,。；;！？!?]|怎样|还是|什么|等一下|等等|了$/u.test(command) &&
       (/^点\s*(?:第|最后)\s*[\d一二三四五六七八九十]/u.test(command) ||
-       /^(?:搜(?!不(?:到|出来|着)|[过了到的完狗])|切回到?(?!到))\s*[“「"]?[\p{L}\d]/u.test(command))) return true;
-  return /(?:点击|点一下|点开|双击|右键|长按|按住|按下|按一下|打开|启动|关闭|关掉|退出|最小化|最大化|切换|切到|转到|前往|跳转到|访问|进入|搜索|搜一下|查一下|查找|输入|键入|填入|填写|粘贴|复制|剪切|删除|清空|选中|选择|勾选|下拉|滚动|往下|往上|向下|向上|翻页|刷新|后退|前进|新建|创建|保存|提交|发送|确认|登录|下载|上传|拖拽|拖动|拖到)/u.test(text) ||
-    /\b(?:click|double[- ]click|right[- ]click|tap|press|open|launch|close|quit|switch to|go to|navigate to|visit|search|look up|type|enter|fill|paste|copy|delete|clear|select|scroll|refresh|reload|new tab|save|submit|send|drag)\b/iu.test(text);
+       /^(?:搜(?!不(?:到|出来|着)|[过了到的完狗索])|切回到?(?!到))\s*[“「"]?[\p{L}\d]/u.test(command))) return "act";
+  // Require an imperative or a target/location before the verb. A mention in ordinary prose is insufficient.
+  if (/^(?:(?:在|往|向|用|从|把|将|对|到|去|按|直接|[左右][上下]角|这个窗口)[^，,。；;]*?[，,]?\s*)?(?:点击|点一下|点开|双击|右键|长按|按住|按下|按一下|打开|启动|关闭|关掉|退出|最小化|最大化|切换|切到|转到|前往|跳转到|访问|进入|搜索(?!结果|引擎)|搜一下|查一下|查找|输入|键入|填入|填写|粘贴|复制|剪切|删除|清空|选中|选择|勾选|下拉|滚动|往下|往上|向下|向上|翻页|刷新|后退|前进|新建|创建|保存|提交|发送|确认|登录|下载|上传|拖拽|拖动|拖到|移到|悬停|改名|重命名|移动|压缩|更新|修改|归类|分类|分组|排序|归档)(?!了|过|的|框|栏|法|失败)/u.test(command) ||
+      /^(?:click|double[- ]click|right[- ]click|tap|press|open|launch|close|quit|switch to|go to|navigate to|visit|search|look up|type|enter|fill|paste|copy|delete|clear|select|scroll|refresh|reload|new tab|save|submit|send|drag|hover)\b/iu.test(command)) return "act";
+  if (delegated && /^(?:(?:下|玩|打)[一两三四五六七八九十\d]*(?:盘|局|轮|场)|(?:做完|完成|填完|处理完|整理)(?:这|那|当前|剩下|第|已?选中).+)/u.test(command)) return "act";
+  if (delegated && /^(?:处理|弄|搞定|操作)(?:一下)?(?:这个|那个|它)?$/u.test(command)) return "clarify";
+  return restriction.test(intent) || /告诉我/u.test(intent) ? "guidance" : "answer";
+}
+
+export function isGuidanceOnly(raw: string): boolean {
+  return classifyInput(raw) === "guidance";
+}
+
+export function resolveInputDisposition(raw: string): InputDisposition {
+  const input = classifyInput(raw);
+  return input === "guidance" ? "answer" : input;
+}
+
+export function isDesktopActionRequest(raw: string): boolean {
+  return resolveInputDisposition(raw) === "act";
 }
 
 const LEADING_CLAUSE_SPLIT = /^(.{2,48}?)(?:[，,。；;！!]\s*(?:然后|接着|随后|之后|再|顺便|并)?\S.*|\s*(?:然后|接着|随后|之后|再帮我|再去|再点|再搜|顺便)\S*|\s+(?:and then|then)\s+\S.*)$/iu;
@@ -125,7 +152,7 @@ export function extractCompletedLeadingClause(
   stabilizedText: string,
 ): { firstClause: string; remainder: string } | undefined {
   const trimmed = stabilizedText.trim();
-  if (!trimmed || isAbortOrCorrectionSpeech(trimmed)) return undefined;
+  if (!trimmed || isAbortOrCorrectionSpeech(trimmed) || isGuidanceOnly(trimmed)) return undefined;
   const text = trimmed
     .replace(/^(?:先|首先)?(?:请)?(?:帮我|麻烦你?|替我)?\s*/u, "")
     .replace(/^(?:first\s+)?(?:please\s+)?/iu, "")
@@ -143,8 +170,8 @@ const GENERIC_TARGET_STOPWORDS = new Set([
 ]);
 
 export function extractTargetLabelHint(stabilizedText: string): string | undefined {
-  const text = stabilizedText.trim();
-  if (!text || isAbortOrCorrectionSpeech(text) || /[?？]|怎么|如何|为什么/u.test(text)) return undefined;
+  if (resolveInputDisposition(stabilizedText) !== "act") return undefined;
+  const text = stabilizedText.split(restriction, 1)[0]!.trim();
   const zhMatch = /(?:点击|点一下|点开|双击|右键|移到|悬停在?)(?:一下)?\s*(?:屏幕|窗口|页面|左上角|右上角|左下角|右下角|左边|右边|顶部|底部|中间|侧边栏|工具栏|菜单栏)*(?:里|上|中|内|的)*\s*[“「"']?([\p{L}\d][\p{L}\d _-]{0,18}?)[”」"']?(?:按钮|图标|选项|菜单|标签)?(?:[，,。；;！!\s]|然后|接着|之后|$)/u.exec(text);
   const enMatch = zhMatch ? null : /\b(?:click|double[- ]click|right[- ]click|hover)(?: on)?\s+(?:the\s+)?(?:(?:top|bottom)[ -](?:left|right)\s+|left\s+|right\s+)?["']?([a-z0-9][a-z0-9 _-]{1,24}?)["']?(?:\s+(?:button|icon|tab|menu))?(?:[,.;!]|(?:\s+(?:then|and)\b)|$)/iu.exec(text);
   const candidate = (zhMatch?.[1] ?? enMatch?.[1] ?? "").trim();
@@ -166,7 +193,7 @@ export class InstantRouter {
   }
 
   public route(raw: string, frontmostBundleId?: string, now = Date.now()): InstantAction | undefined {
-    if (raw.length > 64 || /然后|并且|顺便|再把|之后|\b(and|then|after)\b/i.test(raw)) return;
+    if (raw.length > 64 || /[?？]|然后|并且|顺便|再把|之后|\b(and|then|after)\b/i.test(raw)) return;
     const normalized = raw.trim().replace(/^[，。！？,.!?]+|[，。！？,.!?]+$/g, "").trim();
     const text = normalized.toLowerCase();
     if (/^(再来一次|再滚一点|again|more)$/.test(text) || isBareContinuation(text)) {

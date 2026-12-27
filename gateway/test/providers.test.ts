@@ -685,6 +685,21 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.adapter.close();
   });
 
+  it.each(["completed", "cancelled"])("discards the superseded typed Qwen response before the replacement (%s)", async status => {
+    const q = await qwenTurn();
+    q.adapter.sendText("点击第一项");
+    q.create("old");
+    q.adapter.sendText("点击第二项");
+    q.done("old", status, [{ type: "function_call", call_id: "old", name: "run_desktop_automation" }]);
+    expect(q.idle).toEqual([]);
+    expect(q.calls).toEqual([]);
+    expect(q.ws.sentPayloads.at(-1)?.type).toBe("response.create");
+    q.create("new");
+    q.done("new");
+    expect(q.idle).toEqual([true]);
+    q.adapter.close();
+  });
+
   it("does not resume old Qwen speech after a typed replacement", async () => {
     const q = await qwenTurn();
     q.start("first");
@@ -718,6 +733,42 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     expect(q.idle).toEqual([false, false]);
     q.adapter.close();
   });
+
+  it.each([true, false])("settles an unrelated action once when Qwen annotation correction is spent (late %s)", async late => {
+    const q = await qwenTurn();
+    q.start();
+    q.commit();
+    if (!late) q.final();
+    for (const id of ["draw", "retry"]) {
+      const name = "draw_screen_annotation";
+      q.create(id);
+      q.done(id, "completed", [{ type: "function_call", call_id: id, name }]);
+      q.adapter.sendToolResponse([{ id, name, response: { status: "error" } }]);
+    }
+    if (late) {
+      q.final();
+      expect(q.transcripts.at(-1)).toMatchObject({ completedWithoutTools: true });
+    }
+    expect(q.idle.filter(Boolean)).toHaveLength(late ? 0 : 1);
+    q.adapter.close();
+  });
+
+  it.each(["vfs_memory", "manage_task", "draw_screen_annotation"])(
+    "keeps the Qwen action check pending after %s alone", async name => {
+      const q = await qwenTurn();
+      q.start();
+      q.commit();
+      q.final();
+      q.create();
+      q.done(undefined, "completed", [{ type: "function_call", call_id: "aux", name }]);
+      expect(q.inspections).toEqual([true]);
+      q.adapter.sendToolResponse([{ id: "aux", name, response: { status: "ok" } }]);
+      q.create();
+      q.done();
+      expect(q.idle).toEqual([false, true]);
+      q.adapter.close();
+    },
+  );
 
   it.each(["spoken", "desktop", "cancelled", "late ASR"])(
     "only recovers after the final Qwen follow-up to a read-only inspection (%s)", async next => {

@@ -9,12 +9,95 @@ import {
   isDesktopActionRequest,
   isDocumentRequest,
   isFieldEntryRequest,
+  isGuidanceOnly,
+  resolveInputDisposition,
 } from "../src/instant-router.js";
 import { DesktopActionSchema, getActionFenceCategory } from "../src/protocol.js";
 import { resolveMacOpen } from "../src/macos-open.js";
 
 describe("InstantRouter", () => {
   const router = new InstantRouter(() => false);
+
+  it.each([
+    ["帮我下一盘象棋", true],
+    ["帮我把这些文件按月份归类", true],
+    ["能帮我点击第一个结果吗？", true],
+    ["只告诉我点击哪里，不要帮我操作", false],
+    ["我刚才点击了第一个结果", false],
+    ["怎么打开地图？", false],
+    ["点击第一个结果", true],
+    ["打开象棋，然后和电脑下一盘", true],
+    ["帮我做完这份试卷", true],
+    ["根据这份会议记录新建一个文档写入摘要", true],
+  ] as const)("recognizes an unhandled desktop request after a verbal reply: %s", (text, expected) => {
+    expect(isDesktopActionRequest(text)).toBe(expected);
+    expect(resolveInputDisposition(text)).toBe(expected ? "act" : "answer");
+  });
+
+  it.each([
+    ["可以帮我打开报告吗？", "act"], ["请帮我完成这份表格", "act"],
+    ["帮我把选中的图片按大小分组", "act"], ["帮我下一局围棋", "act"],
+    ["你帮我打开微信", "act"], ["你先点击第一个结果", "act"], ["打开文件但不要保存", "act"],
+    ["帮我下盘棋", "act"], ["帮我整理选中的文件", "act"], ["帮我将选中的照片压缩", "act"],
+    ["右上角点击设置", "act"], ["在浏览器里点击左侧的搜索按钮", "act"],
+    ["点击按钮", "act"], ["帮我点击按钮", "act"], ["点一下按钮", "act"],
+    ["输入“怎么打开地图”", "act"], ["先不要保存，打开文稿", "act"],
+    ["帮我先点击第一个结果再告诉我作者的名字", "act"], ["点击清除按钮", "act"],
+    ["清空所有批注", "annotate"], ["清除刚才的标记", "annotate"], ["删除刚才的批注", "annotate"],
+    ["Clear all annotations", "annotate"], ["清空所有批注，然后点击第一项", "act"],
+    ["Could you click the first result?", "act"], ["在搜索框里输入上海", "act"],
+    ["打开文档，编辑标题，不要保存", "act"], ["在输入框里键入上海，不要点击提交", "act"],
+    ["Open the draft but do not send it.", "act"], ["总结原文并写入新文档，不要保存", "act"],
+    ["请圈出保存按钮", "annotate"], ["不对，换一个", "steer"], ["在浏览器里", "steer"],
+    ["停一下", "stop"], ["帮我处理一下", "clarify"], ["帮我弄一下这个", "clarify"],
+  ] as const)("routes a distinct input intent: %s", (text, expected) => {
+    expect(resolveInputDisposition(text)).toBe(expected);
+  });
+
+  it.each([
+    "第一个结果怎么点", "可以告诉我点击哪里吗？", "点击第一个结果会怎样", "请解释如何打开文档",
+    "能帮我看看打开地图的方法吗？", "只说步骤，不要帮我点击", "请不要帮我打开地图", "别保存",
+    "不要把这些照片归类", "在输入框里不要输入上海", "刚才已经打开了地图", "点击了第一个结果",
+    "我在看搜索结果", "我喜欢这个打开动画", "搜索框是空的", "帮我推荐一个搜索引擎", "帮我想个标题",
+    "帮我把这句话翻译成英文", "帮我把这些步骤解释一下", "帮我点击什么？", "你刚刚点击了第一个结果",
+    "搜索结果很有意思", "点击第一个结果，先等等", "点击第一个结果还是第二个", "点击这里有什么用",
+    "I already clicked Save", "Do not open the document", "Can you explain where to click?",
+  ])("keeps guidance, prohibitions, reports and conversation out of automation: %s", text => {
+    expect(resolveInputDisposition(text)).toBe("answer");
+  });
+
+  it.each([
+    "只告诉我点击哪里，不要帮我操作", "我刚才点击了第一个结果", "怎么打开地图？", "请不要根据这份材料新建文档",
+    "帮我把选中的几项不要提交", "帮我把这份资料先别动", "能帮我把这些文件的名字告诉我吗？",
+    "在浏览器里没有点击保存", "点击了第一个结果", "请勿点击保存", "在浏览器中请勿点击发送按钮", "在浏览器里不能点击保存", "点击第一个结果会不会扣费", "点击失败了",
+    "在浏览器里不需要点击保存", "在浏览器里不允许点击保存", "能帮我点击哪个按钮？", "能帮我点击哪一个？",
+  ])("blocks a conflicting desktop tool for explicit guidance or denial: %s", text => {
+    expect(isDesktopActionRequest(text)).toBe(false);
+    expect(extractTargetLabelHint(text)).toBeUndefined();
+    expect(isGuidanceOnly(text)).toBe(true);
+  });
+
+  it.each([
+    "更新文档里的标题，不要保存", "你好", "帮我弄一下这个", "填写上海，不要提交", "打开文件不要保存", "在搜索栏里填写上海，别点提交",
+    "能帮我点击第一个结果吗？", "输入“怎么打开地图”", "不要修改原文件直接把不同材料汇总到新文档里",
+  ])("leaves permitted actions and ordinary input to the current tool: %s", text => {
+    expect(isGuidanceOnly(text)).toBe(false);
+  });
+
+  it.each(["只要第三项，不要保存", "只做前三项", "只保留第 1、3 项，不要发送"])(
+    "keeps a scope refinement available to the existing task: %s", text => {
+      expect(resolveInputDisposition(text)).toBe("steer");
+      expect(isGuidanceOnly(text)).toBe(false);
+    });
+
+  it("does not shortcut a question or pre-position the cursor for a denied click", () => {
+    expect(router.route("打开地图？")).toBeUndefined();
+    expect(router.route("Open Maps?")).toBeUndefined();
+    expect(extractTargetLabelHint("不要点击保存按钮")).toBeUndefined();
+    expect(extractTargetLabelHint("我刚才点击了第一个结果")).toBeUndefined();
+    expect(extractTargetLabelHint("在搜索框输入上海，不要点击保存按钮")).toBeUndefined();
+    expect(extractCompletedLeadingClause("打开地图，然后会发生什么？")).toBeUndefined();
+  });
 
   it.each([
     "打开桌面上的一份资料并且在编辑器中新建一个空白文档写解答",

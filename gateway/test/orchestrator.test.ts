@@ -3740,6 +3740,165 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(calls).toHaveBeenCalledTimes(mode === "new request" ? 2 : 1);
     });
 
+    it.each([
+      ["帮我下一盘象棋", true], ["帮我把这些文件按月份归类", true], ["能帮我点击第一个结果吗？", true],
+      ["帮我做完这份试卷", true], ["点击第一个结果", true], ["打开象棋，然后和电脑下一盘", true],
+      ["只告诉我点击哪里，不要帮我操作", false], ["我刚才点击了第一个结果", false], ["怎么打开地图？", false],
+      ["根据这份会议记录新建一个文档写入摘要", true],
+    ] as const)("recovers an unanswered delegation at most once for %s", async (text, act) => {
+      const called = observeRun();
+      say(text);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(called.mock.calls.map(([p]) => p.goal)).toEqual(act ? [text] : []);
+      expect(client.drainReceived().some(e => e.type === "command.dispatch")).toBe(false);
+    });
+
+    it.each(["manage_task", "vfs_memory", "clear_screen_annotations"])(
+      "does not count %s as an actual click after the final follow-up", async name => {
+        say("点击第一个结果");
+        live.callbacks!.onInteractionStatus!("IDLE", false, undefined, true);
+        live.callbacks!.onToolCall!([{ id: "aux", name, args: { action: name === "manage_task" ? "activate" : "list", title: "test" } }]);
+        if (name === "clear_screen_annotations") {
+          const command = await client.waitFor("command.dispatch");
+          client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        }
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(cua.requests).toHaveLength(0);
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        await flush();
+        expect(cua.requests.map(r => r.goal)).toEqual(["点击第一个结果"]);
+        expect((await oneReceipt()).receipt?.text).toBe("未执行桌面操作");
+      });
+
+    it("asks for a target once when a delegation is unclear and Live did not provide a tool", async () => {
+      say("帮我处理一下");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(receipts()).toEqual([{ kind: "info", text: "请说明要操作的对象和希望得到的结果" }]);
+      expect(cua.requests).toHaveLength(0);
+    });
+
+    it.each(["finish", "stop", "lost"])("waits for an unfinished inspection before recovery (%s)", async mode => {
+      say("点击第一个结果");
+      live.callbacks!.onInteractionStatus!("IDLE", false, undefined, true);
+      live.callbacks!.onToolCall!([{ id: "read", name: "inspect_active_window", args: {} }]);
+      const inspect = await client.waitFor("command.dispatch");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      expect(cua.requests).toHaveLength(0);
+      if (mode === "stop") say("停一下");
+      if (mode === "lost") live.callbacks!.onError!(new Error("disconnected"));
+      client.send({ type: "command.result", commandId: inspect.commandId, status: "ok" });
+      await flush();
+      expect(cua.requests).toHaveLength(mode === "finish" ? 1 : 0);
+    });
+
+    it("chains a recovered follow-up without cancelling the first recovered click", async () => {
+      const calls = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(150)).mockResolvedValueOnce(hit(300));
+      say("点击第一行");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      const first = await client.waitFor("command.dispatch");
+      live.callbacks!.onInterrupted!();
+      say("然后点击第二行");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(client.drainReceived().some(e => e.type === "command.dispatch")).toBe(false);
+      client.send({ type: "command.result", commandId: first.commandId, status: "ok", actionCompletedAtNtpMs: 2020 });
+      client.send({ ...frame, frameId: 2, captureNtpMs: 2030 });
+      const next = await client.waitFor("command.dispatch", () => true, 400);
+      expect(next.action).toMatchObject({ kind: "click", point: { x: 300 } });
+      client.send({ type: "command.result", commandId: next.commandId, status: "ok" });
+      expect(calls.mock.calls.map(([r]) => r.goal)).toEqual(["点击第一行", "然后点击第二行"]);
+    });
+
+    it("does not let a previous inspection consume the replacement input", async () => {
+      say("看看标题");
+      live.callbacks!.onInteractionStatus!("IDLE", false, undefined, true);
+      live.callbacks!.onToolCall!([{ id: "read", name: "inspect_active_window", args: {} }]);
+      const inspect = await client.waitFor("command.dispatch");
+      live.callbacks!.onInterrupted!();
+      say("点击第一个结果");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      client.send({ type: "command.result", commandId: inspect.commandId, status: "ok" });
+      await flush();
+      expect(cua.requests.map(r => r.goal)).toEqual(["点击第一个结果"]);
+    });
+
+    it.each([
+      ["帮我创建一个任务，标题为整理周报", "manage_task", { action: "activate", title: "整理周报" }],
+      ["帮我保存偏好设置", "vfs_memory", { action: "write", path: "preferences.md", contents: "notes" }],
+      ["点击创建任务按钮", "manage_task", { action: "activate", title: "整理周报" }],
+    ] as const)("matches an auxiliary result to the intended operation even before ASR: %s", async (text, name, args) => {
+      live.callbacks!.onInterrupted!();
+      live.callbacks!.onInteractionStatus!("IDLE", false, undefined, true);
+      live.callbacks!.onToolCall!([{ id: "aux", name, args }]);
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(live.toolResponses[0]![0]?.response.status).toBe("ok");
+      say(text);
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(cua.requests).toHaveLength(text === "点击创建任务按钮" ? 1 : 0);
+    });
+
+    it.each([
+      ["只告诉我点击哪里，不要帮我操作", "单击列表顶部"],
+      ["只告诉我点击哪里，不要帮我操作", "Use the cursor to click the first result"],
+      ["怎么打开地图？", "打开地图"], ["我刚才点击了第一个结果", "点击第一行"],
+    ])("does not hand a known non-action over to a mistaken Live automation tool: %s", async (text, goal) => {
+        say(text);
+        run("mistake", goal);
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(cua.requests).toHaveLength(0);
+        expect(live.toolResponses[0]![0]?.response.status).toBe("not_executed");
+      });
+
+    it("does not repeat a completed recovery when its tool echo arrives late", async () => {
+      say("点击第一个结果");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await oneReceipt();
+      live.callbacks!.onInteractionStatus!("IDLE", false, undefined, undefined, "discard");
+      run("echo", "单击列表顶部");
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(cua.requests).toHaveLength(1);
+    });
+
+    it("keeps a tool-free replacement while the previous action is still settling", async () => {
+      let release!: (turn: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+        .mockResolvedValueOnce(hit(240));
+      say("点击第一行");
+      run("old", "点击第一行");
+      await waitForCondition(() => !!release);
+      say("点击第二行");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      release(hit(100));
+      await flush();
+      expect(calls.mock.calls.map(([request]) => request.goal)).toEqual(["点击第一行", "点击第二行"]);
+      const only = await client.waitFor("command.dispatch");
+      expect(only.action).toMatchObject({ kind: "click", point: { x: 240 } });
+      client.send({ type: "command.result", commandId: only.commandId, status: "ok" });
+      await oneReceipt();
+    });
+
+    it("joins a late paraphrase to the recovered action and drops its reply on stop", async () => {
+      let resolve!: (turn: CuaTurnResponse) => void;
+      const calls = vi.spyOn(cua, "nextTurn").mockImplementation(() => new Promise(done => { resolve = done; }));
+      say("点击第一个结果");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await waitForCondition(() => !!resolve);
+      live.callbacks!.onInteractionStatus!("IDLE", false, undefined, undefined, "discard");
+      run("echo", "单击列表顶部");
+      await flush();
+      say("停一下");
+      resolve(hit(200));
+      await flush();
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(client.drainReceived().some(e => e.type === "command.dispatch")).toBe(false);
+    });
+
     it.each(["spoken only", "real action", "stopped", "question", "failed", "mixed tools"])(
       "distinguishes inspecting the active window from taking the requested action (%s)", async mode => {
         say(mode === "question" ? "怎么点击第一个结果？" : "点击第一个结果");
@@ -3771,6 +3930,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await waitForCondition(() => live.toolResponses.length === 1);
       expect(live.toolResponses[0]![0]!.response).toMatchObject({ status: "not_executed", stepsExecuted: 0 });
       expect((await oneReceipt()).receipt?.text).toBe("未执行桌面操作");
+      expect(operations).toContainEqual(expect.objectContaining({ stage: "automation.result", status: "not_executed", step: 0 }));
       run("repeat", "点击第一个结果");
       await waitForCondition(() => live.toolResponses.length === 2);
       expect(live.toolResponses[1]![0]!.response.status).toBe("not_executed");
@@ -3887,7 +4047,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect.objectContaining({ stage: "input", source: "text", turn: 1 }),
         expect.objectContaining({ stage: "live.tool", tool: "unknown" }),
         expect.objectContaining({ stage: "live.tool", tool: "run_desktop_automation" }),
-        expect.objectContaining({ stage: "automation.result", status: "not_executed", step: 0 }),
+        expect.objectContaining({ stage: "live.tool.skipped", reason: "guidance" }),
         expect.objectContaining({ stage: "cancel", reason: "escape" }),
       ]));
       expect(JSON.stringify(operations)).not.toContain("private");

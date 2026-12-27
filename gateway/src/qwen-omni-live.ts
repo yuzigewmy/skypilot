@@ -10,7 +10,7 @@ import {
   type LiveToolResponseItem,
 } from "./live-session.js";
 import { correction, isAbortOrCorrectionSpeech } from "./instant-router.js";
-import { LIVE_COPILOT_TOOLS } from "./tools.js";
+import { isAuxiliaryLiveTool, LIVE_COPILOT_TOOLS } from "./tools.js";
 
 export const DEFAULT_ALIYUN_BASE_URL =
   "https://dashscope.aliyuncs.com/compatible-mode/v1";
@@ -728,6 +728,11 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     const retry = failed && !this.retryingAnnotation;
     this.retryingAnnotation = failed;
     if (this.toolBatchResult === "fresh" || retry || this.pendingResponseCreate) this.requestResponseCreate();
+    else if (failed && this.awaitingUserResponse) {
+      this.awaitingUserResponse = false;
+      if (this.speech && !this.speech.final) this.speech.lateTranscript = { completedWithoutTools: true };
+      else this.activeCallbacks?.onInteractionStatus?.("IDLE", true);
+    }
   }
 
   public cancelActiveToolCalls(preserveResponse = false): void {
@@ -1013,8 +1018,11 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         const discardedByNewerPrompt = this.discardCurrentResponseTools;
         this.discardCurrentResponseTools = false;
         // A barge-in can start before the previous response finishes. It owns the next response.
-        if (this.speech?.interruptedResponse) {
+        if (this.speech?.interruptedResponse || discardedByNewerPrompt) {
           this.pendingFunctionCalls.clear();
+          this.pendingAssistantTranscriptOpen = false;
+          this.assistantTurnTranscriptBuffer = "";
+          if (this.pendingResponseCreate) this.requestResponseCreate();
           this.appendSpeechFrameIfNeeded();
           break;
         }
@@ -1035,7 +1043,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         const isCompletedResponse =
           type === "response.done" &&
           (respObj?.status === undefined || respObj.status === "completed") &&
-          !discardedByNewerPrompt && this.speech?.stopped !== true;
+          this.speech?.stopped !== true;
 
         if (isCompletedResponse && respObj && Array.isArray(respObj.output)) {
           for (const outItem of respObj.output) {
@@ -1066,12 +1074,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           : [];
         this.pendingFunctionCalls.clear();
 
-        // A read-only inspection leaves the action pending until the model's next response.
+        // Only a desktop tool consumes the pending action before the follow-up.
         const userResponse = this.awaitingUserResponse && isCompletedResponse && !this.pendingResponseCreate;
-        const inspectOnly = userResponse && calls.length > 0 && calls.every(call => call.name === "inspect_active_window");
+        const auxiliaryOnly = userResponse && calls.length > 0 && calls.every(call => isAuxiliaryLiveTool(call.name));
         const completedWithoutTools = userResponse && calls.length === 0;
-        if (!this.pendingResponseCreate) this.awaitingUserResponse = inspectOnly;
-        if (inspectOnly) {
+        if (!this.pendingResponseCreate) this.awaitingUserResponse = auxiliaryOnly;
+        if (auxiliaryOnly) {
           callbacks.onInteractionStatus?.("IDLE", false, undefined, true);
         } else if (completedWithoutTools && this.speech && !this.speech.final) {
           // Deliver the missing-tool check on the late transcript, without a second IDLE.
