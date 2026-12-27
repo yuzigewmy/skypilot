@@ -4736,6 +4736,49 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(live.toolResponses[0]![0]?.response.status).toBe("not_executed");
       });
 
+    it.each(["请别替我点击下载", "点击归档会删掉原件吗？", "我刚才点击了第一个结果", "不要点击这里", "点击这里会怎样？"])(
+      "respects an interim non-action even when the final follows the tool result: %s", async text => {
+        const called = observeRun();
+        live.callbacks!.onInterrupted!();
+        say(text, false);
+        run("mistake", "点击第一个结果");
+        await waitForCondition(() => live.toolResponses.length === 1);
+        expect(live.toolResponses[0]![0]?.response.status).toBe("not_executed");
+        lateFinal(text);
+        await flush();
+        expect(called).not.toHaveBeenCalled();
+      });
+
+    it("does not fall back to a writable tool when a selection reference already ended", async () => {
+      const called = observeRun();
+      live.callbacks!.onInterrupted!();
+      say("解释我选中的这段", false);
+      live.callbacks!.onInteractionStatus!("IDLE", false);
+      await flush();
+      run("mistake", "点击下载");
+      await waitForCondition(() => live.toolResponses.length === 1);
+      expect(live.toolResponses[0]![0]?.response.status).toBe("not_executed");
+      expect(called).not.toHaveBeenCalled();
+    });
+
+    it.each(["before", "after", "previous tool"])("keeps the positive tail %s the skipped guidance reply", async when => {
+      const called = observeRun();
+      if (when === "previous tool") {
+        run("previous", "点击上一篇");
+        await waitForCondition(() => live.toolResponses.length === 1);
+        called.mockClear();
+      }
+      live.callbacks!.onInterrupted!();
+      say("请别替我点击下载", false);
+      run("mistake", "点击下载");
+      if (when === "after") await waitForCondition(() => live.toolResponses.length === 1);
+      const goal = "请别替我点击下载，点击第一个结果";
+      lateFinal(goal);
+      await flush();
+      await flush();
+      expect(called.mock.calls.map(([r]) => r.goal)).toEqual([goal]);
+    });
+
     it("does not repeat a completed recovery when its tool echo arrives late", async () => {
       say("点击第一个结果");
       live.callbacks!.onInteractionStatus!("IDLE", true);

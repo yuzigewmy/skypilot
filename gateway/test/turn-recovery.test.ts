@@ -2184,3 +2184,22 @@ it.each(["蓝", "蓝图"])("continues the rest of a multi-step goal after a part
     .toEqual(value === "蓝" ? ["图"] : []);
   expect(d.writes).toEqual([[11, 500]]);
 });
+
+it("does not post a preview or a click while explaining the user's selection", async () => {
+  const d = desktop({ callbacks: {
+    updatePreview: vi.fn(),
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      if (action.kind === "inspect") return receipt({ axControls: ax(basisFrame),
+        axSnapshot: "[unchanged]\nSelected text: ```\n只读资料\n```" });
+      return receipt();
+    },
+  } });
+  const result = d.runner.run({ goal: "解释我选中的这段", maxSteps: 1 });
+  await tick();
+  expect(d.turns[0]?.promptMetadata).toContain("只读资料");
+  d.turns[0]!.onToolPreview?.({ op: "begin", action: typed, intent: "write" });
+  d.turns[0]!.resolve(reply(click(200)));
+  await tick(10);
+  await result;
+  expect(d.commands.map(c => c.action.kind)).toEqual(["inspect"]);
+});

@@ -2159,7 +2159,7 @@ export class CuaRunner {
             }
           },
           onToolPreview: ({ op, action, intent }) => {
-            if (inspecting || task?.pendingEffect || previousEdit && action.kind === "type" || signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
+            if (reference === "selection" || inspecting || task?.pendingEffect || previousEdit && action.kind === "type" || signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             // Only a ready command checks requiredBundleId on the client.
             if (action.kind === "type" && (work || resuming || tracking() && focusedField(lastAXText ?? "")?.identity?.startsWith("AXTextArea") || openedApp && localizedApplications.has(openedApp.name))) return;
             guard?.();
@@ -2456,7 +2456,7 @@ export class CuaRunner {
             skipped("unconfirmed_effect");
             return pause("请先确认上一步是否已提交");
           }
-          if (inspecting && !["goal_step", "inspect_active_window", "take_screenshot", "release"].includes(call.name)) {
+          if ((inspecting || reference === "selection") && !["goal_step", "inspect_active_window", "take_screenshot", "release"].includes(call.name)) {
             skipped("observation_only");
             continue;
           }

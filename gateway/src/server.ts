@@ -2167,15 +2167,16 @@ class GatewaySessionConnection {
             if (role === "user") {
               if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
               else if (!this.speechInvalidated || (!completedWithoutTools && this.inspectedTurn !== this.inputTurn) || isAbortOrCorrectionSpeech(text)) {
-                const pending = this.liveTurn?.toolFirst ? this.liveTurn : undefined;
+                const pending = this.liveTurn?.toolFirst && this.liveTurn.inputTurn === this.inputTurn ? this.liveTurn : undefined;
                 const waitingEcho = afterDesktopTool && this.liveTurn?.joinedInput === this.inputTurn &&
                   this.liveTurn.inputTurn !== this.inputTurn;
-                this.handleLiveTranscript(text, afterDesktopTool && !waitingEcho);
+                const readOnly = this.inspectedTurn === this.inputTurn && !pending;
+                this.handleLiveTranscript(text, afterDesktopTool && !waitingEcho && !readOnly);
                 if (pending?.runId && pending === this.liveTurn && !pending.toolFirst) {
                   this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: pending.runId, status: "transcript" });
                 }
                 if (this.pendingAnswer?.late) this.finishLiveAnswer();
-                if (completedWithoutTools || waitingEcho) this.checkMissedRequest(true);
+                if (completedWithoutTools || waitingEcho || readOnly) this.checkMissedRequest(true);
               }
             }
           },
@@ -2349,8 +2350,12 @@ class GatewaySessionConnection {
     try {
       const inputTurn = this.inputTurn;
       const instruction = this.currentInstruction() ?? (this.pendingContinuationSteering && this.actionRequest?.text);
-      if (instruction && !this.speechPending && isGuidanceOnly(instruction) &&
+      const readingReference = this.speechPending && this.interimReference?.kind === "selection" &&
+        !this.interimReference.ended && call.name === "run_desktop_automation";
+      if (instruction && !readingReference && isGuidanceOnly(instruction) &&
           (call.name === "open_application_or_url" || call.name === "hold" || call.name === "run_desktop_automation")) {
+        // The tool did no desktop work. A final transcript can still add a positive instruction.
+        if (this.speechPending) this.inspectedTurn = inputTurn;
         this.onOperation?.({ stage: "live.tool.skipped", turn: inputTurn, reason: "guidance" });
         await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response: { status: "not_executed" } }]);
         return;

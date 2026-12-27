@@ -715,9 +715,48 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.adapter.close();
   });
 
+  it.each(["hold", "release"])("holds a pending press but releases immediately during speech (%s)", async name => {
+    const q = await qwenTurn();
+    q.start("input");
+    q.commit("input");
+    q.create("response");
+    q.done("response", "completed", [{ type: "function_call", call_id: "button", name }]);
+    expect(q.calls).toEqual(name === "hold" ? [] : ["button"]);
+    q.final("input");
+    expect(q.calls).toEqual(["button"]);
+    q.adapter.close();
+  });
+
+  it.each(["interim first", "tool first", "busy", "question", "no ASR"])(
+    "starts early Qwen work only on an actionable interim or the existing fallback (%s)", async mode => {
+      const q = await qwenTurn(mode === "busy");
+      vi.useFakeTimers();
+      try {
+        q.start("input");
+        q.commit("input");
+        const interim = () => q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.text", item_id: "input",
+          text: mode === "question" ? "点击这里会怎样？" : "点击第一个结果" });
+        if (mode === "interim first") interim();
+        q.create("answer");
+        q.done("answer", "completed", [{ type: "function_call", call_id: "task", name: "run_desktop_automation" }]);
+        if (mode !== "interim first") {
+          expect(q.calls).toEqual([]);
+          if (mode !== "no ASR") interim();
+        }
+        expect(q.calls).toEqual(mode.endsWith("first") ? ["task"] : []);
+        if (mode !== "no ASR") q.final("input");
+        vi.advanceTimersByTime(500);
+        expect(q.calls).toEqual(["task"]);
+      } finally {
+        q.adapter.close();
+        vi.useRealTimers();
+      }
+    });
+
   it("marks only the matching Qwen transcript after a desktop tool, including a spoken follow-up", async () => {
     const q = await qwenTurn();
     q.start("first");
+    q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.text", item_id: "first", text: "点击第一个结果" });
     q.commit("first");
     q.create("action");
     q.done("action", "completed", [{ type: "function_call", call_id: "task", name: "run_desktop_automation" }]);
@@ -729,7 +768,9 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.commit("second");
     q.final("second");
     const final = { role: "user", text: "点击第一个结果", final: true };
-    expect(q.transcripts).toEqual([{ ...final, afterDesktopTool: true }, final]);
+    expect(q.transcripts).toEqual([
+      { ...final, final: false, stabilizedText: final.text }, { ...final, afterDesktopTool: true }, final,
+    ]);
     expect(q.idle).toEqual([false, false]);
     q.adapter.close();
   });

@@ -9,7 +9,7 @@ import {
   type LiveToolCall,
   type LiveToolResponseItem,
 } from "./live-session.js";
-import { correction, isAbortOrCorrectionSpeech } from "./instant-router.js";
+import { correction, isAbortOrCorrectionSpeech, isDesktopActionRequest } from "./instant-router.js";
 import { isAuxiliaryLiveTool, LIVE_COPILOT_TOOLS } from "./tools.js";
 
 export const DEFAULT_ALIYUN_BASE_URL =
@@ -256,7 +256,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     stopped?: true | "interim";
     final?: boolean;
     lateTranscript?: { completedWithoutTools: true } | { afterDesktopTool: true };
-    pendingDesktop?: { dispatch: () => void; timer: ReturnType<typeof setTimeout> };
+    actionable?: boolean;
+    pendingDesktop?: { allowEarly: boolean; dispatch: () => void; timer: ReturnType<typeof setTimeout> };
   } | null;
   private assistantTurnTranscriptBuffer = "";
   private pendingAssistantTranscriptOpen = false;
@@ -878,6 +879,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
             final: false,
             ...(prefix.length > 0 ? { stabilizedText: prefix } : {}),
           });
+          if (this.speech && prefix) {
+            this.speech.actionable = isDesktopActionRequest(prefix);
+            if (this.speech.actionable && this.speech.pendingDesktop?.allowEarly) this.speech.pendingDesktop.dispatch();
+          }
           // “不对” may still become a correction. An explicit Escape stays final.
           if (this.speech?.stopped) this.speech.stopped = "interim";
         }
@@ -1105,13 +1110,16 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
             for (const call of calls) this.activeServerToolCallIds.add(call.id);
             callbacks.onToolCall?.(calls);
           };
-          // During a task the new speech may be steering, not a replacement. Never wait on a missing ASR event.
-          if (speech && !speech.final && (automation || calls.some(call => call.name === "open_application_or_url")) &&
-              (speech.stopped || callbacks.hasActiveDesktopTask?.())) {
-            speech.pendingDesktop = { dispatch, timer: setTimeout(dispatch, 500) };
-          } else {
-            dispatch();
+          // Let an affirmative prefix start work. A new utterance during a task may still be steering.
+          if (speech && !speech.final &&
+              (automation || calls.some(call => call.name === "open_application_or_url" || call.name === "hold"))) {
+            const allowEarly = !speech.stopped && !callbacks.hasActiveDesktopTask?.();
+            if (!allowEarly || callbacks.onTranscript && !speech.actionable) {
+              speech.pendingDesktop = { allowEarly, dispatch, timer: setTimeout(dispatch, 500) };
+              break;
+            }
           }
+          dispatch();
         } else if (this.pendingResponseCreate) {
           this.requestResponseCreate();
         }
