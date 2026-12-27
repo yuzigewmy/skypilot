@@ -2239,6 +2239,248 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       return status;
     };
 
+    describe("waiting desktop tasks", () => {
+      const goal = "点击第一个结果";
+      const waiting = { interactionId: "loading", calls: [{ id: "wait", name: "wait", args: {
+        until: { expected: "结果可用", region: { x1: 100, y1: 100, x2: 800, y2: 800 }, next: goal },
+      } }] };
+      const changed = () => client.send({ ...frame, frameId: 2, captureNtpMs: 2400, jpegBase64: "ready",
+        changedRect: { x1: 160, y1: 250, x2: 440, y2: 360 } });
+      const start = async (source = "live", next: CuaTurnResponse = hit(200)) => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldClearNativeTimers: true });
+        if (source === "live") Object.assign(live, { supportsTaskWait: true });
+        const model = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(waiting).mockResolvedValueOnce(next);
+        say(goal);
+        if (source === "action_check") live.callbacks!.onInteractionStatus!("IDLE", true);
+        else run("task", goal);
+        await flush();
+        return model;
+      };
+      afterEach(() => { vi.useRealTimers(); });
+
+      it.each(["live", "action_check"])("waitSurvivesIdleWatchdog and finishes only on session.status (%s)", async source => {
+        const model = await start(source);
+        const replies = source === "live" ? [{ id: "task", response: { status: "waiting" } }] : [];
+        expect(live.toolResponses.flat()).toMatchObject(replies);
+        const response = await fetch(`http://127.0.0.1:${port}/v1/session/status`);
+        expect(await response.json()).toMatchObject({ sessions: [
+          { activeToolCalls: 0, interactionStatus: "IN_PROGRESS", activeTask: goal },
+        ] });
+        await vi.advanceTimersByTimeAsync(120_000);
+        await flush();
+        expect(live.closeCount).toBe(0);
+        expect(live.callbacks!.hasActiveDesktopTask!()).toBe(true);
+        expect(model).toHaveBeenCalledOnce();
+        const messages = client.drainReceived();
+        expect(messages.filter(m => m.type === "command.dispatch" || m.type === "session.status" && m.receipt)).toEqual([]);
+        expect(messages.filter(m => m.type === "voice.transcript" && m.role === "assistant"))
+          .toMatchObject([{ text: expect.stringContaining("仍在等待") }]);
+        changed();
+        await flush();
+        await vi.advanceTimersByTimeAsync(2_000);
+        await flush();
+        const [click] = client.drainReceived().filter(m => m.type === "command.dispatch");
+        expect(click).toMatchObject({ basisFrameId: 2, action: { kind: "click" } });
+        client.send({ type: "command.result", commandId: click!.commandId, status: "ok" });
+        await flush();
+        await flush();
+        expect(receipts()).toEqual([{ kind: "success", text: "已点击" }]);
+        expect(live.callbacks!.hasActiveDesktopTask!()).toBe(false);
+        expect(live.toolResponses.flat()).toMatchObject(replies);
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(operations.filter(e => "stage" in e && e.stage === "automation.result"))
+          .toMatchObject([{ status: "ok", runId: 1 }]);
+        await vi.advanceTimersByTimeAsync(115_000);
+        expect(live.closeCount).toBe(1);
+      });
+
+      it("stopBeforeWake drops a pending change and releases waiting tool echoes", async () => {
+        const model = await start();
+        run("echo", "点击结果列表第一项");
+        changed();
+        await flush();
+        expect(live.toolResponses.flat()).toMatchObject([
+          { id: "task", response: { status: "waiting" } }, { id: "echo", response: { status: "waiting" } },
+        ]);
+        say("停");
+        await vi.advanceTimersByTimeAsync(300_000);
+        await flush();
+        expect(model).toHaveBeenCalledOnce();
+        expect(receipts()).toEqual([{ kind: "info", text: "已停止" }]);
+        expect(live.toolResponses.flat()).toHaveLength(2);
+      });
+
+      it.each(["onClose", "onGoAway"] as const)("does not wake after an upstream %s", async close => {
+        const model = await start();
+        live.callbacks![close]!();
+        changed();
+        await flush();
+        await vi.advanceTimersByTimeAsync(300_000);
+        await flush();
+        expect(model).toHaveBeenCalledOnce();
+        expect(operations.filter(e => "stage" in e && e.stage === "automation.result"))
+          .toMatchObject([{ status: "cancelled_by_user" }]);
+        expect(live.toolResponses.flat()).toMatchObject([{ id: "task", response: { status: "waiting" } }]);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch" ||
+          m.type === "voice.transcript" && m.role === "assistant")).toEqual([]);
+      });
+
+      it.each(["before", "after"])("drops a late decision if Live disconnects %s the wait", async order => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldClearNativeTimers: true });
+        Object.assign(live, { supportsTaskWait: true });
+        let release!: (turn: CuaTurnResponse) => void;
+        const model = vi.spyOn(cua, "nextTurn");
+        if (order === "after") model.mockResolvedValueOnce(waiting);
+        model.mockImplementationOnce(() => new Promise(resolve => { release = resolve; })).mockResolvedValueOnce(hit(400));
+        say(goal);
+        run("task", goal);
+        await flush();
+        if (order === "after") {
+          changed();
+          await flush();
+          await vi.advanceTimersByTimeAsync(2_000);
+        }
+        live.callbacks!.onClose!();
+        release(order === "after" ? hit(200) : waiting);
+        await flush();
+        if (order === "before") changed();
+        await flush();
+        await vi.advanceTimersByTimeAsync(2_000);
+        await flush();
+        expect(live.connectCalls).toHaveLength(1);
+        expect(model).toHaveBeenCalledTimes(order === "after" ? 2 : 1);
+        expect(live.toolResponses.flat()).toHaveLength(order === "after" ? 1 : 0);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      });
+
+      it("interrupts a wait for speech steering without restarting the task", async () => {
+        const model = await start();
+        say("好的");
+        await flush();
+        expect(model).toHaveBeenCalledOnce();
+        say("在浏览器里");
+        await flush();
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(JSON.stringify(model.mock.calls[1]![0])).toContain("在浏览器里");
+        expect(operations.filter(e => "stage" in e && e.stage === "automation.start")).toHaveLength(1);
+        say("停");
+      });
+
+      it.each(["好的", "点击第三项"])("keeps a speculative Qwen paraphrase from acting before late speech %s", async text => {
+        const model = await start();
+        live.callbacks!.onInterrupted!();
+        live.callbacks!.onInteractionStatus!("IDLE", false, undefined, undefined, "discard");
+        await vi.advanceTimersByTimeAsync(501);
+        run("echo", "点击结果列表第一项");
+        await flush();
+        expect(model).toHaveBeenCalledOnce();
+        expect(live.toolResponses.flat()).toMatchObject([
+          { id: "task", response: { status: "waiting" } }, { id: "echo", response: { status: "waiting" } },
+        ]);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        lateFinal(text);
+        await flush();
+        expect(model.mock.calls.map(([r]) => r.goal)).toEqual(text === "好的" ? [goal] : [goal, text]);
+        say("停");
+      });
+
+      it("acknowledges a dependent tool while waiting and executes it only after its prerequisite", async () => {
+        const model = await start();
+        model.mockResolvedValueOnce(hit(400));
+        const next = "然后点击第二个结果";
+        say(next);
+        run("next", next);
+        await vi.advanceTimersByTimeAsync(120_000);
+        await flush();
+        expect(live.toolResponses.flat()).toMatchObject([
+          { id: "task", response: { status: "waiting" } }, { id: "next", response: { status: "waiting" } },
+        ]);
+        const response = await fetch(`http://127.0.0.1:${port}/v1/session/status`);
+        expect(await response.json()).toMatchObject({ sessions: [{ activeToolCalls: 0, activeTask: goal }] });
+        expect(model).toHaveBeenCalledOnce();
+        changed();
+        await flush();
+        await vi.advanceTimersByTimeAsync(2_000);
+        await flush();
+        const [first] = client.drainReceived().filter(m => m.type === "command.dispatch");
+        expect(first?.action).toMatchObject({ kind: "click", point: { x: 200 } });
+        client.send({ type: "command.result", commandId: first!.commandId, status: "ok", actionCompletedAtNtpMs: 2450 });
+        client.send({ ...frame, frameId: 3, captureNtpMs: 2500, jpegBase64: "second" });
+        await flush();
+        await flush();
+        const [second] = client.drainReceived().filter(m => m.type === "command.dispatch");
+        expect(second?.action).toMatchObject({ kind: "click", point: { x: 400 } });
+        client.send({ type: "command.result", commandId: second!.commandId, status: "ok" });
+        await flush();
+        await flush();
+        expect(model).toHaveBeenCalledTimes(3);
+        expect(live.toolResponses.flat()).toHaveLength(2);
+        expect(live.callbacks!.hasActiveDesktopTask!()).toBe(false);
+      });
+
+      it.each(["first", "second"])("releases a dependent tool that arrived before the %s wait", async order => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldClearNativeTimers: true });
+        Object.assign(live, { supportsTaskWait: true });
+        let release!: (turn: CuaTurnResponse) => void;
+        const model = vi.spyOn(cua, "nextTurn");
+        if (order === "second") model.mockResolvedValueOnce(waiting);
+        model.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+        say(goal);
+        run("task", goal);
+        await flush();
+        if (order === "second") {
+          changed();
+          await flush();
+          await vi.advanceTimersByTimeAsync(2_000);
+        }
+        const next = "然后点击第二个结果";
+        say(next);
+        run("next", next);
+        release(waiting);
+        await flush();
+        expect(Object.fromEntries(live.toolResponses.flat().map(r => [r.id, r.response.status])))
+          .toEqual({ task: "waiting", next: "waiting" });
+        say("停");
+        await flush();
+        expect(model).toHaveBeenCalledTimes(order === "second" ? 2 : 1);
+        expect(live.toolResponses.flat()).toHaveLength(2);
+      });
+
+      it("does not interrupt a second wait for an unchanged correction", async () => {
+        const model = await start("live", waiting);
+        say("在浏览器里");
+        await flush();
+        say("在浏览器里");
+        await flush();
+        await flush();
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(receipts()).toEqual([]);
+        expect(live.callbacks!.hasActiveDesktopTask!()).toBe(true);
+        say("停");
+      });
+
+      it("pauses instead of holding a tool open for a provider without waiting replies", async () => {
+        const model = await start("unsupported");
+        await flush();
+        expect(live.toolResponses.flat()).toMatchObject([{ id: "task", response: { status: "paused" } }]);
+        expect(receipts()).toMatchObject([{ kind: "paused" }]);
+        expect(model).toHaveBeenCalledOnce();
+      });
+
+      it.each(["before", "after"])("pauses if an unsupported tool joins action_check %s the wait starts", async order => {
+        const model = vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(waiting);
+        say(goal);
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        if (order === "after") await flush();
+        run("late", goal);
+        await flush();
+        await flush();
+        expect(live.toolResponses.flat()).toMatchObject([{ id: "late", response: { status: "paused" } }]);
+        expect(receipts()).toMatchObject([{ kind: "paused", text: expect.stringContaining("不支持持续等待") }]);
+        expect(model).toHaveBeenCalledOnce();
+      });
+    });
+
     const deliverable = { source: "会议纪要", destination: "新空白文档" };
     const deliver = () => live.callbacks!.onToolCall!([{
       id: "deliver", name: "run_desktop_automation", args: { goal: "整理纪要", deliverable },

@@ -4,7 +4,7 @@ import {
   canWriteDocument, verifyDocumentAction, workReceipt, documentShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  canFinishGoal, goalContext, readSelection, requiresGoalVerification, verifyGoalStep, type GoalObservation,
+  canFinishGoal, goalContext, readSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
@@ -14,7 +14,7 @@ import type { ExecutionPolicy } from "./execution-policy.js";
 import { matchesFirst, MODEL_REFUSAL, prepareFirst, type PreparedFirst } from "./first-call.js";
 import { ExecutionTiming, type CommandTiming, type ModelStage, type RouteKind } from "./execution-timing.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
-import { observePostAction, type ObservationResult, type ObservationTarget } from "./post-action-observation.js";
+import { observePostAction, sameTaskSurface, waitForTaskChange, type ObservationResult, type ObservationTarget } from "./post-action-observation.js";
 import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
@@ -28,6 +28,7 @@ import {
   isMutatingAction,
   NormalizedCoordinateSchema,
   NormalizedPointSchema,
+  NormalizedRectSchema,
   type ApplicationOpenedEnvelope,
   type CommandDispatch,
   type CommandResultEnvelope,
@@ -41,7 +42,7 @@ import {
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
-import { CUA_INPUT_TOOLS, GOAL_STEP_TOOL, OPENAI_CUA_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
+import { CUA_INPUT_TOOLS, EVENT_WAIT_TOOL, GOAL_STEP_TOOL, OPENAI_CUA_TOOLS, WORK_INSTRUCTION, WORK_STEP_TOOL } from "./openai-cua.js";
 import { annotationTargetDescription, clampNormalizedCoord, clampNormalizedPoint, mapLiveToolCallToDesktopActions } from "./tools.js";
 
 export interface CuaFunctionCall {
@@ -198,6 +199,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
     const contextTools: Interactions.Tool[] = request.workContext
       ? [{ type: "function", ...WORK_STEP_TOOL }]
       : request.verifyGoal ? [...GEMINI_CUA_MEMORY_TOOLS, { type: "function", ...GOAL_STEP_TOOL }] : GEMINI_CUA_MEMORY_TOOLS;
+    if (request.workContext || request.verifyGoal) contextTools.push({ type: "function", ...EVENT_WAIT_TOOL });
     const instruction = this.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION(request.workContext);
     const input = this.buildInput(request.workContext
       ? { ...request, promptMetadata: [request.promptMetadata, request.workContext].filter(Boolean).join("\n") }
@@ -1335,7 +1337,7 @@ export interface DesktopTaskProgress {
   budgetStartMs?: number;
   steering?: string;
   completed?: boolean;
-  paused?: "takeover" | "step_limit" | "uncertain" | "document_check" | "goal_check" | "stalled" | "active_time";
+  paused?: "takeover" | "step_limit" | "uncertain" | "document_check" | "goal_check" | "stalled" | "active_time" | "waiting";
   openedApp?: string;
   openedUrl?: boolean;
   lastCommand?: string;
@@ -1345,6 +1347,22 @@ export interface DesktopTaskProgress {
   pendingEffect?: { commandId: string; frameId: number; expected?: string; recipient?: string; target?: DesktopTaskProgress["target"] };
   target?: { bundleId?: string; displayGeneration: number; displayId?: number; lineageId?: string };
 }
+
+function hasWaitLabel(snapshot: string | undefined, label: string, region: NormalizedRect): boolean {
+  return snapshot?.split("\n").some(row => {
+    if (/^\s*- /.test(row)) return false; // A removed AX diff entry is no longer visible.
+    const point = row.match(/@\((\d+),\s*(\d+)\)/);
+    if (point && (+point[1]! < region.x1 || +point[1]! > region.x2 || +point[2]! < region.y1 || +point[2]! > region.y2)) return false;
+    return row.replace(/^TREE:\s*/, "").split('"').some(text => text.trim() === label);
+  }) ?? false;
+}
+
+const WaitCondition = z.object({
+  expected: z.string().trim().min(1),
+  region: NormalizedRectSchema.strict().refine(r => r.x1 < r.x2 && r.y1 < r.y2),
+  label: z.string().trim().min(1).optional(),
+  next: z.string().trim().min(1),
+}).strict();
 
 export class CuaRunner {
   public readonly ax = new SemanticResolver();
@@ -1362,6 +1380,7 @@ export class CuaRunner {
   private activeAbortController: AbortController | null = null;
   private pointerRecovery?: PointerRecovery;
   private observation?: AbortController;
+  private taskWait?: AbortController;
   private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
@@ -1414,10 +1433,22 @@ export class CuaRunner {
   public notifyNack(nack: InputNackEnvelope): void {
     this.ax.invalidate();
     this.observation?.abort(nack.scope);
+    if (this.taskWait) {
+      this.activeAbortController?.abort(nack.scope);
+      return;
+    }
     if (this.pointerRecovery?.interrupt(nack)) return;
     if (nack.scope === "escape" || this.streamGeneration !== undefined || this.routineTarget) {
       this.activeAbortController?.abort(nack.scope);
     }
+  }
+
+  public get isWaiting(): boolean {
+    return !!this.taskWait;
+  }
+
+  public interruptWait(reason: "steering" | "unsupported" = "steering"): void {
+    this.taskWait?.abort(reason);
   }
 
   public stopPointerRecovery(): void {
@@ -1554,6 +1585,7 @@ export class CuaRunner {
     userReference?: UserReference | null;
     referenceIsCurrent?: () => boolean;
     onModelRequest?: () => void;
+    onTaskWait?: (phase: "waiting" | "still_waiting") => boolean;
     onOperation?: (event: { stage: string; tool?: string; action?: string; status?: string; reason?: string;
       target?: string; bodyFocused?: boolean; step?: number }) => void;
     progress?: DesktopTaskProgress;
@@ -1764,6 +1796,7 @@ export class CuaRunner {
         (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
       let documentPause: string | undefined;
       let goalView: GoalObservation | undefined;
+      let waiting: { start: number; notified: boolean } | undefined;
       let previousEdit: { text: string; field?: string; target?: DesktopTaskProgress["target"]; point?: NormalizedPoint } | undefined;
       let appliedGoal = currentGoal();
       const finish = (reply?: string): CuaRunOutcome => {
@@ -1908,6 +1941,16 @@ export class CuaRunner {
       let checkStream: (() => void) | undefined;
       let turnLineage: string | undefined;
       let appliedSteering: string | undefined;
+      // A reply can arrive while the model is still deciding to wait. Retain boxes only until its decision.
+      const duringDecision: Pick<RecordedFrame, "changedRect" | "busyAnimation">[] = [];
+      let leftTarget = false;
+      const rememberChange = (frame: RecordedFrame) => {
+        if (this.getValidLatestFrame()?.frameId !== frame.frameId) return;
+        if (!sameTaskSurface(frame, basisFrame)) leftTarget = true;
+        else if (frame.changedRect) {
+          duringDecision.push({ changedRect: frame.changedRect, busyAnimation: frame.busyAnimation });
+        }
+      };
       let awaitingInput: boolean | undefined;
       const steeringChanged = (dispatched = false) =>
         task?.steering !== appliedSteering || work?.awaitingInput !== awaitingInput ||
@@ -2122,7 +2165,11 @@ export class CuaRunner {
             }
           },
         });
+        duringDecision.length = 0;
+        leftTarget = false;
+        if (work || request.verifyGoal) this.frameListeners.add(rememberChange);
         const timed = (attempt && recovery ? recovery.wait(pending) : pending).finally(() => {
+          this.frameListeners.delete(rememberChange);
           if (task) task.activeMs = (task.activeMs ?? 0) + performance.now() - startedAt;
         });
         let turn: CuaTurnResponse | undefined;
@@ -2303,6 +2350,7 @@ export class CuaRunner {
           return result;
         };
         let onlyMemoryCallsThisTurn = turn.calls.length > 0;
+        let waited = false;
         let failedTarget: "window" | "field" | undefined;
         const failedWrite = (kind: DesktopAction["kind"]) => {
           failedTarget = kind === "authorize_open" ? "window" : "field";
@@ -2332,12 +2380,12 @@ export class CuaRunner {
             log({ stage: "model.tool", tool, action });
           }
           // Keep dispatched actions and their receipts. Return unstarted calls for replanning.
-          if (steeringChanged() && !preview && call.name !== "release") {
-            skipped("steering");
+          if ((waited || steeringChanged()) && !preview && call.name !== "release") {
+            skipped(waited ? "reobserve" : "steering");
             allCallsSucceeded = false;
             skippedStaleCount++;
             functionResults.push({ callId: call.id, name: call.name,
-              result: { status: "skipped_stale", detail: "User clarified the target before dispatch." } });
+              result: { status: "skipped_stale", detail: waited ? "Observe the new state first." : "User clarified the target before dispatch." } });
             continue;
           }
           const creating = createFrom;
@@ -2582,6 +2630,104 @@ export class CuaRunner {
               stepsExecuted,
               skippedStaleCount,
             };
+          }
+
+          if (call.name === "wait" && call.args.until !== undefined) {
+            terminalDoneRequested = false;
+            waited = true;
+            if (stepIdx + 1 >= maxSteps() || timeSpent() >= activeTimeBudget) break;
+            const pauseWait = (summary: string): CuaRunOutcome => {
+              if (task) task.paused = task.submitted ? "uncertain" : "waiting";
+              return { status: "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
+            };
+            const condition = WaitCondition.safeParse(call.args.until);
+            if (!condition.success || routine || heldFrame || mapped.safetyDecision?.decision === "require_confirmation") {
+              return pauseWait("需要先明确等待条件和目标区域");
+            }
+            const { expected, region, label, next } = condition.data;
+            const target = task?.pendingEffect?.target ?? task?.target;
+            if (leftTarget || target && (target.bundleId !== basisFrame.frontmostBundleId ||
+                target.displayGeneration !== basisFrame.displayGeneration || target.displayId !== basisFrame.activeDisplayId ||
+                target.lineageId && task?.target?.lineageId && target.lineageId !== task.target.lineageId)) {
+              return pauseWait("请切回原来的窗口后继续");
+            }
+            const alreadyVisible = !!label && observedAX && !needsNewFrame && hasWaitLabel(lastAXText, label, region);
+            if (alreadyVisible && this.getValidLatestFrame()?.frameId === basisFrame.frameId) {
+              if (!goalView && !task?.pendingEffect) goalView = { frameId: basisFrame.frameId, after: label };
+            } else {
+              const unsupported = "当前连接不支持持续等待，状态变化后请继续";
+              if (params.onTaskWait?.("waiting") === false) return pauseWait(unsupported);
+              const clock = waiting ??= { start: performance.now(), notified: false };
+              const elapsed = performance.now() - clock.start;
+              const controller = this.taskWait = new AbortController();
+              const revision = this.fence.getLatestNackRevision();
+              let inspection: CommandResultEnvelope | undefined;
+              log?.({ stage: "task.wait", status: "waiting" });
+              const change = await waitForTaskChange({
+                basis: basisFrame, region, signal: AbortSignal.any([signal, controller.signal]),
+                duringDecision: needsNewFrame ? undefined : duringDecision, checkLatest: alreadyVisible, hasLabel: !!label,
+                timeoutMs: taskWaitMs(currentGoal()) - elapsed, noticeMs: 120_000 - elapsed,
+                stillCurrent: () => !steeringChanged() && this.activeAbortController === abortController &&
+                  this.callbacks.isActive?.() !== false && revision === this.fence.getLatestNackRevision(),
+                getLatest: () => this.getValidLatestFrame(),
+                subscribe: cb => {
+                  const observe = () => { const frame = this.getValidLatestFrame(); if (frame) cb(frame); };
+                  this.frameListeners.add(observe);
+                  return () => this.frameListeners.delete(observe);
+                },
+                onNotice: () => {
+                  if (!clock.notified) params.onTaskWait?.("still_waiting");
+                  clock.notified = true;
+                },
+                inspect: (target?.lineageId || label) ? async (frame, child) => {
+                  const read = (basisFrame: RecordedFrame) => this.callbacks.dispatchAndAwaitResult({
+                    basisFrame, action: { kind: "inspect", localOnly: true }, signal: child, discardLocal: true,
+                  });
+                  let result = await read(frame);
+                  // macOS omits its window snapshot if a heartbeat overtakes an in-flight inspection.
+                  const latest = this.getValidLatestFrame();
+                  if (!child.aborted && !result.axControls && latest && latest.frameId > frame.frameId) {
+                    frame = latest;
+                    result = await read(frame);
+                  }
+                  if (child.aborted) return "unavailable";
+                  const ax = result.axControls;
+                  if (target?.lineageId && (ax?.lineageId !== target.lineageId || ax.frameId !== frame.frameId ||
+                      ax.displayGeneration !== frame.displayGeneration || ax.bundleId !== target.bundleId ||
+                      target.displayId !== undefined && target.displayId !== ax.activeDisplayId)) return "different_window";
+                  if (label && result.axSnapshot?.startsWith("TREE:") && !hasWaitLabel(result.axSnapshot, label, region)) return "unmatched";
+                  inspection = result;
+                  return result.axSnapshot ? "matched" : "unavailable";
+                } : undefined,
+              }).finally(() => { if (this.taskWait === controller) this.taskWait = undefined; });
+              signal.throwIfAborted();
+              log?.({ stage: "task.wait", status: change.status });
+              if (controller.signal.reason === "unsupported") return pauseWait(unsupported);
+              if (change.status === "expired") return pauseWait("等待时间已到，尚未确认结果，可继续任务");
+              if (change.status === "cancelled" && !steeringChanged()) return pauseWait("请切回原来的窗口后继续");
+              if (change.status === "changed") {
+                basisFrame = change.frame;
+                needsNewFrame = false;
+                visualAction = undefined;
+                observedAX = false;
+                if (inspection) observeAX(await this.ax.inspect(Promise.resolve(inspection)));
+                if (task && tracking()) {
+                  // A heartbeat can confirm which window is visible, but never proves an older submission.
+                  const before = task.pendingEffect && goalView?.commandId === task.pendingEffect.commandId
+                    ? goalView.before : task.pendingEffect || change.changed ? beforeAX : undefined;
+                  goalView = { frameId: basisFrame.frameId, before, after: observedAX ? lastAXText : undefined,
+                    changed: change.changed, action: performedMutatingGuiAction ?? goalView?.action,
+                    matchedLabel: label && observedAX && hasWaitLabel(lastAXText, label, region) && !hasWaitLabel(before, label, region)
+                      ? label : undefined,
+                    commandId: task.pendingEffect?.commandId };
+                }
+              }
+            }
+            feedback.push("Recheck " + expected + " on this screen before proceeding: " + next);
+            functionResults.push({ callId: call.id, name: call.name, result: {
+              status: steeringChanged() ? "skipped_stale" : "changed",
+            } });
+            continue;
           }
 
           // A fresh click can select another field, but a failed launch leaves the entire window untrusted.
@@ -3351,8 +3497,9 @@ export class CuaRunner {
           }
           const after = observedAX ? lastAXText : undefined;
           goalView = { frameId: nextFrame.frameId, action: performedMutatingGuiAction, before: beforeAX, after,
-            changed: nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
-          const sameWindow = turnBasis.frontmostBundleId === nextFrame.frontmostBundleId &&
+            matchedLabel: waited ? goalView?.matchedLabel : undefined,
+            changed: waited ? goalView?.changed : nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
+          const sameWindow = sameTaskSurface(nextFrame, turnBasis) &&
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
           if (sameWindow && task.pendingEffect) goalView.commandId = task.pendingEffect.commandId;
           if (sameWindow && !task.pendingEffect && allCallsSucceeded && !steeringChanged() && beforeAX && after) {
@@ -3374,7 +3521,10 @@ export class CuaRunner {
           }
           if (openedApp && openedReceipt(openedApp.name).kind === "success") task.facts!.add("opened:" + openedApp.name);
           const count = recordProgress(task);
-          if (count > progressCount || steeringChanged()) stalls = 0;
+          if (count > progressCount || steeringChanged()) {
+            stalls = 0;
+            waiting = undefined;
+          }
           else if (!refused && !onlyMemoryCallsThisTurn) stalls++;
           progressCount = count;
           const round = stepIdx + 1;

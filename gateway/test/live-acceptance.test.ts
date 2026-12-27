@@ -45,6 +45,40 @@ class Peer extends EventEmitter {
   }
 }
 
+it.each(["alone", "first", "last"])("acknowledges a Qwen waiting task once, with its reply %s", async order => {
+  const peer = new Peer();
+  const adapter = new QwenOmniLiveAdapter({ apiKey: "synthetic", webSocketFactory: () => peer });
+  const connecting = adapter.connect({ callbacks: {} });
+  try {
+    peer.emit("open");
+    peer.receive({ type: "session.created" });
+    peer.receive({ type: "session.updated" });
+    await connecting;
+    expect(adapter.supportsTaskWait).toBe(true);
+    const waiting = { id: "task", name: "run_desktop_automation", response: { status: "waiting" } };
+    const read = { id: "read", name: "inspect_active_window", response: { status: "ok" } };
+    const batch = order === "alone" ? [waiting] : order === "first" ? [waiting, read] : [read, waiting];
+    peer.receive({ type: "response.created" });
+    peer.receive({ type: "response.done", response: { status: "completed", output: batch.map(item =>
+      ({ type: "function_call", call_id: item.id, name: item.name })) } });
+    const start = peer.sent.length;
+    for (const reply of batch) adapter.sendToolResponse([reply]);
+    adapter.sendToolResponse([{ ...waiting, response: { status: "ok" } }]);
+    const sent = peer.sent.slice(start);
+    expect(sent.map(event => event.type)).toEqual([
+      ...batch.map(() => "conversation.item.create"), ...(order === "alone" ? [] : ["response.create"]),
+    ]);
+    expect(sent.filter(event => event.item).map(event => [event.item.call_id, JSON.parse(event.item.output)]))
+      .toEqual(batch.map(reply => [reply.id, reply.response]));
+    if (order === "alone") {
+      adapter.sendText("查看第二个结果");
+      expect(peer.sent.at(-1)?.type).toBe("response.create");
+    }
+  } finally {
+    adapter.close();
+  }
+});
+
 it.each(["aliyun", "gemini", "volcengine", "openai"])("keeps the %s document request optional and structured", async provider => {
   const peer = new Peer();
   const config = { apiKey: "synthetic", webSocketFactory: () => peer };

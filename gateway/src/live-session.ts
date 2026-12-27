@@ -123,6 +123,7 @@ export interface LiveModelAdapter {
   sendAudio(pcm16Base64: string, sampleRate?: number): Promise<void> | void;
   sendAudioEnd(): Promise<void> | void;
   readonly primeScreenOnConnect?: boolean;
+  readonly supportsTaskWait?: boolean;
   acknowledgePlayback?(playbackId: string): void;
   cancelActiveToolCalls?(preserveResponse?: boolean): void;
   sendVideoFrame(jpegBase64: string, mimeType?: string, basis?: LiveFrameBasis): Promise<void> | void;
@@ -811,6 +812,10 @@ export class LiveSessionSupervisor {
 
   public get modelName(): string {
     return this.adapter?.modelName ?? this.modelNameCache;
+  }
+
+  public get supportsTaskWait(): boolean {
+    return this.adapter?.supportsTaskWait === true;
   }
 
   public async start(options: LiveConnectOptions): Promise<void> {

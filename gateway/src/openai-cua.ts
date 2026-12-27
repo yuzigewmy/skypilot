@@ -511,6 +511,31 @@ export const WORK_STEP_TOOL: OpenAiToolDefinition["function"] = {
   },
 };
 
+export const EVENT_WAIT_TOOL: OpenAiToolDefinition["function"] = {
+  name: "wait",
+  description: "Use milliseconds for a short animation. For an external event use until instead, alone at the end of the turn. After waking, check the new screen before acting.",
+  parameters: {
+    type: "object",
+    properties: {
+      milliseconds: { type: "integer", description: "Brief animation delay (100..5000 ms)." },
+      until: {
+        type: "object",
+        properties: {
+          expected: { type: "string", description: "Observable change to wait for." },
+          region: { type: "object", description: "Relevant stable area only, excluding clocks and animation.",
+            properties: { x1: { type: "integer" }, y1: { type: "integer" }, x2: { type: "integer" }, y2: { type: "integer" } },
+            required: ["x1", "y1", "x2", "y2"] },
+          label: { type: "string", description: "Optional exact accessibility text that will appear." },
+          next: { type: "string", description: "What to do only after verifying the expected result." },
+        },
+        required: ["expected", "region", "next"],
+      },
+      intent: { type: "string" },
+    },
+    required: ["intent"],
+  },
+};
+
 export const GOAL_STEP_TOOL: OpenAiToolDefinition["function"] = {
   name: "goal_step",
   description: "Record a result visible AFTER the preceding action. Quote the changed control or give x,y within the changed region. Only finish when the full goal is verified; otherwise include remaining outcomes.",
@@ -526,8 +551,11 @@ export const GOAL_STEP_TOOL: OpenAiToolDefinition["function"] = {
   },
 };
 
+const TASK_TOOLS = OPENAI_CUA_TOOLS.map(tool =>
+  tool.function.name === "wait" ? { ...tool, function: EVENT_WAIT_TOOL } : tool);
+
 const GOAL_TOOLS: OpenAiToolDefinition[] = [
-  ...OPENAI_CUA_TOOLS.map(tool => {
+  ...TASK_TOOLS.map(tool => {
     if (!["click", "drag", "type", "hotkey", "press_key"].includes(tool.function.name)) return tool;
     const parameters = tool.function.parameters;
     return { ...tool, function: { ...tool.function, parameters: { ...parameters, properties: {
@@ -539,7 +567,7 @@ const GOAL_TOOLS: OpenAiToolDefinition[] = [
 ];
 
 const DOCUMENT_TOOLS: OpenAiToolDefinition[] = [
-  ...OPENAI_CUA_TOOLS.filter(t => t.function.name !== "vfs_memory" && t.function.name !== "manage_task"),
+  ...TASK_TOOLS.filter(t => t.function.name !== "vfs_memory" && t.function.name !== "manage_task"),
   { type: "function", function: WORK_STEP_TOOL },
 ];
 

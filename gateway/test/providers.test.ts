@@ -2207,6 +2207,20 @@ it("offers the same goal verification tool only for tracked desktop goals on bot
     await adapter.nextTurn({ goal: "Find the title then show the index", verifyGoal: true });
     await adapter.nextTurn({ goal: "click the first result" });
   }
+  for (const adapter of [manual, native]) await adapter.nextTurn({ goal: "transfer data", workContext: "document" });
+  expect(manualTools[1]!.find(t => t.function.name === "wait")?.function.parameters).toMatchObject({
+    required: ["milliseconds", "intent"],
+  });
+  expect(nativeTools[1]!.find(t => t.name === "wait")).toBeUndefined();
+  for (const index of [0, 2]) {
+    const tools = manualTools[index]!;
+    const wait = tools.filter(t => t.function.name === "wait");
+    expect(wait).toHaveLength(1);
+    expect(wait[0]!.function.parameters).toMatchObject({ properties: {
+      milliseconds: { type: "integer" }, until: { required: ["expected", "region", "next"] },
+    } });
+    expect(nativeTools[index]!.filter(t => t.name === "wait")).toEqual([{ type: "function", ...wait[0]!.function }]);
+  }
   const definition = manualTools[0]!.find(t => t.function.name === "goal_step")?.function;
   expect(definition?.parameters).toBeDefined();
   expect(nativeTools[0]!.find(t => t.name === "goal_step")).toEqual({ type: "function", ...definition });

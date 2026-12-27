@@ -220,6 +220,7 @@ function estimateBase64DecodedBytes(b64: string): number {
  */
 export class QwenOmniLiveAdapter implements LiveModelAdapter {
   public readonly modelName: string;
+  public readonly supportsTaskWait = true;
   private readonly apiKey: string;
   private readonly wsUrl: string;
   private readonly defaultVoice: string;
@@ -708,7 +709,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       return;
     }
     for (const item of validResponses) {
-      if (!item.replayed && this.toolBatchResult !== "fresh") {
+      if (!item.replayed && item.response.status !== "waiting" && this.toolBatchResult !== "fresh") {
         this.toolBatchResult = item.name === "draw_screen_annotation" && item.response.status !== "ok"
           ? "failed_annotation" : "fresh";
       }

@@ -418,6 +418,7 @@ interface PendingConfirmEntry {
 
 interface ActiveToolCallEntry {
   inputTurn: number;
+  desktopTask?: LiveTurn;
   timing?: ExecutionTiming;
   controller: AbortController;
   cancelledByServer: boolean;
@@ -442,6 +443,8 @@ type LiveTurn = {
   leadingKey?: string;
   hasDependentTool?: boolean;
   result?: Promise<InstantResult>;
+  waitNotice?: Promise<void>;
+  waitState?: "waiting" | "resumed" | "disconnected";
   controller?: AbortController;
   openedApp?: string;
   progress?: DesktopTaskProgress;
@@ -486,7 +489,10 @@ function executionStatus({ status, receipt, executed }: { status: string; receip
   return executed === false ? "not_executed" : status;
 }
 
-function desktopToolResponse({ receipt, searchStopped, executed, ...response }: InstantResult & { executed?: boolean }) {
+async function desktopToolResponse(pending: Promise<InstantResult & { executed?: boolean }>, turn?: LiveTurn) {
+  const result = await (turn?.waitNotice ? Promise.race([pending, turn.waitNotice]) : pending);
+  if (!result) return { status: "waiting" };
+  const { receipt, searchStopped, executed, ...response } = result;
   return { ...response, status: executionStatus({ status: response.status, receipt, executed }) };
 }
 
@@ -1014,7 +1020,7 @@ class GatewaySessionConnection {
       this.newTurn(request.text, this.turnKey(request.text));
     }
     try {
-      await this.runDesktopTask(crypto.randomUUID(), {
+      await this.runDesktopTask(undefined, {
         goal: request.text,
         allowPointerRecovery: this.execution?.recoverPointer,
         signal: check.signal,
@@ -1031,7 +1037,7 @@ class GatewaySessionConnection {
       if (this.liveTurn?.goal !== request.text) this.newTurn(request.text, this.turnKey(request.text));
       const goal = "Check the current field first. If the target is unclear or the requested text is already present, do nothing. " +
         "Otherwise enter only the requested text with press_enter=false and leave the field in edit mode. User request: " + request.text;
-      const outcome = await this.runDesktopTask(crypto.randomUUID(), {
+      const outcome = await this.runDesktopTask(undefined, {
         goal, signal: check.signal, afterFrameId: this.fence.latestFrame()?.frameId ?? 0,
       });
       if (!check.signal.aborted && !this.liveTurn?.progress?.paused && outcome.status !== "ok") {
@@ -1043,13 +1049,15 @@ class GatewaySessionConnection {
   }
 
   private async runDesktopTask(
-    callId: string, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming,
+    callId: string | undefined, params: Parameters<CuaRunner["run"]>[0], timing?: ExecutionTiming,
     route?: ReturnType<typeof documentRoute>,
   ) {
     const inputTurn = this.automationTurn = this.inputTurn;
-    const source = params.afterFrameId !== undefined ? "field_check" : this.activeToolCalls.has(callId) ? "live" : "action_check";
+    const source = params.afterFrameId !== undefined ? "field_check" : callId ? "live" : "action_check";
+    callId ??= crypto.randomUUID();
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
     const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
+    turn.waitState = undefined;
     const finish = this.beginAutomation(turn.goal);
     const run = { requestId: inputTurn, runId: ++this.runSequence, round: 0 };
     turn.runId = run.runId;
@@ -1073,8 +1081,34 @@ class GatewaySessionConnection {
     });
     const reference = this.currentReference();
     const initialWork = progress.work;
+    // Live can acknowledge the first wait while the same desktop task keeps its promise and token.
+    let acknowledgeWait: (() => void) | undefined;
+    const armWait = () => {
+      turn.waitNotice = new Promise<void>(resolve => { acknowledgeWait = resolve; });
+    };
+    if (this.supervisor.supportsTaskWait) armWait();
     const execute = (maxSteps = params.maxSteps) => this.executionContext.run(run, () => this.ensureCuaRunner().runner.run({
+      onTaskWait: phase => {
+        if (turn.waitState === "disconnected") {
+          this.activeToolCalls.delete(callId);
+          return false;
+        }
+        if (!acknowledgeWait && (source === "live" ||
+            [...this.activeToolCalls.values()].some(entry => entry.desktopTask === turn && !entry.cancelledByServer))) return false;
+        if (phase === "waiting") {
+          turn.waitState = "waiting";
+          if (this.inputTurn === inputTurn) turn.joinedInput = inputTurn;
+          acknowledgeWait?.();
+        } else {
+          this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "仍在等待界面变化" });
+        }
+        return true;
+      },
       onModelRequest: () => {
+        if (turn.waitState === "waiting") {
+          turn.waitState = "resumed";
+          if (acknowledgeWait) armWait();
+        }
         turn.rounds = ++run.round;
         this.onOperation?.({ stage: "model.request", turn: inputTurn, ...run });
       },
@@ -1129,8 +1163,16 @@ class GatewaySessionConnection {
       return outcome;
     } finally {
       if (this.activeAutomationPromise === taskPromise) this.activeAutomationPromise = null;
+      turn.waitNotice = undefined;
       finish(receipt);
     }
+  }
+
+  private disconnectTaskWait(): void {
+    const turn = this.liveTurn;
+    if (!turn || turn.result !== this.activeAutomationPromise) return;
+    if (turn.waitState === "waiting" || turn.waitState === "resumed") this.cuaRunner?.abortActive("teardown");
+    turn.waitState = "disconnected";
   }
 
   private abortActiveLiveAndCuaTasks(text: string): void {
@@ -1326,6 +1368,7 @@ class GatewaySessionConnection {
             } else if (previous !== text) progress.currentStep = previous;
           }
           this.applyFinalStepLimit(turn, text);
+          if (previous !== text) this.cuaRunner?.interruptWait();
         }
         if ((!progress || progress.completed && !progress.work) && (previous !== text || turn === this.earlyClauseTurn) &&
             isDesktopActionRequest(text) && requiresGoalVerification(text)) {
@@ -1368,7 +1411,10 @@ class GatewaySessionConnection {
       const input = work && reviseDocumentWork(work, text) ? "steer" : classifyTaskInterjection(text);
       if (input === "ack" || (input === "steer" && turn.progress)) {
         if (work) this.pendingContinuationSteering = undefined;
-        if (input === "steer") turn.progress!.steering = text;
+        if (input === "steer" && turn.progress!.steering !== text) {
+          turn.progress!.steering = text;
+          this.cuaRunner?.interruptWait();
+        }
         turn.joinedInput = this.inputTurn;
         this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId, status: input });
         return true;
@@ -1432,6 +1478,8 @@ class GatewaySessionConnection {
     const action = url ? undefined : this.routeInstant(text);
     const key = this.turnKey(text, action);
     const turn = this.liveTurn;
+    // A timed-out Qwen transcript can still turn this tool into an acknowledgement or correction.
+    if (this.speechPending && turn?.waitNotice && this.cuaRunner?.isWaiting) turn.joinedInput = this.inputTurn;
     // A Live echo of this input must share the original task, even with a paraphrased goal.
     const joined = turn?.joinedInput === this.inputTurn;
     if (this.uncertainRepeat(text, key) || (joined && turn.progress?.paused === "uncertain")) {
@@ -2021,6 +2069,8 @@ class GatewaySessionConnection {
         callbacks: {
           hasActiveDesktopTask: () => !!(this.activeAutomationPromise || this.liveTurn?.controller || this.liveTurn?.progress?.paused),
           onReady: () => { if (!this.activeAutomationPromise && !this.activeAutomationToken && !this.liveTurn?.progress?.paused) this.liveTurn = undefined; },
+          onClose: () => this.disconnectTaskWait(),
+          onGoAway: () => this.disconnectTaskWait(),
           onAudio: (pcm24Base64, playbackId) => {
             if (this.managed) {
               if (playbackId) this.supervisor.acknowledgePlayback(playbackId);
@@ -2058,12 +2108,14 @@ class GatewaySessionConnection {
               if (!final) this.handleInterimLiveTranscript(text, stabilizedText);
               else if (!this.speechInvalidated || (!completedWithoutTools && this.inspectedTurn !== this.inputTurn) || isAbortOrCorrectionSpeech(text)) {
                 const pending = this.liveTurn?.toolFirst ? this.liveTurn : undefined;
-                this.handleLiveTranscript(text, afterDesktopTool);
+                const waitingEcho = afterDesktopTool && this.liveTurn?.joinedInput === this.inputTurn &&
+                  this.liveTurn.inputTurn !== this.inputTurn;
+                this.handleLiveTranscript(text, afterDesktopTool && !waitingEcho);
                 if (pending?.runId && pending === this.liveTurn && !pending.toolFirst) {
                   this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: pending.runId, status: "transcript" });
                 }
                 if (this.pendingAnswer?.late) this.finishLiveAnswer();
-                if (completedWithoutTools) this.checkMissedRequest(true);
+                if (completedWithoutTools || waitingEcho) this.checkMissedRequest(true);
               }
             }
           },
@@ -2227,7 +2279,12 @@ class GatewaySessionConnection {
     }
 
     const canSendToolResponse = (): boolean =>
-      !this.closed && !toolEntry.cancelledByServer;
+      !this.closed && !toolEntry.cancelledByServer && this.activeToolCalls.get(call.id) === toolEntry &&
+      toolEntry.desktopTask?.waitState !== "disconnected";
+    const joinDesktopTask = (turn: LiveTurn) => {
+      toolEntry.desktopTask = turn;
+      if (!turn.waitNotice) this.cuaRunner?.interruptWait("unsupported");
+    };
 
     try {
       const inputTurn = this.inputTurn;
@@ -2244,8 +2301,9 @@ class GatewaySessionConnection {
         const turn = this.liveTurn;
         // The uncertain-submission guard returns a fresh promise for the same pending decision.
         const owner = turn && (instant === turn.result || turn.progress?.paused === "uncertain") ? turn : undefined;
+        if (owner && instant === this.activeAutomationPromise) joinDesktopTask(owner);
         const replayed = owner?.repliedInput === inputTurn;
-        const response = desktopToolResponse(await instant);
+        const response = await desktopToolResponse(instant, owner);
         if (canSendToolResponse()) {
           if (owner) owner.repliedInput = inputTurn;
           if (replayed) this.onOperation?.({ stage: "live.replay", turn: inputTurn, tool: call.name, status: response.status });
@@ -2261,9 +2319,17 @@ class GatewaySessionConnection {
       const prior = this.pendingContinuationSteering;
       if (prior && (call.name === "run_desktop_automation" || call.name === "open_application_or_url")) {
         prior.hasDependentTool = true;
-        const ready = await this.canContinue(prior, toolEntry.controller.signal);
+        if (prior.result === this.activeAutomationPromise) joinDesktopTask(prior);
+        const ready = this.canContinue(prior, toolEntry.controller.signal);
+        if (prior.waitNotice && await Promise.race([ready, prior.waitNotice]) === undefined && canSendToolResponse()) {
+          if (this.inputTurn === inputTurn) prior.joinedInput = inputTurn;
+          this.activeToolCalls.delete(call.id);
+          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response: { status: "waiting" } }]);
+        }
+        const proceed = await ready;
         if (!this.isActive(true) || toolEntry.controller.signal.aborted) return;
-        if (!ready) {
+        if (!proceed) {
+          if (!canSendToolResponse()) return;
           await this.supervisor.sendToolResponse([{
             id: call.id, name: call.name,
             response: { status: "skipped_stale", detail: "The preceding desktop action did not complete." },
@@ -2294,7 +2360,7 @@ class GatewaySessionConnection {
         const outcome = await pending;
         if (turn.result === pending) {
           turn.controller = undefined;
-          if (canSendToolResponse() && this.liveTurn === turn) this.finishInstant(turn, outcome);
+          if (!toolEntry.cancelledByServer && this.liveTurn === turn) this.finishInstant(turn, outcome);
           else finish();
         }
         const { receipt: _receipt, searchStopped: _searchStopped, ...result } = outcome;
@@ -2338,12 +2404,13 @@ class GatewaySessionConnection {
           const hint = typeof call.args.maxSteps === "number" && Number.isFinite(call.args.maxSteps) ? call.args.maxSteps : undefined;
           applyProvisionalStepLimit(turn, finalInstruction ?? "", hint);
         }
-        const outcome = await this.runDesktopTask(call.id, {
+        const pending = this.runDesktopTask(call.id, {
           goal: original ?? goal,
           userReference: reference ?? null,
           allowPointerRecovery: this.execution?.recoverPointer,
           signal: toolEntry.controller.signal,
         }, toolEntry.timing, document);
+        const response = await desktopToolResponse(pending, turn);
 
         if (canSendToolResponse()) {
           turn.repliedInput = inputTurn;
@@ -2351,7 +2418,7 @@ class GatewaySessionConnection {
             {
               id: call.id,
               name: call.name,
-              response: desktopToolResponse(outcome),
+              response,
             },
           ]);
         }

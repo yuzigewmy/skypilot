@@ -12,6 +12,12 @@ function count(value: string) {
   return Number(value) || (ones !== undefined ? (tens ? digits(tens) : 1) * 10 + digits(ones) : digits(value));
 }
 
+export function taskWaitMs(goal: string): number {
+  const duration = goal.match(/(?:等(?:待)?|wait(?:\s+(?:up to|for))?)\s*(\d+|[一二两三四五六七八九十]+)\s*(分钟?|秒|minutes?\b|seconds?\b)/iu);
+  if (!duration) return 300_000;
+  return count(duration[1]!) * (/^分|^m/i.test(duration[2]!) ? 60_000 : 1000);
+}
+
 export function executionStepLimit(goal: string): number | undefined {
   const match = goal.replace(/[“「"][^”」"]*[”」"]/gu, "").match(stepLimit);
   if (match) return count(match[1] ?? match[2]!);
@@ -50,7 +56,7 @@ export function requiresGoalVerification(goal: string, openedApp?: string | true
   if (requestedItems(text) || steps.length > 1 || /按顺序|所有|这些|全部|每[个项条页]|逐[个一项条页]|\b(?:each|every|all)\b/iu.test(text)) return true;
   if (/^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/iu.test(text) &&
       !/直到|\buntil\b/iu.test(text)) return false;
-  return /依次|批量|直到|循环|完成|做完|分组|归类|整理|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|batch|afterwards|finish|complete|export)\b/iu.test(text);
+  return /依次|批量|等待|直到|循环|完成|做完|分组|归类|整理|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|batch|afterwards|finish|complete|export)\b/iu.test(text);
 }
 
 export function canFinishGoal(task: DesktopTaskProgress, effect: "action" | "verified" | "unknown", openedApp?: string | true): boolean {
@@ -67,6 +73,7 @@ export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): st
     task.lastVerified && "Last verified: " + task.lastVerified,
     !!task.remaining?.length && "Remaining: " + task.remaining.join(" / "),
     task.pendingEffect && "Confirm the previous commit using goal_step before acting. Expected: " + (task.pendingEffect.expected ?? "visible confirmation"),
+    "For an external result or another participant use wait(until), then verify on the new screen.",
     "Continue to the full outcome. Use goal_step with a new visible result, never a click or a plan. Set complete only after verifying the final result.",
   ].filter(Boolean).join("\n");
 }
@@ -117,6 +124,7 @@ export interface GoalObservation {
   before?: string;
   after?: string;
   changed?: RecordedFrame["changedRect"];
+  matchedLabel?: string;
 }
 
 // When the final clause names a specific visible target, a different new label cannot satisfy it.
@@ -158,7 +166,7 @@ function confirmedEffect(expected: string | undefined, evidence: string): boolea
 
 export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
   const evidence = typeof args.evidence === "string" && args.evidence.trim();
-  if (!evidence || view.before?.includes(evidence)) return false;
+  if (!evidence || view.matchedLabel !== evidence && view.before?.includes(evidence)) return false;
   if (/失败|错误|断开|未成功|无法|正在加载|加载中|\b(?:failed|failure|error|unavailable|loading)\b/iu.test(evidence)) return false;
   const total = selectionCount(task.goal);
   if (!task.pendingEffect && total && task.verifiedItems?.size !== total) return false;

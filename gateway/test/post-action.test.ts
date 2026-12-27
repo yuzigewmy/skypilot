@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as macOpen from "../src/macos-open.js";
 import {
   CuaRunner, Gemini4HydrogenCuaAdapter, mapCuaCallToDesktopActions,
   type CuaFunctionCall, type CuaTurnRequest,
 } from "../src/cua-runner.js";
 import { CausalFrameFence, type RecordedFrame } from "../src/frame-fence.js";
+import { waitForTaskChange } from "../src/post-action-observation.js";
 import { CUA_INPUT_TOOLS, Gpt62SolCuaAdapter } from "../src/openai-cua.js";
 import {
   CommandResultEnvelopeSchema, DesktopActionSchema, MediaFrameEnvelopeSchema,
@@ -54,6 +55,159 @@ async function run(
   const outcome = await runner.run({ goal, maxSteps });
   return { requests, outcome, actions, count };
 }
+
+describe("waiting for a task change", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const basis = { ...frame, frontmostBundleId: "editor", activeDisplayId: 2 };
+  const region = { x1: 250, y1: 200, x2: 750, y2: 800 };
+  const changedRect = { x1: 375, y1: 300, x2: 625, y2: 500 };
+  const outside = { x1: 0, y1: 0, x2: 250, y2: 300 };
+  function watch() {
+    let latest: RecordedFrame = basis;
+    const controller = new AbortController();
+    const listeners = new Set<(frame: RecordedFrame) => void>();
+    const input = {
+      basis, region, signal: controller.signal, timeoutMs: 300_000,
+      stillCurrent: () => true, getLatest: vi.fn(() => latest), onNotice: vi.fn(),
+      subscribe(cb: (frame: RecordedFrame) => void) {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+    };
+    const show = (patch: Partial<RecordedFrame>) => {
+      latest = { ...basis, frameId: latest.frameId + 1, captureNtpMs: latest.captureNtpMs + 1, ...patch };
+      for (const cb of listeners) cb(latest);
+      return latest;
+    };
+    return { input, show, controller, listeners };
+  }
+
+  it("noPollingWhileWaiting keeps the notice and expiry deadlines through 300 unrelated changes", async () => {
+    const { input, show, listeners } = watch();
+    const read = vi.fn(async () => "unmatched" as const);
+    const result = waitForTaskChange({ ...input, inspect: read });
+    await vi.advanceTimersByTimeAsync(115_000);
+    expect(input.onNotice).not.toHaveBeenCalled();
+    expect(input.getLatest).toHaveBeenCalledTimes(2);
+    for (let i = 0; i < 300; i++) {
+      show({ changedRect: outside });
+      vi.advanceTimersByTime(500);
+    }
+    expect(input.onNotice).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(await result).toEqual({ status: "expired" });
+    expect(listeners.size).toBe(0);
+  });
+
+  it("ignoreUnrelatedAnimation waits for the region to settle without requiring a second frame", async () => {
+    const { input, show, listeners } = watch();
+    const wake = vi.fn();
+    const result = waitForTaskChange(input).then(wake);
+    for (let i = 0; i < 5; i++) {
+      show({ changedRect, busyAnimation: i === 4 });
+      await vi.advanceTimersByTimeAsync(333);
+    }
+    show({ changedRect: { x1: 480, y1: 400, x2: 484, y2: 404 } });
+    show({});
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(wake).not.toHaveBeenCalled();
+    const fresh = show({ changedRect });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(wake).toHaveBeenCalledExactlyOnceWith({ status: "changed", frame: fresh, changed: changedRect });
+    expect(listeners.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await result;
+  });
+
+  it.each(["before", "during"])("catches a change %s subscription even across a heartbeat", async when => {
+    const { input, show } = watch();
+    if (when === "before") show({ changedRect });
+    const result = waitForTaskChange({ ...input, subscribe(cb) {
+      show(when === "before" ? {} : { changedRect });
+      return input.subscribe(cb);
+    } });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await result).toEqual({ status: "changed", frame: input.getLatest(), changed: changedRect });
+  });
+
+  it("releases a listener even if takeover arrives during subscription", async () => {
+    const { input, controller, listeners } = watch();
+    const result = waitForTaskChange({ ...input, subscribe(cb) {
+      const off = input.subscribe(cb);
+      controller.abort();
+      return off;
+    } });
+    expect(await result).toEqual({ status: "cancelled" });
+    expect(listeners.size).toBe(0);
+  });
+
+  it.each([{ frontmostBundleId: "other" }, { activeDisplayId: 3 }, { displayGeneration: 2 },
+    { isPeekingDisplay: true }])("cancels on target change %j even outside the region", async patch => {
+    const { input, show, listeners } = watch();
+    const result = waitForTaskChange(input);
+    show({ changedRect });
+    show({ ...patch, changedRect: outside });
+    expect(await result).toEqual({ status: "cancelled" });
+    expect(listeners.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["matched", "unavailable", "different_window"] as const)("respects AX state before waking (%s)", async state => {
+    const { input, show, listeners } = watch();
+    const read = vi.fn(async () => state as typeof state | "unmatched").mockResolvedValueOnce("unmatched");
+    const result = waitForTaskChange({ ...input, inspect: read });
+    show({ changedRect });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listeners.size).toBe(1);
+    const fresh = show({ changedRect });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await result).toEqual(state === "different_window" ? { status: "cancelled" } : { status: "changed", frame: fresh, changed: changedRect });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("filters one-second ticks and discards an AX match superseded by a new region change", async () => {
+    const { input, show, listeners } = watch();
+    let answer!: (state: "matched") => void;
+    const read = vi.fn(async () => "matched" as const)
+      .mockImplementationOnce(() => new Promise<"matched">(resolve => { answer = resolve; }));
+    const result = waitForTaskChange({ ...input, inspect: read });
+    for (let i = 0; i < 5; i++) {
+      show({ changedRect });
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const fresh = show({ changedRect });
+    answer("matched");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listeners.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await result).toEqual({ status: "changed", frame: fresh, changed: changedRect });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["abort", "revision", "timeout"])("stopBeforeWake discards a late AX match after %s", async reason => {
+    const { input, show, controller, listeners } = watch();
+    let current = true;
+    let answer!: (state: "matched") => void;
+    const read = vi.fn((_frame: RecordedFrame, _signal: AbortSignal) => new Promise<"matched">(resolve => { answer = resolve; }));
+    const result = waitForTaskChange({ ...input, inspect: read, stillCurrent: () => current, timeoutMs: 5_000 });
+    show({ changedRect });
+    await vi.advanceTimersByTimeAsync(2_000);
+    if (reason === "abort") controller.abort();
+    if (reason === "revision") current = false;
+    if (reason === "timeout") await vi.advanceTimersByTimeAsync(3_000);
+    answer("matched");
+    expect(await result).toEqual({ status: reason === "timeout" ? "expired" : "cancelled" });
+    expect(read.mock.calls[0]![1].aborted).toBe(true);
+    expect(listeners.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
 
 describe("post-action observations", () => {
   it.each([false, true])("skipsDependentWritesAfterFailedClick (explicit release=%s)", async explicit => {

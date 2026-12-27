@@ -1525,3 +1525,405 @@ it("records the source's final page on resume but does not finish until the targ
   expect(d.turns).toHaveLength(1);
   expect(d.commands.at(-1)?.documentCheck).toEqual({ writeCommandId: "previous" });
 });
+
+const watchRegion = { x1: 200, y1: 200, x2: 800, y2: 800 };
+const until = { expected: "导出完成", region: watchRegion, next: "打开文件" };
+const waitFor = (condition: object = until) => call("wait", { intent: "等待结果", until: condition });
+
+it("does not poll while waiting and re-observes before accepting any more calls", async () => {
+  const d = desktop();
+  const phases: string[] = [];
+  const progress: DesktopTaskProgress = { goal: "等导出完成再打开文件" };
+  const done = d.runner.run({ goal: progress.goal, progress, onTaskWait: phase => !!phases.push(phase) });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor(), click(850)));
+  await tick();
+  for (let i = 0; i < 300; i++) {
+    d.show(11 + i, { changedRect: { x1: 0, x2: 180, y1: 300, y2: 600 } });
+    await tick(400);
+  }
+  expect(phases).toEqual(["waiting", "still_waiting"]);
+  expect(d.turns).toHaveLength(1);
+  expect(d.commands).toHaveLength(1);
+  d.show(311, { changedRect: watchRegion });
+  await tick(2000);
+  expect(d.writes).toEqual([]);
+  expect(d.turns).toHaveLength(2);
+  expect(d.turns[1]!.functionResults?.map(r => r.result.status)).toEqual(["changed", "skipped_stale"]);
+  expect(d.turns[1]!.functionResults?.[0]?.screenshot?.dataBase64).toBe("picture-311");
+  expect(d.turns[1]!.promptMetadata).toContain("导出完成");
+  expect(progress.activeMs).toBeLessThan(1000);
+  d.turns[1]!.resolve(reply());
+  expect((await done).receipt?.kind).toBe("paused");
+});
+
+it.each(["escape", "click", "keyboard", "pointer", "abort"] as const)("stops before a late wake on %s", async scope => {
+  const d = desktop();
+  const progress = { goal: "等导出完成" };
+  const done = d.runner.run({ goal: progress.goal, progress, signal: d.controller.signal, allowPointerRecovery: true });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor(), click(300)));
+  await tick();
+  d.show(11, { changedRect: watchRegion });
+  if (scope === "abort") d.controller.abort();
+  else d.nack(1, scope);
+  await tick(2000);
+  expect((await done).status).toBe("cancelled_by_user");
+  expect(d.turns).toHaveLength(1);
+  expect(d.writes).toEqual([]);
+});
+
+it.each([["等待导出完成", 300_000], ["最多等3秒导出", 3000], ["等待两分钟", 120_000],
+  ["wait up to 17 seconds for export", 17_000]] as const)("honors the deadline for %s", async (goal, ms) => {
+  const d = desktop();
+  const progress: DesktopTaskProgress = { goal, lastVerified: "已选好目录" };
+  const done = d.runner.run({ goal, progress });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor()));
+  await tick(ms - 1);
+  expect(progress.paused).toBeUndefined();
+  expect(d.turns).toHaveLength(1);
+  await tick(1);
+  expect((await done).receipt?.kind).toBe("paused");
+  expect(progress.lastVerified).toBe("已选好目录");
+  expect(progress.paused).toBe("waiting");
+  expect(d.commands.map(c => c.action.kind)).toEqual(["inspect"]);
+});
+
+it.each(["app", "window", "display"] as const)("never resumes the original wait in a different %s", async change => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    return receipt({ axSnapshot: "TREE: 页面", axControls: { ...ax(basisFrame), lineageId: String(basisFrame.frameId) } });
+  } } });
+  const goal = "等导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor(), click(320)));
+  await tick();
+  d.show(11, { changedRect: watchRegion, ...(change === "app" ? { frontmostBundleId: "test.other" } :
+    change === "display" ? { displayGeneration: 2 } : {}) });
+  await tick(2000);
+  expect((await done).receipt?.kind).toBe("paused");
+  expect(d.turns).toHaveLength(1);
+  expect(d.writes).toEqual([]);
+});
+
+it("only wakes for the requested readable status and verifies it against the fresh view", async () => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    return receipt({ axControls: ax(basisFrame), axSnapshot: basisFrame.frameId >= 12 ? "TREE: 导出完成" : "TREE: 处理中" });
+  } } });
+  const goal = "等导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "导出完成" })));
+  await tick();
+  d.show(11, { changedRect: watchRegion });
+  await tick(2000);
+  expect(d.turns).toHaveLength(1);
+  d.show(12, { changedRect: watchRegion });
+  await tick(2000);
+  expect(d.turns).toHaveLength(2);
+  d.turns[1]!.resolve(reply(call("goal_step", { evidence: "导出完成", complete: true, remaining: [] })));
+  expect((await done).receipt?.kind).toBe("success");
+  expect(d.writes).toEqual([]);
+});
+
+it("does not miss an external result that arrived during inference", async () => {
+  const d = desktop();
+  const goal = "等导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.show(11, { changedRect: watchRegion });
+  d.turns[0]!.resolve(reply(waitFor(), click(440)));
+  await tick(2000);
+  expect(d.writes).toEqual([]);
+  expect(d.turns[1]?.functionResults?.[0]?.result.status).toBe("changed");
+  d.turns[1]!.resolve(reply());
+  await done;
+});
+
+it("replans a clarification without waiting for screen activity", async () => {
+  const d = desktop();
+  const progress: DesktopTaskProgress = { goal: "等导出完成再打开文件" };
+  const done = d.runner.run({ goal: progress.goal, progress });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor(), click(440)));
+  await tick();
+  progress.steering = "不用打开了，只看状态";
+  d.runner.interruptWait();
+  await tick();
+  expect(d.turns[1]?.promptMetadata).toContain(progress.steering);
+  d.turns[1]!.resolve(reply());
+  await done;
+  expect(d.writes).toHaveLength(0);
+});
+
+it.each(["provider", "shape", "empty", "expression", "limit"])("pauses an unsupported event wait (%s) without a timed action", async kind => {
+  const d = desktop();
+  const goal = "等待对方回复后打开会话";
+  const done = d.runner.run({ goal, progress: { goal }, maxSteps: kind === "limit" ? 1 : undefined,
+    onTaskWait: () => kind !== "provider" });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor(kind === "shape" ? { ...until, region: { ...watchRegion, x2: 0 } } :
+    kind === "empty" ? { ...until, next: " " } : kind === "expression" ? { ...until, script: "run()" } : until), click(20)));
+  await tick();
+  expect(d.commands.map(c => c.action.kind)).toEqual(["inspect"]);
+  expect((await done).receipt?.kind).toBe("paused");
+  expect(d.turns).toHaveLength(1);
+});
+
+it("keeps the verified change area when the newest frame is only a heartbeat", async () => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult() { return receipt(); } } });
+  const goal = "等待导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor()));
+  await tick();
+  d.show(11, { changedRect: watchRegion });
+  await tick(1200);
+  d.show(12);
+  await tick(700);
+  expect(d.turns[1]?.functionResults?.[0]?.screenshot?.dataBase64).toBe("picture-12");
+  d.turns[1]!.resolve(reply(call("goal_step", { x: 400, y: 500, evidence: "导出完成", complete: true, remaining: [] })));
+  expect((await done).receipt?.kind).toBe("success");
+});
+
+it("does not grant a fresh five minutes for ambiguous changes to the same condition", async () => {
+  const goal = "等待导出完成";
+  const d = desktop();
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor()));
+  await tick(245_000);
+  d.show(11, { changedRect: watchRegion });
+  await tick(2000);
+  d.turns[1]!.resolve(reply(waitFor()));
+  await tick(53_000);
+  expect(vi.getTimerCount()).toBe(0);
+  expect((await done).receipt?.kind).toBe("paused");
+});
+
+it("settles the wait on a late unsupported live tool", async () => {
+  const goal = "等待导出完成";
+  const d = desktop();
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor()));
+  await tick();
+  d.runner.interruptWait("unsupported");
+  expect((await done).receipt?.text).toContain("不支持");
+});
+
+it.each(["heartbeat", "outside"])("retains an instant reply followed by %s before wait registration", async mode => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    return receipt({ axSnapshot: basisFrame.frameId === 10 ? "TREE: 处理中" : "TREE: 导出完成", axControls: ax(basisFrame) });
+  } } });
+  const goal = "等导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.show(11, { changedRect: watchRegion });
+  d.show(12, { changedRect: mode === "outside" ? { x1: 1, x2: 135, y1: 10, y2: 110 } : undefined });
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "导出完成" })));
+  await tick(2000);
+  expect(d.turns[1]?.functionResults?.[0]?.screenshot?.dataBase64).toBe("picture-12");
+  d.turns[1]!.resolve(reply(call("goal_step", { evidence: "导出完成", complete: true, remaining: [] })));
+  expect((await done).receipt?.kind).toBe("success");
+});
+
+it("does not reuse a visible label after the window changed during inference", async () => {
+  const d = desktop();
+  const goal = "等导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.show(11, { frontmostBundleId: "test.other" });
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "private-10" }), click(100)));
+  await tick(2000);
+  expect(d.turns).toHaveLength(1);
+  expect((await done).receipt?.kind).toBe("paused");
+});
+
+it("does not attribute another app's earlier change to the original target", async () => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult() { return receipt(); } } });
+  const goal = "等导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.show(11, { changedRect: watchRegion, frontmostBundleId: "test.other" });
+  d.show(12);
+  d.turns[0]!.resolve(reply(waitFor()));
+  await tick(2000);
+  expect(d.turns).toHaveLength(1);
+  expect((await done).receipt?.kind).toBe("paused");
+});
+
+it("can verify a requested label present on the same initial frame without repeating a prior commit", async () => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    return receipt({ axSnapshot: "TREE: 导出完成", axControls: ax(basisFrame) });
+  } } });
+  const goal = "等导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "导出完成" })));
+  await tick();
+  expect(d.turns).toHaveLength(2);
+  d.turns[1]!.resolve(reply(call("goal_step", { evidence: "导出完成", complete: true })));
+  await tick();
+  expect(d.turns).toHaveLength(2);
+  expect((await done).receipt?.kind).toBe("success");
+  expect(d.writes).toEqual([]);
+});
+
+it("keeps the change evidence after a click and wait in one batch", async () => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ action, onDispatched }) {
+    if (action.kind === "click") onDispatched?.("export");
+    return receipt({ commandId: "export", actionCompletedAtNtpMs: 105 });
+  } } });
+  const goal = "提交导出任务，等导出完成";
+  const progress: DesktopTaskProgress = { goal };
+  const done = d.runner.run({ goal, progress });
+  await tick();
+  d.turns[0]!.resolve(reply(call("click", { x: 150, y: 250, intent: "提交", expected_result: "导出完成" }), waitFor()));
+  await tick();
+  d.show(11, { changedRect: watchRegion });
+  await tick(1200);
+  d.show(12);
+  await tick(700);
+  expect(d.turns[1]?.functionResults?.[0]?.screenshot?.dataBase64).toBe("picture-12");
+  d.turns[1]!.resolve(reply(call("goal_step", { x: 400, y: 500, evidence: "导出完成", complete: true, remaining: [] })));
+  await tick();
+  expect(d.turns).toHaveLength(2);
+  expect((await done).receipt?.kind).toBe("success");
+  expect(progress.pendingEffect).toBeUndefined();
+  expect(d.writes).toHaveLength(1);
+});
+
+it.each(["app", "display", "generation"])("only confirms a pending action on its original %s after a wait", async mode => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ action, onDispatched }) {
+    if (action.kind === "click") onDispatched?.("submit");
+    return receipt({ commandId: "submit", actionCompletedAtNtpMs: 105 });
+  } } });
+  const progress: DesktopTaskProgress = { goal: "提交后等待结果，再打开回执" };
+  const done = d.runner.run({ goal: progress.goal, progress });
+  const other = mode === "app" ? { frontmostBundleId: "test.other" } : mode === "display" ? { activeDisplayId: 3 } : { displayGeneration: 2 };
+  await tick();
+  d.turns[0]!.resolve(reply(call("click", { x: 150, y: 250, intent: "提交", expected_result: "已提交" })));
+  await tick();
+  d.show(11, other);
+  await tick(10);
+  d.turns[1]?.resolve(reply(waitFor()));
+  await tick();
+  d.show(12, { ...other, changedRect: watchRegion });
+  await tick(2000);
+  expect(d.turns.length).toBeLessThanOrEqual(2);
+  expect((await done).receipt?.kind).toBe("paused");
+  expect(progress.pendingEffect?.commandId).toBe("submit");
+  expect(d.writes).toHaveLength(1);
+});
+
+it("reads the current window once more when a heartbeat invalidates the native accessibility read", async () => {
+  const pending = deferred<CommandResultEnvelope>();
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    if (basisFrame.frameId === 11) return pending.promise;
+    return receipt({ axSnapshot: basisFrame.frameId === 10 ? "TREE: 处理中" : "TREE: 导出完成", axControls: ax(basisFrame) });
+  } } });
+  const goal = "等待导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "导出完成" })));
+  await tick();
+  d.show(11, { changedRect: watchRegion });
+  await tick(1500);
+  d.show(12);
+  pending.resolve(receipt());
+  await tick();
+  expect(d.commands.map(c => c.basisFrame.frameId)).toEqual([10, 11, 12]);
+  d.turns[1]!.resolve(reply(call("goal_step", { evidence: "导出完成", complete: true })));
+  expect((await done).receipt?.kind).toBe("success");
+});
+
+it.each(["same", "heartbeat", "other"])("checks the exact label before waiting (%s)", async mode => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    return receipt({
+      axSnapshot: 'TREE:\nAXStaticText "' + (mode === "same" ? "尚未完成" : "完成") + '"',
+      axControls: { ...ax(basisFrame), lineageId: mode === "other" ? String(basisFrame.frameId) : "window" },
+    });
+  } } });
+  const goal = "等待任务完成";
+  const done = d.runner.run({ goal, progress: { goal }, signal: d.controller.signal });
+  await tick();
+  if (mode !== "same") d.show(11);
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "完成" })));
+  await tick(2000);
+  if (mode === "heartbeat") {
+    expect(d.turns).toHaveLength(2);
+    d.turns[1]!.resolve(reply(call("goal_step", { evidence: "完成", complete: true })));
+    await tick();
+    expect(d.turns).toHaveLength(2);
+    expect((await done).receipt?.kind).toBe("success");
+    return;
+  }
+  expect(d.turns).toHaveLength(1);
+  if (mode === "same") d.controller.abort();
+  expect(vi.getTimerCount()).toBe(0);
+  expect((await done).status).toBe(mode === "same" ? "cancelled_by_user" : "ok");
+});
+
+it.each(["negative", "removed", "other row"])("observes the requested label changing in the correct area (%s)", async mode => {
+  const completed = 'AXStaticText "完成" @(300,300)';
+  const before = mode === "negative" ? 'TREE:\nAXStaticText "尚未完成" @(300,300)' : mode === "removed"
+    ? 'DIFF:\n- ' + completed + '\n+ AXStaticText "处理中" @(300,300)'
+    : 'TREE:\nAXStaticText "完成" @(900,900)\nAXStaticText "处理中" @(300,300)';
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    return receipt({ axControls: ax(basisFrame), axSnapshot: basisFrame.frameId === 10 ? before : "TREE:\n" + completed });
+  } } });
+  const goal = "等待任务完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "完成" })));
+  await tick();
+  expect(d.turns).toHaveLength(1);
+  d.show(11, { changedRect: watchRegion });
+  await tick(2000);
+  d.turns[1]!.resolve(reply(call("goal_step", { evidence: "完成", complete: true })));
+  await tick();
+  expect(d.turns).toHaveLength(2);
+  expect((await done).receipt?.kind).toBe("success");
+});
+
+it("checks an exact status once when a long animation ends on a static screen", async () => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ basisFrame }) {
+    return receipt({ axControls: ax(basisFrame), axSnapshot: basisFrame.frameId >= 12 ? "TREE: 导出完成" : "TREE: 处理中" });
+  } } });
+  const goal = "等待导出完成";
+  const done = d.runner.run({ goal, progress: { goal } });
+  await tick();
+  d.turns[0]!.resolve(reply(waitFor({ ...until, label: "导出完成" })));
+  await tick();
+  d.show(11, { changedRect: watchRegion, busyAnimation: true });
+  await tick(800);
+  d.show(12);
+  await tick(1600);
+  expect(d.commands.map(c => c.basisFrame.frameId)).toEqual([10, 12]);
+  d.turns[1]!.resolve(reply(call("goal_step", { evidence: "导出完成", complete: true })));
+  expect((await done).receipt?.kind).toBe("success");
+});
+
+it.each(["old", "new"])("retains the original submission evidence through an idle frame (%s status)", async mode => {
+  const d = desktop({ callbacks: { async dispatchAndAwaitResult({ action, onDispatched, basisFrame }) {
+    if (action.kind === "click") onDispatched?.("submit");
+    return receipt({ commandId: "submit", actionCompletedAtNtpMs: 105, axControls: ax(basisFrame),
+      axSnapshot: mode === "old" || basisFrame.frameId > 10 ? "TREE: 已提交" : "TREE: 处理中" });
+  } } });
+  const progress: DesktopTaskProgress = { goal: "等待提交完成" };
+  const done = d.runner.run({ goal: progress.goal, progress, maxSteps: 3 });
+  await tick();
+  d.turns[0]!.resolve(reply(call("click", { x: 150, y: 250, intent: "提交", expected_result: "已提交" })));
+  await tick();
+  d.show(11);
+  await tick(10);
+  d.show(12);
+  d.turns[1]!.resolve(reply(waitFor({ ...until, label: "已提交" })));
+  await tick(2000);
+  d.turns[2]!.resolve(reply(call("goal_step", { evidence: "已提交", complete: true })));
+  await tick(10);
+  expect((await done).receipt?.kind).toBe(mode === "old" ? "paused" : "success");
+  expect(!progress.pendingEffect).toBe(mode === "new");
+});
