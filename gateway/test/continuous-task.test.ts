@@ -221,7 +221,8 @@ describe("continuous desktop tasks", () => {
         switch (++round) {
           case 1: return [call("inspect_active_window", {})];
           case 2: return [click(100)];
-          case 3: return [mode === "pending" ? call("click", { x: 200, y: 240, expected_result: items[0] }) : click(200)];
+          case 3: return [mode === "pending" || mode === "unmatched pending"
+            ? call("click", { x: 200, y: 240, expected_result: mode === "pending" ? items[0] : "清单丙" }) : click(200)];
           case 4:
             if (check) return [check];
             if (mode === "stop") d.controller.abort("escape");
@@ -246,19 +247,20 @@ describe("continuous desktop tasks", () => {
     return d;
   }
 
-  it("checks a newly added result once after inspection and two clicks, then resumes only after verification", async () => {
-    const d = buildList("complete");
+  it.each(["complete", "pending"])("checks a newly added result once after inspection and two clicks, then resumes only after verification (%s)", async mode => {
+    const d = buildList(mode);
     const done = d.run();
     await tick(100);
     expect((await done).receipt?.kind).toBe("success");
     expect(d.requests).toHaveLength(6);
     expect(d.requests[3]!.promptMetadata).toMatch(/goal_step.*verbatim/i);
-    expect(JSON.stringify(d.requests[3])).not.toMatch(/AXButton|清单甲|清单乙/);
+    expect(JSON.stringify(d.requests[3])).not.toMatch(mode === "pending" ? /AXButton|清单乙/ : /AXButton|清单甲|清单乙/);
     expect(d.requests[4]!.promptMetadata).toContain("清单甲");
     expect(d.requests[4]!.functionResults).toMatchObject([
       { name: "goal_step", result: { status: "ok" } }, { name: "click", result: { status: "skipped_stale" } },
     ]);
-    expect(d.actions).toHaveLength(3);
+    expect(d.actions.map(({ action }) => action.kind === "click" && action.point.x)).toEqual([100, 200, 300]);
+    expect(d.progress.pendingEffect).toBeUndefined();
   });
 
   it.each([
@@ -309,7 +311,7 @@ describe("continuous desktop tasks", () => {
     else expect(d.progress.paused).toBe("stalled");
   });
 
-  it.each([...transientLabels, "pixels", "bounce", "window", "pending", "time", "limit", "error"])(
+  it.each([...transientLabels, "pixels", "bounce", "window", "unmatched pending", "time", "limit", "error"])(
     "does not extend the third stalled turn for %s", async mode => {
       const d = buildList(mode);
       const done = d.run(mode === "limit" ? 3 : undefined);
@@ -318,6 +320,7 @@ describe("continuous desktop tasks", () => {
       expect(d.requests).toHaveLength(3);
       expect(d.actions).toHaveLength(2);
       expect(d.progress.lastVerified).toBeUndefined();
+      if (mode === "unmatched pending") expect(d.progress.pendingEffect?.expected).toBe("清单丙");
     });
 
   it.each([

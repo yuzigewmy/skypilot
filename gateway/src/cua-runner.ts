@@ -2342,6 +2342,8 @@ export class CuaRunner {
         let allCallsSucceeded = true;
         let terminalDoneRequested = false;
         let performedMutatingGuiAction: GoalObservation["action"];
+        let mutationCount = 0;
+        let expectedLabel: string | undefined;
         let recheckedTail = false;
         let needsNewFrame = false;
         const observeAfterAction = async (waitMs = Math.max(this.postActionFrameWaitMs, this.freshFrameTimeoutMs)) => {
@@ -2624,6 +2626,7 @@ export class CuaRunner {
               stepsExecuted += 1;
               guiActionsExecuted += 1;
               performedMutatingGuiAction = "open";
+              mutationCount++;
               needsNewFrame = true;
               clicks.length = 0;
               checkBrowser = url.length > 0;
@@ -3234,6 +3237,7 @@ export class CuaRunner {
             if (execResult.status === "ok") {
               needsNewFrame = true;
               if (isMutatingAction(action)) {
+                mutationCount++;
                 observedAX = false;
                 if (action.kind === "click" && !execResult.newDisplayGeneration) {
                   if (clicks.length === 2) clicks.shift();
@@ -3303,6 +3307,10 @@ export class CuaRunner {
                 else if (task?.lastEdit && isMutatingAction(action) && action.kind !== "move") task.lastEdit = undefined;
                 if (isMutatingAction(action) && action.kind !== "move") {
                   performedMutatingGuiAction = action.kind;
+                  if (task?.pendingEffect?.commandId === execResult.commandId && typeof call.args.expected_result === "string") {
+                    const label = call.args.expected_result.trim();
+                    if (!lastAXText?.includes(label)) expectedLabel = label;
+                  }
                   if (work?.destination.lastWrite && document?.ref === work.destination.ref && !work.pending) {
                     work.destination.recheck = true;
                   }
@@ -3588,7 +3596,13 @@ export class CuaRunner {
             changed: waited ? goalView?.changed : nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
           const sameWindow = sameTaskSurface(nextFrame, turnBasis) &&
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
-          if (sameWindow && task.pendingEffect) goalView.commandId = task.pendingEffect.commandId;
+          if (sameWindow && task.pendingEffect) {
+            goalView.commandId = task.pendingEffect.commandId;
+            // beforeAX predates the entire turn. An earlier action could have produced the same label.
+            if (stalls === 2 && mutationCount === 1 && expectedLabel && allCallsSucceeded && beforeAX && after && task.target?.lineageId &&
+                !nextFrame.busyAnimation && !task.facts!.has(goalFact(expectedLabel)) &&
+                newGoalResults(task, beforeAX, after, previousAX).includes(expectedLabel)) resultLabels = [expectedLabel];
+          }
           if (sameWindow && !task.pendingEffect && allCallsSucceeded && beforeAX && after) {
             // Count the two complementary opening views together only once the first ordinary click succeeds.
             if (openingViews?.size === 2 && stalls === 2 && !task.submitted && ["click", "click_at", "left_click"].includes(soleTool)) stalls--;

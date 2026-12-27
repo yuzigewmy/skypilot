@@ -12,13 +12,13 @@ export function decideContinuation(state: {
   inspecting: boolean; pending: boolean; documentPending: boolean; inspectWrite: boolean; inspectGoal: boolean; timeSpent: number;
 }): Decision {
   if (state.complete) return { action: "finish" };
-  if (state.round >= state.limit || state.timeSpent >= activeTimeBudget || state.stalls >= 3 ||
-      state.inspecting && !state.advanced) {
+  const exhausted = state.round >= state.limit || state.timeSpent >= activeTimeBudget;
+  if (exhausted || state.stalls >= 3 || state.inspecting && !state.advanced) {
+    if (!exhausted && state.stalls === 3 && !state.inspecting && state.inspectGoal && !state.documentPending) return { action: "inspect" };
     if (state.pending) return { action: "pause", reason: "uncertain" };
     if (state.documentPending) return { action: "pause", reason: "document_check" };
     if (state.round >= state.limit) return { action: "pause", reason: "step_limit" };
     if (state.timeSpent >= activeTimeBudget) return { action: "pause", reason: "active_time" };
-    if (state.stalls === 3 && !state.inspecting && state.inspectGoal) return { action: "inspect" };
     return { action: "pause", reason: "stalled" };
   }
   if (state.round % reviewInterval === 0) {

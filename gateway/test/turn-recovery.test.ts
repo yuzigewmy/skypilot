@@ -415,6 +415,84 @@ it.each(["verified", "quoted", "ignored", "unconfirmed", "processing", "unchange
     }
   });
 
+it.each([
+  "exact", "same batch", "wrong evidence", "wrapped", "retry", "cancel", "takeover",
+  "earlier click", "earlier hover", "after inspect", "visible at inspect", "after goal_step",
+  "wrong result", "partial", "stale", "seen", "processing", "inferred", "window", "command", "failed", "limit", "time",
+])("checks a pending submission once at the stall boundary only for its new literal result (%s)", async mode => {
+  const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+  try {
+    const progress: DesktopTaskProgress = { goal: "选择目录，生成清单，最后打开预览" };
+    const label = mode === "inferred" ? "提交" : mode === "processing" ? "处理中" : "已生成清单甲";
+    if (mode === "seen") progress.facts = new Set(["test.maps:list:" + label]);
+    const labels = mode === "stale" ? ["目录", label] : ["目录"];
+    const d = desktop({ taskStore, stream: false, callbacks: {
+      async dispatchAndAwaitResult({ action, basisFrame, onDispatched }) {
+        if (action.kind === "inspect") return receipt({
+          axControls: { ...ax(basisFrame), lineageId: mode === "window" && labels.length > 1 ? "other" : "list" },
+          axSnapshot: "TREE:\n" + labels.map(text => 'AXButton "' + text + '"').join("\n"),
+        });
+        const submit = action.kind === "click" && action.point.x === 200;
+        onDispatched?.(submit ? "submit" : "select");
+        const earlier = action.kind === "move" || action.kind === "click" && action.point.x === 150;
+        if (earlier || submit && !mode.startsWith("earlier") && mode !== "visible at inspect") labels.push(label, "其他条目");
+        return receipt({ commandId: submit ? mode === "command" ? "unrelated" : "submit" : "select",
+          status: submit && mode === "failed" ? "error" : "ok", actionCompletedAtNtpMs: basisFrame.captureNtpMs + 5 });
+      },
+    } });
+    const done = d.runner.run({ goal: progress.goal, progress, signal: d.controller.signal, maxSteps: mode === "limit" ? 4 : undefined });
+    await tick();
+    d.turns[0]!.resolve(reply(call("take_screenshot")));
+    await tick(10);
+    d.turns[1]!.resolve(reply(call("manage_task", { action: "activate", title: "整理目录" })));
+    await tick(10);
+    d.turns[2]!.resolve(reply(click(100, false)));
+    d.show(11);
+    await tick(10);
+    if (mode === "time") await tick(600_001);
+    const submit = call("click", { x: 200, y: 300, intent: "提交",
+      expected_result: mode === "inferred" ? undefined : mode === "wrong result" ? "已生成清单乙" : mode === "partial" ? "已生成" : label });
+    if (mode === "visible at inspect") labels.push(label, "其他条目");
+    const before = mode === "earlier click" ? click(150, false) : mode === "earlier hover" ? call("move", { x: 150, y: 300 }) :
+      mode.endsWith("inspect") ? call("inspect_active_window") : mode === "after goal_step" ? call("goal_step", { evidence: "目录" }) : undefined;
+    d.turns[3]!.resolve(before ? reply(before, submit) : reply(submit));
+    d.show(12);
+    await tick(10);
+    expect(progress.lastVerified).toBeUndefined();
+    expect(progress.facts?.size).toBe(mode === "seen" ? 1 : 0);
+    expect(progress.pendingEffect?.commandId).toBe("submit");
+    const verified = ["exact", "same batch", "after inspect", "after goal_step"].includes(mode);
+    const check = verified || ["wrong evidence", "wrapped", "retry", "cancel", "takeover"].includes(mode);
+    expect(d.turns).toHaveLength(check ? 5 : 4);
+    if (check) {
+      expect(d.turns[4]!.promptMetadata).toContain("Use goal_step once");
+      expect(d.turns[4]!.promptMetadata).not.toMatch(/AXButton|其他条目/);
+      if (mode === "cancel") d.controller.abort("tool_cancelled");
+      if (mode === "takeover") d.nack(1, "click", 13, 125);
+      const evidence = mode === "wrapped" ? "新增“" + label + "”。" : mode === "wrong evidence" ? "其他条目" : label;
+      const verify = call("goal_step", { evidence, complete: false, remaining: ["打开预览"] });
+      d.turns[4]!.resolve(mode === "retry" ? reply(submit, verify) : mode === "same batch" ? reply(verify, submit) : reply(verify));
+      await tick(10);
+    }
+    if (verified) {
+      expect(progress.pendingEffect).toBeUndefined();
+      expect(progress.lastVerified).toBe(label);
+      if (mode === "same batch") expect(d.turns[5]!.functionResults?.[1]?.result.status).toBe("skipped_stale");
+      d.turns[5]!.resolve(reply());
+    } else {
+      expect(progress.pendingEffect?.commandId).toBe("submit");
+      expect(progress.lastVerified).toBeUndefined();
+    }
+    const result = await done;
+    expect(d.turns).toHaveLength(verified ? 6 : check ? 5 : 4);
+    expect(d.writes).toEqual(mode === "earlier click" ? [[10, 100], [11, 150], [11, 200]] : [[10, 100], [11, 200]]);
+    if (mode === "cancel" || mode === "takeover") expect(result.status).toBe("cancelled_by_user");
+    else if (!verified) expect(progress.paused).toBe("uncertain");
+  } finally {
+    taskStore.close();
+  }
+});
+
 it("counts active model time, checks the last effect and asks before continuing a costly task", async () => {
   const d = checkList(30);
   await tick(600_001);
