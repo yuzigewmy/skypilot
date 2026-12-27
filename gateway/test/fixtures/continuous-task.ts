@@ -29,6 +29,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
   const actions: Command[] = [];
   const phases: string[] = [];
   const reviews: number[] = [];
+  const events: Parameters<NonNullable<Parameters<CuaRunner["run"]>[0]["onOperation"]>>[0][] = [];
   let frameId = 0, commands = 0;
   const runner = new CuaRunner({
     fence, autoInspectOnStart: true, postActionFrameWaitMs: 5, confirmActions: desktop.confirmActions,
@@ -73,7 +74,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
   }
   show();
   return {
-    runner, progress, actions, requests, phases, reviews, controller, show,
+    runner, progress, actions, requests, phases, reviews, events, controller, show,
     takeover() {
       const nack = { type: "input.nack", revision: 1, scope: "click", latestValidFrameId: frameId + 1,
         observedAtNtpMs: frameId * 10 + 1 } as const;
@@ -83,7 +84,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
     run(maxSteps?: number) {
       return runner.run({ goal: progress.goal, progress, maxSteps, signal: controller.signal,
         onTaskWait: phase => { phases.push(phase); return true; },
-        onOperation: e => { if (e.stage === "automation.review") reviews.push(e.step!); } });
+        onOperation: e => { events.push(e); if (e.stage === "automation.review") reviews.push(e.step!); } });
     },
   };
 }

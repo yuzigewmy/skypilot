@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep,
   canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
@@ -1168,7 +1169,7 @@ export function formatSkydivePromptMetadata(params: {
 
   if (params.visualChanged === false) {
     lines.push(
-      "Visual change since previous frame: minimal/unchanged — the target window or control may not have activated or the click missed slightly. Call inspect_active_window to read exact @(x,y) element coordinates or use a keyboard shortcut rather than blindly repeating the exact same click.",
+      "Visual change since previous frame: minimal/unchanged. Check the result and focus. Use inspect_active_window for exact @(x,y) coordinates before adjusting the action. Never blindly repeat it.",
     );
   }
 
@@ -1699,7 +1700,7 @@ export class CuaRunner {
     let progressCount = task ? recordProgress(task) : 0;
     let checkpoint = progressCount;
     let stalls = 0;
-    let correction: "observe" | "retry" | undefined;
+    let correction: { action: DesktopAction; observed: boolean } | undefined;
     const visited = new Set<string>();
     let transitions = 0;
     let openingViews = !resuming && tracking() ? new Set<string>() : undefined;
@@ -2382,7 +2383,8 @@ export class CuaRunner {
         let sawStaleThisTurn = false;
         let requiredNextDisplayGeneration: number | undefined;
         let allCallsSucceeded = true;
-        let failedClick = false;
+        let attempt: DesktopAction | undefined;
+        let correcting: DesktopAction["kind"] | undefined;
         let terminalDoneRequested = false;
         let performedMutatingGuiAction: GoalObservation["action"];
         let mutationCount = 0;
@@ -3346,6 +3348,15 @@ export class CuaRunner {
             checkVisual?.();
             callStatus = execResult.status;
             callDetail = execResult.detail;
+            if (isMutatingAction(action) && action.kind !== "hold") {
+              if (correction?.observed && !attempt && !submitting) {
+                correcting = action.kind;
+                const reason = isDeepStrictEqual(action, correction.action) ? "repeat" :
+                  action.kind === correction.action.kind ? "adjusted" : action.kind === "hotkey" ? "shortcut" : "changed_action";
+                log?.({ stage: "automation.correction", status: "attempted", action: action.kind, reason });
+              }
+              attempt = action;
+            }
             if (task && submitting && (callStatus === "skipped_stale" || callStatus === "error")) {
               task.paused = "uncertain";
               const summary = unverifiedAction;
@@ -3414,6 +3425,9 @@ export class CuaRunner {
                 cursorPosition = cursorAfterDesktopAction(action, cursorPosition, basisFrame);
                 if (action.kind === "click" || action.kind === "double_click") failedTarget = undefined;
                 const result = actionReceipt(action, execResult.commandId, clickOnly);
+                if (action.kind === "move" && !heldFrame && !task?.submitted) {
+                  progress ??= { kind: "info", text: "已移动指针" };
+                }
                 if (result) {
                   if (action.kind === "click" && /开关|开启|关闭|启用|停用|禁用|\b(?:switch|turn on|turn off|enable|disable)\b/i.test(userGoal)) {
                     result.commandId = execResult.commandId;
@@ -3471,7 +3485,6 @@ export class CuaRunner {
                 skippedStaleCount,
               };
             } else {
-              failedClick = action.kind === "click";
               break;
             }
           }
@@ -3705,7 +3718,8 @@ export class CuaRunner {
         const soleTool = turn.calls.length === 1 ? turn.calls[0]!.name : "";
         resultLabels = undefined;
         let navigated = false;
-        const correcting = correction === "retry" && (performedMutatingGuiAction === "click" || performedMutatingGuiAction === "hotkey");
+        if (task?.submitted) correcting = undefined;
+        if (correcting === "move" && !heldFrame && allCallsSucceeded) performedMutatingGuiAction ??= "move";
         let corrected = false;
         if (task && (tracking() || task.pendingEffect || correcting) && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
@@ -3784,21 +3798,24 @@ export class CuaRunner {
             ? document.ref : undefined;
           const count = recordProgress(task, returnedRef, recheckedRef);
           // Let the model use the observation it requested after a miss. A second read still counts.
-          const rechecked = correction === "observe" && allCallsSucceeded && !inspecting &&
+          const observationOnly = allCallsSucceeded && !inspecting &&
             ["inspect_active_window", "inspect", "take_screenshot", "wait", "wait_5_seconds"].includes(soleTool);
           // One isolated rename can be a transient status. A second distinct change establishes navigation.
           if (navigated) transitions++;
-          if (count > progressCount || steeringChanged() || corrected || navigated && transitions > 1) {
+          const advanced = count > progressCount || corrected || navigated && transitions > 1;
+          if (correcting) log?.({ stage: "automation.correction", action: correcting,
+            status: sawStaleThisTurn ? "stale" : !allCallsSucceeded ? "failed" : advanced ? "progress" : "unverified" });
+          if (advanced || steeringChanged()) {
             stalls = 0;
             waiting = undefined;
             correction = undefined;
-          } else if (rechecked) {
-            correction = "retry";
+          } else if (observationOnly && correction && !correction.observed) {
+            correction.observed = true;
+            log?.({ stage: "automation.correction", status: "rechecked", action: correction.action.kind, reason: soleTool });
           } else if (!refused && !onlyMemoryCallsThisTurn) {
             stalls++;
-            correction = !work && !task.submitted && !sawStaleThisTurn &&
-              (failedClick || performedMutatingGuiAction === "click" || performedMutatingGuiAction === "type")
-              ? "observe" : undefined;
+            correction = attempt && !work && !task.submitted && !sawStaleThisTurn
+              ? { action: attempt, observed: false } : undefined;
           }
           progressCount = count;
           const round = stepIdx + 1;
@@ -3822,10 +3839,11 @@ export class CuaRunner {
             }
             task.paused = decision.reason;
             task.completed = false;
-            log?.({ stage: "automation.limit", reason: task.paused, step: round });
+            log?.({ stage: "automation.limit", reason: task.paused, step: round,
+              status: task.paused === "stalled" ? !allCallsSucceeded ? "failed" : attempt ? "no_progress" : "observation_only" : undefined });
             const summary = task.paused === "uncertain" ? unverifiedAction :
               task.paused === "active_time" ? timeNotice :
-              (work ? nextWorkStep(work) : task.remaining?.[0] ?? progressSummary()) + "，界面未再变化，已停止重复操作";
+              (work ? nextWorkStep(work) : task.remaining?.[0] ?? progressSummary()) + "，未能确认新进展，已暂停";
             return { status: failure ? "error" : "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted, skippedStaleCount };
           }
           inspecting = decision.action === "inspect";
@@ -3843,8 +3861,8 @@ export class CuaRunner {
             resultLabels = added;
             feedback.push("Call goal_step first. In evidence copy only one new result label verbatim from the screenshot. If unfinished, set complete=false and list pending steps in remaining. The next action may follow in the same batch.");
           }
-          else if (correction === "retry") feedback.push("Use this observation now. If the action worked, continue from the current state. If it missed, retry with corrected coordinates or a keyboard shortcut. Do not repeat text or submissions.");
-          else if (stalls === 2 && correction === "observe") feedback.push("No new result twice. Check the target and focus. If missed, inspect the control or try a different method.");
+          else if (correction?.observed) feedback.push("Use this observation now. If the action worked, continue from the current state. Otherwise use corrected coordinates, adjust the drag endpoints or scroll direction, or switch to a keyboard shortcut. Do not repeat text or submissions.");
+          else if (stalls === 2 && correction) feedback.push("No new result twice. Check the target and focus. If missed, inspect the control or try a different method.");
           else if (stalls === 2) feedback.push("No new result twice. Use a different method, or stop and explain the blocker.");
           else if (stalls === 1) feedback.push("Check the new screen against the goal before continuing. Do not repeat an unverified action.");
         }
