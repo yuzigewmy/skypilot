@@ -142,7 +142,7 @@ struct HoldReleaseAndBackgroundFocusTests {
             sleepBetweenFrames: false
         )
         let field = Int(bitPattern: CFHash(AXUIElementCreateApplication(71)))
-        await DesktopActionExecutor.$keyboardFocus.withValue((71, field)) {
+        await DesktopActionExecutor.$keyboardFocus.withValue((71, field, nil)) {
             await #expect(throws: DesktopActionExecutorError.targetOccluded) {
                 try await executor.execute(.type(text: "draft", clearFirst: true), in: display) { _, _, _ in }
             }

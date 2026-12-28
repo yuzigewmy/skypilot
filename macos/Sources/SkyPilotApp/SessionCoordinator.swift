@@ -2978,18 +2978,28 @@ public final class SessionCoordinator: ObservableObject {
         return primary.allSatisfy { $0.unicodeFallback == nil && codes.contains($0.keyCode) }
     }
 
-    private func checkKeyboardFocus(_ action: DesktopAction, basis: Int) throws -> FrameFocus? {
+    private func checkKeyboardFocus(_ action: DesktopAction, basis: Int) throws -> DesktopActionExecutor.KeyboardFocus? {
         switch action {
         case .type(_, nil, _, _), .hotkey: break
         default: return nil
         }
         guard basis >= keyboardFocus.since else { throw DesktopActionExecutorError.targetOccluded }
-        guard let observed = keyboardFocus.target else { return nil }
-        guard observed.pid == foregroundPID(),
-              observed.windowID == nil || observed.windowID == referenceWindow()?.id,
-              observed.fieldID == nil || observed.fieldID == focusedFieldID(observed.pid)
-        else { throw DesktopActionExecutorError.targetOccluded }
-        return observed
+        let observed = keyboardFocus.target
+        if let observed {
+            guard observed.pid == foregroundPID(),
+                  observed.fieldID == nil || observed.fieldID == focusedFieldID(observed.pid)
+            else { throw DesktopActionExecutorError.targetOccluded }
+        }
+        if let selected = captureScope.target {
+            guard observed?.windowID == nil || observed?.windowID == selected.windowID,
+                  referenceWindow()?.id == selected.windowID else { throw DesktopActionExecutorError.targetOccluded }
+            if observed?.fieldID == nil {
+                return (selected.pid, nil, { self.referenceWindow()?.id == selected.windowID })
+            }
+        } else if let window = observed?.windowID, referenceWindow()?.id != window {
+            throw DesktopActionExecutorError.targetOccluded
+        }
+        return observed.map { ($0.pid, $0.fieldID, nil) }
     }
 
     private func runMutatingControlAction(
@@ -3040,7 +3050,7 @@ public final class SessionCoordinator: ObservableObject {
                     documentWrite = current.offset.map { (commandId, lastRecordedFrameId, (ref, $0, text)) }
                 }
                 let focus = try checkKeyboardFocus(action, basis: basisFrameId)
-                try await DesktopActionExecutor.$keyboardFocus.withValue(focus.map { ($0.pid, $0.fieldID) }) {
+                try await DesktopActionExecutor.$keyboardFocus.withValue(focus) {
                  try await DesktopActionExecutor.$requiredDocument.withValue(document) {
                   try await DesktopActionExecutor.$verifiedFieldID.withValue(readback) {
                    try await DesktopActionExecutor.$requiredTarget.withValue(target) {

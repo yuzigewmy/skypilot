@@ -55,10 +55,10 @@ struct SingleAppCoordinatorTests {
     private let executor = MockDesktopActionExecutor()
     private let defaults = UserDefaults(suiteName: "tests.singleApp.\(UUID())")!
 
-    private func makeCoordinator() -> SessionCoordinator {
+    private func makeCoordinator(using actions: (any DesktopActionExecuting)? = nil) -> SessionCoordinator {
         let coordinator = SessionCoordinator(
             initialDisplayGeometry: desktop, transportFactory: { [transport] in transport },
-            voiceEngine: MockVoiceAudioController(), actionExecutor: executor, screenCapturer: screen,
+            voiceEngine: MockVoiceAudioController(), actionExecutor: actions ?? executor, screenCapturer: screen,
             userDefaults: defaults, safetyEvaluator: ClosureSafetyEvaluator { _, _ in .allow },
             axInspector: { _ in Issue.record("Unscoped AX read"); return "unscoped" },
             installHardwareEventTap: false
@@ -67,6 +67,7 @@ struct SingleAppCoordinatorTests {
         coordinator.currentSingleApp = { [target] in target }
         coordinator.targetGeometry = { [crop] _ in crop }
         coordinator.foregroundPID = { [target] in target.pid }
+        coordinator.referenceWindow = { [target] in (target.pid, target.windowID, .zero) }
         coordinator.frontmostBundleId = { "com.apple.Safari" }
         coordinator.isTopmost = { _, _, _ in true }
         coordinator.raiseOpenedApplication = { _, _ in Issue.record("Raised an app while locked"); return false }
@@ -297,6 +298,62 @@ struct SingleAppCoordinatorTests {
         c.isTopmost = { _, _, _ in false }
         #expect(await dispatch(click, requiredBundleId: "test.app") == .blockedSafety)
         #expect(executor.executedActions.isEmpty)
+        await c.shutdown()
+    }
+
+    @Test("Unpositioned shortcuts and typing stay inside the selected window of the frontmost app")
+    func samePIDOtherWindow() async throws {
+        let c = makeCoordinator()
+        c.setSingleAppMode(true)
+        try await c.startSession()
+        func observe(_ id: Int, window: CGWindowID, field: Int?) async {
+            c.referenceWindow = { [target] in (target.pid, window, .zero) }
+            c.focusedFieldID = { _ in field }
+            var captured = frame(id, .singleApp(target), crop)
+            if let field { captured.focus = FrameFocus(pid: target.pid, windowID: window, fieldID: field) }
+            let count = transport.sentEnvelopes.count
+            screen.emit?(captured)
+            _ = await transport.waitForSentCount(count + 1)
+        }
+        let refresh = DesktopAction.hotkey(keys: ["Command", "r"])
+        let write = DesktopAction.type(text: "append to A")
+        for (id, field) in [(1, 92), (3, nil)] {
+            await observe(id, window: 88, field: field)
+            #expect(await dispatch(refresh, basis: id) == .skippedStale)
+            await observe(id + 1, window: 88, field: field)
+            #expect(await dispatch(write, basis: id + 1) == .skippedStale)
+        }
+        #expect(executor.executedActions.isEmpty)
+        await observe(5, window: target.windowID, field: 91)
+        #expect(await dispatch(refresh, basis: 5) == .ok)
+        #expect(await dispatch(write, basis: 5) == .ok)
+        #expect(executor.executedActions == [refresh, write])
+        await c.shutdown()
+    }
+
+    @Test("A same-process window switch after Select All stops Delete with no accessible field")
+    func samePIDOtherWindowDuringReplace() async throws {
+        let keys = OSAllocatedUnfairLock(initialState: [Int64]())
+        let actions = DesktopActionExecutor(
+            backend: CGEventPostingBackend(
+                eventSink: { _ in Issue.record("Unscoped event") },
+                targetedEventSink: { event, _ in
+                    let code = event.getIntegerValueField(.keyboardEventKeycode)
+                    if event.type == .keyDown { keys.withLock { $0.append(code) } }
+                }
+            ),
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            windowTargetResolver: WindowTargetResolver(foregroundPID: { [target] in target.pid }, focusedField: { _ in nil }),
+            sleepBetweenFrames: false
+        )
+        let c = makeCoordinator(using: actions)
+        c.referenceWindow = { [target] in (target.pid, keys.withLock { $0.isEmpty } ? target.windowID : 88, .zero) }
+        c.setSingleAppMode(true)
+        try await c.startSession()
+        screen.emit?(frame(1, .singleApp(target), crop))
+        _ = await transport.waitForSentCount(2)
+        #expect(await dispatch(.type(text: "new", clearFirst: true)) == .skippedStale)
+        #expect(keys.withLock { $0 } == [0]) // A in Command+A
         await c.shutdown()
     }
 

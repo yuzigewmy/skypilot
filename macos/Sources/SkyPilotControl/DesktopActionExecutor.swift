@@ -1103,7 +1103,8 @@ public final class LiveTypingTarget {
 /// synthetic clicks/drags, `0x534B5944` event tagging, and `< 2ms` nonisolated emergency release).
 public actor DesktopActionExecutor {
     @TaskLocal package static var requiredTarget: (pid: pid_t, windowID: CGWindowID?)?
-    @TaskLocal package static var keyboardFocus: (pid: pid_t, fieldID: Int?)?
+    package typealias KeyboardFocus = (pid: pid_t, fieldID: Int?, matchesWindow: (@MainActor @Sendable () -> Bool)?)
+    @TaskLocal package static var keyboardFocus: KeyboardFocus?
     @TaskLocal package static var requiredDocument: (pid: pid_t, fieldID: Int)?
     @TaskLocal package static var verifiedFieldID: OSAllocatedUnfairLock<Int?>?
 
@@ -1550,7 +1551,9 @@ public actor DesktopActionExecutor {
         guard let pid = Self.requiredTarget?.pid ?? Self.requiredDocument?.pid ?? Self.keyboardFocus?.pid else { return }
         let current = await MainActor.run {
             guard windowTargetResolver.foregroundPID() == pid else { return false }
-            guard let field = Self.requiredDocument?.fieldID ?? Self.keyboardFocus?.fieldID else { return true }
+            guard let field = Self.requiredDocument?.fieldID ?? Self.keyboardFocus?.fieldID else {
+                return Self.keyboardFocus?.matchesWindow?() ?? true
+            }
             return windowTargetResolver.focusedField(pid).map { Int(bitPattern: CFHash($0)) } == field
         }
         guard current else { throw DesktopActionExecutorError.targetOccluded }
