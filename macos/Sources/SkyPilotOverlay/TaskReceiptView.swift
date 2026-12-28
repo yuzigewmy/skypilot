@@ -84,13 +84,17 @@ final class TaskReceiptView: NSView {
         title.font = .systemFont(ofSize: 13, weight: .medium)
         title.textColor = .white
         title.lineBreakMode = .byTruncatingTail
-        let width = ceil(title.fittingSize.width) + 68
+        var width = ceil(title.fittingSize.width) + 68
         func place(_ width: CGFloat, _ height: CGFloat) -> CGRect? {
             TaskReceiptLayout.place(target: anchor, size: CGSize(width: width, height: height), visible: visible, avoiding: avoiding)
         }
         let wrap = lines.count == 1 && width > 220
         let large = wrap ? place(268, 56) : (lines.count == 2 && width <= 268 ? place(max(156, width), 56) : nil)
-        guard let frame = large ?? place(min(220, width), 32) else { return nil }
+        if large == nil && lines.count == 2 {
+            title.stringValue = lines.joined(separator: "，")
+            width = ceil(title.fittingSize.width) + 68
+        }
+        guard let frame = large ?? (width <= 220 ? place(width, 32) : nil) else { return nil }
         self.anchor = anchor
         self.safe = visible.insetBy(dx: 12, dy: 12)
         self.avoiding = avoiding

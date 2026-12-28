@@ -61,14 +61,35 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
     public var taskReceiptAnchor: CGRect? { canvasView.receipt?.anchor }
 
+    private var receiptHome: CGRect?
+
+    package func showLauncherReceipt(_ receipt: TaskReceipt, near launcher: CGRect, visibleFrame: CGRect, avoiding: [CGRect]) {
+        dismissTaskReceipt()
+        // An empty overlay can host a result on the launcher's display without moving the capture or any drawings.
+        let surface = canvasView.isEmpty && !frame.contains(visibleFrame) ? visibleFrame : frame
+        func local(_ rect: CGRect) -> CGRect {
+            CGRect(x: rect.minX - surface.minX, y: surface.maxY - rect.maxY, width: rect.width, height: rect.height)
+        }
+        showTaskReceipt(receipt, anchor: local(launcher), avoiding: avoiding.map(local),
+                        surface: surface, visible: local(visibleFrame))
+    }
+
     public func showTaskReceipt(_ receipt: TaskReceipt, anchor: CGRect, avoiding: [CGRect] = []) {
         dismissTaskReceipt()
+        let visible = screen.map { canvasView.convert(convertFromScreen($0.visibleFrame), from: nil) } ?? canvasView.bounds
+        showTaskReceipt(receipt, anchor: anchor, avoiding: avoiding, surface: frame, visible: visible)
+    }
+
+    private func showTaskReceipt(_ receipt: TaskReceipt, anchor: CGRect, avoiding: [CGRect], surface: CGRect, visible: CGRect) {
         let teaching = canvasView.teachingFrames
         guard !teaching.contains(where: { $0.intersects(anchor) }) else { return }
-        let bounds = canvasView.bounds
-        let visible = screen.map { canvasView.convert(convertFromScreen($0.visibleFrame), from: nil).intersection(bounds) } ?? bounds
-        guard let view = TaskReceiptView(receipt: receipt, anchor: anchor, bounds: bounds, visible: visible,
+        let bounds = CGRect(origin: .zero, size: surface.size)
+        guard let view = TaskReceiptView(receipt: receipt, anchor: anchor, bounds: bounds, visible: visible.intersection(bounds),
                                          avoiding: avoiding + teaching + canvasView.dismissHitRectsInCanvas()) else { return }
+        if surface != frame {
+            receiptHome = frame
+            setFrame(surface, display: true)
+        }
         view.onDismiss = { [weak self] in self?.dismissTaskReceipt() }
         view.onInteractionChanged = { [weak self] point in
             guard let self else { return }
@@ -86,6 +107,10 @@ public final class DesktopAnnotationOverlay: NSPanel {
         guard let view = canvasView.receipt else { return }
         view.remove()
         canvasView.receipt = nil
+        if let receiptHome {
+            self.receiptHome = nil
+            setFrame(receiptHome, display: true)
+        }
         syncMouseHoverMonitors()
     }
 
@@ -174,6 +199,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     }
 
     public override func close() {
+        dismissTaskReceipt()
         canvasView.clearAll()
         snapshotsByDisplayID.removeAll()
         edits.removeAll()
@@ -184,6 +210,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
 
     /// Clears all annotations across both the active canvas and every stored display snapshot.
     public func clearAllAnnotationsAcrossDisplays() {
+        dismissTaskReceipt()
         onClearAll?()
         canvasView.clearAll()
         snapshotsByDisplayID.removeAll()
@@ -215,6 +242,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     /// Positions and sizes the full-display overlay panel to cover `display` in AppKit global screen space.
     /// Preserves per-display annotations in `snapshotsByDisplayID` and restores `display`'s saved drawings.
     public func attachToDisplay(_ display: DisplayGeometry, primaryScreenHeight: CGFloat? = nil) {
+        if receiptHome != nil { dismissTaskReceipt() }
         let previousDisplay = attachedDisplay
         let didChangeDisplay = previousDisplay != nil && previousDisplay != display
         if let prev = previousDisplay {
@@ -259,6 +287,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     /// upserting in-place when `id` matches an existing annotation.
     @discardableResult
     public func apply(_ action: DesktopAction, in display: DisplayGeometry, op: DispatchOperation = .ready) -> String? {
+        if receiptHome != nil { dismissTaskReceipt() }
         if attachedDisplay != display {
             attachToDisplay(display, primaryScreenHeight: attachedPrimaryScreenHeight)
         }
@@ -1389,6 +1418,9 @@ private final class DisplayLinkProxy: NSObject {
 private final class AnnotationOverlayCanvasView: NSView {
     private(set) var orderedIDs: [String] = []
     var receipt: TaskReceiptView?
+    var isEmpty: Bool {
+        orderedIDs.isEmpty && selectionOutline.superlayer == nil && eraserCursor.animation(forKey: "erase") == nil
+    }
     var teachingFrames: [CGRect] {
         entries.values.compactMap {
             switch $0 {

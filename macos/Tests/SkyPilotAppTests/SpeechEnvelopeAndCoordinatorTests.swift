@@ -4101,6 +4101,105 @@ struct SessionCoordinatorClosedLoopTests {
         await c.shutdown()
     }
 
+    @Test("receiptAcrossScreens keeps the captured display and places the result in the launcher's visible points",
+          arguments: ["above", "left", "one to two", "no space", "hidden", "hide later", "move later", "unplug", "stop", "drawing", "selection", "eraser", "draw next"])
+    @MainActor
+    func receiptAcrossScreens(_ scenario: String) async throws {
+        let h = makeHarness()
+        let c = h.coordinator
+        let panel = c.launcherPanel
+        let overlay = c.annotationOverlay
+        let height = try #require(NSScreen.screens.first?.frame.maxY)
+        let left = scenario == "left"
+        let display = DisplayGeometry(id: 71, originX: 0, originY: left ? 0 : 436,
+                                      widthPoints: 1440, heightPoints: 900, scaleFactor: scenario == "one to two" ? 1 : 2)
+        let frame = CGRect(x: left ? -1100 : 0, y: height - 436, width: 1100, height: 436)
+        let capture = CGRect(x: 0, y: height - display.originY - 900, width: 1440, height: 900)
+        let area = LauncherPlacement.Area(displayID: display.id, frame: capture, visibleFrame: capture)
+        let other = DisplayGeometry(id: 72, originX: frame.minX, originY: 0, widthPoints: frame.width,
+                                    heightPoints: frame.height, scaleFactor: display.scaleFactor == 1 ? 2 : 1)
+        let layout = MultiDisplayLayout(displays: [display, other], activeDisplayID: display.id)
+        let visible = scenario == "no space" ? CGRect(x: 180, y: height - 357, width: 64, height: 72) :
+            frame.insetBy(dx: 28, dy: 24)
+        panel.screenAreas = { [area, .init(displayID: 72, frame: frame, visibleFrame: visible)] }
+        panel.reduceMotion = { true }
+        try await c.startSession()
+        _ = await h.transport.waitForSentCount(1)
+        let initial = h.transport.sentEnvelopes.count
+        h.capturer.emitFrame(CapturedScreenFrame(
+            frameId: 1, captureNtpMs: 1, displayGeneration: 1, geometry: display,
+            widthPx: Int(1440 * display.scaleFactor), heightPx: Int(900 * display.scaleFactor), jpegData: Data([1]),
+            multiDisplayLayout: layout, activeDisplayId: display.id
+        ))
+        _ = await h.transport.waitForSentCount(initial + 1)
+        func status(_ active: String?, _ result: TaskReceipt? = nil) async {
+            let state: InteractionStatus = active == nil ? .idle : .inProgress
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: state, activeTask: active, receipt: result))
+            let deadline = ContinuousClock.now + .seconds(1)
+            while c.interactionStatus != state && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(c.interactionStatus == state)
+        }
+        await status("整理")
+        panel.setGlassForm(.orb)
+        panel.showLauncher(focusPrompt: false, reposition: false)
+        panel.setFrameOrigin(CGPoint(x: frame.minX + 180, y: height - 297 - panel.frame.height))
+        let launcher = panel.frame
+        let drawing = DesktopAction.shape(id: "circle", shape: .circle, rect: .init(x1: 50, y1: 50, x2: 150, y2: 150))
+        if scenario == "drawing" { overlay.apply(drawing, in: display) }
+        if scenario == "selection" || scenario == "eraser" {
+            let points = [(20, 20), (100, 50), (100, 100), (20, 20)].map(NormalizedPoint.init)
+            #expect(overlay.apply(.ink(tool: scenario == "selection" ? .selection : .eraser, points: points), in: display) == nil)
+            #expect(overlay.activeAnnotationCount == 0)
+        }
+        if scenario == "hidden" { panel.hideLauncher() }
+        if !left { #expect(height - launcher.maxY - display.originY == -139) }
+        let receipt = TaskReceipt(kind: .success, text: "已整理 3 项")
+        await status(nil, receipt)
+        #expect(c.currentDisplayGeometry == display)
+        #expect(c.currentDisplayGeneration == 1)
+        #expect(panel.statusLabel.stringValue.contains(receipt.text))
+        #expect(c.currentMultiDisplayLayout == layout)
+        if ["no space", "hidden", "drawing", "selection", "eraser"].contains(scenario) {
+            #expect(overlay.taskReceiptAnchor == nil)
+            #expect(overlay.frame == capture)
+            if scenario == "drawing" { #expect(overlay.activeAnnotationIDs == ["circle"]) }
+        } else {
+            #expect(overlay.taskReceiptAnchor != nil)
+            #expect(overlay.dismissHitRectsInOverlay.count == 2)
+            if let anchor = overlay.taskReceiptAnchor {
+                let global = CGRect(x: overlay.frame.minX + anchor.minX, y: overlay.frame.maxY - anchor.maxY,
+                                    width: anchor.width, height: anchor.height)
+                #expect(global == panel.frame)
+                let card = try #require(overlay.contentView?.subviews.last?.subviews.first)
+                let cardFrame = overlay.convertToScreen(card.convert(card.bounds, to: nil))
+                #expect(visible.contains(cardFrame))
+                #expect(!panel.frame.intersects(cardFrame))
+                for hit in overlay.dismissHitRectsInOverlay {
+                    let point = CGPoint(x: overlay.frame.minX + hit.midX, y: height - overlay.frame.maxY + hit.midY)
+                    #expect(!h.inputMonitor.recordMouseClickEvent(userData: 0, location: point))
+                    _ = h.inputMonitor.recordMouseClickEvent(userData: 0, isDown: false, location: point)
+                }
+                #expect(h.capturer.excludedWindowIDs.contains(CGWindowID(overlay.windowNumber)))
+            }
+            switch scenario {
+            case "unplug":
+                panel.screenAreas = { [area] }
+                NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            case "stop": c.emergencyStop()
+            case "hide later": panel.hideLauncher()
+            case "move later": panel.setFrameOrigin(CGPoint(x: capture.midX, y: capture.midY))
+            case "draw next": overlay.apply(drawing, in: display)
+            default: await status("下一项")
+            }
+            #expect(overlay.taskReceiptAnchor == nil)
+            if scenario == "draw next" { #expect(overlay.activeAnnotationIDs == ["circle"]) }
+            else { #expect(overlay.dismissHitRectsInOverlay.isEmpty) }
+            #expect(overlay.frame == capture)
+            #expect(c.currentDisplayGeometry == display)
+        }
+        await c.shutdown()
+    }
+
     @Test("An outstanding receipt cannot restore a card after switching scope")
     @MainActor
     func lateTaskReceiptAfterScopeChange() async throws {

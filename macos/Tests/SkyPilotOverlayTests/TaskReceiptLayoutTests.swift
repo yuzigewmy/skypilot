@@ -39,6 +39,51 @@ struct TaskReceiptLayoutTests {
         #expect(TaskReceiptLayout.place(target: target.offsetBy(dx: 1200, dy: 0), size: card, visible: visible, avoiding: []) == nil)
     }
 
+    @Test("A short card preserves the unsubmitted or unsaved result when a second line cannot fit")
+    @MainActor
+    func compactReceipt() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 100)
+        let target = CGRect(x: 38, y: 14, width: 224, height: 30)
+        #expect(TaskReceiptView(receipt: .init(kind: .success, text: "已将 12 项写入新文档，未保存"), anchor: target,
+                                bounds: bounds, visible: bounds, avoiding: []) == nil)
+        for text in ["已填入\n未提交", "已写入新文档\n未保存"] {
+            let view = try #require(TaskReceiptView(receipt: .init(kind: .info, text: text), anchor: target,
+                                                    bounds: bounds, visible: bounds, avoiding: []))
+            let title = try #require(view.card.contentView.subviews.compactMap { $0 as? NSTextField }.first)
+            #expect(title.stringValue == text.replacingOccurrences(of: "\n", with: "，"))
+            #expect(title.fittingSize.width <= title.frame.width)
+            #expect(view.card.frame.height == 32)
+        }
+    }
+
+    @Test("Dismissing a remote receipt restores the desktop before another target or a clear")
+    @MainActor
+    func remoteReceiptLifetime() throws {
+        let overlay = DesktopAnnotationOverlay()
+        defer { overlay.close() }
+        let display = DisplayGeometry(id: 1, originX: 0, originY: 0, widthPoints: 1440, heightPoints: 900, scaleFactor: 2)
+        overlay.attachToDisplay(display, primaryScreenHeight: 900)
+        let home = overlay.frame
+        let receipt = TaskReceipt(kind: .info, text: "已处理 3 项")
+        let anchor = CGRect(x: 200, y: 180, width: 160, height: 42)
+        func place() {
+            overlay.showLauncherReceipt(receipt, near: anchor.offsetBy(dx: -1000, dy: 0),
+                                        visibleFrame: CGRect(x: -1000, y: 0, width: 900, height: 600), avoiding: [])
+            #expect(overlay.frame.minX == -1000)
+            #expect(overlay.taskReceiptAnchor != nil)
+        }
+        place()
+        overlay.showTaskReceipt(receipt, anchor: anchor)
+        #expect(overlay.frame == home)
+        #expect(overlay.taskReceiptAnchor == anchor)
+        place()
+        overlay.clearAllAnnotationsAcrossDisplays()
+        #expect(overlay.frame == home)
+        #expect(overlay.taskReceiptAnchor == nil)
+        #expect(overlay.attachedDisplay == display)
+        #expect(overlay.snapshotsByDisplayID.isEmpty)
+    }
+
     @Test("Time spent hovering or focused is excluded and departure leaves a reading interval")
     func expiry() {
         var lifetime = TaskReceiptLifetime(remaining: 4)

@@ -1731,7 +1731,13 @@ public final class SessionCoordinator: ObservableObject {
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
                      NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             let token = center.addObserver(forName: name, object: launcherPanel, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refreshFocusRouting() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == NSWindow.didMoveNotification, self.receiptWindow == nil {
+                        self.annotationOverlay.dismissTaskReceipt()
+                    }
+                    self.refreshFocusRouting()
+                }
             }
             focusObservers.append((center, token))
         }
@@ -3030,18 +3036,20 @@ public final class SessionCoordinator: ObservableObject {
             if annotationOverlay.taskReceiptAnchor == nil { receiptWindow = nil }
         }
         let display = currentDisplayGeometry
-        let avoiding = launcherAndConfirmationRects.map { OverlayCoordinateSpace.cgRectToOverlayLocal($0, in: display) }
+        let obstacles = launcherAndConfirmationRects
         if receipt.kind == .success || receipt.kind == .info, let id = receipt.commandId,
            let label = receiptTarget?.label(for: receipt.text), let anchor = receiptAnchor(for: id, in: display) {
             annotationOverlay.showTaskReceipt(
-                TaskReceipt(kind: receipt.kind, text: label, commandId: id), anchor: anchor, avoiding: avoiding
+                TaskReceipt(kind: receipt.kind, text: label, commandId: id), anchor: anchor,
+                avoiding: obstacles.map { OverlayCoordinateSpace.cgRectToOverlayLocal($0, in: display) }
             )
         }
         if annotationOverlay.taskReceiptAnchor == nil, launcherPanel.isVisible, !launcherPanel.ignoresMouseEvents,
-           let launcher = avoiding.first {
-            // A task-level result belongs to the launcher, not the changing pixels underneath it.
+           let area = launcherPanel.screenAreas().first(where: { $0.frame.contains(launcherPanel.orbCenter) }) {
             receiptWindow = nil
-            annotationOverlay.showTaskReceipt(receipt, anchor: launcher, avoiding: avoiding)
+            let height = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
+            annotationOverlay.showLauncherReceipt(receipt, near: launcherPanel.frame, visibleFrame: area.visibleFrame,
+                avoiding: obstacles.map { OverlayCoordinateSpace.cgRectToAppKitGlobal($0, primaryScreenHeight: height) })
         }
         if annotationOverlay.taskReceiptAnchor != nil && !annotationOverlay.isVisible {
             annotationOverlay.orderFrontRegardless()
@@ -3721,7 +3729,10 @@ public final class SessionCoordinator: ObservableObject {
             if name == NSApplication.didChangeScreenParametersNotification { self?.clearReceiptTarget() }
         }
         launcherPanel.onWindowVisibilityChanged = { [weak self] in
-            if self?.launcherPanel.isVisible != true { self?.cursorPanel.cancelReturn() }
+            if let self, !self.launcherPanel.isVisible {
+                self.cursorPanel.cancelReturn()
+                if self.receiptWindow == nil { self.annotationOverlay.dismissTaskReceipt() }
+            }
             self?.refreshExcludedWindowsIfNeeded()
             self?.refreshFocusRouting()
         }
