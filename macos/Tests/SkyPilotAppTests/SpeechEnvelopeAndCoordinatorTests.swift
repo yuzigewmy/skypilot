@@ -261,6 +261,7 @@ final class MockDesktopActionExecutor: DesktopActionExecuting, @unchecked Sendab
 final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
     private let lock = NSLock()
     var beforeStart: (@Sendable () async -> Void)?
+    var beforeAudioChange: (@Sendable (Bool) async -> Void)?
     var videoOnly = false
     private var requestsAudio = false
     private var sharing: (@Sendable (Bool, Bool) -> Void)?
@@ -268,6 +269,7 @@ final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
         lock.withLock { sharing = handler }
     }
     func setSystemAudioEnabled(_ enabled: Bool) async {
+        await beforeAudioChange?(enabled)
         lock.withLock {
             requestsAudio = enabled
             if _isStarted { sharing?(true, enabled && !videoOnly) }
@@ -4868,6 +4870,70 @@ struct SessionCoordinatorClosedLoopTests {
         ])
         panel.promptTextView.unmarkText()
         await h.coordinator.stopSession()
+    }
+
+    @Test("A delayed audio change cannot overwrite the last switch selection", arguments: ["on", "off", "startup"])
+    @MainActor
+    func lastAudioSelection(_ mode: String) async throws {
+        let h = makeHarness()
+        let enabled = mode != "off"
+        if mode != "startup" {
+            h.coordinator.setSystemAudioEnabled(enabled)
+            try await h.coordinator.startSession()
+        }
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        h.capturer.beforeAudioChange = { requested in
+            if requested != enabled {
+                started.continuation.yield()
+                for await _ in release.stream {}
+            }
+        }
+        let opening = Task {
+            if mode == "startup" { try await h.coordinator.startSession() }
+            else { h.coordinator.setSystemAudioEnabled(!enabled) }
+        }
+        for await _ in started.stream { break }
+        h.coordinator.setSystemAudioEnabled(enabled)
+        try await Task.sleep(for: .milliseconds(20))
+        release.continuation.finish()
+        try await opening.value
+        try await Task.sleep(for: .milliseconds(20))
+        let button = h.coordinator.launcherPanel.sharingButton
+        let audio = LauncherPresentation.label("正在共享系统声音", "Sharing system audio")
+        #expect(!button.isHidden && button.toolTip?.contains(audio) == enabled)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("Stopping during audio setup never starts capture for the retired session", arguments: [false, true])
+    @MainActor
+    func stopDuringAudioSetup(_ reopen: Bool) async throws {
+        let h = makeHarness()
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        h.capturer.beforeAudioChange = { enabled in
+            if !enabled {
+                started.continuation.yield()
+                for await _ in release.stream {}
+            }
+        }
+        let opening = Task { try await h.coordinator.startSession() }
+        for await _ in started.stream { break }
+        await h.coordinator.stopSession()
+        let replacement = Task {
+            if reopen {
+                h.coordinator.setSystemAudioEnabled(true)
+                try await h.coordinator.startSession()
+            }
+        }
+        if reopen { _ = await h.transport.waitForSentCount(2) }
+        release.continuation.finish()
+        await #expect(throws: CancellationError.self) { try await opening.value }
+        try await replacement.value
+        #expect(h.capturer.excludedHistory.count == (reopen ? 1 : 0))
+        #expect(h.capturer.isStarted == reopen)
+        #expect(!h.coordinator.isScreenRecordingPermissionRequired)
+        await h.coordinator.shutdown()
     }
 
     @Test("Video-only fallback, reconfiguration and stream loss reflect the applied media channels")

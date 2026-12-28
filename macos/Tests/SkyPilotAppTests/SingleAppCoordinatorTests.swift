@@ -14,6 +14,7 @@ private final class ScopedCapturer: ScreenCapturing, SingleAppCapturing, @unchec
     private var frames: (@Sendable (CapturedScreenFrame) -> Void)?
     private var starts: [CaptureScope] = []
     private var audio = false
+    var beforeAudioChange: (@Sendable (Bool) async -> Void)?
     var failStart = false
     var emit: (@Sendable (CapturedScreenFrame) -> Void)? { lock.withLock { frames } }
     var invalidate: (@Sendable () -> Void)? { lock.withLock { invalidated } }
@@ -38,7 +39,10 @@ private final class ScopedCapturer: ScreenCapturing, SingleAppCapturing, @unchec
         }
     }
 
-    func setSystemAudioEnabled(_ enabled: Bool) async { lock.withLock { audio = enabled } }
+    func setSystemAudioEnabled(_ enabled: Bool) async {
+        await beforeAudioChange?(enabled)
+        lock.withLock { audio = enabled }
+    }
     func stop() async { lock.withLock { frames = nil } }
     func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {}
     func captureNow() async -> CapturedScreenFrame? { nil }
@@ -98,6 +102,32 @@ struct SingleAppCoordinatorTests {
             targetMode: mode, documentCheck: check, action: action
         )))
         return await transport.waitForSentCount(count + 1).last?.commandResultValue?.status
+    }
+
+    @Test("Stop disconnects a single-window reconnect while the previous audio change is pending")
+    func stopDuringScopeAudioChange() async throws {
+        let c = makeCoordinator()
+        try await c.startSession()
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        screen.beforeAudioChange = { enabled in
+            if enabled {
+                started.continuation.yield()
+                for await _ in release.stream {}
+            }
+        }
+        c.setSystemAudioEnabled(true)
+        for await _ in started.stream { break }
+        c.setSingleAppMode(true)
+        _ = await transport.waitForSentCount(2)
+        let stop = Task { await c.stopSession() }
+        try await waitUntil { !transport.isConnected }
+        release.continuation.finish()
+        await stop.value
+        await c.shutdown()
+        #expect(screen.started == [.desktop])
+        #expect(!c.screenAudioMixer.isEnabled)
     }
 
     @Test("Capsule switches sessions and rejects late desktop frames, wrong crops, browser history and unscoped input")

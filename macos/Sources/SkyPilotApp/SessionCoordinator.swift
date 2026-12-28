@@ -560,6 +560,7 @@ public final class SessionCoordinator: ObservableObject {
     private var isSessionActive: Bool = false
     private var eventLoopTask: Task<Void, Never>?
     private var permissionRecoveryTask: Task<Void, Never>?
+    private var systemAudioChange: Task<Void, Never>?
     private var systemAudioDrainTask: Task<Void, Never>?
     private var lastSystemAudioDrainInstant: ContinuousClock.Instant?
     private var systemAudioEnvelopeFFT = SpeechEnvelopeFFT()
@@ -1028,9 +1029,9 @@ public final class SessionCoordinator: ObservableObject {
         let initialSyncState = currentExcludedSyncState()
         self.lastExcludedSyncState = initialSyncState
 
+        await syncSystemAudioCapture().value
+        guard !Task.isCancelled, revision == scopeRevision, isSessionActive else { throw CancellationError() }
         do {
-            await screenCapturer.setSystemAudioEnabled(captureScope == .desktop && isSystemAudioEnabled)
-            guard revision == scopeRevision, isSessionActive else { throw CancellationError() }
             try await screenCapturer.start(
                 excludedWindowIDs: initialSyncState.windowIDs,
                 maxWidthPx: 1152,
@@ -1079,7 +1080,7 @@ public final class SessionCoordinator: ObservableObject {
                 let syncState = self.currentExcludedSyncState()
                 self.lastExcludedSyncState = syncState
                 do {
-                    await self.screenCapturer.setSystemAudioEnabled(self.isSystemAudioEnabled)
+                    await self.syncSystemAudioCapture().value
                     guard !Task.isCancelled, self.captureScope == .desktop else { return }
                     try await self.screenCapturer.start(
                         excludedWindowIDs: syncState.windowIDs,
@@ -1108,8 +1109,8 @@ public final class SessionCoordinator: ObservableObject {
         pendingText = nil
         startupStop.withLock { $0 += 1 }
         restartAfterScopeChange = false
-        pendingGatewaySession?.cancel()
-        await scopeChange?.value
+        // An in-flight reconnect owns a socket already. Close it without waiting for audio setup.
+        if pendingGatewaySession == nil { await scopeChange?.value }
         await closeSession()
     }
 
@@ -1537,14 +1538,22 @@ public final class SessionCoordinator: ObservableObject {
                 launcherPanel.orbView.speechLevel = 0.0
             }
         }
-        let capturer = self.screenCapturer
-        let enabled = screenAudioMixer.isEnabled
-        let revision = scopeRevision
-        Task {
-            guard revision == scopeRevision else { return }
-            await capturer.setSystemAudioEnabled(enabled)
-        }
+        syncSystemAudioCapture()
         updateSystemOnlyAudioDrainLoopState()
+    }
+
+    @discardableResult
+    private func syncSystemAudioCapture() -> Task<Void, Never> {
+        let enabled = captureScope == .desktop && isSystemAudioEnabled
+        let revision = scopeRevision
+        let previous = systemAudioChange
+        let change = Task {
+            await previous?.value
+            guard revision == scopeRevision, enabled == screenAudioMixer.isEnabled else { return }
+            await screenCapturer.setSystemAudioEnabled(enabled)
+        }
+        systemAudioChange = change
+        return change
     }
 
     private func handleSystemAudioVolumeChanged() {
