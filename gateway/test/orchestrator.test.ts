@@ -2396,6 +2396,32 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       return status;
     };
 
+    it.each(["current", "switch", "stop"])("recoverTypedDraft reports a late send failure only to its owner (%s)", async mode => {
+      let rejectText: (reason: Error) => void;
+      vi.spyOn(live, "sendText").mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectText = reject; }));
+      const inputId = "11111111-3333-4aaa-aaaa-222222222222";
+      client.send({ type: "input.text", text: "今天天气怎么样？", inputId });
+      await waitForCondition(() => !!rejectText);
+      if (mode === "switch") {
+        vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+        say("点击第一项");
+        run("new", "点击第一项");
+        const command = await client.waitFor("command.dispatch");
+        rejectText!(new Error("first request failed"));
+        client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        await waitForCondition(() => live.toolResponses.flat().some(reply => reply.id === "new"));
+      } else {
+        if (mode === "stop") {
+          client.send({ type: "input.nack", revision: 1, scope: "escape", observedAtNtpMs: 2100, latestValidFrameId: 1 });
+          await flush();
+        }
+        rejectText!(new Error("first request failed"));
+      }
+      await flush();
+      expect(client.drainReceived().filter(m => m.type === "session.error"))
+        .toMatchObject(mode === "current" ? [{ code: "LIVE_TEXT_SEND_FAILED", inputId }] : []);
+    });
+
     describe("waiting desktop tasks", () => {
       const goal = "点击第一个结果";
       const waiting = { interactionId: "loading", calls: [{ id: "wait", name: "wait", args: {
@@ -2558,6 +2584,20 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(model).toHaveBeenCalledTimes(2);
         expect(live.toolResponses.flat()).toMatchObject([{ id: "task", response: { status: "waiting" } }]);
         expect(receipts()).toEqual([{ kind: "success", text: "已点击" }]);
+      });
+
+      it.each(["暂停一下", "停止", "点击第一项"])("recoverTypedDraft settles only inputs owned by the current run (%s)", async text => {
+        await start();
+        client.drainReceived();
+        const inputId = "11111111-3333-4aaa-aaaa-222222222222";
+        client.send({ type: "input.text", text, inputId });
+        await flush();
+        await flush();
+        const terminal = client.drainReceived().find(m => m.type === "session.status" &&
+          (m.task?.phase === "stopped" || m.task?.phase === "paused"));
+        expect(terminal).toMatchObject({ task: { runId: 1 } });
+        expect(terminal?.type === "session.status" && terminal.task?.inputId)
+          .toBe(text === "点击第一项" ? undefined : inputId);
       });
 
       it.each(["暂停一下", "暂停", "停止", "停一下"].flatMap(text =>

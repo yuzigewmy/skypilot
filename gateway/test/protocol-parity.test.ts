@@ -32,6 +32,15 @@ it("keeps user references optional and independent of inspect reticles", () => {
   expect(mapCuaCallToDesktopActions("inspect", { includeUserReference: true }).actions).toEqual([{ kind: "inspect" }]);
 });
 
+it("preserves the optional input identity only between a prompt and its send error", () => {
+  for (const identity of [{}, { inputId: "11111111-3333-4aaa-aaaa-222222222222" }]) {
+    const prompt = { type: "input.text", text: "Summarize", ...identity };
+    const failure = { type: "session.error", code: "LIVE_TEXT_SEND_FAILED", message: "failed", ...identity };
+    expect(ClientEnvelopeSchema.parse(prompt)).toEqual(prompt);
+    expect(ServerEnvelopeSchema.parse(failure)).toEqual(failure);
+  }
+});
+
 it("keeps task receipts optional on session.status and independent of Live activity", () => {
   const idle = { type: "session.status", interactionStatus: "IDLE" };
   for (const message of [

@@ -269,6 +269,7 @@ public struct TaskView: Codable, Sendable, Equatable {
     }
 
     public let runId: Int
+    public let inputId: UUID?
     public let taskId: Int?
     public let revision: Int
     public let phase: Phase
@@ -285,8 +286,9 @@ public struct TaskView: Codable, Sendable, Equatable {
     }
 
     public init(runId: Int, taskId: Int? = nil, revision: Int, phase: Phase, activity: Activity,
-                verified: Int? = nil, total: Int? = nil, reason: Reason? = nil) {
+                verified: Int? = nil, total: Int? = nil, reason: Reason? = nil, inputId: UUID? = nil) {
         self.runId = runId
+        self.inputId = inputId
         self.taskId = taskId
         self.revision = revision
         self.phase = phase
@@ -1196,7 +1198,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         jpegBase64: String
     )
     case mediaFramePayload(MediaFramePayload)
-    case inputText(text: String)
+    case inputText(text: String, inputId: UUID? = nil)
     case taskControl(TaskControl)
     case inputNack(
         revision: Int,
@@ -1339,6 +1341,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case supportsApplicationOpened
         case sentAtNtpMs
         case text
+        case inputId
         case revision
         case scope
         case observedAtNtpMs
@@ -1476,7 +1479,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                     debugDescription: "input.text must contain 1...8192 UTF-16 code units"
                 )
             }
-            self = .inputText(text: text)
+            self = .inputText(text: text, inputId: try container.decodeIfPresent(UUID.self, forKey: .inputId))
 
         case .inputNack:
             let revision = try container.decode(Int.self, forKey: .revision)
@@ -1601,7 +1604,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encode(MessageType.taskControl, forKey: .type)
             try control.encode(to: encoder)
 
-        case let .inputText(text):
+        case let .inputText(text, inputId):
+            try container.encodeIfPresent(inputId, forKey: .inputId)
             try container.encode(MessageType.inputText, forKey: .type)
             try container.encode(text, forKey: .text)
 
@@ -1752,7 +1756,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
     case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil, receipt: TaskReceipt? = nil, task: TaskView? = nil)
     case commandDispatch(CommandDispatchPayload)
     case applicationOpened(appName: String? = nil, urlScheme: String? = nil)
-    case sessionError(code: String, message: String)
+    case sessionError(code: String, message: String, inputId: UUID? = nil)
 
     private enum MessageType: String, Codable {
         case sessionReady = "session.ready"
@@ -1783,6 +1787,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case appName
         case urlScheme
         case code
+        case inputId
         case message
     }
 
@@ -1862,7 +1867,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
             }
             self = .sessionError(
                 code: code,
-                message: try container.decode(String.self, forKey: .message)
+                message: try container.decode(String.self, forKey: .message),
+                inputId: try container.decodeIfPresent(UUID.self, forKey: .inputId)
             )
         }
     }
@@ -1908,7 +1914,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(name, forKey: .appName)
             try container.encodeIfPresent(scheme, forKey: .urlScheme)
 
-        case let .sessionError(code, message):
+        case let .sessionError(code, message, inputId):
+            try container.encodeIfPresent(inputId, forKey: .inputId)
             try container.encode(MessageType.sessionError, forKey: .type)
             try container.encode(code, forKey: .code)
             try container.encode(message, forKey: .message)

@@ -7,9 +7,10 @@ struct LauncherPresentation {
 
     enum Microphone { case off, connecting, listening }
     enum Notice {
-        case none, connecting, warning, microphoneFailure, sendFailure
+        case none, connecting, warning, microphoneFailure, unsent, sendFailure
 
-        var isWarning: Bool { self == .warning || self == .microphoneFailure || self == .sendFailure }
+        var isDeliveryFailure: Bool { self == .unsent || self == .sendFailure }
+        var isWarning: Bool { self == .warning || self == .microphoneFailure || isDeliveryFailure }
     }
 
     struct State {
@@ -69,7 +70,14 @@ struct LauncherPresentation {
             visible = true
             symbol = "hand.raised.fill"
         } else if notice {
-            title = state.draftTooLong ? label("内容过长，请缩短后再发", "Shorten your request to send it") : state.statusText
+            if state.draftTooLong {
+                title = label("内容过长，请缩短后再发", "Shorten your request to send it")
+            } else if state.notice.isDeliveryFailure {
+                title = state.notice == .unsent ? label("未发送", "Not sent") : label("核对结果", "Check the result")
+                detail = state.statusText
+            } else {
+                title = state.statusText
+            }
             visible = true
             symbol = "exclamationmark.triangle.fill"
         } else if let task, active {

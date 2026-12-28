@@ -571,6 +571,7 @@ class GatewaySessionConnection {
   private interimReference?: TurnReference;
   private interimAborted = false;
   private inputTurn = 0;
+  private inputId?: string;
   private runSequence = 0;
   private readonly executionContext = new AsyncLocalStorage<{ requestId: number; runId: number; round: number }>();
   private speechPending = false;
@@ -798,8 +799,9 @@ class GatewaySessionConnection {
     return timing;
   }
 
-  private beginInput(source: "text" | "speech"): void {
+  private beginInput(source: "text" | "speech", inputId?: string): void {
     this.inputTurn++;
+    this.inputId = inputId;
     this.completedAuxiliary.clear();
     if (!this.pendingAnswer?.late || source === "text") this.pendingAnswer = undefined;
     this.inputPlan = undefined;
@@ -983,6 +985,8 @@ class GatewaySessionConnection {
   private finishAutomation(receipt?: TaskReceipt, task?: TaskView): void {
     this.activeAutomationToken = null;
     this.activeAutomationGoal = undefined;
+    if (task && this.inputId && (this.liveTurn?.inputTurn === this.inputTurn || this.liveTurn?.joinedInput === this.inputTurn ||
+        task.phase === "stopped" && task.reason === "user")) task.inputId = this.inputId;
     this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus, receipt, task });
   }
 
@@ -1988,7 +1992,7 @@ class GatewaySessionConnection {
         break;
 
       case "input.text": {
-        this.beginInput("text");
+        this.beginInput("text", msg.inputId);
         this.speechInvalidated = true;
         const routine = parseRoutineCommand(msg.text);
         const timing = this.startTiming("textAccepted", routine ? this.cuaAdapter?.routeKind ?? "manual" : "live");
@@ -2006,10 +2010,13 @@ class GatewaySessionConnection {
           this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
           break;
         }
+        const inputTurn = this.inputTurn;
         try {
           await this.handleText(msg.text, timing);
         } catch (error) {
-          this.reportUpstreamError("LIVE_TEXT_SEND_FAILED", error);
+          if (this.inputTurn === inputTurn && this.takeoverTurn !== inputTurn) {
+            this.reportUpstreamError("LIVE_TEXT_SEND_FAILED", error, msg.inputId);
+          }
         }
         break;
       }
@@ -3111,10 +3118,11 @@ class GatewaySessionConnection {
     });
   }
 
-  private reportUpstreamError(code: string, error: unknown): void {
+  private reportUpstreamError(code: string, error: unknown, inputId?: string): void {
     this.sendEnvelope({
       type: "session.error",
       code,
+      inputId,
       message: this.managed ? "SkyPilot model request failed." : error instanceof Error ? error.message : String(error),
     });
   }

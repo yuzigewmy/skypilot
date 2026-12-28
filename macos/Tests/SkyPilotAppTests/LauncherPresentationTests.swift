@@ -45,6 +45,31 @@ struct LauncherPresentationTests {
         #expect(display().title.contains("8"))
     }
 
+    @Test("recoverTypedDraft keeps IME composition intact and leaves connecting visible on retry")
+    func recoverTypedDraftIME() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.setPromptText("原稿")
+        panel.submitCurrentPrompt()
+        panel.makeFirstResponder(panel.promptTextView)
+        panel.promptTextView.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0),
+                                           replacementRange: NSRange(location: 0, length: 0))
+        panel.restoreUnsentPrompt("原稿")
+        panel.updateStatusText("连接失败", notice: .unsent)
+        panel.resultButton.performClick(nil)
+        #expect(panel.promptText == "pin")
+        #expect(panel.promptTextView.hasMarkedText())
+        panel.promptTextView.unmarkText()
+        panel.resultButton.performClick(nil)
+        #expect(panel.promptText == "原稿")
+        panel.toggleReplyDrawer()
+        #expect(panel.glassForm == .expanded)
+        panel.submitCurrentPrompt()
+        panel.updateStatusText("Connecting…", notice: .connecting)
+        #expect(!panel.statusLabel.isHidden)
+        #expect(panel.promptText == "pin")
+    }
+
     @Test("A microphone waveform and a scoped progress title never expose the speech transcript")
     func progressTitleAndWaveform() {
         let panel = LauncherPanel()

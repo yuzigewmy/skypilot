@@ -175,6 +175,10 @@ struct ProtocolAndFenceTests {
                 "media.frame"
             ),
             (
+                .inputText(text: "Open Export dialog", inputId: UUID()),
+                "input.text"
+            ),
+            (
                 .inputText(text: "Open Export dialog"),
                 "input.text"
             ),
@@ -622,6 +626,10 @@ struct ProtocolAndFenceTests {
             (
                 .commandDispatch(dispatchPayload),
                 "command.dispatch"
+            ),
+            (
+                .sessionError(code: "LIVE_TEXT_SEND_FAILED", message: "failed", inputId: UUID()),
+                "session.error"
             ),
             (
                 .sessionError(code: "UPSTREAM_CLOSED", message: "Live session ended"),

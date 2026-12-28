@@ -412,6 +412,7 @@ export type MediaFrameEnvelope = z.infer<typeof MediaFrameEnvelopeSchema>;
 
 export const InputTextEnvelopeSchema = z.object({
   type: z.literal("input.text"),
+  inputId: z.string().uuid().optional(),
   text: z.string().min(1).max(8192),
 });
 export type InputTextEnvelope = z.infer<typeof InputTextEnvelopeSchema>;
@@ -473,6 +474,7 @@ export type ConfirmDecisionEnvelope = z.infer<typeof ConfirmDecisionEnvelopeSche
 const taskNumber = z.number().int().safe().nonnegative();
 export const TaskActivitySchema = z.enum(["open", "search", "edit", "organize", "read", "submit", "other"]);
 export const TaskViewSchema = z.object({
+  inputId: z.string().uuid().optional(),
   runId: taskNumber, taskId: taskNumber.optional(), revision: taskNumber,
   phase: z.enum(["accepted", "thinking", "acting", "checking", "waiting", "paused", "done", "failed", "stopped"]),
   activity: TaskActivitySchema,
@@ -572,6 +574,7 @@ export type CommandDispatch = z.infer<typeof CommandDispatchSchema>;
 
 export const SessionErrorEnvelopeSchema = z.object({
   type: z.literal("session.error"),
+  inputId: z.string().uuid().optional(),
   code: z.string().min(1),
   message: z.string(),
 });

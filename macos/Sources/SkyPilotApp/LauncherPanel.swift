@@ -446,6 +446,10 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
     private var isSynchronizingPromptText: Bool = false
     private var userPreferredComposerWidth: CGFloat = defaultPanelSize.width
+    private var unsentDraft: String?
+    private var shelvedDraft: String?
+    private var sessionModels: String?
+    private var hasDrawerContent: Bool { !transcriptEntries.isEmpty || sessionModels != nil || notice.isDeliveryFailure }
     private var promptHistory: [String] = []
     private var promptHistoryCursor: Int?
     private var stashedLiveDraft: String = ""
@@ -976,13 +980,13 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         case .collapsed:
             resolvedTarget = .collapsed
         case .expanded:
-            resolvedTarget = transcriptEntries.isEmpty ? .collapsed : .expanded
+            resolvedTarget = hasDrawerContent ? .expanded : .collapsed
         }
 
         if resolvedTarget == .expanded {
             isReplyDrawerCollapsed = false
             hasUnreadReplyInOrb = false
-        } else if resolvedTarget == .collapsed && !transcriptEntries.isEmpty {
+        } else if resolvedTarget == .collapsed && hasDrawerContent {
             isReplyDrawerCollapsed = true
         }
 
@@ -1117,7 +1121,9 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         promptHistoryCursor = nil
         stashedLiveDraft = ""
 
-        setPromptText("")
+        setPromptText(shelvedDraft ?? "")
+        shelvedDraft = nil
+        unsentDraft = nil
         makeFirstResponder(nil)
         updateGlassFocusTint(isFocused: false)
         if isKeyWindow { resignKey() }
@@ -1130,12 +1136,18 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     func restoreUnsentPrompt(_ text: String) {
-        guard promptText.isEmpty, !promptTextView.hasMarkedText() else { return }
-        if let original = promptHistory.last, original.trimmingCharacters(in: .whitespacesAndNewlines) == text {
-            setPromptText(original)
+        let draft = promptHistory.last.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) == text ? $0 : nil } ?? text
+        if promptText.isEmpty && !promptTextView.hasMarkedText() {
+            setPromptText(draft)
         } else {
-            setPromptText(text)
+            unsentDraft = draft
+            refreshPresentation()
         }
+    }
+
+    func updateSessionModels(live: String, cua: String) {
+        sessionModels = "Live  " + live + "  ·  CUA  " + cua
+        rebuildReplyAttributedText()
     }
 
     // MARK: - Conversation Transcript & Reply Drawer Management
@@ -1169,16 +1181,18 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         isReplyDrawerCollapsed = false
     }
 
-    public func recordTranscript(role: TranscriptRole, text: String, isFinal: Bool) {
+    @discardableResult
+    public func recordTranscript(role: TranscriptRole, text: String, isFinal: Bool) -> Bool {
         // Some providers finish a turn with an empty final after a cumulative partial.
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { partialSpeech[role] = trimmed }
-        guard isFinal, let final = partialSpeech.removeValue(forKey: role) else { return }
+        guard isFinal, let final = partialSpeech.removeValue(forKey: role) else { return false }
         if role == .user {
             beginRequest(final)
         } else if final != lastReceipt?.text {
             appendTranscript(role: role, text: final)
         }
+        return true
     }
 
     private func appendTranscript(role: TranscriptRole, text trimmed: String, isReceipt: Bool = false) {
@@ -1203,7 +1217,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     public func toggleReplyDrawer() {
-        guard !transcriptEntries.isEmpty else { return }
+        guard hasDrawerContent else { return }
         setGlassForm(glassForm == .expanded ? .collapsed : .expanded)
     }
 
@@ -1217,12 +1231,11 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         isReplyDrawerCollapsed = false
         hasUnreadReplyInOrb = false
         clearReplyMenuItem.isHidden = true
-        replyTextView.string = ""
         if activity.notice == .none { activity.statusText = "Ready · ⌥Space to toggle" }
         if glassForm == .expanded {
             glassForm = .collapsed
         }
-        refreshPresentation()
+        rebuildReplyAttributedText()
     }
 
     @discardableResult
@@ -1310,11 +1323,15 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     func updateStatusText(_ text: String, notice: LauncherPresentation.Notice) {
+        let refreshDetails = activity.notice.isDeliveryFailure || notice.isDeliveryFailure || notice == .connecting && sessionModels != nil
         activity.statusText = text
         activity.notice = notice
-        if notice == .connecting { lastReceipt = nil }
+        if notice == .connecting {
+            lastReceipt = nil
+            sessionModels = nil
+        }
         updateWaitTimer()
-        refreshPresentation()
+        if refreshDetails { rebuildReplyAttributedText() } else { refreshPresentation() }
     }
 
     private func updateWaitTimer() {
@@ -1536,7 +1553,23 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
     @objc private func endSharing() { onEndSharing?() }
 
+    private var canRetrieveDraft: Bool {
+        unsentDraft != nil && (notice == .unsent || notice == .warning) && activity.taskView?.isActive != true
+    }
+
     @objc private func handleResultButtonClicked() {
+        if canRetrieveDraft, let unsentDraft {
+            guard !promptTextView.hasMarkedText() else { return }
+            shelvedDraft = promptHistoryCursor == nil ? promptText : stashedLiveDraft
+            self.unsentDraft = nil
+            setPromptText(unsentDraft)
+            if notice == .unsent {
+                updateStatusText(LauncherPresentation.label("编辑后重试 · ⌥↓ 返回新草稿", "Edit to retry · ⌥↓ returns to draft"), notice: .unsent)
+            } else {
+                refreshPresentation()
+            }
+            return
+        }
         if let task = activity.taskView, task.isActive || task.phase == .paused && presentation.result?.kind == .paused {
             onTaskControl?(.init(action: task.isActive ? .pause : .resume, runId: task.runId))
             return
@@ -1576,7 +1609,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     private func shouldShowInlineStatusStrip() -> Bool {
-        glassForm == .collapsed && presentation.showsTitle
+        glassForm != .orb && presentation.showsTitle
     }
 
     private func computeHeaderActionMetrics(in totalWidth: CGFloat) -> (
@@ -1600,7 +1633,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         var leftMostActionX = micX
 
         var toggleX: CGFloat? = nil
-        if !transcriptEntries.isEmpty {
+        if hasDrawerContent {
             let x = round(leftMostActionX - btnGap - btnSize)
             toggleX = x
             leftMostActionX = x
@@ -1651,7 +1684,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
     private func measuredReplyNaturalHeight(forWidth width: CGFloat) -> CGFloat {
         let safeWidth = max(80.0, width)
-        guard !transcriptEntries.isEmpty,
+        guard hasDrawerContent,
               let container = replyTextView.textContainer,
               let layoutManager = replyTextView.layoutManager
         else {
@@ -1681,7 +1714,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         let topPad: CGFloat = 14.0
         var totalHeight = topPad + promptViewportH + 12.0
 
-        if glassForm == .expanded && !transcriptEntries.isEmpty && !isReplyDrawerCollapsed {
+        if glassForm == .expanded && hasDrawerContent && !isReplyDrawerCollapsed {
             let replyWidth = max(80.0, w - 28.0)
             let naturalReplyH = measuredReplyNaturalHeight(forWidth: replyWidth)
             let replyViewportH = min(Self.maxAutoReplyViewportHeight, naturalReplyH)
@@ -1825,7 +1858,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
         let topPad: CGFloat = 14.0
         let naturalPromptH = measuredPromptEditorNaturalHeight(forWidth: metrics.editorWidth)
-        let isDrawerOpen = glassForm == .expanded && !transcriptEntries.isEmpty && !isReplyDrawerCollapsed
+        let isDrawerOpen = glassForm == .expanded && hasDrawerContent && !isReplyDrawerCollapsed
         let showsInlineStatus = !isDrawerOpen && shouldShowInlineStatusStrip()
 
         let promptViewportH: CGFloat
@@ -2002,6 +2035,17 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     private func navigatePromptHistory(older: Bool) -> Bool {
+        if !older, let shelvedDraft {
+            unsentDraft = promptHistoryCursor == nil ? promptText : stashedLiveDraft
+            self.shelvedDraft = nil
+            setPromptText(shelvedDraft)
+            if notice == .unsent {
+                updateStatusText(LauncherPresentation.label("取回上条", "Retrieve previous draft"), notice: .unsent)
+            } else {
+                refreshPresentation()
+            }
+            return true
+        }
         guard !promptHistory.isEmpty else { return false }
         if older {
             let nextIdx: Int
@@ -2123,6 +2167,12 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             }
         }
 
+        if sessionModels != nil || notice.isDeliveryFailure {
+            let details = [notice.isDeliveryFailure ? activity.statusText : nil, sessionModels,
+                           LauncherPresentation.label("在 AGH 中调整模型", "Change models in AGH")].compactMap { $0 }
+            result.append(NSAttributedString(string: (result.length > 0 ? "\n\n" : "") + details.joined(separator: "\n"),
+                attributes: [.font: userLabelFont, .foregroundColor: Self.mutedUserPromptColor, .paragraphStyle: userParagraph]))
+        }
         replyTextView.textStorage?.setAttributedString(result)
 
         if selection.length > 0, NSMaxRange(selection) <= result.length {
@@ -2192,8 +2242,14 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             statusIcon.contentTintColor = drawerHeaderLabel.textColor
         }
         let pause = !opening && activity.taskView?.isActive == true && presentation.showsTitle && !activity.confirming
-        resultButton.isHidden = presentation.result == nil && !pause
-        if pause {
+        let retrieve = !opening && !activity.confirming && canRetrieveDraft
+        resultButton.isHidden = presentation.result == nil && !pause && !retrieve
+        if retrieve {
+            let label = LauncherPresentation.label("取回上条", "Retrieve previous draft")
+            resultButton.toolTip = label
+            resultButton.setAccessibilityLabel(label)
+            Self.applySymbol("arrow.uturn.backward", pointSize: 13, weight: .medium, to: resultButton, fallbackTitle: "↶")
+        } else if pause {
             let label = LauncherPresentation.label("暂停当前任务", "Pause current task")
             resultButton.toolTip = label
             resultButton.setAccessibilityLabel(label)

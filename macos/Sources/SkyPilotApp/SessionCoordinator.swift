@@ -357,11 +357,18 @@ public final class SessionCoordinator: ObservableObject {
     private static let defaultLocalConfirmTimeoutMs: Int = 10_000
     private static let serverConfirmFallbackBufferMs: Int = 1_500
 
+    private struct TypedPrompt: Sendable {
+        let text: String
+        let revision: Int
+        let previousRun: Int?
+        let id = UUID()
+    }
+
     private enum CoordinatorEvent: Sendable {
         case capturedFrame(CapturedScreenFrame)
         case sharing(screen: Bool, systemAudio: Bool)
         case humanInterruption(InterruptionScope, observedAtNtpMs: Int64)
-        case textPrompt(String, revision: Int)
+        case textPrompt(TypedPrompt)
         case serverEnvelope(ServerEnvelope)
         case audioPlayed(String)
         case transportDisconnected(String?)
@@ -508,7 +515,9 @@ public final class SessionCoordinator: ObservableObject {
     private var startupRevision: Int { startupStop.withLock { $0 } }
     private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
 
-    private var outboundQueue: [(ClientEnvelope, DisplayGeometry?)] = []
+    private var startingText: [TypedPrompt] = []
+    private var pendingText: (prompt: TypedPrompt, writing: Bool)?
+    private var outboundQueue: [(ClientEnvelope, DisplayGeometry?, TypedPrompt?)] = []
     private var outboundDrainTask: Task<Void, Never>?
 
     private var lastRecordedFrameId: Int = 0
@@ -696,6 +705,11 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     private func changeScope(to scope: CaptureScope) {
+        startingText.removeAll()
+        if let pendingText {
+            if pendingText.writing { self.pendingText = nil }
+            else { Task { reportDeliveryFailure(pendingText.prompt, unsent: true) } }
+        }
         restartAfterScopeChange = scope != .awaitingSelection && (hasActiveSession || restartAfterScopeChange)
         scopeRevision += 1
         clearUserReference()
@@ -1033,6 +1047,8 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func stopSession() async {
+        startingText.removeAll()
+        pendingText = nil
         startupStop.withLock { $0 += 1 }
         restartAfterScopeChange = false
         pendingGatewaySession?.cancel()
@@ -1065,6 +1081,7 @@ public final class SessionCoordinator: ObservableObject {
         finalStatusMessage: String,
         cancelEventLoop: Bool
     ) async {
+        let disconnectedText = cancelEventLoop ? nil : pendingText
         isSessionActive = false
         launcherPanel.updateSharing(screen: false, systemAudio: false)
         canvasWindows.closeAll()
@@ -1127,7 +1144,12 @@ public final class SessionCoordinator: ObservableObject {
         launcherPanel.clearTaskReceipt()
         launcherPanel.updateActivityStatus(status: .idle, activeTask: nil)
         statusMessage = finalStatusMessage
-        launcherPanel.updateStatusText(finalStatusMessage, notice: cancelEventLoop ? .none : .warning)
+        if let disconnectedText, disconnectedText.prompt.revision == startupRevision {
+            reportDeliveryFailure(disconnectedText.prompt, unsent: !disconnectedText.writing,
+                                  stage: LauncherPresentation.label("连接中断", "Disconnected"))
+        } else if cancelEventLoop || !launcherPanel.notice.isDeliveryFailure {
+            launcherPanel.updateStatusText(finalStatusMessage, notice: cancelEventLoop ? .none : .warning)
+        }
     }
 
     public func shutdown() async {
@@ -1187,9 +1209,19 @@ public final class SessionCoordinator: ObservableObject {
         launcherPanel.updateStatusText(message, notice: notice)
     }
 
+    private func reportDeliveryFailure(_ prompt: TypedPrompt, unsent: Bool, stage: String? = nil) {
+        guard prompt.id == pendingText?.prompt.id, prompt.revision == startupRevision else { return }
+        pendingText = nil
+        if unsent { launcherPanel.restoreUnsentPrompt(prompt.text) }
+        guard let stage else { return }
+        let action = unsent ? LauncherPresentation.label("编辑后重试", "Edit before retrying")
+            : LauncherPresentation.label("请先检查结果，避免重复操作", "Check what happened before trying again")
+        launcherPanel.updateStatusText(stage + " · " + action, notice: unsent ? .unsent : .sendFailure)
+    }
+
     private func clearInputFailure(_ source: LauncherPresentation.Notice? = nil) {
         let notice = launcherPanel.notice
-        guard notice == .microphoneFailure || notice == .sendFailure,
+        guard notice == .microphoneFailure || notice.isDeliveryFailure,
               source == nil || source == notice else { return }
         statusMessage = isConnected ? "Connected · Ready" : "Connecting…"
         launcherPanel.updateStatusText(statusMessage, notice: isConnected ? .none : .connecting)
@@ -1220,47 +1252,52 @@ public final class SessionCoordinator: ObservableObject {
         transcribingUser = false
 
         let submission = startupRevision
+        let prompt = TypedPrompt(text: trimmed, revision: submission, previousRun: isSessionActive ? taskView?.runId : nil)
+        pendingText = (prompt, false)
+        if startingText.first?.revision == submission {
+            startingText.append(prompt)
+            return
+        }
         if isSessionActive && pendingGatewaySession == nil {
             clearInputFailure()
             clearTransientLiveUpstreamErrorIfNeeded()
-            launcherPanel.recordUserPrompt(trimmed)
-            eventContinuation?.yield(.textPrompt(trimmed, revision: submission))
+            enqueuePrompt(prompt)
             return
         }
 
         guard captureScope != .awaitingSelection else {
-            launcherPanel.restoreUnsentPrompt(trimmed)
+            reportDeliveryFailure(prompt, unsent: true)
             return promptForSelection()
         }
         let revision = scopeRevision
-        // Retire submissions on stop without cancelling the connection shared with the next prompt.
+        // Await startup once so multiple submissions retain the order in which they were entered.
+        startingText = [prompt]
         Task { @MainActor [weak self] in
-            guard let self, submission == self.startupRevision else { return }
-            guard self.scopeRevision == revision else {
-                self.launcherPanel.restoreUnsentPrompt(trimmed)
-                return
-            }
+            guard let self, submission == self.startupRevision, revision == self.scopeRevision else { return }
+            defer { if self.startingText.first?.id == prompt.id { self.startingText.removeAll() } }
             do {
                 if !self.isSessionActive || self.pendingGatewaySession != nil {
                     try await self.startSession()
                 }
-                guard submission == self.startupRevision else { return }
-                guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
-                    self.launcherPanel.restoreUnsentPrompt(trimmed)
-                    return
+                guard submission == self.startupRevision, revision == self.scopeRevision else { return }
+                if self.isSessionActive, self.lastSessionErrorMessage == nil {
+                    for queued in self.startingText { self.enqueuePrompt(queued) }
+                } else if let last = self.startingText.last {
+                    self.reportDeliveryFailure(last, unsent: true)
                 }
-                self.launcherPanel.recordUserPrompt(trimmed)
-                self.eventContinuation?.yield(.textPrompt(trimmed, revision: submission))
             } catch {
-                guard submission == self.startupRevision else { return }
-                self.launcherPanel.restoreUnsentPrompt(trimmed)
-                guard revision == self.scopeRevision, !(error is CancellationError) else { return }
-                let errText = self.lastSessionErrorMessage
-                    ?? "Connection failed: \(error.localizedDescription)"
-                self.statusMessage = errText
-                self.launcherPanel.updateStatusText(errText, notice: .warning)
+                guard submission == self.startupRevision, revision == self.scopeRevision,
+                      let last = self.startingText.last else { return }
+                if error is CancellationError { return self.reportDeliveryFailure(last, unsent: true) }
+                self.statusMessage = self.lastSessionErrorMessage ?? "Connection failed: \(error.localizedDescription)"
+                self.reportDeliveryFailure(last, unsent: true, stage: LauncherPresentation.label("连接失败", "Connection failed"))
             }
         }
+    }
+
+    private func enqueuePrompt(_ prompt: TypedPrompt) {
+        launcherPanel.recordUserPrompt(prompt.text)
+        eventContinuation?.yield(.textPrompt(prompt))
     }
 
     public func toggleMicrophone() {
@@ -1563,6 +1600,8 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func emergencyStop() {
+        startingText.removeAll()
+        pendingText = nil
         startupStop.withLock { $0 += 1 }
         if pendingMicrophoneStart != nil {
             pendingMicrophoneStart = nil
@@ -1728,10 +1767,10 @@ public final class SessionCoordinator: ObservableObject {
         case let .humanInterruption(scope, observedAtNtpMs):
             await handleHumanInterruption(scope: scope, observedAtNtpMs: observedAtNtpMs)
 
-        case let .textPrompt(text, revision):
+        case let .textPrompt(prompt):
             // A prompt entered after Stop must follow its input.nack on the wire.
-            guard revision == startupRevision else { return }
-            sendOutboundAsync(.inputText(text: text))
+            guard prompt.revision == startupRevision else { return }
+            sendOutboundAsync(.inputText(text: prompt.text, inputId: prompt.id), prompt: prompt)
 
         case let .serverEnvelope(envelope):
             await handleServerEnvelope(envelope)
@@ -1929,7 +1968,8 @@ public final class SessionCoordinator: ObservableObject {
 
     private func handleServerEnvelope(_ envelope: ServerEnvelope) async {
         switch envelope {
-        case let .sessionReady(_, modelLive, _, features):
+        case let .sessionReady(_, modelLive, modelCua, features):
+            launcherPanel.updateSessionModels(live: modelLive, cua: modelCua)
             sessionFeatures = features ?? []
             let wasConnected = isConnected
             lastSessionErrorMessage = nil
@@ -1942,7 +1982,7 @@ public final class SessionCoordinator: ObservableObject {
                 launcherPanel.updateStatusText(statusMessage, notice: .warning)
             } else {
                 statusMessage = "Connected (\(modelLive)) · Ready"
-                launcherPanel.updateStatusText(statusMessage)
+                if !launcherPanel.notice.isDeliveryFailure { launcherPanel.updateStatusText(statusMessage) }
             }
             updateSystemOnlyAudioDrainLoopState()
 
@@ -1974,7 +2014,10 @@ public final class SessionCoordinator: ObservableObject {
                 clearTransientLiveUpstreamErrorIfNeeded()
                 if role == .user && isFinal { clearInputFailure() }
             }
-            launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
+            let completed = launcherPanel.recordTranscript(role: role, text: trimmed, isFinal: isFinal)
+            if completed, pendingText?.writing == true, role == .user || taskView?.isActive != true {
+                pendingText = nil
+            }
             if role == .assistant && isFinal { latestTranscript = launcherPanel.latestAssistantReply }
 
         case .voiceInterrupted:
@@ -2008,6 +2051,14 @@ public final class SessionCoordinator: ObservableObject {
             activeTaskDescription = activeTask
             launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt, taskView: taskView)
             if !running && activeTask == nil {
+                if let pendingText, pendingText.writing {
+                    let matched = task.map { view in
+                        if let inputId = view.inputId { return inputId == pendingText.prompt.id }
+                        // An unacknowledged stop retires the previous run during a switch.
+                        return view.runId != pendingText.prompt.previousRun && (view.phase != .stopped || view.reason == .user)
+                    } ?? (receipt != nil)
+                    if matched { self.pendingText = nil }
+                }
                 if awaitingTaskReceipt, let receipt, receipt.text != "已停止" { presentReceipt(receipt) }
                 awaitingTaskReceipt = false
             }
@@ -2032,7 +2083,15 @@ public final class SessionCoordinator: ObservableObject {
                 await refreshAfterWindowChange()
             }
 
-        case let .sessionError(code, message):
+        case let .sessionError(code, message, inputId):
+            if code == "LIVE_TEXT_SEND_FAILED" {
+                guard let pendingText, pendingText.writing, pendingText.prompt.revision == startupRevision,
+                      inputId == nil || pendingText.prompt.id == inputId else { return }
+                statusMessage = "Model request failed"
+                reportDeliveryFailure(pendingText.prompt, unsent: false,
+                                      stage: LauncherPresentation.label("模型请求失败", "Model request failed"))
+                return
+            }
             let isNonFatalLiveWarning = isConnected && code == "LIVE_UPSTREAM_ERROR"
             if !isNonFatalLiveWarning {
                 actionExecutor.emergencyReleaseAllHeldInputs()
@@ -3073,6 +3132,7 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
         let revision = scopeRevision
+        let promptId = pendingText?.prompt.id
         if case .type(_, nil, _, _) = action, launcherPanel.isKeyWindow {
             inFlightCommandTasks.removeValue(forKey: commandId)
             sendOutboundAsync(.commandResult(
@@ -3180,6 +3240,10 @@ public final class SessionCoordinator: ObservableObject {
 
         if status == .ok && action.kind != .authorizeOpen {
             if action.kind == .scroll || action.kind == .hotkey {
+                if activeTaskDescription == nil, taskView?.isActive != true,
+                   let pendingText, pendingText.writing, pendingText.prompt.id == promptId {
+                    self.pendingText = nil
+                }
                 launcherPanel.pulseShortcut()
             }
             let continuation = self.eventContinuation
@@ -3476,9 +3540,9 @@ public final class SessionCoordinator: ObservableObject {
 
     // MARK: - Outbound FIFO Serialization & Panel Visibility
 
-    private func sendOutboundAsync(_ envelope: ClientEnvelope, geometry: DisplayGeometry? = nil) {
+    private func sendOutboundAsync(_ envelope: ClientEnvelope, geometry: DisplayGeometry? = nil, prompt: TypedPrompt? = nil) {
         guard isSessionActive, activeTransport != nil else { return }
-        outboundQueue.append((envelope, geometry))
+        outboundQueue.append((envelope, geometry, prompt))
         ensureOutboundDrainRunning()
     }
 
@@ -3489,7 +3553,8 @@ public final class SessionCoordinator: ObservableObject {
             guard let self else { return }
             defer { if revision == self.scopeRevision { self.outboundDrainTask = nil } }
             while !Task.isCancelled, revision == self.scopeRevision, !self.outboundQueue.isEmpty {
-                let (queued, geometry) = self.outboundQueue.removeFirst()
+                let (queued, geometry, prompt) = self.outboundQueue.removeFirst()
+                if let prompt, prompt.revision != self.startupRevision { continue }
                 var next = queued
                 if let geometry, !self.validScope(for: geometry) { continue }
                 guard let transport = self.activeTransport else {
@@ -3500,15 +3565,15 @@ public final class SessionCoordinator: ObservableObject {
                     frame.sentAtNtpMs = Self.currentNtpMilliseconds()
                     next = .mediaFramePayload(frame)
                 }
+                if let prompt, prompt.id == self.pendingText?.prompt.id { self.pendingText?.writing = true }
                 do {
                     try await transport.send(next)
-                    if case .inputText = next, revision == self.scopeRevision, !Task.isCancelled {
-                        self.clearInputFailure(.sendFailure)
-                    }
                 } catch {
-                    if case .inputText = next, revision == self.scopeRevision, !Task.isCancelled {
-                        self.reportInputFailure(.sendFailure, message: "Send failed: \(error.localizedDescription)")
-                    }
+                    guard let prompt, revision == self.scopeRevision, !Task.isCancelled,
+                          prompt.id == self.pendingText?.prompt.id, prompt.revision == self.startupRevision else { continue }
+                    self.statusMessage = "Send failed: \(error.localizedDescription)"
+                    self.reportDeliveryFailure(prompt, unsent: error is WebSocketTransportError || error is EncodingError,
+                                               stage: LauncherPresentation.label("发送失败", "Send failed"))
                 }
             }
         }

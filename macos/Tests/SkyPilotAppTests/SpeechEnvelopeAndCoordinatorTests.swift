@@ -13,9 +13,18 @@ import SkyPilotProtocol
 
 // MARK: - Test Doubles
 
+private extension ClientEnvelope {
+    var submittedText: String? {
+        guard case let .inputText(text, _) = self else { return nil }
+        return text
+    }
+}
+
 final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendable {
     private let lock = NSLock()
     var beforeConnect: (@Sendable () async throws -> Void)?
+    var beforeDisconnect: (@Sendable () async -> Void)?
+    var beforeSend: (@Sendable (ClientEnvelope) async throws -> Void)?
     var failInputText = false
     private var _connectedURL: URL?
     private var _sentEnvelopes: [ClientEnvelope] = []
@@ -56,6 +65,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
     }
 
     func send(_ envelope: ClientEnvelope) async throws {
+        try await beforeSend?(envelope)
         lock.withLock {
             _sentEnvelopes.append(envelope)
         }
@@ -63,6 +73,7 @@ final class MockWebSocketTransport: SessionWebSocketTransport, @unchecked Sendab
     }
 
     func disconnect() async {
+        await beforeDisconnect?()
         lock.withLock {
             _isConnected = false
             onReceiveHandler = nil
@@ -1414,7 +1425,7 @@ struct SessionCoordinatorClosedLoopTests {
             #expect(await capturer.captureNow() == nil)
             coordinator.submitTextPrompt("Hello")
             let sent = await transport.waitForSentCount(attempt * 2)
-            #expect(sent.last == .inputText(text: "Hello"))
+            #expect(sent.last?.submittedText == "Hello")
             #expect(coordinator.launcherPanel.statusLabel.stringValue == "Screen Recording permission required")
             transport.simulateServerEnvelope(.sessionError(code: "LIVE_UPSTREAM_ERROR", message: "暂时断开"))
             transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "恢复", final: true))
@@ -2180,7 +2191,7 @@ struct SessionCoordinatorClosedLoopTests {
         h.coordinator.launcherPanel.promptTextField.stringValue = "Summarize this window"
         h.coordinator.launcherPanel.submitCurrentPrompt()
         let afterPrompt = await h.transport.waitForSentCount(3)
-        #expect(afterPrompt.contains(.inputText(text: "Summarize this window")))
+        #expect(afterPrompt.contains { $0.submittedText == "Summarize this window" })
 
         // Microphone capture forwards 16kHz PCM16 chunks -> media.audio, and mute sends media.audio_end.
         try h.coordinator.startMicrophoneCapture()
@@ -2706,7 +2717,7 @@ struct SessionCoordinatorClosedLoopTests {
         // Auto-connect on submitTextPrompt when session is inactive:
         hErr.coordinator.submitTextPrompt("Reconnect and help me")
         let autoConnectedSent = await hErr.transport.waitForSentCount(3)
-        #expect(autoConnectedSent.contains(.inputText(text: "Reconnect and help me")))
+        #expect(autoConnectedSent.contains { $0.submittedText == "Reconnect and help me" })
         await hErr.coordinator.shutdown()
 
         // 4. Coordinator: 3A (userConfirmed skips second confirm pill while enforcing .block),
@@ -3484,8 +3495,8 @@ struct SessionCoordinatorClosedLoopTests {
         ready.continuation.finish()
         let sent = await h.transport.waitForSentCount(3)
         #expect(sent.contains { if case .inputNack(_, .escape, _, _) = $0 { true } else { false } })
-        #expect(sent.last == .inputText(text: "B"))
-        #expect(h.transport.sentEnvelopes.compactMap { if case let .inputText(text) = $0 { text } else { nil } } == ["B"])
+        #expect(sent.last?.submittedText == "B")
+        #expect(h.transport.sentEnvelopes.compactMap { if case let .inputText(text, _) = $0 { text } else { nil } } == ["B"])
         #expect(h.voice.isCapturing == reopen)
         #expect(h.capturer.isStarted)
         await h.coordinator.shutdown()
@@ -3501,8 +3512,8 @@ struct SessionCoordinatorClosedLoopTests {
         h.coordinator.emergencyStop()
         h.coordinator.submitTextPrompt("B")
         let sent = await h.transport.waitForSentCount(3)
-        #expect(sent.last == .inputText(text: "B"))
-        #expect(!sent.contains(.inputText(text: "A")))
+        #expect(sent.last?.submittedText == "B")
+        #expect(!sent.contains { $0.submittedText == "A" })
         #expect(sent.contains { if case .inputNack(_, .escape, _, _) = $0 { true } else { false } })
         #expect(h.voice.isCapturing)
         await h.coordinator.shutdown()
@@ -3525,7 +3536,7 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(!h.voice.isCapturing)
         #expect(panel.frame.size == LauncherPanel.miniOrbSize)
         h.coordinator.submitTextPrompt("仍可发送")
-        #expect(await h.transport.waitForSentCount(2).contains(.inputText(text: "仍可发送")))
+        #expect(await h.transport.waitForSentCount(2).contains { $0.submittedText == "仍可发送" })
         await h.coordinator.shutdown()
     }
 
@@ -3549,8 +3560,262 @@ struct SessionCoordinatorClosedLoopTests {
         let sent = await h.transport.waitForSentCount(2)
         #expect(sent.count == 2)
         if case .sessionStart = sent.first {} else { Issue.record("The socket must start before text") }
-        #expect(sent.last == .inputText(text: "手动发送"))
+        #expect(sent.last?.submittedText == "手动发送")
         #expect(h.voice.isCapturing == reopen)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("recoverTypedDraft recovers only a known unsent prompt without replacing new edits",
+          arguments: ["connect", "socket", "newer", "unknown", "disconnect", "upstream"])
+    @MainActor
+    func recoverTypedDraft(_ mode: String) async throws {
+        let h = makeHarness()
+        let panel = h.coordinator.launcherPanel
+        let unsent = ["connect", "socket", "newer"].contains(mode)
+        if mode == "connect" {
+            h.transport.beforeConnect = { throw URLError(.cannotConnectToHost) }
+        } else {
+            try await h.coordinator.startSession()
+            h.transport.simulateServerEnvelope(.sessionReady(sessionId: "ready", modelLive: "live-1", modelCua: "desktop-2"))
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "语音不能进草稿", final: true))
+            try await Task.sleep(for: .milliseconds(15))
+            if unsent {
+                h.transport.beforeSend = { if case .inputText = $0 { throw WebSocketTransportError.notConnected } }
+            } else {
+                h.transport.failInputText = mode == "unknown"
+            }
+        }
+        let original = "  只发一次  "
+        panel.setPromptText(original)
+        panel.submitCurrentPrompt()
+        if mode == "newer" { panel.setPromptText("第二句") }
+        if mode == "disconnect" || mode == "upstream" {
+            _ = await h.transport.waitForSentCount(2)
+            if mode == "disconnect" { h.transport.simulateUnexpectedDisconnect() }
+            else { h.transport.simulateServerEnvelope(.sessionError(code: "LIVE_TEXT_SEND_FAILED", message: "private text")) }
+        }
+        let title = unsent ? LauncherPresentation.label("未发送", "Not sent") : LauncherPresentation.label("核对结果", "Check the result")
+        let deadline = ContinuousClock.now + .seconds(1)
+        while !panel.statusLabel.stringValue.contains(title), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(panel.statusLabel.stringValue == title)
+        #expect(panel.promptText == (mode == "newer" ? "第二句" : unsent ? original : ""))
+        #expect(!panel.replyToggleButton.isHidden)
+        panel.toggleReplyDrawer()
+        #expect(panel.glassForm == .expanded)
+        #expect(!panel.replyTextView.string.contains("语音不能进草稿"))
+        #expect(!panel.replyTextView.string.contains("private text"))
+        #expect(panel.replyTextView.string.contains("AGH"))
+        if mode != "connect" {
+            #expect(panel.replyTextView.string.contains("live-1"))
+            #expect(panel.replyTextView.string.contains("desktop-2"))
+        }
+        let sent = { h.transport.sentEnvelopes.filter { if case .inputText = $0 { true } else { false } } }
+        #expect(sent().count == (unsent ? 0 : 1))
+        if mode == "newer" {
+            #expect(panel.resultButton.toolTip == LauncherPresentation.label("取回上条", "Retrieve previous draft"))
+            #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveUp(_:)), modifierFlags: [.option]))
+            panel.resultButton.performClick(nil)
+            #expect(panel.promptText == original)
+            panel.setPromptText("改过的原句")
+            #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveUp(_:)), modifierFlags: [.option]))
+            #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveDown(_:)), modifierFlags: [.option]))
+            #expect(panel.promptText == "第二句")
+            panel.resultButton.performClick(nil)
+            #expect(panel.promptText == "改过的原句")
+        } else {
+            #expect(panel.resultButton.isHidden)
+        }
+        if unsent {
+            h.transport.beforeConnect = nil
+            h.transport.beforeSend = nil
+            panel.setPromptText("编辑后再发")
+            panel.submitCurrentPrompt()
+            _ = await h.transport.waitForSentCount(2)
+            #expect(sent().compactMap(\.submittedText) == ["编辑后再发"])
+            #expect(panel.promptText == (mode == "newer" ? "第二句" : ""))
+        }
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A delayed write cannot replace a newer draft or continue past Stop",
+          arguments: ["new", "voice", "stop", "queued", "answered", "ready"])
+    @MainActor
+    func recoverTypedDraftOwnership(_ mode: String) async throws {
+        let h = makeHarness()
+        let panel = h.coordinator.launcherPanel
+        try await h.coordinator.startSession()
+        let writing = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        h.transport.beforeSend = { envelope in
+            guard envelope.submittedText == "A" else { return }
+            writing.continuation.yield()
+            for await _ in release.stream {}
+            throw WebSocketTransportError.notConnected
+        }
+        h.coordinator.submitTextPrompt("A")
+        for await _ in writing.stream { break }
+        switch mode {
+        case "voice":
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "第二条", final: true))
+        case "answered":
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "已回复", final: true))
+        case "ready":
+            release.continuation.finish()
+            try await Task.sleep(for: .milliseconds(20))
+            h.transport.simulateServerEnvelope(.sessionReady(sessionId: "ready", modelLive: "live", modelCua: "cua"))
+        default:
+            panel.setPromptText(" B ")
+            panel.submitCurrentPrompt()
+            if mode == "stop" { h.coordinator.emergencyStop() }
+            if mode == "queued" { h.transport.simulateUnexpectedDisconnect() }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        release.continuation.finish()
+        try await Task.sleep(for: .milliseconds(30))
+        let text = h.transport.sentEnvelopes.compactMap { if case let .inputText(t, _) = $0 { t } else { nil } }
+        #expect(text == (mode == "new" ? ["B"] : []))
+        #expect(panel.promptText == (mode == "queued" ? " B " : mode == "ready" ? "A" : ""))
+        #expect(panel.statusLabel.stringValue.contains(LauncherPresentation.label("未发送", "Not sent")) == (mode == "queued" || mode == "ready"))
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A second prompt submitted during startup stays behind the first on the wire and in history", arguments: [true, false])
+    @MainActor
+    func recoverTypedDraftStartupOrder(_ failed: Bool) async throws {
+        let h = makeHarness()
+        let began = AsyncStream<Void>.makeStream()
+        let opening = AsyncStream<Void>.makeStream()
+        h.transport.beforeConnect = {
+            began.continuation.yield()
+            for await _ in opening.stream {}
+            if failed { throw URLError(.cannotConnectToHost) }
+        }
+        h.coordinator.submitTextPrompt("先发")
+        for await _ in began.stream { break }
+        h.coordinator.submitTextPrompt("后发")
+        try await Task.sleep(for: .milliseconds(10))
+        opening.continuation.finish()
+        if failed {
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(h.coordinator.launcherPanel.promptText == "后发")
+            #expect(h.transport.sentEnvelopes.isEmpty)
+        } else {
+            let sent = await h.transport.waitForSentCount(3)
+            #expect(sent.compactMap(\.submittedText) == ["先发", "后发"])
+            #expect(h.coordinator.launcherPanel.transcriptEntries.map(\.text) == ["先发", "后发"])
+        }
+        await h.coordinator.shutdown()
+    }
+
+    @Test("An old disconnect cannot restore a new request that is about to be sent")
+    @MainActor
+    func recoverTypedDraftReconnect() async throws {
+        let h = makeHarness()
+        let panel = h.coordinator.launcherPanel
+        try await h.coordinator.startSession()
+        let began = AsyncStream<Void>.makeStream()
+        let closing = AsyncStream<Void>.makeStream()
+        h.transport.beforeDisconnect = {
+            began.continuation.yield()
+            for await _ in closing.stream {}
+        }
+        h.coordinator.submitTextPrompt("旧请求")
+        _ = await h.transport.waitForSentCount(2)
+        h.transport.simulateUnexpectedDisconnect()
+        for await _ in began.stream { break }
+        panel.setPromptText("下一句")
+        panel.submitCurrentPrompt()
+        try await Task.sleep(for: .milliseconds(10))
+        closing.continuation.finish()
+        let sent = await h.transport.waitForSentCount(4)
+        #expect(sent.last?.submittedText == "下一句")
+        #expect(panel.promptText.isEmpty)
+        h.transport.beforeDisconnect = nil
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A text failure after Stop cannot cancel an unrelated desktop command")
+    @MainActor
+    func recoverTypedDraftStopped() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.coordinator.submitTextPrompt("旧请求")
+        _ = await h.transport.waitForSentCount(2)
+        h.coordinator.emergencyStop()
+        _ = await h.transport.waitForSentCount(3)
+        let releases = h.executor.emergencyReleaseCount
+        h.transport.simulateServerEnvelope(.sessionError(code: "LIVE_TEXT_SEND_FAILED", message: "private text"))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(h.executor.emergencyReleaseCount == releases)
+        #expect(!h.coordinator.launcherPanel.statusLabel.stringValue.contains("private text"))
+        await h.coordinator.shutdown()
+    }
+
+    @Test("The same words in two requests have independent error ownership")
+    @MainActor
+    func recoverTypedDraftSameText() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        for _ in 1...2 { h.coordinator.submitTextPrompt("同一句") }
+        let ids = await h.transport.waitForSentCount(3).compactMap { if case let .inputText(_, id) = $0 { id } else { nil } }
+        try #require(Set(ids).count == 2)
+        for id in ids {
+            h.transport.simulateServerEnvelope(.sessionError(code: "LIVE_TEXT_SEND_FAILED", message: "private", inputId: id))
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(h.coordinator.launcherPanel.notice.isDeliveryFailure == (id == ids.last))
+        }
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A confirmed reply or shortcut does not need a second check after disconnect",
+          arguments: ["final", "shortcut", "done", "previous", "pause", "mismatched", "superseded"])
+    @MainActor
+    func recoverTypedDraftAfterResult(_ mode: String) async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        if mode == "previous" || mode == "pause" {
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "A",
+                task: .init(runId: 1, revision: 1, phase: .acting, activity: .other)))
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        h.coordinator.submitTextPrompt(mode == "pause" ? "暂停一下" : "下一句")
+        let sent = await h.transport.waitForSentCount(2)
+        guard case let .inputText(_, id) = sent.last else {
+            Issue.record("Missing typed request")
+            return
+        }
+        if mode == "pause" {
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil,
+                receipt: .init(kind: .paused, text: "已暂停"),
+                task: .init(runId: 1, revision: 2, phase: .paused, activity: .other, reason: .user, inputId: id)))
+        } else if mode == "superseded" {
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "A",
+                task: .init(runId: 1, revision: 1, phase: .accepted, activity: .other)))
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil,
+                task: .init(runId: 1, revision: 2, phase: .stopped, activity: .other)))
+        } else if mode == "final" {
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "已回答", final: false))
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "", final: true))
+        } else if mode == "shortcut" {
+            h.capturer.emitFrame(CapturedScreenFrame(frameId: 1, captureNtpMs: 1, displayGeneration: 1,
+                geometry: Self.sampleDisplay, widthPx: 1440, heightPx: 900, jpegData: Data([1])))
+            _ = await h.transport.waitForSentCount(3)
+            h.transport.simulateServerEnvelope(.commandDispatch(.init(commandId: "shortcut",
+                basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 1, op: .ready,
+                action: .scroll(point: .init(x: 350, y: 200), deltaX: 0, deltaY: -120))))
+            let sent = await h.transport.waitForSentCount(4)
+            #expect(h.executor.executedActions.count == 1)
+            #expect(sent.count >= 4)
+        } else {
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil,
+                task: .init(runId: 1, revision: 2, phase: .done, activity: .other,
+                            inputId: mode == "mismatched" ? UUID() : nil)))
+        }
+        h.transport.simulateUnexpectedDisconnect()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(h.coordinator.launcherPanel.notice.isDeliveryFailure == ["previous", "mismatched", "superseded"].contains(mode))
         await h.coordinator.shutdown()
     }
 
@@ -3571,7 +3836,7 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(h.coordinator.statusMessage.contains("failed"))
         #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveUp(_:)), modifierFlags: [.option]))
         #expect(panel.promptText == "只发一次")
-        #expect(h.transport.sentEnvelopes.filter { $0 == .inputText(text: "只发一次") }.count == 1)
+        #expect(h.transport.sentEnvelopes.filter { $0.submittedText == "只发一次" }.count == 1)
         h.transport.failInputText = false
         panel.submitCurrentPrompt()
         _ = await h.transport.waitForSentCount(3)
@@ -3716,6 +3981,11 @@ struct SessionCoordinatorClosedLoopTests {
         panel.setPromptText(newerDraft)
         try await Task.sleep(for: .milliseconds(15))
         #expect(panel.promptText == (newerDraft.isEmpty ? original : newerDraft))
+        if !newerDraft.isEmpty {
+            #expect(!panel.resultButton.isHidden)
+            panel.resultButton.performClick(nil)
+            #expect(panel.promptText == original)
+        }
         #expect(h.transport.sentEnvelopes.isEmpty)
         #expect(panel.statusLabel.stringValue.contains("重新指定窗口"))
         await h.coordinator.shutdown()
