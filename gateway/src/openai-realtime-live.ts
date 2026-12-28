@@ -169,10 +169,6 @@ export class OpenAIRealtimeLiveAdapter implements LiveModelAdapter {
 
   sendText(text: string): void {
     if (!this.socket) return;
-    if (this.spokenItem) {
-      this.committed.add(this.spokenItem);
-      this.spokenItem = undefined;
-    }
     this.interrupt(text);
     this.send({ type: "conversation.item.create", item: {
       type: "message", role: "user", content: [{ type: "input_text", text }],
@@ -226,7 +222,16 @@ export class OpenAIRealtimeLiveAdapter implements LiveModelAdapter {
     if (turn.pending.size) this.options.callbacks.onToolCallCancellation?.([...turn.pending]);
   }
 
-  private interrupt(replacementText?: string): void {
+  cancelActiveToolCalls(preserveResponse = false): void {
+    if (!preserveResponse) this.interrupt(null);
+    else if (this.turn?.pending.size) this.retireTurn();
+  }
+
+  private interrupt(replacementText?: string | null): void {
+    if (replacementText !== undefined && this.spokenItem) {
+      this.committed.add(this.spokenItem);
+      this.spokenItem = undefined;
+    }
     const p = this.playback;
     const interrupted = this.responding || (p && p.heard < p.bytes) || (this.turn && !this.turn.completed);
     this.playback = undefined;
@@ -238,7 +243,7 @@ export class OpenAIRealtimeLiveAdapter implements LiveModelAdapter {
     }
     if (!interrupted) return;
     this.options.callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "discard");
-    this.options.callbacks.onInterrupted?.(replacementText);
+    if (replacementText !== null) this.options.callbacks.onInterrupted?.(replacementText);
     if (p && p.heard < p.bytes) this.send({ type: "conversation.item.truncate",
       item_id: p.itemId, content_index: p.index, audio_end_ms: Math.floor(p.heard / 48) });
   }

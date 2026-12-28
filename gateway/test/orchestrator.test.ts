@@ -1355,6 +1355,72 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       }
     });
 
+    it.each(["openai", "gemini", "seed"])("lateProviderTool cannot reopen a stopped task on a fresh frame (%s)", async provider => {
+      const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+      const receive = (message: object) => socket.emit("message", Buffer.from(JSON.stringify(message)));
+      const config = { apiKey: "fixture", webSocketFactory: () => {
+        queueMicrotask(() => {
+          socket.emit("open");
+          receive(provider === "gemini" ? { setupComplete: {} } : { type: "session.created" });
+          if (provider === "openai") receive({ type: "session.updated" });
+        });
+        return socket;
+      } };
+      const actions: string[] = [];
+      gateway = createGatewayServer({
+        ...options, dbPath: ":memory:", liveFactory: () => provider === "openai" ? new OpenAIRealtimeLiveAdapter(config)
+          : provider === "seed" ? new SeedRealtimeLiveAdapter(config) : new Gemini4LiveAdapter({ ...config, managed: true }),
+        onOperation: event => { if (event.stage === "command.dispatch") actions.push(event.action!); },
+      });
+      const client = await WsTestClient.connect(`ws://127.0.0.1:${await gateway.ready}/v1/session`, headers);
+      const flush = async () => { client.ws.ping(); await once(client.ws, "pong"); };
+      const begin = async (id: string, text: string) => {
+        if (provider === "seed") {
+          receive({ type: "conversation.item.input_audio_transcription.completed", item_id: id, transcript: text });
+          receive({ type: "response.created", question_id: id });
+        } else if (provider === "gemini") {
+          receive({ serverContent: { inputTranscription: { text, finished: true }, interactionStatus: "IN_PROGRESS" } });
+        } else {
+          client.send({ type: "input.text", text });
+          await flush();
+          const image = JSON.parse(socket.send.mock.calls.at(-1)![0]).item;
+          receive({ type: "conversation.item.done", item: image });
+          receive({ type: "response.created", response: { id } });
+        }
+      };
+      const complete = (id: string) => {
+        const name = "open_application_or_url";
+        const args = { appName: "Safari" };
+        const tool = { type: "function_call", call_id: id, name, arguments: JSON.stringify(args) };
+        if (provider === "gemini") receive({ toolCall: { functionCalls: [{ id, name, args }] } });
+        else if (provider === "seed") receive({ type: "response.function_call_arguments.done", question_id: id, items: [tool] });
+        else receive({ type: "response.done", response: { id, status: "completed", output: [tool] } });
+      };
+      const frame = { type: "media.frame", frameId: 1, captureNtpMs: 100, displayGeneration: 1, supportsApplicationOpened: true,
+        widthPx: 1440, heightPx: 900, jpegBase64: "page", frontmostBundleId: "com.apple.finder" } as const;
+      try {
+        client.send(start);
+        await client.waitFor("session.ready");
+        client.send(frame);
+        await flush();
+        await begin("old", "查一下上海天气");
+        client.send({ type: "input.nack", scope: "escape", revision: 1, observedAtNtpMs: 120, latestValidFrameId: 1 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 200 });
+        await flush();
+        complete("old");
+        await flush();
+        expect(actions).toEqual([]);
+        await begin("new", "查一下杭州天气");
+        complete("new");
+        const open = await client.waitFor("command.dispatch");
+        expect(open).toMatchObject({ basisFrameId: 2, action: { kind: "authorize_open", appName: "Safari" } });
+        expect(actions).toEqual(["authorize_open"]);
+        client.send({ type: "command.result", commandId: open.commandId, status: "blocked_safety" });
+      } finally {
+        await client.close();
+      }
+    });
+
     it("keeps the replacement field request when typing interrupts a pending OpenAI screenshot", async () => {
       const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
       const receive = (event: object) => socket.emit("message", Buffer.from(JSON.stringify(event)));

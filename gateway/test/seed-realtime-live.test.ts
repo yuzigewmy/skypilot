@@ -95,6 +95,35 @@ const item = { call_id: "field", name: "run_desktop_automation", arguments: JSON
 const tool = { type: "response.function_call_arguments.done", items: [item] };
 const result = { id: "field", name: item.name, response: { status: "ok" } };
 
+it.each(["started", "completed"])("retires a Seed input even when response.created arrives after Stop (%s)", async phase => {
+  const { adapter, socket, setup, callbacks } = fixture();
+  await setup();
+  socket.receive({ ...asr, type: "conversation.item.input_audio_transcription." + phase, item_id: "old" });
+  adapter.cancelActiveToolCalls();
+  socket.receive({ type: "response.created", question_id: "old" });
+  socket.receive({ ...tool, question_id: "old" });
+  expect(callbacks.onToolCall).not.toHaveBeenCalled();
+  adapter.close();
+});
+
+it("a retired Seed question cannot reclaim a newer response", async () => {
+  const { adapter, socket, setup, callbacks } = fixture();
+  await setup();
+  socket.receive({ ...asr, item_id: "old" });
+  socket.receive({ type: "response.created", question_id: "old" });
+  socket.receive(tool);
+  adapter.cancelActiveToolCalls();
+  expect(callbacks.onToolCallCancellation).toHaveBeenCalledWith([item.call_id]);
+  socket.receive({ ...asr, item_id: "current" });
+  socket.receive({ type: "response.created", question_id: "current" });
+  socket.receive({ type: "response.created", question_id: "old" });
+  for (const question_id of ["old", "current"]) {
+    socket.receive({ ...tool, question_id, items: [{ ...item, call_id: question_id }] });
+  }
+  expect(callbacks.onToolCall.mock.calls.flatMap(([calls]) => calls.map((c: { id: string }) => c.id))).toEqual(["field", "current"]);
+  adapter.close();
+});
+
 it("marks an answer that finishes before Seed recognition without requesting a retry", async () => {
   const { adapter, socket, setup, callbacks } = fixture();
   await setup();

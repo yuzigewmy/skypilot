@@ -171,6 +171,9 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private readonly calls = new Map<string, boolean>();
   private userTranscriptFinal = false;
   private suppressRetry = false;
+  private retired?: "transcription" | "response";
+  private pendingUserTranscriptOpen = false;
+  private textRevision = 0;
   private readonly idleTimeoutMs: number;
 
   private session: GeminiSession | null = null;
@@ -284,12 +287,15 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   }
 
   public async sendText(text: string): Promise<void> {
+    const revision = this.textRevision;
     await this.enqueueOutbound(async () => {
       const active = await this.ensureConnectedForClientInput();
-      if (!active) {
+      if (!active || revision !== this.textRevision) {
         return;
       }
       this.armIdleWatchdog();
+      this.retired = undefined;
+      this.pendingUserTranscriptOpen = false;
       if (this.managed) {
         this.userTranscriptFinal = true;
         this.turnFrame = this.sentFrame;
@@ -298,6 +304,21 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         text,
       });
     });
+  }
+
+  public cancelActiveToolCalls(preserveResponse = false): void {
+    const active = [...this.calls].filter(([, pending]) => pending).map(([id]) => id);
+    for (const id of active) this.calls.set(id, false);
+    if (active.length) this.connectOptions?.callbacks.onToolCallCancellation?.(active);
+    if (preserveResponse) return;
+    this.textRevision++;
+    if (this.retired) return;
+    this.retired = this.pendingUserTranscriptOpen ? "transcription" : "response";
+    this.pendingUserTranscriptOpen = false;
+    this.turnFrame = undefined;
+    this.userTurnTranscriptBuffer = this.assistantTurnTranscriptBuffer = "";
+    this.pendingAssistantTranscriptOpen = this.userTranscriptFinal = this.suppressRetry = false;
+    this.connectOptions?.callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "discard");
   }
 
   public async sendToolResponse(responses: LiveToolResponseItem[]): Promise<void> {
@@ -352,6 +373,8 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
   private async openUpstream(options: LiveConnectOptions): Promise<void> {
     this.closeCurrentSessionOnly();
     const epoch = ++this.connectionEpoch;
+    this.retired = undefined;
+    this.pendingUserTranscriptOpen = false;
     this.userTurnTranscriptBuffer = "";
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;
@@ -567,6 +590,13 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
     }
 
     const content = msg.serverContent;
+    // Gemini tool messages have no response ID. Only new user input opens the next turn.
+    if (this.retired === "transcription" && !content?.interrupted) {
+      if (content?.inputTranscription?.finished) this.retired = "response";
+    } else if (content?.interimInputTranscription?.text || content?.inputTranscription?.text) {
+      this.retired = undefined;
+    } else if (content?.interrupted && this.retired) this.retired = "response";
+    if (this.retired && !msg.goAway) return;
     if (this.managed && this.turnFrame === undefined &&
         (content?.inputTranscription || content?.modelTurn || content?.interactionStatus === InteractionStatus.IN_PROGRESS)) {
       this.turnFrame = this.sentFrame;
@@ -588,6 +618,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       }
 
       if (content.interrupted === true) {
+        this.pendingUserTranscriptOpen = false;
         this.userTurnTranscriptBuffer = "";
         this.assistantTurnTranscriptBuffer = "";
         this.pendingAssistantTranscriptOpen = false;
@@ -598,6 +629,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
         content.interimInputTranscription?.text !== undefined &&
         content.interimInputTranscription.text.length > 0
       ) {
+        this.pendingUserTranscriptOpen = true;
         callbacks.onTranscript?.({
           role: "user",
           text: content.interimInputTranscription.text,
@@ -609,6 +641,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       if (content.inputTranscription || (finishOnTurn && this.userTurnTranscriptBuffer)) {
         this.userTurnTranscriptBuffer += content.inputTranscription?.text ?? "";
         const final = Boolean(content.inputTranscription?.finished || finishOnTurn);
+        this.pendingUserTranscriptOpen = !final;
         if (this.userTurnTranscriptBuffer) {
           if (this.managed && final) this.userTranscriptFinal = true;
           callbacks.onTranscript?.({ role: "user", text: this.userTurnTranscriptBuffer, final });
@@ -670,7 +703,7 @@ export class Gemini4LiveAdapter implements LiveModelAdapter {
       }
     }
 
-    if (msg.toolCall?.functionCalls && msg.toolCall.functionCalls.length > 0) {
+    if (!this.retired && msg.toolCall?.functionCalls && msg.toolCall.functionCalls.length > 0) {
       const mappedCalls: LiveToolCall[] = [];
       for (const fc of msg.toolCall.functionCalls) {
         if (this.managed) {

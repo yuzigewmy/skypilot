@@ -87,6 +87,52 @@ const idle = { serverContent: { turnComplete: true, interactionStatus: "IDLE" } 
 const call = { id: "maps", name: "run_desktop_automation", args: { goal: "在地图输入框中输入上海" } };
 const tool = { toolCall: { functionCalls: [call] } };
 
+it.each(["interimInputTranscription", "inputTranscription"])("a final fragment of the cancelled Gemini %s cannot rearm a tool", async source => {
+  const { adapter, socket, callbacks, setup } = fixture();
+  await setup();
+  socket.receive({ serverContent: { [source]: { text: "点击第一", finished: false } } });
+  adapter.cancelActiveToolCalls();
+  adapter.cancelActiveToolCalls();
+  socket.receive({ serverContent: { inputTranscription: { text: "项", finished: true } } });
+  socket.receive(tool);
+  expect(callbacks.onToolCall).not.toHaveBeenCalled();
+  socket.receive(input);
+  socket.receive({ toolCall: { functionCalls: [{ ...call, id: "new" }] } });
+  expect(callbacks.onToolCall).toHaveBeenCalledOnce();
+  adapter.close();
+});
+
+it("cancels text queued inside the Gemini adapter without swallowing the next prompt", async () => {
+  const { adapter, socket, setup } = fixture();
+  await setup();
+  const old = adapter.sendText("old");
+  adapter.cancelActiveToolCalls();
+  await old;
+  await adapter.sendText("new");
+  expect(socket.sent.flatMap(e => e.realtimeInput?.text ?? [])).toEqual(["new"]);
+  adapter.close();
+});
+
+it("retires Gemini tool results and speech output until another request", async () => {
+  const { adapter, socket, callbacks, setup } = fixture();
+  await setup();
+  socket.receive(input);
+  socket.receive(tool);
+  adapter.cancelActiveToolCalls();
+  expect(callbacks.onToolCallCancellation).toHaveBeenCalledWith([call.id]);
+  await adapter.sendToolResponse([{ id: call.id, name: call.name, response: { status: "ok" } }]);
+  socket.receive({ serverContent: { outputTranscription: { text: "late", finished: true } } });
+  socket.receive(idle);
+  socket.receive({ toolCall: { functionCalls: [{ ...call, id: "late" }] } });
+  expect(callbacks.onToolCall).toHaveBeenCalledOnce();
+  expect(callbacks.onTranscript).toHaveBeenCalledOnce();
+  expect(socket.sent.some(e => e.toolResponse)).toBe(false);
+  await adapter.sendText("在地图输入杭州");
+  socket.receive({ toolCall: { functionCalls: [{ ...call, id: "new" }] } });
+  expect(callbacks.onToolCall).toHaveBeenCalledTimes(2);
+  adapter.close();
+});
+
 it("checks a missed field request exactly once after reasoning reaches idle", async () => {
   const { adapter, socket, callbacks, setup } = fixture();
   await setup();

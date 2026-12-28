@@ -163,6 +163,21 @@ it("truncates at acknowledged playback only and ignores delayed canceled audio, 
   adapter.close();
 });
 
+it("retires an unfinished speech commit on Stop without announcing another input", async () => {
+  const { adapter, socket, callbacks, setup } = fixture();
+  await setup();
+  socket.receive("input_audio_buffer.speech_started", { item_id: "old" });
+  adapter.cancelActiveToolCalls();
+  socket.receive("input_audio_buffer.committed", { item_id: "old" });
+  expect(socket.all("conversation.item.create")).toEqual([]);
+  expect(callbacks.onInterrupted).not.toHaveBeenCalled();
+  adapter.sendText(goal);
+  socket.acknowledge();
+  socket.respond("next", [tool]);
+  expect(callbacks.onToolCall).toHaveBeenCalledOnce();
+  adapter.close();
+});
+
 it("cancels deferred results and never turns unverified screens into guesses", async () => {
   const fresh = nextFrame();
   const { adapter, socket, setup, callbacks } = fixture({ afterToolFrame: () => fresh.promise });

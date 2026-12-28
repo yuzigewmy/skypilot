@@ -21,6 +21,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
   readonly modelName = SEED_LIVE_MODEL;
   private socket?: RealtimeWebSocketLike;
   private stop?: () => void;
+  private cancelResponse?: (preserveResponse: boolean) => void;
   private options?: LiveConnectOptions;
   readonly primeScreenOnConnect = true;
   private sentFrame: LiveFrameBasis | null = null;
@@ -49,8 +50,10 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
     this.calls.clear();
     let speaking = false;
     let question: string | undefined;
+    let input: string | undefined;
     let toolQuestion: string | undefined;
-    const retiredInputs = new Set<string>();
+    let stopped = false;
+    const retiredInputs = new Map<string, "transcribed" | "cancelled">();
     let user = "", assistant = "";
     let finalInput = false;
     const cancelCalls = () => {
@@ -58,11 +61,24 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
       for (const id of active) this.calls.set(id, false);
       if (active.length) callbacks.onToolCallCancellation?.(active);
     };
+    this.cancelResponse = preserveResponse => {
+      cancelCalls();
+      if (preserveResponse) return;
+      for (const id of [input, question]) {
+        if (!id) continue;
+        retiredInputs.set(id, "cancelled");
+      }
+      stopped = true;
+      toolQuestion = undefined;
+      speaking = finalInput = this.hadTool = false;
+      callbacks.onInteractionStatus?.("IDLE", false, undefined, undefined, "discard");
+    };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => finish("setup timed out"), 15_000);
       const finish = (reason?: string, code?: number) => {
         if (this.stop !== stop) return;
         this.stop = this.options = undefined;
+        this.cancelResponse = undefined;
         clearTimeout(timer);
         clearTimeout(this.audioTimer);
         this.audioTimer = undefined;
@@ -112,12 +128,18 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
         }
 
         // Seed ASR runs independently; only response events control playback.
+        if (event.type.startsWith("response.") && (retiredInputs.get(event.question_id) === "cancelled" ||
+            stopped && !event.question_id)) return;
         if (event.question_id && question && event.question_id !== question &&
             event.type.startsWith("response.") && event.type !== "response.created") return;
-        if (event.type.startsWith("conversation.item.input_audio_transcription.") && retiredInputs.has(event.item_id)) return;
+        if (event.type.startsWith("conversation.item.input_audio_transcription.")) {
+          if (retiredInputs.has(event.item_id)) return;
+          input = event.item_id;
+        }
         switch (event.type) {
           case "conversation.item.input_audio_transcription.started":
           case "conversation.item.input_audio_transcription.failed":
+            if (event.type.endsWith(".started")) stopped = false;
             user = "";
             finalInput = false;
             break;
@@ -127,11 +149,13 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
             break;
           case "conversation.item.input_audio_transcription.completed":
             finalInput = typeof event.transcript === "string" && !!event.transcript.trim();
-            if (event.item_id) retiredInputs.add(event.item_id);
+            if (finalInput) stopped = false;
+            if (event.item_id) retiredInputs.set(event.item_id, "transcribed");
             if (finalInput) callbacks.onTranscript?.({ role: "user", text: event.transcript, final: true });
             user = "";
             break;
           case "response.created":
+            stopped = false;
             speaking = true;
             responseFrame = this.sentFrame;
             question = event.question_id;
@@ -176,7 +200,7 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
             break;
           }
           case "response.canceled":
-            if (question) retiredInputs.add(question);
+            if (question) retiredInputs.set(question, "cancelled");
             toolQuestion = undefined;
             speaking = finalInput = this.hadTool = false;
             cancelCalls();
@@ -198,6 +222,10 @@ export class SeedRealtimeLiveAdapter implements LiveModelAdapter {
 
   private send(event: object): void {
     this.socket?.send(JSON.stringify(event));
+  }
+
+  cancelActiveToolCalls(preserveResponse = false): void {
+    this.cancelResponse?.(preserveResponse);
   }
 
   // The Mac provides 100 ms chunks. Deliver 640-byte PCM16 packets at microphone speed.
