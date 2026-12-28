@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { DesktopTaskProgress } from "./cua-runner.js";
 import { documentShortcut } from "./document-work.js";
-import { requestedItems, selectionId, selectionStates, updateSelection } from "./goal-progress.js";
+import { requestedItems, selectionId, selectionStates, updateSelection, verifiedSelectionCount } from "./goal-progress.js";
 import { forbidsSubmission, quotedText } from "./instant-router.js";
 import type { DesktopAction, TaskView } from "./protocol.js";
 
@@ -45,8 +45,7 @@ export function progressCounts(task: DesktopTaskProgress) {
     ? new Set([...work.scope.selectedIds, ...work.verified.map(v => v.item)]).size
     : work.scope.endEvidence ? work.scope.items.length : undefined
     : task.scope?.total ?? requestedItems(task.goal.replace(quotedText, ""));
-  const verified = work?.verified.length ?? task.scope?.keys?.filter(key => task.verifiedItems?.has(key)).length
-    ?? task.verifiedItems?.size;
+  const verified = work?.verified.length ?? verifiedSelectionCount(task);
   return { verified, total };
 }
 

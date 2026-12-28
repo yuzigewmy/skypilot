@@ -905,7 +905,7 @@ class GatewaySessionConnection {
     const effect = typeof change === "object" ? checkpointEffect(task, change, intent) : undefined;
     if (typeof change === "object" && !effect) return true;
     if (!saved && !(change === "activate" && (task.work || requiresGoalVerification(task.goal, task.openedUrl || task.openedApp)) ||
-        change === "interrupt" || change === "waiting" || effect && (task.work || task.pendingEffect?.submission || requiresGoalVerification(task.goal)))) return true;
+        change === "interrupt" || change === "waiting" || effect && (task.work || task.scope?.keys || task.pendingEffect?.submission || requiresGoalVerification(task.goal)))) return true;
     if (turn.checkpointStatus === "paused" && change === "pause" && !saved?.afterTaskId) return true;
 
     const value = (turn.restarting || turn.checkpointFailed) && saved && change !== "verified" ? { ...saved }

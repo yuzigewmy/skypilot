@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isGuidanceOnly, resolveInputDisposition } from "../src/instant-router.js";
 import { createDocumentWork } from "../src/document-work.js";
+import { planRequest } from "../src/goal-progress.js";
 import { call, Match, replay, verify, waitFor } from "./fixtures/continuous-task.js";
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -603,6 +604,157 @@ describe("continuous desktop tasks", () => {
     expect(d.requests).toHaveLength(failed ? 3 : 14);
     if (failed) expect(d.progress.paused).toBe("stalled");
     else expect(d.actions).toHaveLength(14);
+  });
+
+  it.each(["default", "early done", "只做三项", "只做 3 项", "最多三步", "stalled", "active_time"] as const)(
+    "promoteObservedWork finds the unfinished items only after expanding a list (%s)", async mode => {
+      const limited = mode.startsWith("只做");
+      const goal = "勾选清单里未勾选的项目" + (limited || mode === "最多三步" ? "，" + mode : "");
+      const plan = planRequest(goal);
+      if (!limited) expect(plan.goalMode).toBe("single");
+      const boxes = Array.from({ length: 15 }, (_, i) => i === 0);
+      let open = false;
+      const d = replay({ goal, stepLimit: plan.stepLimit, activeMs: 597_000 }, {
+        view: () => ({ app: "offline.list", window: "survey", labels: [], boxes, open }),
+        tree: () => 'TREE:\nAXWindow "调查"\n' + (open ? '  AXList "清单"\n' + boxes.map((checked, i) =>
+          '    AXCheckBox "item ' + i + '" value="' + Number(checked) + '" @(' + (150 + 40 * i) + ',312)').join("\n")
+          : '  AXButton "展开清单" @(100,100)'),
+        decide({ boxes, open }) {
+          if (!open) return [call("click", { x: 100, y: 100, done: mode === "early done" })];
+          const next = boxes.indexOf(false);
+          if (mode === "active_time") vi.advanceTimersByTime(3001);
+          return next < 0 ? [] : [call("click", { x: 150 + next * 40, y: 312, done: true })];
+        },
+        apply(action) {
+          if (action.kind !== "click") throw new Error("Expected a click");
+          if (action.point.y === 100) open = true;
+          else if (mode !== "stalled") boxes[(action.point.x - 150) / 40] = true;
+        },
+      });
+      const result = await d.run();
+      expect(d.progress.goal).toBe(goal);
+      expect(d.requests[1]?.verifyGoal).toBe(true);
+      if (mode === "default" || mode === "early done" || limited) {
+        const verified = limited ? 3 : 14;
+        expect(d.progress.verifiedItems?.size).toBe(verified);
+        expect(d.requests).toHaveLength(verified + 1);
+        expect(result.receipt?.kind).toBe("success");
+        expect(d.reviews).toEqual(verified === 14 ? [12] : []);
+      } else {
+        expect(d.progress.paused).toBe(mode === "最多三步" ? "step_limit" : mode);
+        expect(d.requests.length).toBe(mode === "最多三步" ? 3 : mode === "active_time" ? 2 : 4);
+        expect(d.progress.verifiedItems?.size ?? 0).toBe(mode === "最多三步" ? 2 : mode === "active_time" ? 1 : 0);
+      }
+    });
+
+  it.each(["勾选同意", "勾选清单里的第一项", "点击“勾选清单里的选项”"])(
+    "promoteObservedWork leaves a single request alone amid checkboxes (%s)", async goal => {
+      const d = replay({ goal }, {
+        view: () => ({ app: "offline.list", window: "settings", labels: [] }),
+        tree: () => 'TREE:\nAXList "清单"\n  AXCheckBox "同意" value="0" @(150,312)\n  AXCheckBox "订阅" value="0" @(200,312)',
+        decide: () => [call("click", { x: 150, y: 312, done: true, intent: "还要继续勾选清单里的选项" })],
+        apply() {},
+      });
+      await d.run();
+      expect(d.requests).toHaveLength(1);
+      expect(d.progress.scope).toBeUndefined();
+    });
+
+  it.each(["batch", "off-center", "prechecked", "offset prechecked", "bounds prechecked", "repeat in batch"])("promoteObservedWork verifies the actual limited set (%s)", async mode => {
+    const selected = [0];
+    const d = replay({ goal: "勾选清单里的选项，只做三项" }, {
+      view: () => ({ app: "offline.list", window: "tasks", labels: [], selected }),
+      controls: [{ role: "AXCheckBox", title: "task 0", enabled: true, bounds: { x1: 75, x2: 125, y1: 280, y2: 320 } }],
+      tree: () => 'TREE:\nAXList "清单"\n' + Array.from({ length: 6 }, (_, i) =>
+        '  AXCheckBox "task ' + i + '" value="' + Number(selected.includes(i)) + '" @(' + (100 + 50 * i) + ',300)').join("\n"),
+      decide({ selected }) {
+        const order = mode === "off-center" ? [4, 5, 1, 2, 3] : mode === "repeat in batch" ? [4, 4, 1, 2] : [1, 2, 3, 4, 5];
+        const remaining = order.filter(i => !selected.includes(i));
+        if (mode === "prechecked" && selected.length === 2) remaining.unshift(1);
+        if (mode.endsWith(" prechecked")) remaining.unshift(0);
+        return remaining.slice(0, mode === "batch" ? 4 : mode === "repeat in batch" ? 3 : 1).map((i, j) =>
+          ({ ...call("click", { x: mode === "bounds prechecked" ? 120 : 100 + 50 * i + Number(mode === "off-center" || mode === "offset prechecked"), y: 300, done: true }),
+            id: String(j) }));
+      },
+      apply(action) {
+        if (action.kind !== "click") throw new Error("Expected a click");
+        selected.push(Math.round((action.point.x - 100) / 50));
+      },
+    });
+    const result = await d.run();
+    if (mode.endsWith("prechecked")) {
+      expect(selected).toEqual(mode === "prechecked" ? [0, 1] : [0]);
+      expect(result.receipt?.kind).toBe("paused");
+    } else {
+      expect(selected).toEqual(mode === "batch" ? [0, 1, 2, 3] : mode === "repeat in batch" ? [0, 4, 1, 2] : [0, 4, 5, 1]);
+      expect(d.progress.verifiedItems?.size).toBe(3);
+      expect(result.receipt?.kind).toBe("success");
+    }
+  });
+
+  it.each([true, false])("waitWithoutPollingModel handles 32 external updates at one location (expectation: %s)", async explicit => {
+    const goal = "下载收件箱里的附件";
+    expect(planRequest(goal).goalMode).toBe("single");
+    const files = Array.from({ length: 32 }, (_, i) => "报告-" + (i + 1) + ".pdf");
+    const downloads: number[] = [];
+    let received = 0;
+    const d = replay({ goal }, {
+      view: () => ({ app: "offline.files", window: "downloads", labels: [files[received - 1] ?? "附件"], received }),
+      decide({ received, labels }) {
+        if (received === files.length) return [verify(labels[0]!, true)];
+        const name = files[received]!;
+        return [...(received ? [verify(labels[0]!)] : []),
+          call("click", { x: 500, y: 500, intent: "下载附件", ...(explicit && { expected_result: name }) }),
+          waitFor(name, "核对附件")];
+      },
+      apply() { downloads.push(received); },
+    });
+    const done = d.run();
+    await tick();
+    for (const [i] of files.entries()) {
+      expect(d.phases.filter(p => p === "waiting")).toHaveLength(i + 1);
+      const before = [d.requests.length, d.actions.length, d.progress.activeMs];
+      d.show();
+      d.show({ changedRect: { x1: 0, y1: 0, x2: 50, y2: 50 } });
+      await tick(i === 0 ? 120_001 : 1500);
+      expect([d.requests.length, d.actions.length, d.progress.activeMs]).toEqual(before);
+      await wake(d, () => { received++; });
+    }
+    expect((await done).receipt?.kind).toBe("success");
+    d.show();
+    await tick(5000);
+    expect(d.phases.filter(p => p === "still_waiting")).toHaveLength(1);
+    expect(downloads).toEqual(files.map((_, i) => i));
+    expect(d.requests).toHaveLength(33);
+  });
+
+  it("waitWithoutPollingModel keeps a single click terminal after a labeled wait", async () => {
+    let ready = false;
+    const d = replay({ goal: "点击下一步" }, {
+      view: () => ({ app: "offline.list", window: "setup", labels: ready ? ["下一步"] : [] }),
+      decide: ({ labels }) => labels.length ? [call("click", { x: 500, y: 500, done: true })] : [waitFor("下一步", "点击下一步")],
+      apply() {},
+    });
+    const done = d.run();
+    await tick();
+    await wake(d, () => { ready = true; });
+    expect((await done).receipt?.kind).toBe("success");
+    expect(d.requests).toHaveLength(2);
+    expect(d.actions).toHaveLength(1);
+  });
+
+  it("waitWithoutPollingModel names the missed condition without losing progress", async () => {
+    const d = replay({ goal: "最多等3秒导出", lastVerified: "已选好目录" }, {
+      view: () => ({ app: "offline.plot", window: "exports", labels: [] }),
+      decide: () => [waitFor("图表已导出", "打开文件")],
+      apply() {},
+    });
+    const done = d.run();
+    await tick(3000);
+    expect((await done).receipt?.text).toContain("图表已导出");
+    expect(d.progress.lastVerified).toBe("已选好目录");
+    expect(d.requests).toHaveLength(1);
+    expect(d.actions).toHaveLength(0);
   });
 
   it("keeps the author and checks the works page after a shortened tool goal", async () => {

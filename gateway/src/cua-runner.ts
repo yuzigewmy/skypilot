@@ -5,7 +5,7 @@ import {
   canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentWindowShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  applyGoalScope, canFinishGoal, citedGoalResult, effectKey, goalContext, newGoalResults, outsideSelectionScope, readSelection, recheckSelection, requiresGoalVerification, submissionState, taskWaitMs, verifyGoalStep, verifyVisibleEffect, visibleAXTitle, type GoalObservation,
+  applyGoalScope, canFinishGoal, citedGoalResult, effectKey, goalContext, isListSelection, newGoalResults, observeListSelection, readSelection, recheckSelection, requiresGoalVerification, selectionAt, submissionState, taskWaitMs, verifiedSelectionCount, verifyGoalStep, verifyVisibleEffect, visibleAXTitle, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import { checklistIndex, identifyChecklist, reconcileChecklist, type Checkpoint } from "./task-checkpoint.js";
@@ -1399,6 +1399,7 @@ export interface DesktopTaskProgress {
   remaining?: string[];
   lastVerified?: string;
   verifiedItems?: Set<string>;
+  waited?: boolean;
   checklist?: ReturnType<typeof identifyChecklist>;
   facts?: Set<string>;
   stepLimit?: number;
@@ -1756,7 +1757,9 @@ export class CuaRunner {
     const currentGoal = () => params.afterFrameId === undefined ? task?.goal ?? params.goal : params.goal;
     const userGoal = task?.goal ?? params.goal;
     const priorApp = task?.openedUrl || task?.openedApp;
-    const tracking = () => !!task && !work && params.afterFrameId === undefined && requiresGoalVerification(task.goal, priorApp);
+    const lookForList = task && !work && params.afterFrameId === undefined && isListSelection(task.goal);
+    const tracking = () => !!task && !work && params.afterFrameId === undefined &&
+      (!!task.scope?.keys || task.waited || requiresGoalVerification(task.goal, priorApp));
     const resuming = task?.paused;
     if (task && resuming === "active_time") task.budgetStartMs = task.activeMs;
     if (task) task.paused = undefined;
@@ -1975,7 +1978,8 @@ export class CuaRunner {
           return { status: "ok", summary: receipt.text, receipt, ...counts,
             ...(receipt.kind === "success" && { evidence: "document" as const }) };
         }
-        if (task && tracking()) {
+        // Waiting for a control to appear does not change a one-click completion into a result check.
+        if (task && tracking() && (task.completed || !canFinishGoal(task, "action", priorApp))) {
           const verified = task.completed === true && !steeringChanged();
           if (!verified) {
             task.completed = false;
@@ -2080,7 +2084,15 @@ export class CuaRunner {
           task.completed = true;
           return finish();
         }
-      } else if (resuming && task && initialAxSnapshot) recheckSelection(task, initialAxSnapshot);
+      } else if (resuming && task) {
+        const decision = recheckSelection(task, initialAxSnapshot ?? "");
+        if (decision === "changed") return pause("请切回原来的选项列表后继续");
+        if (decision) params.onVerified?.();
+        if (decision === "complete" && !task.steering) {
+          task.completed = true;
+          return finish();
+        }
+      }
       if (resumedEdit && !prefix && task) {
         const field = focusedField(initialAxSnapshot ?? "");
         if (!resumedEdit.field || field?.identity !== resumedEdit.field || field.value !== resumedEdit.expected ||
@@ -2296,6 +2308,9 @@ export class CuaRunner {
           bundleId: basisFrame.frontmostBundleId, displayGeneration: basisFrame.displayGeneration,
           displayId: basisFrame.activeDisplayId, lineageId: this.ax.current(basisFrame)?.lineageId,
         };
+        if (lookForList && task && !task.scope && observedAX && observedTree && !basisFrame.busyAnimation) {
+          observeListSelection(task, observedTree);
+        }
         const attempt = recovery?.begin(basisFrame, revision, this.ax.current(basisFrame));
         let accepted = false;
         const expired = () => accepted || this.activeAbortController !== abortController;
@@ -2589,6 +2604,8 @@ export class CuaRunner {
         let terminalDoneRequested = false;
         let performedMutatingGuiAction: GoalObservation["action"];
         let selectedIndex: number | undefined;
+        const selecting = lookForList && task?.scope?.keys ? new Set<string>() : undefined;
+        const listControls = selecting && this.ax.current(turnBasis);
         let mutationCount = 0;
         let expectedLabel: string | undefined;
         let recheckedTail = false;
@@ -3049,7 +3066,7 @@ export class CuaRunner {
               signal.throwIfAborted();
               log?.({ stage: "task.wait", status: change.status });
               if (controller.signal.reason === "unsupported") return pauseWait(unsupported);
-              if (change.status === "expired") return pauseWait("等待时间已到，尚未确认结果，可继续任务");
+              if (change.status === "expired") return pauseWait("等待时间已到，尚未确认“" + expected + "”，可继续任务");
               if (change.status === "cancelled" && !steeringChanged()) return pauseWait("请切回原来的窗口后继续");
               if (change.status === "changed") {
                 basisFrame = change.frame;
@@ -3057,6 +3074,7 @@ export class CuaRunner {
                 visualAction = undefined;
                 observedAX = false;
                 if (inspection) observeAX(await this.ax.inspect(Promise.resolve(inspection)));
+                if (task) task.waited = true;
                 if (task && tracking()) {
                   // A heartbeat can confirm which window is visible, but never proves an older submission.
                   const before = task.pendingEffect && goalView?.commandId === task.pendingEffect.commandId
@@ -3138,6 +3156,21 @@ export class CuaRunner {
           }
 
           const firstAction = mapped.actions[0];
+          if (task?.scope?.keys && !task.checklist && firstAction?.kind === "click" && lastAXText) {
+            const point = firstAction.point;
+            const control = controlsAt(listControls, point).find(c => c.role === "AXCheckBox");
+            const key = selectionAt(task, lastAXText, point, control);
+            const outside = key && (!task.scope.keys.includes(key) || task.verifiedItems?.has(key));
+            if (outside && !mutationCount) return pause("请核对剩余选项，未重复点击");
+            // Read back a valid prefix before accepting any more selections in this batch.
+            if (outside || selecting && (key && selecting.has(key) || (verifiedSelectionCount(task) ?? 0) + mutationCount >= task.scope.total)) {
+              skipped("reobserve");
+              functionResults.push({ callId: call.id, name: call.name,
+                result: { status: "skipped", detail: "Check the requested items before selecting more." } });
+              continue;
+            }
+            if (key) selecting?.add(key);
+          }
           const draft = firstAction && forbidsSubmission(currentGoal());
           const identifySubmit = !draft && task?.lastEdit && (firstAction?.kind === "click" || firstAction?.kind === "double_click") &&
             submissionLabel.test(currentGoal().replace(quotedText, ""));
@@ -3213,8 +3246,6 @@ export class CuaRunner {
                 return pause("请核对剩余选项，未重复点击");
               }
               if (key) selectedIndex = index;
-            } else if (task?.scope?.keys && lastAXText && outsideSelectionScope(task, lastAXText, action)) {
-              return pause("该选项不在最新指定的范围内");
             }
             if (work && isMutatingAction(action)) {
               const invalidOptions = action.kind === "type" && !appending;
@@ -3558,6 +3589,8 @@ export class CuaRunner {
               (basisFrame.activeDisplayId !== undefined || (basisFrame.displays?.length ?? 0) < 2)
               ? { activeDisplayId: origin.activeDisplayId, bundleId: origin.bundleId, lineageId: origin.lineageId } : undefined;
             if (isMutatingAction(action)) {
+              // Keep the user in control between the command receipt and its post-action frame.
+              if (lookForList || tracking()) this.observation = abortController;
               if (draft && action.kind !== "move") {
                 if (action.kind === "type") draftControls = this.ax.current(basisFrame) ?? null;
                 else if (draftControls !== undefined || lastAXText && submissionLabel.test(lastAXText)) draftControls = null;
@@ -3634,7 +3667,7 @@ export class CuaRunner {
               abortController.abort("stale_observation");
               signal.throwIfAborted();
             }
-            if (work) signal.throwIfAborted();
+            if (sustained() || lookForList) signal.throwIfAborted();
             if (work?.pending?.kind === "create" && work.pending.commandId === execResult.commandId &&
                 (execResult.status === "skipped_stale" || execResult.detail === "target_occluded")) {
               work.pending = undefined;
@@ -3857,16 +3890,14 @@ export class CuaRunner {
         }
 
         // Fast-path exit when the model flagged a single/final step `done: true` and all actions succeeded!
-        if (
+        const done =
           !sawStaleThisTurn &&
           requiredNextDisplayGeneration === undefined &&
           guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
-          terminalDoneRequested && !work && !task?.pendingEffect?.submission && !steeringChanged(true) && (!task || canFinishGoal(task, "action", priorApp))
-        ) {
-          return finish();
-        }
+          terminalDoneRequested && !work && !task?.pendingEffect?.submission && !steeringChanged(true) && (!task || canFinishGoal(task, "action", priorApp));
+        if (done && !lookForList) return finish();
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
         if (!work && visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {
@@ -4016,10 +4047,7 @@ export class CuaRunner {
           signal.throwIfAborted();
           if (observedAX && axTree) feedback.push(...browserChanges(previous, axTree, browserClick));
         }
-        if (observation) {
-          this.observation = undefined;
-          nextFrame = this.getValidLatestFrame() ?? nextFrame;
-        }
+        if (observation) nextFrame = this.getValidLatestFrame() ?? nextFrame;
         basisFrame = nextFrame;
         let inspected = false;
         let added: string[] | undefined;
@@ -4029,7 +4057,7 @@ export class CuaRunner {
         if (task?.submitted) correcting = undefined;
         if (correcting === "move" && !heldFrame && allCallsSucceeded) performedMutatingGuiAction ??= "move";
         let corrected = false;
-        if (task && (tracking() || task.pendingEffect || correcting) && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
+        if (task && (tracking() || lookForList || task.pendingEffect || correcting) && performedMutatingGuiAction && !sawStaleThisTurn && nextFrame.frameId > turnBasis.frameId) {
           if (this.autoInspectOnStart && !observedAX) {
             const result = await this.tryFastInspectSnapshot(nextFrame, signal, this.postActionFrameWaitMs, true, timing);
             signal.throwIfAborted();
@@ -4042,6 +4070,9 @@ export class CuaRunner {
             changed: waited ? goalView?.changed : nextFrame.busyAnimation ? undefined : nextFrame.changedRect };
           const sameWindow = sameTaskSurface(nextFrame, turnBasis) &&
             (!task.target?.lineageId || task.target.lineageId === this.ax.current(nextFrame)?.lineageId);
+          if (lookForList && !task.scope && sameWindow && after && !nextFrame.busyAnimation && observeListSelection(task, after)) {
+            task.facts!.add("selection:scope");
+          }
           if (task.checklist && selectedIndex !== undefined) {
             const current = sameWindow && after && identifyChecklist(task, after, params.singleWindow);
             if (!current || current.scope !== task.checklist.scope ||
@@ -4088,6 +4119,11 @@ export class CuaRunner {
             }
           }
         }
+        if (this.observation === abortController) {
+          signal.throwIfAborted();
+          this.observation = undefined;
+        }
+        if (done && !tracking()) return finish();
         // Without an intermediate snapshot, the first readable result (even after a wait) only establishes the baseline.
         if (unobservedSubmission && goalView?.after && goalView.commandId === unobservedSubmission.commandId) {
           goalView.before = goalView.after;

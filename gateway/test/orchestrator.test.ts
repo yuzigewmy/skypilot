@@ -1054,6 +1054,63 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         client.send({ ...frame, frameId, captureNtpMs: 1000 + frameId * 100, jpegBase64: "screen" + frameId });
       };
 
+      const list = (count: number) => rows(count, 100).replaceAll("  AXCheckBox", "    AXCheckBox")
+        .replace("    AXCheckBox", '  AXList "清单"\n    AXCheckBox');
+
+      it("promoteObservedWork checkpoints an inferred list before each click on the same run", async () => {
+        await connect(new ScriptedCuaAdapter([click(300), click(400)]), false);
+        startTask("勾选清单里未勾选的项目");
+        const run = (await client.waitFor("session.status", m => m.task?.phase === "accepted")).task!;
+        expect(store.getActiveTask()).toBeNull();
+        await observe(list(1), "list");
+        for (let i = 1; i <= 2; i++) {
+          const hit = await client.waitFor("command.dispatch");
+          expect(hit.action).toMatchObject({ kind: "click", point: { y: 200 + i * 100 } });
+          expect(store.readCheckpoint(1)).toMatchObject({ goal: { total: 2, scope: "reselect" },
+            verified: i === 1 ? [] : ["item:1"], pending: { effect: "select", object: "item:" + i } });
+          advance(hit.commandId, i + 1);
+          await observe(list(i + 1), "list", i + 1);
+        }
+        const end = await client.waitFor("session.status", m => m.task?.phase === "done");
+        expect(end.task).toMatchObject({ runId: run.runId, taskId: 1, verified: 2, total: 2 });
+        expect(store.getTask(1)?.status).toBe("finished");
+        expect(JSON.stringify(store.readCheckpoint(1))).not.toMatch(/private|勾选|AXList|待办/);
+      });
+
+      it.each(["before", "click", "keyboard", "frame", "inspect"] as const)(
+        "promoteObservedWork stops at takeover across the action receipt and rechecks on resume (%s)", async mode => {
+          const cua = new ScriptedCuaAdapter([click(300), click(400)]);
+          await connect(cua, false);
+          startTask("勾选清单里未勾选的项目");
+          await observe(list(1), "list");
+          const hit = await client.waitFor("command.dispatch", m => m.action.kind === "click");
+          const latest = mode === "frame" || mode === "inspect" ? 3 : 2;
+          const takeOver = () => client.send({ type: "input.nack", scope: mode === "keyboard" ? "keyboard" : "click",
+            revision: 1, latestValidFrameId: latest, observedAtNtpMs: latest === 2 ? 1150 : 1250 });
+          if (mode === "before") takeOver();
+          client.send({ type: "command.result", commandId: hit.commandId, status: "ok", actionCompletedAtNtpMs: 1100 });
+          if (mode === "click" || mode === "keyboard") takeOver();
+          client.send({ ...frame, frameId: 2, captureNtpMs: 1200, jpegBase64: "after" });
+          if (latest === 3) {
+            const late = mode === "inspect" ? await client.waitFor("command.dispatch", m => m.action.kind === "inspect") : undefined;
+            takeOver();
+            client.send({ ...frame, frameId: 3, captureNtpMs: 1300, jpegBase64: "user" });
+            if (late) client.send({ type: "command.result", commandId: late.commandId, status: "ok", axSnapshot: list(2) });
+          }
+          await client.waitFor("session.status", m => m.task?.phase === "paused", 800);
+          expect(cua.requests).toHaveLength(1);
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch" && m.op === "ready" && m.action.kind === "click")).toEqual([]);
+          expect(store.readCheckpoint(1)?.pending?.effect).toBe("select");
+          say("继续");
+          await observe(list(2), "list", latest);
+          const next = await client.waitFor("command.dispatch");
+          expect(next.action).toMatchObject({ kind: "click", point: { y: 400 } });
+          expect(store.readCheckpoint(1)?.verified).toEqual(["item:1"]);
+          advance(next.commandId, latest + 1);
+          await observe(list(3), "list", latest + 1);
+          await client.waitFor("session.status", m => m.task?.phase === "done" && m.task.verified === 2);
+        });
+
       it.each(["success", "failure", "stop", "restart"])("queueAfterSuccess preserves the owner and history until %s", async mode => {
         const cua = new ScriptedCuaAdapter([click(300)]);
         await connect(cua, false);

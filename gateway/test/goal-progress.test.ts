@@ -1,7 +1,32 @@
 import { expect, it } from "vitest";
 import type { DesktopTaskProgress } from "../src/cua-runner.js";
-import { planRequest, verifyGoalStep } from "../src/goal-progress.js";
+import { applyGoalScope, observeListSelection, planRequest, readSelection, verifyGoalStep } from "../src/goal-progress.js";
+import { progressCounts } from "../src/task-checkpoint.js";
 import { call, replay, verify } from "./fixtures/continuous-task.js";
+
+it.each(["只做 3 项", "只做前三项"])("counts only verified items in the revised selection: %s", instruction => {
+  const task: DesktopTaskProgress = { goal: "勾选清单里的项目" };
+  const tree = (...selected: number[]) => 'TREE:\nAXList "清单"\n' + [1, 2, 3, 4, 5].map(i =>
+    '  AXCheckBox "item ' + i + '" value="' + Number(selected.includes(i)) + '" @(' + i * 100 + ',300)').join("\n");
+  expect(observeListSelection(task, tree())).toBe(true);
+  expect(readSelection(task, tree(), tree(4, 5))).toBe(false);
+  expect(applyGoalScope(task, instruction, tree(4, 5))).toBe(false);
+  const first = instruction.includes("前");
+  expect(task.verifiedItems?.size).toBe(2);
+  expect(progressCounts(task)).toEqual({ verified: first ? 0 : 2, total: 3 });
+  expect(task.lastVerified).toBe(first ? "已选中 0/3 项" : "已选中 2/3 项");
+  expect(readSelection(task, tree(4, 5), tree(4, 5, 1))).toBe(!first);
+  if (first) expect(readSelection(task, tree(4, 5, 1), tree(4, 5, 1, 2, 3))).toBe(true);
+  expect(task.lastVerified).toBe("已选中 3/3 项");
+});
+
+it.each(['  AXCheckBox value="0" @(300,300)', '  AXList "nested"\n    AXCheckBox "C" value="0" @(300,300)',
+  '  AXCheckBox "C" @(300,300)', '… (7 lines omitted)'])("does not infer a complete list with %s", row => {
+  const task: DesktopTaskProgress = { goal: "勾选清单里的项目" };
+  const tree = 'TREE:\nAXList "清单"\n  AXCheckBox "A" value="0" @(100,300)\n  AXCheckBox "B" value="0" @(200,300)\n' + row;
+  expect(observeListSelection(task, tree)).toBe(false);
+  expect(task.scope).toBeUndefined();
+});
 
 it.each([
   ["怎么导出这个文件为 PDF", "answer", "single"],

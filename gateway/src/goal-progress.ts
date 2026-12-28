@@ -1,5 +1,5 @@
 import type { DesktopTaskProgress } from "./cua-runner.js";
-import type { DesktopAction } from "./protocol.js";
+import type { AXControl, DesktopAction, NormalizedPoint } from "./protocol.js";
 import type { RecordedFrame } from "./frame-fence.js";
 import { classifyTaskRefinement, extractCompletedLeadingClause, quotedText, resolveInputDisposition } from "./instant-router.js";
 import { canonicalApplicationName } from "./macos-open.js";
@@ -76,8 +76,8 @@ export function planRequest(raw: string, openedApp?: string | true): RequestPlan
 
 export function canFinishGoal(task: DesktopTaskProgress, effect: "action" | "verified" | "unknown", openedApp?: string | true): boolean {
   if (effect === "unknown" || task.remaining?.length) return false;
-  if (selectionCount(task.goal) && !selectionComplete(task)) return false;
-  return effect === "verified" || !requiresGoalVerification(task.goal, openedApp);
+  if (selectionPending(task)) return false;
+  return effect === "verified" || !(task.waited && task.pendingEffect) && !requiresGoalVerification(task.goal, openedApp);
 }
 
 export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): string {
@@ -107,14 +107,44 @@ function selectionCount(goal: string): number | undefined {
   return /勾选|点选|选中|选择|选项|\b(?:select|check|options?)\b/iu.test(goal) ? requestedItems(goal) : undefined;
 }
 
+export function isListSelection(goal: string): boolean {
+  const request = goal.replace(stepLimit, "").trim().replace(/[，,。；;！!\s]+$/u, "");
+  return /^(?:请)?(?:帮我)?勾选(?:待办)?(?:清单|列表)(?:里|中)?的?(?:未(?:勾选|选中|选)的)?(?:项目|选项|待办项)(?:[，,]\s*只做\s*[\d一二两三四五六七八九十]+\s*项)?$/u.test(request);
+}
+
+// A single, fully observed list supplies the missing quantity. Ignore boxes outside it.
+function checklistStates(snapshot: string) {
+  if (!snapshot.startsWith("TREE:") || snapshot.includes(" lines omitted)")) return;
+  if (snapshot.match(/^ *AXList\b/gm)?.length !== 1) return;
+  const rows = snapshot.match(/^( *)AXList\b[^\n]*((?:\n\1 +[^\n]+)+)/m)?.[2];
+  if (!rows) return;
+  const controls = rows.match(/^ *AXCheckBox\b[^\n]*/gm);
+  if (!controls?.every(row => /value="(?:0|1|true|false|off|on)"/i.test(row))) return;
+  const boxes = [...selectionStates(rows)].filter(([key]) => key.startsWith("AXCheckBox "));
+  if (boxes.length === controls.length) return boxes;
+}
+
+export function observeListSelection(task: DesktopTaskProgress, snapshot: string): boolean {
+  const boxes = checklistStates(snapshot);
+  if (!boxes) return false;
+  const keys = boxes.filter(([, checked]) => !checked).map(([key]) => selectionId(task, key));
+  if (keys.length < 2) return false;
+  const total = requestedScope(activeRequest(task.goal).split(/[，,]/u).at(-1)!)?.total ?? keys.length;
+  task.scope = { instruction: task.goal, total, keys };
+  return true;
+}
+
 export function selectionId(task: DesktopTaskProgress, key: string): string {
   return (task.target?.lineageId ?? task.target?.bundleId ?? "") + ":" + key;
 }
 
-function selectionComplete(task: DesktopTaskProgress): boolean {
-  const total = task.scope?.total ?? selectionCount(task.goal);
-  const keys = task.scope?.keys;
-  return !!task.verifiedItems && task.verifiedItems.size === total && (!keys || keys.length === total && keys.every(k => task.verifiedItems!.has(k)));
+export function verifiedSelectionCount(task: DesktopTaskProgress) {
+  return task.scope?.keys?.filter(key => task.verifiedItems?.has(key)).length ?? task.verifiedItems?.size;
+}
+
+function selectionPending(task: DesktopTaskProgress): boolean {
+  const total = task.scope?.keys ? task.scope.total : selectionCount(task.goal);
+  return !!total && verifiedSelectionCount(task) !== (task.scope?.total ?? total);
 }
 
 export function requestedScope(input: string) {
@@ -128,7 +158,14 @@ export function requestedScope(input: string) {
   return { instruction: change, total, numbers, first, last };
 }
 
-export function recheckSelection(task: DesktopTaskProgress, snapshot: string): void {
+export function recheckSelection(task: DesktopTaskProgress, snapshot: string) {
+  if (task.scope?.keys && isListSelection(task.goal)) {
+    const boxes = checklistStates(snapshot);
+    const current = new Map(boxes?.map(([key, checked]) => [selectionId(task, key), checked]));
+    if (!task.scope.keys.every(key => current.has(key))) return "changed";
+    task.verifiedItems = new Set(task.scope.keys.filter(key => current.get(key)));
+    return updateSelection(task, task.scope.total) ? "complete" : "continue";
+  }
   const items = task.verifiedItems;
   if (!items?.size) return;
   const previous = items.size;
@@ -143,22 +180,30 @@ export function applyGoalScope(task: DesktopTaskProgress, input: string, snapsho
   const scope = requestedScope(input);
   if (!scope) return false;
   const { instruction, total, numbers, first, last } = scope;
+  const observed = task.scope?.keys && isListSelection(task.goal) ? task.scope.keys : undefined;
   task.scope = { instruction, total };
-  if (!selectionCount(task.goal) || !snapshot) return false;
-  const keys = [...selectionStates(snapshot).keys()].map(key => selectionId(task, key));
-  task.scope.keys = first ? keys.slice(0, total) : last ? keys.slice(-total) : keys.filter((_, i) => numbers.includes(i + 1));
+  if (!snapshot || !observed && !selectionCount(task.goal)) return false;
+  const keys = observed ?? [...selectionStates(snapshot).keys()].map(key => selectionId(task, key));
+  if (observed && first && !instruction.includes("前")) task.scope.keys = observed;
+  else task.scope.keys = first ? keys.slice(0, total) : last ? keys.slice(-total) : keys.filter((_, i) => numbers.includes(i + 1));
   return updateSelection(task, total) && !task.pendingEffect;
 }
 
-export function outsideSelectionScope(task: DesktopTaskProgress, snapshot: string, action: DesktopAction): boolean {
-  if (!task.scope?.keys || action.kind !== "click") return false;
-  const point = "@(" + action.point.x + "," + action.point.y + ")";
-  const match = [...selectionStates(snapshot).keys()].find(key => key.startsWith("AXCheckBox ") && key.endsWith(point));
-  return !!match && !task.scope.keys.includes(selectionId(task, match));
+export function selectionAt(task: DesktopTaskProgress, snapshot: string, point: NormalizedPoint, control?: AXControl) {
+  const match = [...selectionStates(snapshot).keys()].find(key => {
+    if (!key.startsWith("AXCheckBox ")) return false;
+    const center = key.match(/@\((\d+),(\d+)\)$/);
+    if (!center) return false;
+    const x = Number(center[1]), y = Number(center[2]);
+    if (!control) return Math.abs(point.x - x) <= 1 && Math.abs(point.y - y) <= 1;
+    const { x1, x2, y1, y2 } = control.bounds;
+    return x >= x1 && x <= x2 && y >= y1 && y <= y2;
+  });
+  if (match) return selectionId(task, match);
 }
 
 export function readSelection(task: DesktopTaskProgress, before: string, after: string): boolean | undefined {
-  const quantity = selectionCount(task.goal);
+  const quantity = task.scope?.keys ? task.scope.total : selectionCount(task.goal);
   if (!quantity) return;
   const total = task.scope?.total ?? quantity;
   const prior = selectionStates(before);
@@ -167,6 +212,7 @@ export function readSelection(task: DesktopTaskProgress, before: string, after: 
   for (const [key, selected] of selectionStates(after)) {
     if (prior.get(key) !== !selected) continue;
     const id = selectionId(task, key);
+    if (selected && task.scope?.keys && !task.scope.keys.includes(id)) continue;
     if (selected) items.add(id);
     else items.delete(id);
     changed = true;
@@ -177,18 +223,14 @@ export function readSelection(task: DesktopTaskProgress, before: string, after: 
 }
 
 export function updateSelection(task: DesktopTaskProgress, total: number): boolean {
-  const items = task.verifiedItems ?? new Set<string>();
-  task.lastVerified = `已选中 ${items.size}/${total} 项`;
-  if (items.size !== total) {
-    task.remaining = [items.size < total ? `还需选中 ${total - items.size} 项` : "选中数量超过要求"];
-    return false;
-  }
-  if (!selectionComplete(task)) {
-    task.remaining = ["请核对最新指定的选项"];
+  const count = verifiedSelectionCount(task) ?? 0;
+  task.lastVerified = `已选中 ${count}/${total} 项`;
+  if (count !== total) {
+    task.remaining = [count < total ? `还需选中 ${total - count} 项` : "选中数量超过要求"];
     return false;
   }
   const steps = outcomes(task.goal);
-  task.remaining = steps.slice(steps.findIndex(selectionCount) + 1);
+  task.remaining = isListSelection(task.goal) ? [] : steps.slice(steps.findIndex(selectionCount) + 1);
   return !task.remaining.length;
 }
 
@@ -257,7 +299,7 @@ function usableResult(evidence: string): boolean {
 
 // A newly added label is a candidate for a read-only check, not a verified fact.
 export function newGoalResults(task: DesktopTaskProgress, before: string, after: string, previous?: string, includeReplacements = false) {
-  if (!before.startsWith("TREE:") || !after.startsWith("TREE:") || selectionCount(task.goal) && !selectionComplete(task)) return [];
+  if (!before.startsWith("TREE:") || !after.startsWith("TREE:") || selectionPending(task)) return [];
   const controls = (tree: string) => tree.matchAll(/^ *(AX\w+) "([^"\n]+)"/gm);
   const growth = new Map<string, number>();
   for (const [, role] of controls(before)) growth.set(role!, (growth.get(role!) ?? 0) - 1);
@@ -376,7 +418,7 @@ export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, u
   const pending = task.pendingEffect;
   if (!evidence || !pending?.submission && view.matchedLabel !== evidence && hasResultLabel(view.before, evidence)) return false;
   if (!usableResult(evidence)) return false;
-  if (!task.pendingEffect && selectionCount(task.goal) && !selectionComplete(task)) return false;
+  if (!task.pendingEffect && selectionPending(task)) return false;
   if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
   const changed = view.changed;
   const anchored = changed && typeof args.x === "number" && typeof args.y === "number" &&
