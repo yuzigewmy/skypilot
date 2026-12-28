@@ -25,6 +25,105 @@ async function screenTurn(latestFrame?: () => RecordedFrame | null) {
 const seven = { frameId: 7, captureNtpMs: 700, displayGeneration: 1 };
 const eight = { frameId: 8, captureNtpMs: 800, displayGeneration: 2 };
 
+it.each(["cancelled", "completed", "before created", "no active response"])("secondQuestionGetsFrameTwo (%s)", async mode => {
+  const { adapter, receive, sent, calls, done } = await screenTurn();
+  adapter.sendVideoFrame("seven", "image/jpeg", seven);
+  adapter.sendText("上一页是什么");
+  receive("input_audio_buffer.committed");
+  if (mode !== "before created") receive("response.created", { response: { id: "old" } });
+  const start = sent.length;
+  adapter.sendVideoFrame("eight", "image/jpeg", eight);
+  adapter.sendText("新页面是什么");
+  if (mode === "before created") receive("response.created", { response: { id: "old" } });
+  expect(sent.at(start)?.type).toBe("response.cancel");
+  if (mode === "no active response") receive("error", { error: { code: "response_cancel_not_active", message: "no active response" } });
+  else if (mode === "completed") done("old");
+  else receive("response.done", { response: { id: "old", status: "cancelled" } });
+  const image2Index = sent.findIndex(e => e.image === "eight");
+  const question2Index = sent.findIndex(e => e.item?.content?.[0].text === "新页面是什么");
+  expect(image2Index).toBeGreaterThan(start);
+  expect(question2Index).toBeGreaterThan(image2Index);
+  expect(sent.slice(start + 1).map(e => e.type)).toEqual([
+    "session.update", "input_audio_buffer.append", "input_image_buffer.append", "input_audio_buffer.commit",
+    "conversation.item.create", "response.create", "session.update",
+  ]);
+  expect(sent.at(-1)?.session.turn_detection.type).toBe("server_vad");
+  receive("input_audio_buffer.committed");
+  receive("response.created", { response: { id: "new" } });
+  done("new");
+  expect(calls.map(c => [c.id, c.basis])).toEqual([["new", eight]]);
+  adapter.close();
+});
+
+it.each(["third", "stop", "stop after cancel", "speech"])("never revives the replaced screen question after %s", async mode => {
+  const { adapter, receive, sent } = await screenTurn();
+  adapter.sendVideoFrame("seven", "image/jpeg", seven);
+  adapter.sendText("一");
+  receive("input_audio_buffer.committed");
+  receive("response.created", { response: { id: "a" } });
+  adapter.sendVideoFrame("eight", "image/jpeg", eight);
+  adapter.sendText("二");
+  if (mode === "third") {
+    adapter.sendVideoFrame("nine", "image/jpeg", { ...eight, frameId: 9 });
+    adapter.sendText("三");
+  } else if (mode.startsWith("stop")) adapter.cancelActiveToolCalls();
+  else receive("input_audio_buffer.speech_started", { item_id: "fresh" });
+  if (mode === "stop after cancel") receive("error", { error: { code: "response_cancel_not_active", message: "no active response" } });
+  else receive("response.cancelled", { response: { id: "a" } });
+  expect(sent.filter(e => e.type === "response.cancel")).toHaveLength(1);
+  expect(sent.flatMap(e => e.item?.content?.[0].text ?? [])).toEqual(mode === "third" ? ["一", "三"] : ["一"]);
+  if (mode === "third") expect(sent.filter(e => e.image).at(-1)?.image).toBe("nine");
+  if (mode.startsWith("stop")) {
+    adapter.sendText("新问");
+    expect(sent.flatMap(e => e.item?.content?.[0].text ?? [])).toEqual(["一", "新问"]);
+  }
+  adapter.close();
+});
+
+it.each(["cancelled", "completed"])("ignores an already retired %s before the replacement response is created", async status => {
+  const { adapter, receive, calls, done } = await screenTurn();
+  adapter.sendText("第一问");
+  receive("response.created", { response: { id: "old" } });
+  adapter.sendVideoFrame("eight", "image/jpeg", eight);
+  adapter.sendText("第二问");
+  receive("error", { error: { code: "response_cancel_not_active", message: "no active response" } });
+  if (status === "completed") done("old");
+  else receive("response.cancelled", { response: { id: "old" } });
+  receive("input_audio_buffer.committed");
+  receive("response.created", { response: { id: "new" } });
+  done("new");
+  expect(calls.map(c => [c.id, c.basis])).toEqual([["new", eight]]);
+  adapter.close();
+});
+
+it.each(["vad", "cleared", "manual", "speaking"])("sends a fresh screen question once across an audio boundary (%s)", async mode => {
+  const { adapter, receive, sent, done, calls } = await screenTurn();
+  adapter.sendVideoFrame("seven", "image/jpeg", seven);
+  if (mode === "manual") {
+    adapter.sendAudio(Buffer.alloc(9600).toString("base64"));
+    adapter.sendAudioEnd();
+  } else {
+    receive("input_audio_buffer.speech_started");
+    if (mode !== "speaking") receive("input_audio_buffer.speech_stopped");
+  }
+  adapter.sendVideoFrame("eight", "image/jpeg", eight);
+  const start = sent.length;
+  adapter.sendText("新页面是什么");
+  if (mode === "cleared") receive("input_audio_buffer.cleared");
+  else if (mode !== "speaking") {
+    receive("input_audio_buffer.committed", { item_id: "voice" });
+    receive("response.created", { response: { id: "voice" } });
+    done("voice");
+  }
+  receive("input_audio_buffer.committed");
+  receive("response.created", { response: { id: "new" } });
+  done("new");
+  expect(sent.slice(start).filter(e => e.item?.role === "user")).toHaveLength(1);
+  if (mode === "speaking") expect(sent.slice(start).some(e => e.type === "session.update")).toBe(false);
+  expect(calls.map(c => [c.id, c.basis])).toEqual([["new", eight]]);
+  adapter.close();
+});
+
 it.each(["speech", "manual", "text"])("drops an image explicitly rejected by Qwen (%s)", async mode => {
   const { adapter, receive, calls, done } = await screenTurn();
   adapter.sendVideoFrame("seven", "image/jpeg", seven);

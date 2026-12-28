@@ -254,6 +254,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private pendingResponseCancel = false;
   private discardCurrentResponseTools = false;
   private pendingResponseCreate = false;
+  private screenQuestion?: { text: string; image: QwenImage; speaking: boolean; hadImage: boolean };
   private awaitingUserResponse = false;
   private responseId?: string;
   private speech?: {
@@ -613,13 +614,15 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     // A text replacement invalidates any outstanding transcription until the next audio turn.
     this.speech = null;
     this.retryingAnnotation = false;
-    const wasUserSpeaking = this.userSpeaking;
-    const hadImageInActiveSpeech = this.hasImageInActiveSpeech;
+    const speaking = this.userSpeaking || !!this.screenQuestion?.speaking;
+    const hadImage = this.hasImageInActiveSpeech || !!this.screenQuestion?.hadImage;
+    const image = this.currentImage();
+    this.screenQuestion = image ? { text: trimmed, image, speaking, hadImage } : undefined;
     this.userSpeaking = false;
     this.hasImageInActiveSpeech = false;
     this.lastSpeechImageBase64 = null;
     this.cancelOutstandingToolCalls();
-    if (this.responseCreated) {
+    if (this.responseCreated && !this.discardCurrentResponseTools) {
       this.discardCurrentResponseTools = true;
       this.pendingResponseCancel = false;
       this.pendingFunctionCalls.clear();
@@ -627,49 +630,53 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         event_id: this.nextEventId("cancel"),
         type: "response.cancel",
       });
-    } else if (this.responseInProgress) {
+    } else if (!this.responseCreated && (this.responseInProgress ||
+        this.screenQuestion && (this.vadCommitPending || this.committedAudioFrames.length))) {
       // DashScope rejects `response.cancel` before `response.created` arrives.
       this.discardCurrentResponseTools = true;
       this.pendingResponseCancel = true;
     }
 
-    const cachedFrame =
-      !this.responseInProgress && !this.vadCommitPending
-        ? this.currentImage()
-        : null;
+    // Preserve immediate text delivery without a screen. Image and text must travel together.
+    if (!this.screenQuestion) this.appendQuestion(this.ws, trimmed);
+    this.requestResponseCreate();
+  }
+
+  private appendQuestion(socket: RealtimeWebSocketLike, trimmed: string, cachedFrame?: QwenImage,
+                         wasUserSpeaking = false, hadImageInActiveSpeech = false): void {
     if (cachedFrame && wasUserSpeaking) {
       // An active `server_vad` speech buffer is already open upstream; toggling `turn_detection: null`
       // triggers DashScope 1011 ("active input belongs to a different input origin"). Commit directly
       // under `server_vad` so the active speech+image buffer closes cleanly before `input_text`.
       this.uncommittedAudioBytes = 0;
       this.hasAudioForNextImage = false;
-      this.sendJsonOnSocket(this.ws, {
+      this.sendJsonOnSocket(socket, {
         event_id: this.nextEventId("aud_txt"),
         type: "input_audio_buffer.append",
         audio: SILENT_200MS_PCM16_BASE64,
       });
       if (!hadImageInActiveSpeech) {
-        this.appendImage(this.ws, "img_txt", cachedFrame);
+        this.appendImage(socket, "img_txt", cachedFrame);
       }
     } else if (cachedFrame) {
       // DashScope Qwen-Omni only binds `input_image_buffer` when `input_audio_buffer` commits;
       // commit a 200ms silent audio+image pair under manual turn mode, then restore `server_vad`.
       this.uncommittedAudioBytes = 0;
       this.hasAudioForNextImage = false;
-      this.sendJsonOnSocket(this.ws, {
+      this.sendJsonOnSocket(socket, {
         event_id: this.nextEventId("td_off"),
         type: "session.update",
         session: { turn_detection: null },
       });
-      this.sendJsonOnSocket(this.ws, {
+      this.sendJsonOnSocket(socket, {
         event_id: this.nextEventId("aud_txt"),
         type: "input_audio_buffer.append",
         audio: SILENT_200MS_PCM16_BASE64,
       });
-      this.appendImage(this.ws, "img_txt", cachedFrame);
+      this.appendImage(socket, "img_txt", cachedFrame);
     }
     if (cachedFrame) {
-      this.manualImageCommitPending = this.sendJsonOnSocket(this.ws, {
+      this.manualImageCommitPending = this.sendJsonOnSocket(socket, {
         event_id: this.nextEventId("commit_txt"),
         type: "input_audio_buffer.commit",
       });
@@ -679,7 +686,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     }
 
     this.awaitingUserResponse = true;
-    this.sendJsonOnSocket(this.ws, {
+    this.sendJsonOnSocket(socket, {
       event_id: this.nextEventId("msg"),
       type: "conversation.item.create",
       item: {
@@ -693,14 +700,6 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         ],
       },
     });
-    this.requestResponseCreate();
-    if (cachedFrame && !wasUserSpeaking) {
-      this.sendJsonOnSocket(this.ws, {
-        event_id: this.nextEventId("td_on"),
-        type: "session.update",
-        session: { turn_detection: this.buildServerVadConfig() },
-      });
-    }
   }
 
   public sendToolResponse(responses: LiveToolResponseItem[]): void {
@@ -743,6 +742,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
   public cancelActiveToolCalls(preserveResponse = false): void {
     this.awaitingUserResponse = false;
+    if (!preserveResponse && this.screenQuestion) {
+      this.screenQuestion = undefined;
+      this.pendingResponseCreate = false;
+    }
     if (!preserveResponse && (this.speech || this.responseInProgress)) {
       this.speech ??= { interruptedResponse: false };
       this.speech.stopped = true;
@@ -768,11 +771,18 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (!this.isOpen() || !this.ws) {
       return;
     }
-    if (this.responseInProgress || this.vadCommitPending || this.userSpeaking) {
+    if (this.responseInProgress || this.vadCommitPending || this.userSpeaking ||
+        (this.screenQuestion && this.committedAudioFrames.length)) {
       this.pendingResponseCreate = true;
       return;
     }
     this.pendingResponseCreate = false;
+    const question = this.screenQuestion;
+    if (question) {
+      this.screenQuestion = undefined;
+      this.pendingResponseCancel = this.discardCurrentResponseTools = false;
+      this.appendQuestion(this.ws, question.text, question.image, question.speaking, question.hadImage);
+    }
     this.bindResponseFrame();
     this.responseInProgress = true;
     this.responseCreated = false;
@@ -781,6 +791,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       event_id: this.nextEventId("resp"),
       type: "response.create",
     });
+    if (question && !question.speaking) {
+      this.sendJsonOnSocket(this.ws, {
+        event_id: this.nextEventId("td_on"),
+        type: "session.update",
+        session: { turn_detection: this.buildServerVadConfig() },
+      });
+    }
   }
 
   private handleRealtimeEvent(
@@ -791,7 +808,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     const respObj = msg.response as Record<string, unknown> | undefined;
     const responseId = respObj?.id ?? msg.response_id;
-    if (type !== "response.created" && responseId && this.responseId && responseId !== this.responseId) return;
+    if (type !== "response.created" && responseId && this.responseId &&
+        (responseId !== this.responseId || !this.responseCreated)) return;
     const itemId = typeof msg.item_id === "string" ? msg.item_id : undefined;
     if (type.startsWith("conversation.item.input_audio_transcription.") &&
         (this.speech === null || this.speech?.stopped === true || this.speech?.final ||
@@ -799,6 +817,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        if (this.screenQuestion) {
+          this.screenQuestion = undefined;
+          this.pendingResponseCreate = false;
+        }
         this.sentFrame = null;
         this.retryingAnnotation = false;
         this.speech = { itemId, interruptedResponse: this.responseInProgress };
@@ -837,7 +859,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         // Keep the old turn stopped until the server acknowledges a manual mic commit.
         const manual = !this.userSpeaking && !this.vadCommitPending && (this.speech === null || this.speech?.stopped);
         const newItem = itemId && this.speech?.itemId && this.speech.itemId !== itemId;
-        if (manual || newItem || this.speech === undefined || (!this.awaitingUserResponse && this.speech?.final)) {
+        if (!this.screenQuestion && (manual || newItem || this.speech === undefined || (!this.awaitingUserResponse && this.speech?.final))) {
           this.speech = { itemId, interruptedResponse: this.responseInProgress };
           this.awaitingUserResponse = true;
           callbacks.onInterrupted?.();
@@ -852,7 +874,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         this.hasImageInActiveSpeech = false;
         this.lastSpeechImageBase64 = null;
         this.vadCommitPending = false;
-        this.pendingResponseCreate = false;
+        this.pendingResponseCreate = !!this.screenQuestion;
         this.bindResponseFrame(true);
         this.responseInProgress = true;
         this.responseCreated = false;
@@ -1169,18 +1191,14 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           }
           break;
         }
-        if (
-          lowerErr.includes("no active response") ||
-          lowerErr.includes("cancellation failed") ||
+        const responseEnded = lowerErr.includes("no active response") ||
           lowerErr.includes("cancelled by new input") ||
           lowerErr.includes("canceled by new input") ||
-          errCode === "response_cancel_not_active"
-        ) {
-          if (
-            lowerErr.includes("cancelled by new input") ||
-            lowerErr.includes("canceled by new input")
-          ) {
+          errCode === "response_cancel_not_active";
+        if (responseEnded || lowerErr.includes("cancellation failed")) {
+          if (responseEnded) {
             this.responseInProgress = false;
+            this.discardCurrentResponseTools = false;
           }
           this.responseCreated = false;
           this.pendingResponseCancel = false;
@@ -1295,6 +1313,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.pendingResponseCancel = false;
     this.discardCurrentResponseTools = false;
     this.pendingResponseCreate = false;
+    this.screenQuestion = undefined;
     this.awaitingUserResponse = false;
     this.responseId = undefined;
     this.speech = undefined;
