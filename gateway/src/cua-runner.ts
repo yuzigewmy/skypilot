@@ -5,7 +5,7 @@ import {
   canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentWindowShortcut, documentProgress,
 } from "./document-work.js";
 import {
-  applyGoalScope, canFinishGoal, citedGoalResult, effectKey, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, verifyVisibleEffect, visibleAXTitle, type GoalObservation,
+  applyGoalScope, canFinishGoal, citedGoalResult, effectKey, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, submissionState, taskWaitMs, verifyGoalStep, verifyVisibleEffect, visibleAXTitle, type GoalObservation,
 } from "./goal-progress.js";
 import { activeTimeBudget, decideContinuation, expectedResult, recordProgress, reviewInterval } from "./task-continuation.js";
 import type { ToolPreview } from "./tool-stream-parser.js";
@@ -1380,7 +1380,7 @@ export interface CuaRunOutcome extends Record<string, unknown> {
   executed?: boolean;
   evidence?: "application" | "goal" | "document";
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
-  reason?: "post_action_frame_timeout";
+  reason?: "post_action_frame_timeout" | "submission_failed";
   summary: string;
   receipt?: TaskReceipt;
   stepsExecuted: number;
@@ -1414,7 +1414,8 @@ export interface DesktopTaskProgress {
   createdBody?: { bundleId?: string; field?: string; ref?: string };
   lastEdit?: { text: string; field?: string; ref?: string; expected: string; point?: NormalizedPoint; frameId: number;
     target?: DesktopTaskProgress["target"] };
-  pendingEffect?: { commandId: string; frameId: number; expected?: string; recipient?: string; target?: DesktopTaskProgress["target"] };
+  pendingEffect?: { commandId: string; frameId: number; expected?: string; recipient?: string;
+    submission?: { kind: "发送" | "提交" | "发布"; text?: string }; target?: DesktopTaskProgress["target"] };
   target?: { bundleId?: string; displayGeneration: number; displayId?: number; lineageId?: string };
 }
 
@@ -1910,6 +1911,17 @@ export class CuaRunner {
         (isBrowser(basisFrame) && /打开|前往|进入|\b(?:open|visit|navigate)\b/i.test(currentGoal()));
       let documentPause: string | undefined;
       let goalView: GoalObservation | undefined;
+      const submissionFailure = (view?: GoalObservation) => {
+        const pending = task?.pendingEffect;
+        const submission = pending?.submission;
+        const text = submission?.text ?? pending?.expected;
+        if (!submission || !text || !view || view.commandId !== pending?.commandId ||
+            submissionState(view, text, pending.recipient) !== "failed") return;
+        const retained = submission.text && focusedField(view.after ?? "")?.value === submission.text;
+        const summary = submission.kind + (retained ? "失败，草稿已保留" : "失败，未重复执行");
+        return summary;
+      };
+      const failedSubmission = (summary: string) => ({ ...pause(summary), reason: "submission_failed" as const });
       let lastSubmission: DesktopTaskProgress["pendingEffect"];
       let unobservedSubmission: DesktopTaskProgress["pendingEffect"];
       let resultLabels: string[] | undefined;
@@ -1947,6 +1959,7 @@ export class CuaRunner {
           const summary = task.lastVerified!;
           return { status: "ok", summary, receipt: { kind: "success", text: summary }, evidence: "goal", ...counts };
         }
+        if (task?.pendingEffect?.submission) return pause(unverifiedAction);
         if (task) task.completed = !!task.lastCommand;
         const opening = openedApp && progress === openedApp.receipt ? openedReceipt(openedApp.name) : undefined;
         if (opening) progress = opening;
@@ -2637,6 +2650,8 @@ export class CuaRunner {
               sawStaleThisTurn = true;
             }
             if (!verifyVisibleEffect(task, view)) {
+              const failed = submissionFailure(view);
+              if (failed) return failedSubmission(failed);
               skipped("unconfirmed_effect");
               return pause(unverifiedAction);
             }
@@ -2959,7 +2974,8 @@ export class CuaRunner {
                   if (target?.lineageId && (ax?.lineageId !== target.lineageId || ax.frameId !== frame.frameId ||
                       ax.displayGeneration !== frame.displayGeneration || ax.bundleId !== target.bundleId ||
                       target.displayId !== undefined && target.displayId !== ax.activeDisplayId)) return "different_window";
-                  if (label && result.axSnapshot?.startsWith("TREE:") && !hasWaitLabel(result.axSnapshot, label, region)) return "unmatched";
+                  if (label && result.axSnapshot?.startsWith("TREE:") && !hasWaitLabel(result.axSnapshot, label, region) &&
+                      !(goalView && submissionFailure({ ...goalView, after: result.axSnapshot }))) return "unmatched";
                   inspection = result;
                   return result.axSnapshot ? "matched" : "unavailable";
                 } : undefined,
@@ -2984,6 +3000,8 @@ export class CuaRunner {
                     matchedLabel: label && observedAX && hasWaitLabel(lastAXText, label, region) && !hasWaitLabel(before, label, region)
                       ? label : undefined,
                     commandId: submissionId ?? goalView?.commandId };
+                  const failed = submissionFailure(goalView);
+                  if (failed) return failedSubmission(failed);
                 }
               }
             }
@@ -3055,11 +3073,14 @@ export class CuaRunner {
 
           const firstAction = mapped.actions[0];
           const draft = firstAction && forbidsSubmission(currentGoal());
-          if (draft && needsNewFrame && this.afterAction && ("point" in firstAction || firstAction.kind === "drag" || pressesEnter(firstAction))) {
+          const identifySubmit = !draft && task?.lastEdit && (firstAction?.kind === "click" || firstAction?.kind === "double_click") &&
+            submissionLabel.test(currentGoal().replace(quotedText, ""));
+          if ((draft || identifySubmit) && needsNewFrame && this.afterAction &&
+              ("point" in firstAction || firstAction.kind === "drag" || pressesEnter(firstAction))) {
             const stale = await observeAfterAction();
             if (stale) return stale;
           }
-          if (draft && pressesEnter(firstAction) && !observedAX && (draftControls || lastAXText)) {
+          if (!observedAX && (identifySubmit || draft && pressesEnter(firstAction) && (draftControls || lastAXText))) {
             observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
             signal.throwIfAborted();
           }
@@ -3384,8 +3405,17 @@ export class CuaRunner {
             const recipient = task && !work && (action.kind === "click" || pressesEnter(action))
               ? addressed.exec(mapped.intent ?? task.goal)?.[1] : undefined;
             const enter = pressesEnter(action);
+            const button = action.kind === "click" || action.kind === "double_click"
+              ? controlsAt(this.ax.current(basisFrame), action.point).find(c => /^(?:AXButton|AXMenuItem|AXLink)$/.test(c.role) &&
+                submissionLabel.test(c.title))?.title : undefined;
+            const intent = button ?? mapped.intent ?? "";
             const expected = task && !work && !search && (action.kind !== "type" || enter)
-              ? expectedResult(action, mapped.intent, call.args.expected_result) ?? (recipient && "发送") : undefined;
+              ? expectedResult(action, mapped.intent, call.args.expected_result) ?? button ?? (recipient && "发送") : undefined;
+            const hint = enter ? intent + " " + currentGoal().replace(quotedText, "") : intent;
+            const key = effectKey(expected ?? "");
+            const kind = recipient || /发送|\bsend\b/iu.test(hint) || /^(?:发送|sent)$/iu.test(key) ? "发送" :
+              /发布|\bpublish\b/iu.test(hint) || /^(?:发布|published)$/iu.test(key) ? "发布" :
+              /^(?:提交|submitted)$/iu.test(key) || /提交表单|\bsubmit form\b/iu.test(hint) ? "提交" : undefined;
             const submitting = userConfirmedCall || !!expected || enter && !search;
             const targetRecipient = recipient ?? (submitting && task ? addressed.exec(task.goal)?.[1] : undefined);
             if (expected && lastSubmission?.expected && effectKey(lastSubmission.expected) === effectKey(expected) &&
@@ -3426,10 +3456,11 @@ export class CuaRunner {
             }
             const writing = action.kind !== "wait" && action.kind !== "canvas_list";
             if (task && submitting) task.submitted = true;
-            const pendingEffect = task && !work && (expected || tracking() && submitting) ? (commandId: string) => {
+            const pendingEffect = task && !work && (expected || (tracking() || kind) && submitting) ? (commandId: string) => {
               lastSubmission = task.pendingEffect = {
-                commandId, frameId: basisFrame.frameId, target: task.target, expected,
-                recipient: targetRecipient,
+                commandId, frameId: basisFrame.frameId, target: task.target, expected: expected ?? kind, recipient: targetRecipient,
+                submission: kind && { kind, text: kind === "提交" ? undefined : action.kind === "type" ? action.text :
+                  task.lastEdit?.expected ?? focusedField(lastAXText ?? "")?.value },
               };
             } : undefined;
             const fieldEdit = task && !work && action.kind === "type" && !submitting ? {
@@ -3750,7 +3781,7 @@ export class CuaRunner {
           guiActionsExecuted > 0 &&
           stepsExecuted > 0 &&
           allCallsSucceeded &&
-          terminalDoneRequested && !work && !steeringChanged(true) && (!task || canFinishGoal(task, "action", priorApp))
+          terminalDoneRequested && !work && !task?.pendingEffect?.submission && !steeringChanged(true) && (!task || canFinishGoal(task, "action", priorApp))
         ) {
           return finish();
         }
@@ -3762,7 +3793,7 @@ export class CuaRunner {
         if (!sustained() && recovery?.recovered && stepIdx + 1 >= maxSteps()) {
           return { status: "skipped_stale", summary: "Recovery exhausted the remaining automation steps.", stepsExecuted, skippedStaleCount };
         }
-        if (!sustained() && !sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {
+        if (!sustained() && !task?.pendingEffect?.submission && !sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {
           break;
         }
 
@@ -3968,6 +3999,16 @@ export class CuaRunner {
           goalView.matchedLabel = undefined;
           if (unobservedSubmission.target) unobservedSubmission.target.lineageId ??= this.ax.current(nextFrame)?.lineageId;
           unobservedSubmission = undefined;
+        }
+        if (task?.pendingEffect?.submission && goalView) {
+          const failed = submissionFailure(goalView);
+          if (failed) return failedSubmission(failed);
+          if (!tracking() && terminalDoneRequested) {
+            if (!verifyVisibleEffect(task, goalView)) return pause(unverifiedAction);
+            task.completed = true;
+            const text = task.lastVerified!;
+            return { status: "ok", summary: text, receipt: { kind: "success", text }, evidence: "goal", stepsExecuted, skippedStaleCount };
+          }
         }
         if (task && !routine && params.afterFrameId === undefined) {
           if (!work && !task.submitted && allCallsSucceeded && performedMutatingGuiAction && visualChanged &&

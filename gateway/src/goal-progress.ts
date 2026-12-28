@@ -296,37 +296,99 @@ function hasResultLabel(snapshot: string | undefined, evidence: string): boolean
   }) ?? false;
 }
 
+// AX indentation identifies the conversation containing the composer. A draft
+// and a result can have the same value, so keep their roles distinct.
+function submissionRows(tree: string) {
+  const groups: { depth: number; title: string }[] = [];
+  return tree.split("\n").filter(line => !/^\s*- /.test(line)).map(line => {
+    const row = line.replace(/^(?:TREE:\s*|\+ )/, "");
+    const depth = row.search(/\S/);
+    while (groups.length && groups.at(-1)!.depth >= depth) groups.pop();
+    const parents = groups.map(group => group.title);
+    const title = visibleAXTitle(row) ?? (!row.trimStart().startsWith("AX") ? row : undefined);
+    if (title && /^\s*AX(?:Group|Row|List|Cell) /.test(row)) groups.push({ title, depth });
+    return { row, depth, title, parents, value: / value="([^"]+)"/.exec(row)?.[1],
+      editable: /^\s*AX(?:TextArea|TextField|SearchField|ComboBox) /.test(row) };
+  });
+}
+
+export function submissionState(view: GoalObservation, evidence: string, recipient?: string): "draft" | "pending" | "failed" | "sent" | "unknown" {
+  if (!view.before || !view.after) return "unknown";
+  const before = submissionRows(view.before);
+  const after = submissionRows(view.after);
+  const scope = before.findLast(r => r.editable && r.row.includes("[focused]"))?.parents ?? [];
+  // A composer can be a sibling of the message list within the conversation.
+  if (/^(?:编辑区|输入区|输入框|composer|message editor)$/iu.test(scope.at(-1) ?? "")) scope.pop();
+  const inScope = (r: typeof after[number]) => scope.every((name, index) => r.parents[index] === name);
+  // AXTreePruner can merge the body, time and delivery marker into one static label.
+  const body = (title?: string) => title?.replace(/\s+(?:\d{1,2}:\d{2}\s+)?(?:已发送|发送成功|发送失败|发送中|sent|sending|send failed)$/iu, "");
+  const matches = (r: typeof after[number]) => (r.title === evidence || r.value === evidence || body(r.title) === evidence) &&
+    inScope(r) &&
+    (!recipient || r.parents.includes(recipient) || evidence.startsWith(recipient + "：") || evidence.endsWith("给" + recipient)) &&
+    !r.parents.some(p => /^(?:对方|收到的消息|incoming)$/iu.test(p));
+  const output = (r: typeof after[number]) => matches(r) &&
+    (r.row === evidence || /^\s*AX(?:StaticText|Row|Group|Cell) /.test(r.row));
+  const seen = before.filter(output).length;
+  const added = after.filter(output).slice(seen);
+  const result = added.at(-1) ?? after.find(r => r.editable && matches(r));
+  if (!result) return "unknown";
+  let status = result.row;
+  // Status may be a child or follow an intervening timestamp in the same group.
+  for (const next of after.slice(after.indexOf(result) + 1)) {
+    if (!inScope(next) || next.depth <= result.depth && !/^\s*AXStaticText /.test(next.row)) break;
+    if (next.depth <= result.depth && !/^\d{1,2}:\d{2}$/.test(next.title ?? "")) {
+      if (!output(next)) status += " " + next.row;
+      break;
+    }
+    status += " " + next.row;
+  }
+  if (/(?:发送|提交|发布)失败|\b(?:failed to send|send failed|not sent)\b/iu.test(status)) return "failed";
+  if (/(?:发送|提交|发布)中|\b(?:sending|pending|submitting)\b/iu.test(status)) return "pending";
+  if (result.editable || /未(?:发送|提交|发布)|\b(?:unsent|not yet sent)\b/iu.test(status)) return "draft";
+  return usableResult(result.row) ? "sent" : "unknown";
+}
+
 // A model may move on without citing a receipt. Only accept a new, complete status label.
 export function verifyVisibleEffect(task: DesktopTaskProgress, view: GoalObservation): boolean {
-  const expected = task.pendingEffect?.expected;
+  const pending = task.pendingEffect;
+  const expected = pending?.expected;
   if (!expected || !view.before || !view.after) return false;
+  const text = pending.submission?.text;
+  if (text && verifyGoalStep(task, { evidence: text }, view)) return true;
   const key = effectKey(expected);
   return view.after.split("\n").some(row => {
     if (!/^\s*(?:\+ )?\s*AXStaticText /.test(row)) return false;
     const evidence = visibleAXTitle(row);
-    return !!evidence && effectKey(evidence) === key && verifyGoalStep(task, { evidence }, view);
+    return !!evidence && (effectKey(evidence) === key || effectKey(evidence) === pending.submission?.kind) &&
+      verifyGoalStep(task, { evidence }, view);
   });
 }
 
 export function verifyGoalStep(task: DesktopTaskProgress, args: Record<string, unknown>, view: GoalObservation): boolean {
   const evidence = typeof args.evidence === "string" && args.evidence.trim();
-  if (!evidence || view.matchedLabel !== evidence && hasResultLabel(view.before, evidence)) return false;
+  const pending = task.pendingEffect;
+  if (!evidence || !pending?.submission && view.matchedLabel !== evidence && hasResultLabel(view.before, evidence)) return false;
   if (!usableResult(evidence)) return false;
   if (!task.pendingEffect && selectionCount(task.goal) && !selectionComplete(task)) return false;
   if (args.complete === true && !matchesFinalTarget(task, evidence, view.action)) return false;
   const changed = view.changed;
   const anchored = changed && typeof args.x === "number" && typeof args.y === "number" &&
     args.x >= changed.x1 && args.x <= changed.x2 && args.y >= changed.y1 && args.y <= changed.y2;
-  if (!hasResultLabel(view.after, evidence) && (view.after?.startsWith("TREE:") || view.after?.startsWith("DIFF:") || !anchored)) return false;
-  const pending = task.pendingEffect;
+  if (!pending?.submission && !hasResultLabel(view.after, evidence) &&
+      (view.after?.startsWith("TREE:") || view.after?.startsWith("DIFF:") || !anchored)) return false;
   if (pending) {
     if (view.commandId !== pending.commandId || view.frameId <= pending.frameId) return false;
-    if (pending.recipient && !evidence.includes(pending.recipient)) return false;
-    if (!confirmedEffect(pending.expected, evidence)) return false;
+    const submission = pending.submission;
+    if (submission) {
+      const english = { 发送: /\bsent\b/i, 提交: /\bsubmitted\b/i, 发布: /\bpublished\b/i }[submission.kind];
+      if (evidence !== submission.text && !confirmedEffect(submission.kind, evidence) &&
+          (!english.test(evidence) || /\bnot\b/i.test(evidence))) return false;
+      if (submissionState(view, evidence, pending.recipient) !== "sent") return false;
+    } else if (pending.recipient && !evidence.includes(pending.recipient) || !confirmedEffect(pending.expected, evidence)) return false;
     task.pendingEffect = undefined;
     task.submitted = false;
   }
   if (Array.isArray(args.remaining)) task.remaining = args.remaining.filter((item): item is string => typeof item === "string" && !!item.trim());
-  task.lastVerified = evidence;
+  task.lastVerified = pending?.submission?.text === evidence ? "已" + pending.submission.kind : evidence;
   return true;
 }

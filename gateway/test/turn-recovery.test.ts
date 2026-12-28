@@ -2521,3 +2521,33 @@ it.each(["submit", "unknown", "field", "focused"])("draftButtonBounds checks the
   expect(d.commands.filter(c => c.preview)).toHaveLength(streamed ? 1 : 0);
   if (target === "submit") expect(d.commands.filter(c => c.action.kind === "type")).toHaveLength(0);
 });
+
+it.each(["sent", "failed", "other"])("draftIsNotDelivery reads the result after waiting for a send (%s)", async mode => {
+  const d = desktop({ callbacks: {
+    async dispatchAndAwaitResult({ action, onDispatched, basisFrame }) {
+      if (action.kind === "type") onDispatched?.("send");
+      const fresh = basisFrame.frameId >= 12;
+      const other = fresh && mode === "other" ? '  AXGroup "同事"\n    AXStaticText "明天见"\n    AXStaticText "已发送"\n' : "";
+      const current = !fresh ? (basisFrame.frameId === 10 ? "" : '    AXStaticText "明天见 发送中"\n') :
+        mode === "sent" ? '    AXStaticText "明天见"\n    AXStaticText "已发送"\n' : '    AXStaticText "明天见 发送失败"\n';
+      return receipt({ commandId: "send", actionCompletedAtNtpMs: 105, axControls: ax(basisFrame),
+        axSnapshot: 'TREE:\nAXGroup "会话列表"\n' + other + '  AXGroup "朋友"\n' + current + '    AXTextField "消息" [focused]' });
+    },
+  } });
+  const progress: DesktopTaskProgress = { goal: "发送明天见，成功后关闭窗口" };
+  const done = d.runner.run({ goal: progress.goal, progress, maxSteps: 3 });
+  await tick();
+  d.turns[0]!.resolve(reply(call("type", { text: "明天见", press_enter: true })));
+  d.show(11);
+  await tick(10);
+  d.turns[1]!.resolve(reply(waitFor({ ...until, expected: "已发送", label: "已发送" })));
+  await tick();
+  d.show(12, { changedRect: watchRegion });
+  await tick(2000);
+  d.turns[2]?.resolve(reply(call("hotkey", { keys: ["Command", "w"] })));
+  d.show(13);
+  await tick(310_000);
+  const result = await done;
+  expect(d.commands.filter(c => c.action.kind === "hotkey")).toHaveLength(mode === "sent" ? 1 : 0);
+  if (mode !== "sent") expect(result.receipt?.text).toContain("发送失败");
+});

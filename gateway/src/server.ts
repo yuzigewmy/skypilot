@@ -510,7 +510,7 @@ function openReceipt(result: InstantResult): TaskReceipt {
 }
 
 function desktopReceipt(outcome: CuaRunOutcome, progress: DesktopTaskProgress): TaskReceipt | undefined {
-  if (progress.paused === "uncertain") return { kind: "info", text: unverifiedAction };
+  if (progress.paused === "uncertain") return outcome.reason === "submission_failed" ? outcome.receipt : { kind: "info", text: unverifiedAction };
   if (progress.paused) return outcome.receipt ?? { kind: "paused", text: "已暂停" };
   if (outcome.receipt?.kind === "paused") return { kind: "error", text: outcome.receipt.text };
   if (outcome.receipt) return outcome.receipt;

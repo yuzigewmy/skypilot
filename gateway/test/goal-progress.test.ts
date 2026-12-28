@@ -122,3 +122,219 @@ it.each(["导出失败：报表.pdf", "尚未导出成功", "导出成功"])("ch
   await d.run(5);
   expect(d.actions).toHaveLength(label === "导出成功" ? 2 : 1);
 });
+
+it.each([
+  ["draft", false], ["cleared", false], ["old", false], ["pending", false], ["failed", false], ["failed draft", false],
+  ["failed elsewhere", true], ["new", true], ["duplicate text", true], ["incoming", false],
+  ["existing draft sent", true], ["switched", false], ["editable receipt", false],
+] as const)("draftIsNotDelivery gates dependent close on the new outgoing result (%s)", async (mode, close) => {
+  const message = "晚点到";
+  const draft = '  AXTextArea "消息" value="' + message + '" [focused] @(500,880)';
+  const bubble = '  AXStaticText "' + message + '" @(780,730)';
+  const other = 'AXGroup "其他会话"\n  AXStaticText "发送失败" @(110,100)\n';
+  let sent = 0, closed = 0;
+  const d = replay({ goal: "发送“晚点到”，成功后关闭窗口" }, {
+    confirmActions: false,
+    view: () => ({ app: "chat", window: sent && mode === "switched" ? "other" : "room", labels: [] }),
+    tree: () => {
+      const rows = ['AXGroup "当前对话"'];
+      if (mode === "old" || mode === "duplicate text") rows.push(bubble);
+      if (sent) {
+        if (mode === "draft" || mode === "failed draft") rows.push(draft);
+        else if (mode === "editable receipt") rows.push('  AXTextField "标题" value="晚点到"');
+        else if (mode === "incoming") rows.push('  AXGroup "对方"\n  ' + bubble);
+        else if (mode !== "old" && mode !== "cleared") rows.push(bubble);
+        if (mode === "pending") rows.push('  AXStaticText "发送中" @(780,755)');
+        if (mode === "failed" || mode === "failed draft") rows.push('  AXStaticText "发送失败" @(780,755)');
+      } else if (mode === "existing draft sent") rows.push(draft);
+      return "TREE:\n" + (mode === "failed elsewhere" && sent ? other : "") + rows.join("\n");
+    },
+    decide() {
+      if (d.requests.length === 1) return [call("type", { text: message, press_enter: true, intent: "发送消息" })];
+      if (d.requests.length === 2) return [verify(message), call("hotkey", { keys: ["Command", "w"] })];
+      return [];
+    },
+    apply(action) { if (action.kind === "type") sent++; else closed++; },
+  });
+  const result = await d.run(4);
+  expect(result.status).not.toBe("error");
+  expect(sent).toBe(1);
+  expect(closed).toBe(Number(close));
+  expect(Boolean(d.progress.pendingEffect)).toBe(!close);
+  if (mode === "failed draft") expect(result.receipt?.text).toContain("发送失败，草稿已保留");
+});
+
+it.each(["draft", "old", "failed", "sent", "pending"])("draftIsNotDelivery checks automatic observations (%s)", async mode => {
+  let sent = false;
+  const d = replay({ goal: "发送留言，成功后关闭窗口" }, {
+    confirmActions: false,
+    view: () => ({ app: "chat", window: "room", labels: [] }),
+    tree: () => "TREE:\n" + (!sent && mode !== "old" ? 'AXButton "发送"' : mode === "draft" ? 'AXTextArea "稿" value="再见"' :
+      'AXStaticText "再见"' + (mode === "pending" ? '\nAXStaticText "发送中"' : mode === "failed" ? '\nAXStaticText "发送失败"' : "")),
+    decide: () => !sent ? [call("type", { text: "再见", press_enter: true })] :
+      [call("hotkey", { keys: ["Command", "w"], done: true })],
+    apply() { sent = true; },
+  });
+  await d.run(2);
+  expect(d.actions.map(c => c.action.kind)).toEqual(mode === "sent" ? ["type", "hotkey"] : ["type"]);
+});
+
+it.each(["sent", "draft", "failed", "pending", "unknown", "ordinary Enter"])(
+  "draftIsNotDelivery does not promote a single done call to business success (%s)", async mode => {
+    let sent = false;
+    const ordinary = mode === "ordinary Enter";
+    const goal = ordinary ? "在表格输入甲并按回车" : "发送消息“甲”";
+    const d = replay({ goal }, {
+      confirmActions: false,
+      view: () => ({ app: "editor", window: "a", labels: [] }),
+      tree: () => !sent ? 'TREE:\nAXTextField "内容" [focused]' : "TREE:\n" + (mode === "unknown" ? "" :
+        mode === "draft" ? 'AXTextField "内容" value="甲"' : 'AXStaticText "甲"' +
+        (mode === "failed" ? '\nAXStaticText "发送失败"' : mode === "pending" ? '\nAXStaticText "发送中"' : "")),
+      decide: () => [call("type", { text: "甲", press_enter: true, intent: ordinary ? "按回车" : "发送", done: true })],
+      apply() { sent = true; },
+    });
+    const result = await d.run(3);
+    expect(d.actions).toHaveLength(1);
+    expect(d.requests).toHaveLength(1);
+    expect(!!d.progress.completed).toBe(ordinary || mode === "sent");
+    if (ordinary) expect(result.receipt?.text).toBe("已输入，已按回车");
+    else if (mode === "sent") expect(result.receipt).toMatchObject({ kind: "success", text: "已发送" });
+    else expect(result.receipt?.kind).toBe("paused");
+  });
+
+it.each(["matching", "other", "same name prefix", "other failure", "other success", "reordered"])(
+  "draftIsNotDelivery matches the recipient and the current message (%s)", async mode => {
+    let sent = false;
+    const current = 'AXGroup "小王"\n  AXTextArea "消息" [focused]';
+    const bubble = '\n  AXStaticText "收到"';
+    const d = replay({ goal: "给小王发送“收到”，成功后关闭" }, {
+      confirmActions: false,
+      view: () => ({ app: "chat", window: "a", labels: [] }),
+      tree: () => {
+        const other = mode === "same name prefix" ? 'AXGroup "小王同事"' : 'AXGroup "张三"';
+        if (!sent) return "TREE:\n" + current + (mode === "reordered" ? bubble : "");
+        if (mode === "other" || mode === "same name prefix") return "TREE:\n" + current + "\n" + other + bubble;
+        return "TREE:\n" + other + bubble + (mode === "other failure" ? '\n  AXStaticText "发送失败"' : "") + "\n" + current + bubble +
+          (mode === "other success" ? '\n  AXStaticText "发送失败"' : "");
+      },
+      decide: () => !sent ? [call("type", { text: "收到", intent: "发送消息", press_enter: true })] :
+        [verify("收到"), call("hotkey", { keys: ["Cmd", "W"] })],
+      apply() { sent = true; },
+    });
+    await d.run(2);
+    expect(d.actions).toHaveLength(mode === "matching" || mode === "other failure" ? 2 : 1);
+  });
+
+it.each([
+  ["click", "new", true], ["Return", "new", true], ["generic", "draft", false], ["generic", "failed", false],
+  ["generic", "new", true], ["click", "other", false], ["click", "time", false], ["click", "nested", false],
+  ["click", "old failure", true], ["click", "grouped", false], ["click", "heading", false], ["click", "parent status", false], ["misleading", "draft", false], ["declared", "failed", false], ["declared", "new", true],
+] as const)("draftIsNotDelivery follows an edit through %s and %s", async (mode, state, close) => {
+  const message = "我到了";
+  const draft = '  AXTextArea "内容" value="我到了" [focused]';
+  const bubble = '  AXStaticText "我到了" @(700,500)';
+  const failed = '  AXStaticText "发送失败" @(700,540)';
+  let sent = false, closed = false;
+  const d = replay({ goal: "填写留言并发送，成功后关闭窗口" }, {
+    confirmActions: false,
+    view: () => ({ app: "chat", window: "main", labels: [] }),
+    document: () => undefined,
+    controls: [{ role: "AXButton", title: "发送", enabled: true, bounds: { x1: 780, y1: 787, x2: 820, y2: 813 } }],
+    tree: () => {
+      const rows = ["TREE:", 'AXGroup "旁边"'];
+      if (sent && (state === "other" || state === "grouped")) rows.push(bubble);
+      rows.push('AXGroup "会话"');
+      if (state === "old failure") rows.push(bubble, failed);
+      if (!sent) rows.push(d.actions.length ? draft : '  AXTextArea "内容" [focused]');
+      else if (state === "draft" || state === "failed" || state === "other" || state === "grouped") rows.push(draft);
+      else if (state === "heading") rows.push(draft, '  AXHeading "我到了"');
+      else if (state === "parent status") rows.push('  AXGroup "发出"', "  " + bubble, failed);
+      else rows.push(bubble);
+      if (sent && mode === "misleading") rows.push('  AXStaticText "消息框"');
+      if (state === "grouped") return 'TREE:\nAXGroup "聊天列表"\n  ' + rows.slice(1).join("\n  ");
+      if (sent && state === "time") rows.push('  AXStaticText "10:30"', failed);
+      if (sent && state === "nested") rows.push("  " + failed);
+      if (sent && (state === "failed" || state === "other")) rows.push(failed);
+      return rows.join("\n");
+    },
+    decide() {
+      if (!d.actions.length) return [call("type", { text: message })];
+      if (!sent) return [mode === "Return" ? call("hotkey", { keys: ["Return"] }) :
+        call("click", { x: 800, y: 800, intent: mode === "generic" ? "点击右侧" : "点击发送",
+          expected_result: mode === "declared" ? "发送成功" : mode === "misleading" ? "消息框" : undefined })];
+      return [...mode === "generic" || mode === "misleading" ? [] : [verify(message)], call("hotkey", { keys: ["Command", "W"] })];
+    },
+    apply(a) { if (sent) closed = true; else if (a.kind !== "type") sent = true; },
+  });
+  const result = await d.run(3);
+  expect(sent).toBe(true);
+  expect(closed).toBe(close);
+  if (state === "failed") expect(result.receipt?.text).toContain("发送失败，草稿已保留");
+});
+
+it.each([
+  ["AXStaticText", "发送成功", true], ["AXRow", "10:03 发送成功", true],
+  ["AXStaticText", "发送失败", false], ["AXRow", "10:03 发送失败", false],
+  ["AXStaticText", "发送中", false], ["AXStaticText", "新增正文 发送成功", false],
+] as const)("draftIsNotDelivery recognizes a pruned %s containing the status %s", async (role, marker, close) => {
+  let submitted = false;
+  const d = replay({ goal: "发送“晚点到”，成功后关闭窗口" }, {
+    confirmActions: false,
+    view: () => ({ app: "chat", window: "one", labels: [] }),
+    tree: () => "TREE:\n" + (submitted ? role + ' "晚点到 ' + marker + '" @(700,500)' : 'AXTextField "消息" [focused]'),
+    decide: () => !submitted ? [call("type", { text: "晚点到", press_enter: true })] : [call("hotkey", { keys: ["Command", "W"] })],
+    apply() { submitted = true; },
+  });
+  const result = await d.run(2);
+  expect(d.actions).toHaveLength(close ? 2 : 1);
+  if (marker.endsWith("失败")) expect(result.receipt?.text).toContain("发送失败");
+});
+
+it.each(["draft", "sending", "failed", "sent", "separate groups"])(
+  "draftIsNotDelivery identifies an unnamed submit click in the edit batch (%s)", async mode => {
+    let edited = false, sent = false;
+    const separate = mode === "separate groups";
+    const d = replay({ goal: "填写留言并发送，成功后关闭窗口" }, {
+      confirmActions: false,
+      view: () => ({ app: "chat", window: "one", labels: [] }),
+      controls: [{ role: "AXButton", title: "发送", enabled: true, bounds: { x1: 780, y1: 787, x2: 820, y2: 813 } }],
+      tree() {
+        const rows = ['TREE:', 'AXGroup "王明"'];
+        if (sent && mode !== "draft") {
+          if (separate) rows.push('  AXGroup "消息列表"');
+          rows.push((separate ? "    " : "  ") + 'AXStaticText "晚点到' +
+            (mode === "failed" ? " 发送失败" : mode === "sending" ? " 发送中" : "") + '"');
+        }
+        if (separate) rows.push('  AXGroup "编辑区"');
+        rows.push((separate ? "    " : "  ") + 'AXTextField "留言" value="' + (edited && (!sent || mode === "draft") ? "晚点到" : "") + '" [focused]');
+        return rows.join("\n");
+      },
+      decide: () => !edited ? [call("type", { text: "晚点到" }), call("click", { x: 800, y: 800, intent: "点击右侧" })] :
+        [call("hotkey", { keys: ["Command", "w"] })],
+      apply(a) { if (a.kind === "type") edited = true; if (a.kind === "click") sent = true; },
+    });
+    await d.run(2);
+    expect(sent).toBe(true);
+    expect(d.actions.filter(c => c.action.kind === "hotkey")).toHaveLength(mode === "sent" || separate ? 1 : 0);
+  });
+
+it.each([["Sent", true], ["Unsent", false], ["Present", false], ["Not sent", false], ["Send failed", false]] as const)(
+  "draftIsNotDelivery distinguishes a whole send status from %s", (evidence, ok) => {
+    const task: DesktopTaskProgress = { goal: "Send, then close", pendingEffect: {
+      commandId: "send", frameId: 1, expected: "sent", submission: { kind: "发送" },
+    } };
+    expect(verifyGoalStep(task, { evidence }, {
+      frameId: 2, commandId: "send", before: 'TREE:\nAXButton "Send"', after: 'TREE:\nAXStaticText "' + evidence + '"',
+    })).toBe(ok);
+  });
+
+it.each([["Unsent", false], ["Not yet sent", false], ["未发送", false], ["Sending", false], ["Sent", true], ["已发送", true]] as const)(
+  "draftIsNotDelivery checks the outgoing row's child status %s", (status, ok) => {
+    const task: DesktopTaskProgress = { goal: "发送留言后关闭", pendingEffect: {
+      commandId: "send", frameId: 1, expected: "晚点到", submission: { kind: "发送", text: "晚点到" },
+    } };
+    expect(verifyGoalStep(task, { evidence: "晚点到" }, {
+      frameId: 2, commandId: "send", before: 'TREE:\nAXButton "发送"',
+      after: 'TREE:\nAXGroup "当前对话"\n  AXRow "晚点到"\n    AXStaticText "' + status + '"',
+    })).toBe(ok);
+  });
