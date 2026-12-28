@@ -1,0 +1,13 @@
+[
+  {"type":"session.status","interactionStatus":"IDLE"},
+  {"type":"session.ready","sessionId":"one","modelLive":"live","modelCua":"cua","features":["task-control"]},
+  {"type":"session.status","interactionStatus":"IN_PROGRESS","activeTask":"整理文件","task":{"runId":1,"revision":1,"phase":"accepted","activity":"organize"}},
+  {"type":"session.status","interactionStatus":"IDLE","task":{"runId":1,"revision":3,"phase":"acting","activity":"organize","verified":2,"total":8}},
+  {"type":"session.status","interactionStatus":"IN_PROGRESS","task":{"runId":1,"revision":4,"phase":"checking","activity":"organize","verified":2,"total":8},"receipt":{"kind":"info","text":"已点击"}},
+  {"type":"session.status","interactionStatus":"IDLE","task":{"runId":1,"revision":2,"phase":"failed","activity":"organize","reason":"offline"},"receipt":{"kind":"error","text":"旧错误"}},
+  {"type":"session.status","interactionStatus":"IDLE","task":{"runId":1,"revision":5,"phase":"done","activity":"organize","verified":8,"total":8},"receipt":{"kind":"success","text":"已整理 8 项"}},
+  {"type":"session.status","interactionStatus":"IN_PROGRESS","activeTask":"整理文件","task":{"runId":2,"taskId":41,"revision":1,"phase":"acting","activity":"organize"}},
+  {"type":"task.control","action":"pause","runId":2},
+  {"type":"task.control","action":"resume","taskId":41},
+  {"type":"task.control","action":"dismiss","runId":2,"taskId":41}
+]

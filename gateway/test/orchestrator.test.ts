@@ -7,6 +7,8 @@ import WebSocket from "ws";
 import { OpenAIRealtimeLiveAdapter } from "../src/openai-realtime-live.js";
 import { QwenOmniLiveAdapter } from "../src/qwen-omni-live.js";
 import { SeedRealtimeLiveAdapter } from "../src/seed-realtime-live.js";
+import { applyGoalScope, readSelection } from "../src/goal-progress.js";
+import { createDocumentWork } from "../src/document-work.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import { TaskCheckpointStore } from "../src/task-store.js";
 import { IncrementalToolArgStreamer } from "../src/tool-stream-parser.js";
@@ -2413,6 +2415,76 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       };
       afterEach(() => { vi.useRealTimers(); });
 
+      it("statusRoundTrip publishes desktop progress and scopes pause and resume to one run", async () => {
+        const model = await start();
+        const statuses = () => client.drainReceived().filter(m => m.type === "session.status");
+        const initial = statuses();
+        expect(initial).toMatchObject([
+          { task: { runId: 1, revision: 1, phase: "accepted" } },
+          { task: { runId: 1, revision: 2, phase: "thinking" } },
+          { task: { runId: 1, revision: 3, phase: "waiting", reason: "external" } },
+        ]);
+        const control = async (action: string, runId: number) => {
+          client.ws.send(JSON.stringify({ type: "task.control", action, runId }));
+          await flush();
+          await flush();
+        };
+        await control("pause", 2);
+        expect(statuses()).toHaveLength(0);
+        expect(model).toHaveBeenCalledOnce();
+        await control("pause", 1);
+        expect(statuses().at(-1)).toMatchObject({ receipt: { kind: "paused" }, task: { runId: 1, phase: "paused", reason: "user" } });
+        changed();
+        await control("resume", 1);
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(model.mock.calls[1]![0].screenshot?.dataBase64).toBe("ready");
+        const resumed = client.drainReceived();
+        const click = resumed.find(m => m.type === "command.dispatch");
+        expect(resumed).toContainEqual(expect.objectContaining({ task: expect.objectContaining({ runId: 2, phase: "acting" }) }));
+        await control("dismiss", 1);
+        expect(statuses()).toHaveLength(0);
+        client.send({ type: "command.result", commandId: click!.commandId, status: "ok" });
+        await flush();
+        await flush();
+        expect(statuses().at(-1)).toMatchObject({ task: { runId: 2, phase: "done" }, receipt: { kind: "success" } });
+        expect(model).toHaveBeenCalledTimes(2);
+      });
+
+      it.each(["打开日历", "点击第一项，最多 2"])("statusRoundTrip retires the waiting run before %s", async text => {
+        await start();
+        client.drainReceived();
+        client.send({ type: "input.text", text });
+        if (text.startsWith("打开")) {
+          const open = await client.waitFor("command.dispatch", m => m.action.kind === "authorize_open");
+          client.send({ type: "command.result", commandId: open.commandId, status: "ok" });
+        }
+        await flush();
+        await flush();
+        const changes = client.drainReceived().filter(m => m.type === "session.status");
+        expect(changes[0]?.task).toMatchObject({ runId: 1, phase: "stopped" });
+        expect(changes.filter(m => m.receipt)).toHaveLength(1);
+        expect(changes.at(-1)?.task).toBeUndefined();
+        expect(macOpen.launchMacApplication).toHaveBeenCalledTimes(text.startsWith("打开") ? 1 : 0);
+      });
+
+      it.each(["pause", "pointer", "resume"] as const)("statusRoundTrip honors the last %s while a pause settles", async mode => {
+        let settle!: () => void;
+        const runner = vi.spyOn(CuaRunner.prototype, "run").mockImplementationOnce(() => new Promise(resolve => {
+          settle = () => resolve({ status: "cancelled_by_user", stepsExecuted: 0, skippedStaleCount: 0, summary: "" });
+        })).mockResolvedValue({ status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "" });
+        say(goal);
+        run("task", goal);
+        await waitForCondition(() => !!settle);
+        client.send({ type: "task.control", action: "pause", runId: 1 });
+        client.send({ type: "task.control", action: "resume", runId: 1 });
+        if (mode === "pointer") client.send({ type: "input.nack", scope: mode, revision: 1, latestValidFrameId: 1, observedAtNtpMs: 2010 });
+        else client.send({ type: "task.control", action: mode, runId: 1 });
+        await flush();
+        settle();
+        await flush();
+        expect(runner).toHaveBeenCalledTimes(mode === "resume" ? 2 : 1);
+      });
+
       it.each(["live", "action_check"])("waitSurvivesIdleWatchdog and finishes only on session.status (%s)", async source => {
         const model = await start(source);
         const replies = source === "live" ? [{ id: "task", response: { status: "waiting" } }] : [];
@@ -2734,6 +2806,55 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const original = "把会议纪要的第 1、3 项写入新文档，不保存";
     const observeRun = () => vi.spyOn(CuaRunner.prototype, "run").mockResolvedValue({
       status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
+    });
+
+    it("statusRoundTrip excludes checked items outside the new selection", async () => {
+      const goal = "依次勾选三个选项";
+      const rows = (bits: string) => ["甲", "乙", "丙"].map((item, i) =>
+        'AXCheckBox "' + item + '" value="' + bits[i] + '"').join("\n");
+      vi.spyOn(CuaRunner.prototype, "run").mockImplementationOnce(async params => {
+        const task = params.progress!;
+        readSelection(task, rows("000"), rows("110"));
+        params.onModelRequest!();
+        applyGoalScope(task, "只做第三项", rows("110"));
+        params.onModelRequest!();
+        expect(task.verifiedItems?.size).toBe(2);
+        readSelection(task, rows("110"), rows("001"));
+        return { status: "ok", stepsExecuted: 2, skippedStaleCount: 0, summary: "", evidence: "goal" };
+      });
+      say(goal);
+      run("job", goal);
+      await flush();
+      const tasks = client.drainReceived().flatMap(m => m.type === "session.status" && m.task ? [m.task] : []);
+      expect(tasks.slice(1)).toMatchObject([
+        { phase: "thinking", verified: 2, total: 3 }, { phase: "thinking", verified: 0, total: 1 },
+        { phase: "done", verified: 1, total: 1 },
+      ]);
+    });
+
+    it("statusRoundTrip counts only verified work across a narrowed document selection", async () => {
+      vi.spyOn(CuaRunner.prototype, "run").mockImplementationOnce(async params => {
+        const work = createDocumentWork({ source: "甲乙丙", destination: "新文档" });
+        params.progress!.work = work;
+        params.progress!.verifiedItems = new Set(["甲", "乙", "丙"]);
+        work.scope.items = ["甲", "乙", "丙"];
+        work.scope.selectedIds = ["丙"];
+        work.verified.push({ item: "甲", location: "1", evidence: "native" });
+        params.onModelRequest!();
+        params.onModelRequest!();
+        work.verified.push({ item: "丙", location: "3", evidence: "visual" });
+        return { status: "ok", stepsExecuted: 1, skippedStaleCount: 0, summary: "" };
+      });
+      say(original);
+      run("job", original);
+      await flush();
+      const tasks = client.drainReceived().flatMap(m => m.type === "session.status" && m.task ? [m.task] : []);
+      expect(tasks).toMatchObject([
+        { revision: 1, phase: "accepted" },
+        { revision: 2, phase: "thinking", verified: 1, total: 2 },
+        { revision: 3, verified: 2, total: 2 },
+      ]);
+      expect(JSON.stringify(tasks)).not.toMatch(/会议|甲|丙/);
     });
 
     const fullGoal = "点击第一个结果，找到作者，再查看作品列表，不要发送";
@@ -3954,7 +4075,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       live.callbacks!.onInteractionStatus!("IDLE", true);
       expect((await client.waitFor("session.status", m => !!m.activeTask)).activeTask).toBe(goal);
       client.send({ ...frame, frameId: 2, captureNtpMs: 2030 });
-      expect((await oneReceipt()).receipt).toEqual({ kind: "info", text: "未执行桌面操作" });
+      const result = await oneReceipt();
+      expect(result.receipt).toEqual({ kind: "info", text: "未执行桌面操作" });
+      expect(result.task?.phase).toBe("failed");
     });
 
     it("stops a pending direct URL once without exposing its address", async () => {
@@ -5767,6 +5890,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const ready = await client.waitFor("session.ready");
     expect(ready).toEqual({
       type: "session.ready",
+      features: ["task-control"],
       sessionId: "sess_01",
       modelLive: "gemini-4-live",
       modelCua: "gemini-4-hydrogen",

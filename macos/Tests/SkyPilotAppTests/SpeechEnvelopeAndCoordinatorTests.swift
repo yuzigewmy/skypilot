@@ -4002,6 +4002,68 @@ struct SessionCoordinatorClosedLoopTests {
         await h.coordinator.shutdown()
     }
 
+    @Test("statusRoundTrip keeps the active run across Live idle, partial receipts and late revisions")
+    @MainActor
+    func statusRoundTrip() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../gateway/test/fixtures/task-status.json")
+        let messages = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: root)) as? [NSDictionary])
+        func deliver(_ index: Int) async throws {
+            let data = try JSONSerialization.data(withJSONObject: messages[index])
+            h.transport.simulateServerEnvelope(try JSONDecoder().decode(ServerEnvelope.self, from: data))
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        for i in 1...5 {
+            try await deliver(i)
+            if i >= 2 {
+                #expect(h.coordinator.activeTaskDescription == "整理文件")
+                #expect(h.coordinator.interactionStatus == .inProgress)
+            }
+        }
+        #expect(h.coordinator.taskView?.phase == .checking)
+        #expect(h.coordinator.taskView?.verified == 2)
+        try await deliver(6)
+        #expect(h.coordinator.activeTaskDescription == nil)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "打开日历"))
+        try await deliver(6)
+        #expect(h.coordinator.activeTaskDescription == "打开日历")
+        #expect(h.coordinator.taskView == nil)
+        try await deliver(7)
+        try await deliver(6)
+        #expect(h.coordinator.activeTaskDescription == "整理文件")
+        #expect(h.coordinator.interactionStatus == .inProgress)
+        #expect(h.coordinator.taskView?.runId == 2)
+        h.coordinator.sendTaskControl(.init(action: .pause, runId: 2))
+        let sent = await h.transport.waitForSentCount(2)
+        #expect(sent.last == .taskControl(.init(action: .pause, runId: 2)))
+        h.coordinator.emergencyStop()
+        try await deliver(7)
+        #expect(h.coordinator.taskView == nil)
+        #expect(h.coordinator.interactionStatus == .idle)
+        await h.coordinator.stopSession()
+        try await h.coordinator.startSession()
+        try await deliver(1)
+        try await deliver(2)
+        #expect(h.coordinator.taskView?.runId == 1)
+        await h.coordinator.stopSession()
+    }
+
+    @Test("A legacy connection only sends the explicit continuation, never an editor draft")
+    @MainActor
+    func legacyTaskControl() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "old", modelLive: "live", modelCua: "cua"))
+        try await Task.sleep(for: .milliseconds(20))
+        h.coordinator.sendTaskControl(.init(action: .pause, runId: 1))
+        h.coordinator.sendTaskControl(.init(action: .resume, runId: 1))
+        let sent = await h.transport.waitForSentCount(2)
+        #expect(Array(sent.dropFirst()) == [.inputText(text: "继续")])
+        await h.coordinator.stopSession()
+    }
+
     @Test("Ordinary IDLE keeps a desktop receipt until the next task replaces it")
     @MainActor
     func ordinaryIdlePreservesReceipt() async throws {

@@ -1,7 +1,8 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { mapCuaCallToDesktopActions } from "../src/cua-runner.js";
 import { OPENAI_CUA_TOOLS, CUA_INPUT_TOOLS } from "../src/openai-cua.js";
-import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema, CommandResultEnvelopeSchema, ServerEnvelopeSchema } from "../src/protocol.js";
+import { ClientEnvelopeSchema, DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema, CommandResultEnvelopeSchema, ServerEnvelopeSchema } from "../src/protocol.js";
 import { LIVE_COPILOT_TOOLS, mapLiveToolCallToDesktopActions } from "../src/tools.js";
 
 it("round-trips document navigation without changing the source bundle", () => {
@@ -165,4 +166,12 @@ it("round trips optional document checks and readback evidence without document 
   expect(CommandResultEnvelopeSchema.parse({ ...result, document: { ...document, text: "private" } }))
     .toEqual({ ...result, document });
   expect(CommandResultEnvelopeSchema.parse(result)).toEqual(result);
+});
+
+it("statusRoundTrip preserves legacy and versioned task messages on both clients", () => {
+  const messages = JSON.parse(readFileSync(new URL("./fixtures/task-status.json", import.meta.url), "utf8"));
+  for (const message of messages) {
+    const schema = message.type === "task.control" ? ClientEnvelopeSchema : ServerEnvelopeSchema;
+    expect(schema.parse(message)).toEqual(message);
+  }
 });

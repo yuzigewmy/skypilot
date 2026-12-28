@@ -250,6 +250,69 @@ public enum InteractionStatus: String, Codable, Sendable, Equatable, Hashable {
     case idle = "IDLE"
 }
 
+public struct TaskView: Codable, Sendable, Equatable {
+    public enum Phase: String, Codable, Sendable {
+        case accepted, thinking, acting, checking, waiting, paused, done, failed, stopped
+    }
+
+    public enum Activity: String, Codable, Sendable {
+        case open, search, edit, organize, read, submit, other
+    }
+
+    public enum Reason: String, Codable, Sendable {
+        case external, loading, model, takeover, uncertain, stalled, offline, user
+        case missingTarget = "missing_target"
+        case activeTime = "active_time"
+        case stepLimit = "step_limit"
+        case goalCheck = "goal_check"
+        case documentCheck = "document_check"
+    }
+
+    public let runId: Int
+    public let taskId: Int?
+    public let revision: Int
+    public let phase: Phase
+    public let activity: Activity
+    public let verified: Int?
+    public let total: Int?
+    public let reason: Reason?
+
+    public var isActive: Bool {
+        switch phase {
+        case .accepted, .thinking, .acting, .checking, .waiting: true
+        case .paused, .done, .failed, .stopped: false
+        }
+    }
+
+    public init(runId: Int, taskId: Int? = nil, revision: Int, phase: Phase, activity: Activity,
+                verified: Int? = nil, total: Int? = nil, reason: Reason? = nil) {
+        self.runId = runId
+        self.taskId = taskId
+        self.revision = revision
+        self.phase = phase
+        self.activity = activity
+        self.verified = verified
+        self.total = total
+        self.reason = reason
+    }
+}
+
+public struct TaskControl: Codable, Sendable, Equatable {
+    public enum Action: String, Codable, Sendable {
+        case pause, resume, dismiss
+    }
+
+    public let action: Action
+    public let taskId: Int?
+    public let runId: Int?
+
+    public init(action: Action, taskId: Int? = nil, runId: Int? = nil) {
+        self.action = action
+        self.taskId = taskId
+        self.runId = runId
+    }
+}
+
 public struct TaskReceipt: Codable, Sendable, Equatable {
     public enum Kind: String, Codable, Sendable {
         case success, info, paused, error
@@ -1134,6 +1197,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     )
     case mediaFramePayload(MediaFramePayload)
     case inputText(text: String)
+    case taskControl(TaskControl)
     case inputNack(
         revision: Int,
         scope: InterruptionScope,
@@ -1243,6 +1307,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case mediaPlayed = "media.played"
         case mediaFrame = "media.frame"
         case inputText = "input.text"
+        case taskControl = "task.control"
         case inputNack = "input.nack"
         case commandResult = "command.result"
         case confirmDecision = "confirm.decision"
@@ -1399,6 +1464,9 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                 )
             )
 
+        case .taskControl:
+            self = .taskControl(try TaskControl(from: decoder))
+
         case .inputText:
             let text = try container.decode(String.self, forKey: .text)
             guard !text.isEmpty, text.utf16.count <= 8_192 else {
@@ -1528,6 +1596,10 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
             try container.encodeIfPresent(payload.activeBrowser, forKey: .activeBrowser)
             try container.encodeIfPresent(payload.supportsApplicationOpened, forKey: .supportsApplicationOpened)
             try container.encodeIfPresent(payload.sentAtNtpMs, forKey: .sentAtNtpMs)
+
+        case let .taskControl(control):
+            try container.encode(MessageType.taskControl, forKey: .type)
+            try control.encode(to: encoder)
 
         case let .inputText(text):
             try container.encode(MessageType.inputText, forKey: .type)
@@ -1673,11 +1745,11 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
 }
 
 public enum ServerEnvelope: Codable, Sendable, Equatable {
-    case sessionReady(sessionId: String, modelLive: String, modelCua: String)
+    case sessionReady(sessionId: String, modelLive: String, modelCua: String, features: [String]? = nil)
     case voiceAudio(pcm24Base64: String, playbackId: String? = nil)
     case voiceTranscript(role: TranscriptRole, text: String, `final`: Bool)
     case voiceInterrupted
-    case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil, receipt: TaskReceipt? = nil)
+    case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil, receipt: TaskReceipt? = nil, task: TaskView? = nil)
     case commandDispatch(CommandDispatchPayload)
     case applicationOpened(appName: String? = nil, urlScheme: String? = nil)
     case sessionError(code: String, message: String)
@@ -1698,6 +1770,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case sessionId
         case modelLive
         case modelCua
+        case features
+        case task
         case pcm24Base64
         case playbackId
         case role
@@ -1728,7 +1802,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
                     debugDescription: "session.ready identifiers must be non-empty"
                 )
             }
-            self = .sessionReady(sessionId: sessionId, modelLive: modelLive, modelCua: modelCua)
+            self = .sessionReady(sessionId: sessionId, modelLive: modelLive, modelCua: modelCua,
+                features: try container.decodeIfPresent([String].self, forKey: .features))
 
         case .voiceAudio:
             let pcm24Base64 = try container.decode(String.self, forKey: .pcm24Base64)
@@ -1758,7 +1833,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
             self = .sessionStatus(
                 interactionStatus: try container.decode(InteractionStatus.self, forKey: .interactionStatus),
                 activeTask: try container.decodeIfPresent(String.self, forKey: .activeTask),
-                receipt: try container.decodeIfPresent(TaskReceipt.self, forKey: .receipt)
+                receipt: try container.decodeIfPresent(TaskReceipt.self, forKey: .receipt),
+                task: try container.decodeIfPresent(TaskView.self, forKey: .task)
             )
 
         case .commandDispatch:
@@ -1795,11 +1871,12 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         var container = encoder.container(keyedBy: CodingKeys.self)
 
         switch self {
-        case let .sessionReady(sessionId, modelLive, modelCua):
+        case let .sessionReady(sessionId, modelLive, modelCua, features):
             try container.encode(MessageType.sessionReady, forKey: .type)
             try container.encode(sessionId, forKey: .sessionId)
             try container.encode(modelLive, forKey: .modelLive)
             try container.encode(modelCua, forKey: .modelCua)
+            try container.encodeIfPresent(features, forKey: .features)
 
         case let .voiceAudio(pcm24Base64, playbackId):
             try container.encode(MessageType.voiceAudio, forKey: .type)
@@ -1815,11 +1892,12 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case .voiceInterrupted:
             try container.encode(MessageType.voiceInterrupted, forKey: .type)
 
-        case let .sessionStatus(interactionStatus, activeTask, receipt):
+        case let .sessionStatus(interactionStatus, activeTask, receipt, task):
             try container.encode(MessageType.sessionStatus, forKey: .type)
             try container.encode(interactionStatus, forKey: .interactionStatus)
             try container.encodeIfPresent(activeTask, forKey: .activeTask)
             try container.encodeIfPresent(receipt, forKey: .receipt)
+            try container.encodeIfPresent(task, forKey: .task)
 
         case let .commandDispatch(payload):
             try container.encode(MessageType.commandDispatch, forKey: .type)

@@ -536,6 +536,22 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ServerEnvelope Wire Tests
 
+    @Test("statusRoundTrip preserves legacy and versioned task messages on both clients")
+    func statusRoundTrip() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../gateway/test/fixtures/task-status.json")
+        let messages = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: root)) as? [NSDictionary])
+        for message in messages {
+            let data = try JSONSerialization.data(withJSONObject: message)
+            let encoded = if message["type"] as? String == "task.control" {
+                try encoder.encode(decoder.decode(ClientEnvelope.self, from: data))
+            } else {
+                try encoder.encode(decoder.decode(ServerEnvelope.self, from: data))
+            }
+            #expect(try JSONSerialization.jsonObject(with: encoded) as? NSDictionary == message)
+        }
+    }
+
     @Test("Session status preserves optional receipts independently of Live activity")
     func sessionStatusReceiptRoundTrip() throws {
         for json in [

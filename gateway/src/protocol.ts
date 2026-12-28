@@ -470,6 +470,25 @@ export const ConfirmDecisionEnvelopeSchema = z.object({
 });
 export type ConfirmDecisionEnvelope = z.infer<typeof ConfirmDecisionEnvelopeSchema>;
 
+const taskNumber = z.number().int().safe().nonnegative();
+export const TaskActivitySchema = z.enum(["open", "search", "edit", "organize", "read", "submit", "other"]);
+export const TaskViewSchema = z.object({
+  runId: taskNumber, taskId: taskNumber.optional(), revision: taskNumber,
+  phase: z.enum(["accepted", "thinking", "acting", "checking", "waiting", "paused", "done", "failed", "stopped"]),
+  activity: TaskActivitySchema,
+  verified: taskNumber.optional(), total: taskNumber.optional(),
+  reason: z.enum(["external", "loading", "model", "takeover", "uncertain", "missing_target", "stalled", "active_time",
+    "step_limit", "goal_check", "document_check", "offline", "user"]).optional(),
+});
+export type TaskView = z.infer<typeof TaskViewSchema>;
+
+export const TaskControlSchema = z.object({
+  type: z.literal("task.control"),
+  action: z.enum(["pause", "resume", "dismiss"]),
+  taskId: taskNumber.optional(), runId: taskNumber.optional(),
+});
+export type TaskControl = z.infer<typeof TaskControlSchema>;
+
 export const ClientEnvelopeSchema = z.discriminatedUnion("type", [
   SessionStartEnvelopeSchema,
   MediaAudioEnvelopeSchema,
@@ -477,6 +496,7 @@ export const ClientEnvelopeSchema = z.discriminatedUnion("type", [
   MediaPlayedEnvelopeSchema,
   MediaFrameEnvelopeSchema,
   InputTextEnvelopeSchema,
+  TaskControlSchema,
   InputNackEnvelopeSchema,
   CommandResultEnvelopeSchema,
   ConfirmDecisionEnvelopeSchema,
@@ -488,6 +508,7 @@ export const SessionReadyEnvelopeSchema = z.object({
   sessionId: z.string().min(1),
   modelLive: z.string().min(1),
   modelCua: z.string().min(1),
+  features: z.array(z.enum(["task-control"])).optional(),
 });
 export type SessionReadyEnvelope = z.infer<typeof SessionReadyEnvelopeSchema>;
 
@@ -515,6 +536,7 @@ export const SessionStatusEnvelopeSchema = z.object({
   type: z.literal("session.status"),
   interactionStatus: InteractionStatusSchema,
   activeTask: z.string().optional(),
+  task: TaskViewSchema.optional(),
   receipt: z.object({
     kind: z.enum(["success", "info", "paused", "error"]),
     text: z.string(),

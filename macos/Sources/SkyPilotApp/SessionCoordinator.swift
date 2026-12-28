@@ -394,6 +394,9 @@ public final class SessionCoordinator: ObservableObject {
     }
     @Published public private(set) var interactionStatus: InteractionStatus = .idle
     @Published public private(set) var activeTaskDescription: String?
+    @Published public private(set) var taskView: TaskView?
+    private var sessionFeatures: [String] = []
+    private var retiredRunId: Int?
     @Published public private(set) var latestTranscript: String = ""
     @Published public private(set) var statusMessage: String = "Disconnected"
     @Published public private(set) var lastSessionErrorMessage: String?
@@ -1109,6 +1112,9 @@ public final class SessionCoordinator: ObservableObject {
         interactionStatus = .idle
         documentWrite = nil
         activeTaskDescription = nil
+        taskView = nil
+        sessionFeatures = []
+        retiredRunId = nil
         awaitingTaskReceipt = false
         lastExcludedSyncState = ExcludedWindowSyncState()
         launcherPanel.clearTaskReceipt()
@@ -1180,6 +1186,15 @@ public final class SessionCoordinator: ObservableObject {
               source == nil || source == notice else { return }
         statusMessage = isConnected ? "Connected · Ready" : "Connecting…"
         launcherPanel.updateStatusText(statusMessage, notice: isConnected ? .none : .connecting)
+    }
+
+    public func sendTaskControl(_ control: TaskControl) {
+        guard isConnected else { return }
+        if sessionFeatures.contains("task-control") {
+            sendOutboundAsync(.taskControl(control))
+        } else if control.action == .resume {
+            sendOutboundAsync(.inputText(text: "继续"))
+        }
     }
 
     public func submitTextPrompt(_ text: String) {
@@ -1542,6 +1557,12 @@ public final class SessionCoordinator: ObservableObject {
             launcherPanel.updateMicrophoneState(isActive: false)
         }
         awaitingTaskReceipt = false
+        if let taskView {
+            retiredRunId = taskView.runId
+            self.taskView = nil
+            activeTaskDescription = nil
+            interactionStatus = .idle
+        }
         launcherPanel.clearTaskReceipt()
         lastInterruptionScopeLock.withLock { $0 = .escape }
         actionExecutor.emergencyReleaseAllHeldInputs()
@@ -1894,7 +1915,8 @@ public final class SessionCoordinator: ObservableObject {
 
     private func handleServerEnvelope(_ envelope: ServerEnvelope) async {
         switch envelope {
-        case let .sessionReady(_, modelLive, _):
+        case let .sessionReady(_, modelLive, _, features):
+            sessionFeatures = features ?? []
             let wasConnected = isConnected
             lastSessionErrorMessage = nil
             isConnected = true
@@ -1947,17 +1969,31 @@ public final class SessionCoordinator: ObservableObject {
             if userReference?.fromSpeech == true { userReference = nil }
             voiceEngine.flushPlaybackImmediately()
 
-        case let .sessionStatus(status, activeTask, receipt):
-            if let activeTask, activeTask != activeTaskDescription {
+        case let .sessionStatus(liveStatus, description, receipt, task):
+            let newRun = task != nil && task?.runId != taskView?.runId
+            if let task {
+                if let retiredRunId, task.runId <= retiredRunId { return }
+                if let current = taskView, task.runId < current.runId ||
+                    (task.runId == current.runId && task.revision <= current.revision) { return }
+                taskView = task
+            } else if let previous = taskView, !previous.isActive, description != nil || receipt != nil {
+                retiredRunId = previous.runId
+                taskView = nil
+            }
+            // Live idle or a partial receipt does not retire a running desktop task.
+            let running = taskView?.isActive == true
+            let status: InteractionStatus = running ? .inProgress : liveStatus
+            let activeTask = description ?? (running && !newRun ? activeTaskDescription : nil)
+            if newRun || activeTask != nil && activeTask != activeTaskDescription {
                 awaitingTaskReceipt = true
                 clearReceiptTarget()
                 cursorPanel.cancelReturn()
             }
             interactionStatus = status
-            if let receipt, receipt.kind != .paused { documentWrite = nil }
+            if !running, let receipt, receipt.kind != .paused { documentWrite = nil }
             activeTaskDescription = activeTask
             launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt)
-            if activeTask == nil {
+            if !running && activeTask == nil {
                 if awaitingTaskReceipt, let receipt, receipt.text != "已停止" { presentReceipt(receipt) }
                 awaitingTaskReceipt = false
             }

@@ -24,7 +24,7 @@ import {
 import { createDocumentWork, reviseDocumentWork } from "./document-work.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
-import { executionStepLimit, planRequest, requiresGoalVerification, type RequestPlan } from "./goal-progress.js";
+import { executionStepLimit, planRequest, requestedItems, requiresGoalVerification, type RequestPlan } from "./goal-progress.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, operationOutcome, type CommandTiming, type RouteKind } from "./execution-timing.js";
 import {
@@ -43,6 +43,7 @@ import {
   forbidsSubmission,
   isFillWithoutEnter,
   isGuidanceOnly,
+  quotedText,
   type InstantAction,
 } from "./instant-router.js";
 import { parseRoutineCommand } from "./saved-routines.js";
@@ -79,6 +80,8 @@ import {
   type NormalizedPoint,
   type ServerEnvelope,
   type SessionStartEnvelope,
+  type TaskView,
+  type TaskControl,
 } from "./protocol.js";
 import {
   TaskCheckpointStore,
@@ -440,6 +443,7 @@ type LiveTurn = {
   joinedInput?: number;
   recoveredInput?: number;
   runId?: number;
+  view?: TaskView;
   rounds?: number;
   repliedInput?: number;
   ended?: boolean;
@@ -450,7 +454,7 @@ type LiveTurn = {
   waitNotice?: Promise<void>;
   waitState?: "waiting" | "resumed" | "disconnected";
   lastSteering?: string;
-  pausing?: boolean;
+  pausing?: { resumeInput?: number };
   resumeDependent?: (resume: boolean) => void;
   controller?: AbortController;
   openedApp?: string;
@@ -459,6 +463,33 @@ type LiveTurn = {
   finishOpen?: (receipt?: TaskReceipt) => void;
   toolQuestionId?: string;
 };
+
+function taskActivity(goal: string): TaskView["activity"] {
+  const action = goal.replace(quotedText, "");
+  if (/整理|归类|分组|排序|批量|organize|sort|group\b/iu.test(action)) return "organize";
+  if (/搜索|查找|查询|\b(?:search|find)\b/iu.test(action)) return "search";
+  if (/输入|填写?|键入|写入|编辑|文档|\b(?:edit|write|type|fill)\b/iu.test(action)) return "edit";
+  if (/发送|提交|发布|\b(?:send|submit|publish)\b/iu.test(action) && !forbidsSubmission(action)) return "submit";
+  if (/读取|阅读|查看|\b(?:read|view)\b/iu.test(action)) return "read";
+  if (/打开|启动|\b(?:open|launch)\b/iu.test(action)) return "open";
+  return "other";
+}
+
+function taskSnapshot(turn: LiveTurn, runId: number, phase: TaskView["phase"], reason?: TaskView["reason"]): TaskView {
+  const progress = turn.progress;
+  const work = progress?.work;
+  const items = progress?.verifiedItems;
+  const verified = work ? work.verified.length : progress?.scope?.keys?.filter(key => items?.has(key)).length ?? items?.size;
+  const total = work ? work.scope.selectedIds
+    ? new Set([...work.scope.selectedIds, ...work.verified.map(v => v.item)]).size
+    : work.scope.endEvidence ? work.scope.items.length : undefined
+    : progress?.scope?.total ?? requestedItems(turn.goal.replace(quotedText, ""));
+  const previous = turn.view?.runId === runId ? turn.view : undefined;
+  const activity = work ? "edit" : previous?.activity ?? taskActivity(turn.goal);
+  if (previous?.phase === phase && previous.reason === reason && previous.activity === activity &&
+      previous.verified === verified && previous.total === total) return previous;
+  return turn.view = { runId, revision: (previous?.revision ?? 0) + 1, phase, activity, verified, total, reason };
+}
 
 const ambiguousStepLimit = /(?:(?:最多|至多|不超过)\s*(?:执行|操作|进行)?\s*[\d一二两三四五六七八九十]+|\b(?:at most|no more than|up to)\s+\d+)\s*[。.!！]?$/iu;
 
@@ -849,11 +880,15 @@ class GatewaySessionConnection {
   }
 
   private clearTurn(stopped = false, continuing?: LiveTurn): void {
+    const turn = this.liveTurn;
     if (stopped && (this.activeAutomationToken || this.liveTurn?.controller || this.liveTurn?.progress?.paused ||
         this.earlyClauseTurn || this.liveInputHeld)) {
-      this.finishAutomation({ kind: "info", text: "已停止" });
-    } else if (this.liveTurn !== continuing) {
-      this.liveTurn?.finishOpen?.();
+      this.finishAutomation({ kind: "info", text: "已停止" },
+        turn?.runId ? taskSnapshot(turn, turn.runId, "stopped", "user") : undefined);
+    } else if (turn !== continuing) {
+      if (turn?.runId && (turn.result === this.activeAutomationPromise || turn.progress?.paused)) {
+        this.finishAutomation(undefined, taskSnapshot(turn, turn.runId, "stopped"));
+      } else turn?.finishOpen?.();
     }
     if (this.interimText) {
       this.interruptedTurn = { key: this.turnKey(this.interimText), goal: this.interimText, toolFirst: false };
@@ -891,11 +926,12 @@ class GatewaySessionConnection {
       (this.liveTurn.key === key || isBareContinuation(text) || /^(?:再来一次|again|more)[。.!！]?$/i.test(text.trim()));
   }
 
-  private newTurn(goal: string, key: string, toolFirst = false, prior?: LiveTurn): LiveTurn {
+  private newTurn(goal: string, key: string, toolFirst = false, prior?: LiveTurn, startsRun = false): LiveTurn {
     // The interim speech belongs to the incoming turn, not the task being replaced.
     const leadingKey = prior === this.earlyClauseTurn ? prior?.key : undefined;
     this.interimText = undefined;
-    this.clearTurn(false, prior);
+    // A replacement run publishes its own snapshot synchronously, without an intervening idle status.
+    this.clearTurn(false, startsRun ? this.liveTurn : prior);
     if (this.activeAutomationPromise) this.onOperation?.({ stage: "cancel", turn: this.automationTurn, reason: "superseded" });
     this.cuaRunner?.abortActive("superseded");
     const openedApp = prior?.openedApp ?? prior?.progress?.openedApp;
@@ -943,21 +979,32 @@ class GatewaySessionConnection {
     }
   }
 
-  private finishAutomation(receipt?: TaskReceipt): void {
+  private finishAutomation(receipt?: TaskReceipt, task?: TaskView): void {
     this.activeAutomationToken = null;
     this.activeAutomationGoal = undefined;
-    this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus, receipt });
+    this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus, receipt, task });
   }
 
-  private beginAutomation(goal: string): (receipt?: TaskReceipt) => void {
+  private taskProgress(turn: LiveTurn, runId: number, phase: TaskView["phase"], reason?: TaskView["reason"]): void {
+    if (this.liveTurn !== turn || turn.runId !== runId || !this.activeAutomationToken) return;
+    const previous = turn.view;
+    const task = taskSnapshot(turn, runId, phase, reason);
+    if (previous !== task) this.sendEnvelope({ type: "session.status", interactionStatus: "IN_PROGRESS",
+      activeTask: this.activeAutomationGoal, task });
+  }
+
+  private beginAutomation(goal: string, runId?: number) {
     const token = Symbol(goal);
     const turn = this.liveTurn;
     this.activeAutomationToken = token;
     this.activeAutomationGoal = goal;
-    this.sendEnvelope({ type: "session.status", interactionStatus: "IN_PROGRESS", activeTask: goal });
-    return (receipt) => {
+    if (turn && runId) this.taskProgress(turn, runId, "accepted");
+    else this.sendEnvelope({ type: "session.status", interactionStatus: "IN_PROGRESS", activeTask: goal });
+    return (receipt?: TaskReceipt, phase: TaskView["phase"] = "failed", reason?: TaskView["reason"]) => {
       if (this.activeAutomationToken !== token) return;
-      this.finishAutomation(this.liveTurn === turn ? receipt : undefined);
+      const current = this.liveTurn === turn;
+      const task = turn && runId ? taskSnapshot(turn, runId, current ? phase : "stopped", reason) : undefined;
+      this.finishAutomation(current ? receipt : undefined, task);
     };
   }
 
@@ -1082,7 +1129,6 @@ class GatewaySessionConnection {
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
     const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
     turn.waitState = undefined;
-    const finish = this.beginAutomation(turn.goal);
     const run = { requestId: inputTurn, runId: ++this.runSequence, round: 0 };
     turn.runId = run.runId;
     if (source !== "live") turn.recoveredInput = inputTurn;
@@ -1099,6 +1145,9 @@ class GatewaySessionConnection {
       progress.goal = params.goal;
       turn.joinedInput = inputTurn;
     }
+    const finish = this.beginAutomation(turn.goal, run.runId);
+    let phase: TaskView["phase"] = "failed";
+    let reason: TaskView["reason"];
     if (source !== "live" && !turn.result) this.onOperation?.({ stage: "route", turn: inputTurn, ...run, reason: "fallback_started" });
     this.onOperation?.({
       stage: "automation.start", turn: inputTurn, ...run, source, status: progress.work ? "document" : "ordinary",
@@ -1122,6 +1171,7 @@ class GatewaySessionConnection {
             [...this.activeToolCalls.values()].some(entry => entry.desktopTask === turn && !entry.cancelledByServer))) return false;
         if (phase === "waiting") {
           turn.waitState = "waiting";
+          this.taskProgress(turn, run.runId, "waiting", "external");
           this.onOperation?.({ stage: "effect", turn: inputTurn, ...run, reason: "waiting" });
           if (this.inputTurn === inputTurn) turn.joinedInput = inputTurn;
           acknowledgeWait?.();
@@ -1136,6 +1186,7 @@ class GatewaySessionConnection {
           if (acknowledgeWait) armWait();
         }
         turn.rounds = ++run.round;
+        this.taskProgress(turn, run.runId, "thinking", "model");
         this.onOperation?.({ stage: "model.request", turn: inputTurn, ...run });
       },
       onOperation: this.onOperation && (event => this.onOperation?.({ ...event, turn: inputTurn, ...run })),
@@ -1144,7 +1195,7 @@ class GatewaySessionConnection {
     }, timing));
     const taskPromise = execute().then(async (outcome): Promise<CuaRunOutcome> => {
       if (turn.pausing && this.liveTurn === turn) {
-        turn.pausing = false;
+        reason = "user";
         const summary = progress.paused === "uncertain" ? unverifiedAction : "已暂停";
         return { ...outcome, status: "ok", summary, receipt: { kind: "paused", text: summary } };
       }
@@ -1184,6 +1235,13 @@ class GatewaySessionConnection {
       }
       if (this.liveTurn === turn && !params.signal?.aborted) {
         receipt = desktopReceipt(outcome, progress);
+        phase = progress.paused || receipt?.kind === "paused" ? "paused" :
+          outcome.status === "cancelled_by_user" ? "stopped" :
+          outcome.status === "ok" && receipt?.kind !== "error" &&
+            (progress.completed || outcome.evidence || receipt?.kind === "success") ? "done" : "failed";
+        if (progress.paused === "uncertain") reason = "uncertain";
+        else if (progress.paused === "waiting") reason = "external";
+        else reason ??= progress.paused;
         if (this.managed && !receipt && !progress.lastCommand && outcome.status === "ok" && outcome.summary) {
           this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
         }
@@ -1205,7 +1263,10 @@ class GatewaySessionConnection {
     } finally {
       if (this.activeAutomationPromise === taskPromise) this.activeAutomationPromise = null;
       turn.waitNotice = undefined;
-      finish(receipt);
+      finish(receipt, phase, reason);
+      const resumeInput = turn.pausing?.resumeInput;
+      turn.pausing = undefined;
+      if (this.liveTurn === turn && resumeInput === this.inputTurn) this.continueTask(turn, true);
     }
   }
 
@@ -1446,6 +1507,48 @@ class GatewaySessionConnection {
     this.acceptRequest(text, true, this.startTiming("transcriptFinal"));
   }
 
+  private pauseTask(turn: LiveTurn, progress: DesktopTaskProgress): void {
+    this.pendingContinuationSteering = undefined;
+    turn.joinedInput = this.inputTurn;
+    if (turn.result === this.activeAutomationPromise) {
+      turn.pausing = {};
+      progress.paused = progress.submitted ? "uncertain" : "takeover";
+      this.cuaRunner?.abortActive("tool_cancelled");
+    }
+    this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId, status: "pause" });
+  }
+
+  private continueTask(turn: LiveTurn, resume: boolean): void {
+    if (turn.pausing) {
+      if (resume) turn.pausing.resumeInput = turn.joinedInput = this.inputTurn;
+      return;
+    }
+    if (resume) {
+      if (turn.progress?.work) this.pendingContinuationSteering = undefined;
+      turn.joinedInput = this.inputTurn;
+      this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId,
+        status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
+    }
+    if (turn.progress?.paused === "uncertain" && !(resume && turn.progress.work?.pending?.kind === "write")) {
+      this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: unverifiedAction });
+    } else if (turn.progress?.paused && !this.activeAutomationPromise) {
+      delete turn.progress.stepLimit;
+      void this.checkMissedActionRequest({ text: turn.goal });
+    }
+  }
+
+  private handleTaskControl(control: TaskControl): void {
+    const turn = this.liveTurn;
+    if (!turn?.progress || !turn.runId || control.runId !== turn.runId ||
+        control.taskId !== undefined && control.taskId !== turn.view?.taskId) return;
+    this.supervisor.touchActivity();
+    if (control.action === "pause" && turn.result === this.activeAutomationPromise) this.pauseTask(turn, turn.progress);
+    if (control.action === "resume" && (turn.pausing || turn.progress.paused)) this.continueTask(turn, true);
+    if (control.action === "dismiss" && (turn.result === this.activeAutomationPromise || turn.progress.paused)) {
+      this.abortActiveLiveAndCuaTasks("停止");
+    }
+  }
+
   private acceptRequest(text: string, speech: boolean, timing?: ExecutionTiming): boolean {
     const alreadyAborted = speech && this.interimAborted;
     this.interimAborted = false;
@@ -1477,14 +1580,7 @@ class GatewaySessionConnection {
     if (!resume && turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
       const progress = turn.progress;
       if (progress && isPauseRequest(text)) {
-        this.pendingContinuationSteering = undefined;
-        turn.joinedInput = this.inputTurn;
-        if (turn.result === this.activeAutomationPromise) {
-          turn.pausing = true;
-          progress.paused = progress.submitted ? "uncertain" : "takeover";
-          this.cuaRunner?.abortActive("tool_cancelled");
-        }
-        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId, status: "pause" });
+        this.pauseTask(turn, progress);
         return true;
       }
       const work = progress?.work;
@@ -1505,24 +1601,8 @@ class GatewaySessionConnection {
     if (turn && (!turn.toolFirst || turn.key !== key || turn.reference !== incoming)) turn.reference = undefined;
     if (resume || this.uncertainRepeat(text, key)) {
       this.supervisor.touchActivity();
-      if (turn?.pausing) {
-        const inputTurn = turn.joinedInput = this.inputTurn;
-        void turn.result!.then(() => {
-          if (this.liveTurn === turn && this.inputTurn === inputTurn) this.acceptRequest(text, speech, timing);
-        });
-        return true;
-      }
-      if (resume && turn?.result) {
-        if (turn.progress?.work) this.pendingContinuationSteering = undefined;
-        turn.joinedInput = this.inputTurn;
-        this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: turn.runId,
-          status: turn.progress?.paused ? "resume" : this.activeAutomationPromise ? "running" : "idle" });
-      }
-      if (turn?.progress?.paused === "uncertain" && !(resume && turn.progress.work?.pending?.kind === "write")) {
-        this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: unverifiedAction });
-      } else if (turn?.progress?.paused && !this.activeAutomationPromise) {
-        delete turn.progress.stepLimit;
-        void this.checkMissedActionRequest({ text: turn.goal });
+      if (turn?.result && (turn.pausing || turn.progress?.paused || resume && !action)) {
+        this.continueTask(turn, resume);
       } else if (action && !this.activeAutomationPromise && !this.activeToolCalls.size) {
         this.startInstant(action, this.newTurn(text, key), timing);
       }
@@ -1902,6 +1982,10 @@ class GatewaySessionConnection {
         break;
       }
 
+      case "task.control":
+        this.handleTaskControl(msg);
+        break;
+
       case "input.text": {
         this.beginInput("text");
         this.speechInvalidated = true;
@@ -1930,6 +2014,7 @@ class GatewaySessionConnection {
       }
 
       case "input.nack": {
+        if (this.liveTurn?.pausing) delete this.liveTurn.pausing.resumeInput;
         if (msg.scope === "escape" || (this.takeoverTurn !== this.inputTurn &&
             (this.activeAutomationToken || this.pendingCommands.size || this.activeToolCalls.size ||
              this.actionRequest || this.fieldRequest || this.speechPending ||
@@ -2361,6 +2446,7 @@ class GatewaySessionConnection {
         sessionId: msg.sessionId,
         modelLive: this.supervisor.modelName,
         modelCua: cuaAdapter.modelName,
+        features: ["task-control"],
       });
     } catch (error) {
       this.reportUpstreamError("LIVE_CONNECT_FAILED", error);
@@ -2510,7 +2596,7 @@ class GatewaySessionConnection {
           const interim = this.interimReference;
           const request = this.interimText ?? (prior && prior === this.earlyClauseTurn ? prior.goal
             : !this.liveTurn?.result ? this.liveTurn?.goal : undefined);
-          turn = this.newTurn(original ?? goal, key, !original, prior);
+          turn = this.newTurn(original ?? goal, key, !original, prior, true);
           if (!original && request && !turn.leadingKey) turn.leadingKey = this.turnKey(request);
           turn.reference = token;
           if (request && isFillWithoutEnter(request)) turn.progress = { ...turn.progress, goal: request };
@@ -2920,9 +3006,13 @@ class GatewaySessionConnection {
         ...(params.userConfirmed ? { userConfirmed: true } : {}),
         action: params.action,
       });
+      if (sent && pending && run.runId && isMutatingAction(params.action)) this.taskProgress(pending, run.runId, "acting");
       if (sent) this.onOperation?.({ stage: "command.dispatch", turn, ...run, action: params.action.kind,
         basisFrameId: params.basisFrameId, dispatchFrameId: this.fence.latestFrame()?.frameId });
     });
+    if (result.status === "ok" && pending && run.runId && isMutatingAction(params.action)) {
+      this.taskProgress(pending, run.runId, "checking");
+    }
     this.onOperation?.({ stage: "command.result", turn, ...run, action: params.action.kind, status: result.status });
     if (reference && this.currentReference() !== reference) return { type: "command.result", commandId, status: "skipped_stale" };
     return result;
