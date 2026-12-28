@@ -668,6 +668,35 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.adapter.close();
   });
 
+  it("referenceAfterSwitch keeps two Qwen pointing turns distinct with a late earlier transcript", async () => {
+    const q = await qwenTurn();
+    const finish = (item_id: string, transcript: string) => q.ws.serverEmit({
+      type: "conversation.item.input_audio_transcription.completed", item_id, transcript,
+    });
+    q.start("a");
+    q.adapter.sendVideoFrame("display-a", "image/jpeg", { frameId: 10, displayGeneration: 1, captureNtpMs: 100 });
+    q.commit("a");
+    finish("a", "这里是什么");
+    q.create("answer-a");
+    q.adapter.sendVideoFrame("display-b", "image/jpeg", { frameId: 11, displayGeneration: 2, captureNtpMs: 110 });
+    q.adapter.sendAudio("AAAA");
+    q.start("b");
+    q.done("answer-a", "cancelled");
+    finish("a", "点击这里");
+    q.commit("b");
+    finish("b", "这里是什么");
+    q.create("answer-b");
+    q.done("answer-b");
+    expect(q.transcripts).toEqual([
+      { role: "user", text: "这里是什么", final: true },
+      { role: "user", text: "这里是什么", final: true },
+    ]);
+    expect(q.ws.sentPayloads.filter(p => p.type === "input_image_buffer.append").map(p => p.image))
+      .toEqual(["display-a", "display-b"]);
+    expect(q.calls).toEqual([]);
+    q.adapter.close();
+  });
+
   it("ignores stale Qwen item and response IDs without finishing the new request", async () => {
     const q = await qwenTurn();
     q.start("first");

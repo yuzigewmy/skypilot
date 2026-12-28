@@ -1122,6 +1122,46 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(attempts == ["Google Chrome", "Google Chrome", "https"])
     }
 
+    @Test("openThenInspect stops waiting for the launched window after takeover", arguments: [false, true])
+    @MainActor
+    func openThenInspect(_ stop: Bool) async throws {
+        let h = makeHarness()
+        var attempts = 0
+        h.coordinator.raiseOpenedApplication = { _, _ in
+            attempts += 1
+            return attempts == 2
+        }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        func frame(_ id: Int) -> CapturedScreenFrame {
+            CapturedScreenFrame(frameId: id, captureNtpMs: Int64(id), displayGeneration: 1,
+                                geometry: Self.sampleDisplay, widthPx: 10, heightPx: 10, jpegData: Data([1]))
+        }
+        h.capturer.emitFrame(frame(1))
+        _ = await h.transport.waitForSentCount(2)
+        h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+            commandId: "launch", basisFrameId: 1, basisCaptureNtpMs: 1, displayGeneration: 1,
+            op: .ready, action: .authorizeOpen(appName: "Maps")
+        )))
+        #expect(await h.transport.waitForSentCount(3).last?.commandResultValue?.status == .ok)
+        #expect(attempts == 0)
+        h.capturer.stubbedCaptureNowFrame = frame(2)
+        h.transport.simulateServerEnvelope(.applicationOpened(appName: "Maps"))
+        let deadline = ContinuousClock.now + .seconds(1)
+        while attempts == 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(attempts == 1)
+        if stop {
+            h.coordinator.emergencyStop()
+            h.transport.simulateServerEnvelope(.applicationOpened(appName: "Maps"))
+            try await Task.sleep(for: .milliseconds(130))
+            #expect(attempts == 1)
+        } else {
+            #expect(await h.transport.waitForSentCount(4).last?.mediaFrameValue?.frameId == 2)
+            #expect(attempts == 2)
+        }
+        #expect(h.executor.executedActions.isEmpty)
+    }
+
     @Test("Concurrent launches consume matching authorizations once, in completion order, and ignore cancellations")
     @MainActor
     func applicationOpenedConcurrent() async throws {
@@ -2123,6 +2163,68 @@ struct SessionCoordinatorClosedLoopTests {
         h.coordinator.referenceWindow = { (43, 78, window) }
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: "我鼠标指的这个是什么", final: true))
         #expect(try await inspect().userPoint == nil)
+        #expect(h.executor.executedActions.isEmpty)
+    }
+
+    @Test("referenceAfterSwitch keeps each speech-time point and drops late finals across A to B to A")
+    @MainActor
+    func referenceAfterSwitch() async throws {
+        let h = makeHarness()
+        let a = DisplayGeometry(id: 1, originX: -2200, originY: 0, widthPoints: 1200, heightPoints: 900, scaleFactor: 2)
+        let b = DisplayGeometry(id: 2, originX: -1000, originY: 0, widthPoints: 1000, heightPoints: 800, scaleFactor: 1)
+        let window = CGRect(x: -2200, y: 0, width: 2200, height: 800)
+        let first = CGPoint(x: -1970, y: 220)
+        let second = CGPoint(x: -345, y: 456)
+        let last = CGPoint(x: -1400, y: 550)
+        var samples: [CGPoint] = []
+        h.coordinator.frontmostBundleId = { "dev.test.Editor" }
+        h.coordinator.referenceWindow = { (42, 77, window) }
+        h.coordinator.isTopmost = { _, _, _ in true }
+        func point(at location: CGPoint) {
+            h.coordinator.userPointer = { samples.append(location); return location }
+        }
+        point(at: first)
+        h.coordinator.axInspectorWithBaseline = { _, _, _, _ in
+            ("[unchanged]", "TREE:\nAXWindow", "same-window", "dev.test.Editor", [])
+        }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        func show(_ display: DisplayGeometry, _ id: Int) async -> MultiDisplayLayout {
+            let layout = MultiDisplayLayout(displays: [a, b], activeDisplayID: display.id, mouseDisplayID: display.id)
+            let count = h.transport.sentEnvelopes.count
+            h.capturer.emitFrame(CapturedScreenFrame(frameId: id, captureNtpMs: Int64(id), displayGeneration: id,
+                geometry: display, widthPx: 1200, heightPx: 1000, jpegData: Data([1]), multiDisplayLayout: layout))
+            #expect(await h.transport.waitForSentCount(count + 1).last?.mediaFrameValue?.frameId == id)
+            return layout
+        }
+        func say(_ final: Bool) {
+            h.transport.simulateServerEnvelope(.voiceTranscript(role: .user, text: final ? "这里是什么" : "这里", final: final))
+        }
+        func inspect(_ id: Int) async throws -> CommandResultPayload {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "here-\(count)", basisFrameId: id, basisCaptureNtpMs: Int64(id), displayGeneration: id,
+                op: .ready, intent: "here", action: .inspect(includeUserReference: true)
+            )))
+            return try #require(await h.transport.waitForSentCount(count + 1).last?.commandResultValue)
+        }
+        let left = await show(a, 1)
+        say(false)
+        #expect(try await inspect(1).userPoint == left.activeDisplayCGPointToCompositeNormalized(first))
+        point(at: second)
+        let right = await show(b, 2)
+        say(true)
+        #expect(try await inspect(2).status == .skippedStale)
+        say(false)
+        #expect(try await inspect(2).userPoint == right.activeDisplayCGPointToCompositeNormalized(second))
+        point(at: last)
+        say(true)
+        #expect(try await inspect(2).userPoint == right.activeDisplayCGPointToCompositeNormalized(second))
+        _ = await show(a, 3)
+        #expect(try await inspect(3).status == .skippedStale)
+        say(true)
+        #expect(try await inspect(3).userPoint == left.activeDisplayCGPointToCompositeNormalized(last))
+        #expect(samples == [first, second, last])
         #expect(h.executor.executedActions.isEmpty)
     }
 

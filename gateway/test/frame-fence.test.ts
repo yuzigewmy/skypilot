@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CausalFrameFence } from "../src/frame-fence.js";
+import { CuaRunner } from "../src/cua-runner.js";
 import {
   ClientEnvelopeSchema,
   DesktopActionSchema,
@@ -529,6 +530,37 @@ describe("Wire Protocol Schemas (gateway/src/protocol.ts)", () => {
 });
 
 describe("CausalFrameFence (gateway/src/frame-fence.ts)", () => {
+  it("referenceAfterSwitch ignores a delayed point even after returning to the same display", async () => {
+    const fence = new CausalFrameFence();
+    const runner = new CuaRunner({ fence, adapter: { modelName: "test", nextTurn: async () => { throw new Error("unexpected model"); } },
+      callbacks: {
+        dispatchAndAwaitResult: async () => { throw new Error("unexpected action"); },
+        dispatchConfirmAndAwaitDecision: async () => { throw new Error("unexpected confirmation"); },
+      } });
+    const capture = (id: number, display: number) => {
+      const frame = { frameId: id, captureNtpMs: id * 10, displayGeneration: id, activeDisplayId: display,
+        widthPx: 1200, heightPx: 800, frontmostBundleId: "test.editor", jpegBase64: "picture" + id };
+      fence.recordFrame(frame);
+      return frame;
+    };
+    const read = (frame: ReturnType<typeof capture>, x: number) => runner.inspectReference(frame, "here", Promise.resolve({
+      type: "command.result", commandId: "read" + frame.frameId, status: "ok", userPoint: { x, y: 200 },
+      axControls: { frameId: frame.frameId, displayGeneration: frame.displayGeneration, activeDisplayId: frame.activeDisplayId,
+        bundleId: frame.frontmostBundleId, lineageId: "same-window", controls: [] },
+    }));
+    const first = capture(1, 1);
+    const pending = read(first, 100);
+    const second = capture(2, 2);
+    expect((await read(second, 400)).userPoint).toEqual({ x: 400, y: 200 });
+    const back = capture(3, 1);
+    fence.recordFrame({ ...first, frameId: 4 });
+    for (const old of [pending, read(first, 100), read(second, 400)]) {
+      expect(await old).toMatchObject({ status: "skipped_stale" });
+      expect((await old).userPoint).toBeUndefined();
+    }
+    expect((await read(back, 800)).userPoint).toEqual({ x: 800, y: 200 });
+  });
+
   it("blocks mutating actions from frames older than latest NACK while allowing clear_annotations and inspect", () => {
     const fence = new CausalFrameFence();
     expect(fence.latestFrame()).toBeNull();
