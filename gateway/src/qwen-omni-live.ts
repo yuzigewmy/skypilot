@@ -5,6 +5,7 @@ import {
   buildLiveSystemInstruction,
   type LiveAdapterCallbacks,
   type LiveConnectOptions,
+  type LiveFrameBasis,
   type LiveModelAdapter,
   type LiveToolCall,
   type LiveToolResponseItem,
@@ -38,6 +39,8 @@ const MIN_COMMITTABLE_AUDIO_BYTES = 3_200;
  */
 const SILENT_40MS_PCM16_BASE64 = Buffer.alloc(1_280).toString("base64");
 const SILENT_200MS_PCM16_BASE64 = Buffer.alloc(6_400).toString("base64");
+
+type QwenImage = { jpegBase64: string; basis?: LiveFrameBasis };
 
 export interface RealtimeWebSocketLike {
   readonly readyState: number;
@@ -239,7 +242,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private userSpeaking = false;
   private hasImageInActiveSpeech = false;
   private lastSpeechImageBase64: string | null = null;
-  private latestJpegBase64: string | null = null;
+  private latestImage?: QwenImage;
+  private sentFrame: LiveToolCall["basis"] = null;
+  private readonly committedAudioFrames: LiveToolCall["basis"][] = [];
+  private responseFrame: LiveToolCall["basis"] = null;
   private latestFrameGetter?: LiveConnectOptions["latestFrame"];
   private manualImageCommitPending = false;
   private vadCommitPending = false;
@@ -498,10 +504,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     // In `server_vad` mode, committing an empty or <100ms buffer throws an upstream error.
     if (this.uncommittedAudioBytes >= MIN_COMMITTABLE_AUDIO_BYTES) {
       this.uncommittedAudioBytes = 0;
-      this.sendJsonOnSocket(this.ws, {
+      const committed = this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("aud_commit"),
         type: "input_audio_buffer.commit",
       });
+      if (committed) this.committedAudioFrames.push(this.sentFrame);
+      this.sentFrame = null;
     } else {
       this.uncommittedAudioBytes = 0;
     }
@@ -518,38 +526,48 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     };
   }
 
-  private currentJpegBase64(): string | null {
-    const liveFrame = this.latestFrameGetter?.()?.jpegBase64 ?? null;
-    if (
-      liveFrame &&
-      liveFrame.length > 0 &&
-      Buffer.byteLength(liveFrame, "utf8") <= MAX_QWEN_IMAGE_BASE64_BYTES
-    ) {
-      this.latestJpegBase64 = liveFrame;
-      return liveFrame;
+  private currentImage() {
+    if (!this.latestFrameGetter) return this.latestImage;
+    const frame = this.latestFrameGetter();
+    if (!frame?.jpegBase64 || Buffer.byteLength(frame.jpegBase64, "utf8") > MAX_QWEN_IMAGE_BASE64_BYTES) return;
+    const { jpegBase64, frameId, captureNtpMs, displayGeneration } = frame;
+    return { jpegBase64, basis: { frameId, captureNtpMs, displayGeneration } };
+  }
+
+  private appendImage(socket: RealtimeWebSocketLike, prefix: string, frame: QwenImage): void {
+    const sent = this.sendJsonOnSocket(socket, {
+      event_id: this.nextEventId(prefix),
+      type: "input_image_buffer.append",
+      image: frame.jpegBase64,
+    });
+    this.sentFrame = sent ? frame.basis : null;
+  }
+
+  private bindResponseFrame(fromAudio = false): void {
+    // The next frame may already be buffered while a manual commit is in flight.
+    if (fromAudio && this.committedAudioFrames.length) {
+      this.responseFrame = this.committedAudioFrames.shift();
+    } else {
+      this.responseFrame = this.sentFrame;
+      this.sentFrame = null;
     }
-    return this.latestJpegBase64;
   }
 
   private appendSpeechFrameIfNeeded(): void {
     if (!this.isOpen() || !this.ws || !this.userSpeaking || this.responseInProgress || this.hasImageInActiveSpeech) {
       return;
     }
-    const cachedFrame = this.currentJpegBase64();
+    const cachedFrame = this.currentImage();
     if (!cachedFrame) {
       return;
     }
     this.hasImageInActiveSpeech = true;
-    this.lastSpeechImageBase64 = cachedFrame;
+    this.lastSpeechImageBase64 = cachedFrame.jpegBase64;
     this.hasAudioForNextImage = false;
-    this.sendJsonOnSocket(this.ws, {
-      event_id: this.nextEventId("img_turn"),
-      type: "input_image_buffer.append",
-      image: cachedFrame,
-    });
+    this.appendImage(this.ws, "img_turn", cachedFrame);
   }
 
-  public sendVideoFrame(jpegBase64: string, _mimeType = "image/jpeg"): void {
+  public sendVideoFrame(jpegBase64: string, _mimeType = "image/jpeg", basis?: LiveFrameBasis): void {
     if (jpegBase64.length === 0) {
       return;
     }
@@ -558,7 +576,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     }
     // Always retain the latest valid frame even while a response is streaming,
     // because DashScope server_vad evicts images older than speech_started - 300ms.
-    this.latestJpegBase64 = jpegBase64;
+    this.latestImage = { jpegBase64, basis };
     if (
       !this.isOpen() ||
       !this.ws ||
@@ -584,11 +602,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       this.hasImageInActiveSpeech = true;
       this.lastSpeechImageBase64 = jpegBase64;
     }
-    this.sendJsonOnSocket(this.ws, {
-      event_id: this.nextEventId("img"),
-      type: "input_image_buffer.append",
-      image: jpegBase64,
-    });
+    this.appendImage(this.ws, "img", this.latestImage);
   }
 
   public sendText(text: string): void {
@@ -621,13 +635,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     const cachedFrame =
       !this.responseInProgress && !this.vadCommitPending
-        ? this.currentJpegBase64()
+        ? this.currentImage()
         : null;
     if (cachedFrame && wasUserSpeaking) {
       // An active `server_vad` speech buffer is already open upstream; toggling `turn_detection: null`
       // triggers DashScope 1011 ("active input belongs to a different input origin"). Commit directly
       // under `server_vad` so the active speech+image buffer closes cleanly before `input_text`.
-      this.manualImageCommitPending = true;
       this.uncommittedAudioBytes = 0;
       this.hasAudioForNextImage = false;
       this.sendJsonOnSocket(this.ws, {
@@ -636,20 +649,11 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         audio: SILENT_200MS_PCM16_BASE64,
       });
       if (!hadImageInActiveSpeech) {
-        this.sendJsonOnSocket(this.ws, {
-          event_id: this.nextEventId("img_txt"),
-          type: "input_image_buffer.append",
-          image: cachedFrame,
-        });
+        this.appendImage(this.ws, "img_txt", cachedFrame);
       }
-      this.sendJsonOnSocket(this.ws, {
-        event_id: this.nextEventId("commit_txt"),
-        type: "input_audio_buffer.commit",
-      });
     } else if (cachedFrame) {
       // DashScope Qwen-Omni only binds `input_image_buffer` when `input_audio_buffer` commits;
       // commit a 200ms silent audio+image pair under manual turn mode, then restore `server_vad`.
-      this.manualImageCommitPending = true;
       this.uncommittedAudioBytes = 0;
       this.hasAudioForNextImage = false;
       this.sendJsonOnSocket(this.ws, {
@@ -662,15 +666,16 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         type: "input_audio_buffer.append",
         audio: SILENT_200MS_PCM16_BASE64,
       });
-      this.sendJsonOnSocket(this.ws, {
-        event_id: this.nextEventId("img_txt"),
-        type: "input_image_buffer.append",
-        image: cachedFrame,
-      });
-      this.sendJsonOnSocket(this.ws, {
+      this.appendImage(this.ws, "img_txt", cachedFrame);
+    }
+    if (cachedFrame) {
+      this.manualImageCommitPending = this.sendJsonOnSocket(this.ws, {
         event_id: this.nextEventId("commit_txt"),
         type: "input_audio_buffer.commit",
       });
+      if (!this.manualImageCommitPending) this.sentFrame = null;
+    } else {
+      this.sentFrame = null;
     }
 
     this.awaitingUserResponse = true;
@@ -768,6 +773,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       return;
     }
     this.pendingResponseCreate = false;
+    this.bindResponseFrame();
     this.responseInProgress = true;
     this.responseCreated = false;
     this.hasAudioForNextImage = false;
@@ -793,6 +799,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
 
     switch (type) {
       case "input_audio_buffer.speech_started": {
+        this.sentFrame = null;
         this.retryingAnnotation = false;
         this.speech = { itemId, interruptedResponse: this.responseInProgress };
         this.userSpeaking = true;
@@ -846,6 +853,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         this.lastSpeechImageBase64 = null;
         this.vadCommitPending = false;
         this.pendingResponseCreate = false;
+        this.bindResponseFrame(true);
         this.responseInProgress = true;
         this.responseCreated = false;
         this.uncommittedAudioBytes = 0;
@@ -854,6 +862,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       }
 
       case "input_audio_buffer.cleared": {
+        this.committedAudioFrames.length = 0;
+        this.sentFrame = null;
         this.userSpeaking = false;
         this.hasImageInActiveSpeech = false;
         this.lastSpeechImageBase64 = null;
@@ -911,6 +921,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       }
 
       case "response.created": {
+        // A barge-in can be committed before the previous response.done.
+        if (!this.responseInProgress && !this.speech?.interruptedResponse) this.bindResponseFrame(true);
         this.responseId = typeof responseId === "string" ? responseId : undefined;
         if (this.speech && !this.userSpeaking && !this.vadCommitPending) this.speech.interruptedResponse = false;
         this.vadCommitPending = false;
@@ -1079,6 +1091,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           ? [...this.pendingFunctionCalls.values()]
           : [];
         this.pendingFunctionCalls.clear();
+        for (const call of calls) {
+          if (call.name === "hold" || (call.args.canvasId === undefined &&
+              ["draw_screen_annotation", "show_screen_label", "show_glass_platter"].includes(call.name))) {
+            call.basis = this.responseFrame;
+          }
+        }
 
         // Only a desktop tool consumes the pending action before the follow-up.
         const userResponse = this.awaitingUserResponse && isCompletedResponse && !this.pendingResponseCreate;
@@ -1191,7 +1209,12 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
           // Benign server_vad / frame-append / barge-in turn transition races on DashScope Realtime;
           // do NOT clobber an active response or surface as a fatal UI error.
           this.hasAudioForNextImage = false;
+          if (this.manualImageCommitPending) this.responseFrame = null;
+          else if (this.committedAudioFrames.length) this.committedAudioFrames[0] = null;
+          else this.sentFrame = null;
           if (lowerErr.includes("buffer too small")) {
+            if (this.manualImageCommitPending) this.manualImageCommitPending = false;
+            else this.committedAudioFrames.shift();
             this.uncommittedAudioBytes = 0;
           }
           if (!this.responseInProgress && this.pendingResponseCreate && this.isOpen()) {
@@ -1235,14 +1258,16 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private sendJsonOnSocket(
     socket: RealtimeWebSocketLike,
     payload: Record<string, unknown>,
-  ): void {
+  ): boolean {
     if (socket.readyState !== WebSocket.OPEN) {
-      return;
+      return false;
     }
     try {
       socket.send(JSON.stringify(payload));
+      return true;
     } catch {
       // Ignore send races on closing socket.
+      return false;
     }
   }
 
@@ -1256,6 +1281,8 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   }
 
   private resetTurnState(): void {
+    this.committedAudioFrames.length = 0;
+    this.sentFrame = this.responseFrame = null;
     this.hasAudioForNextImage = false;
     this.uncommittedAudioBytes = 0;
     this.userSpeaking = false;
@@ -1283,7 +1310,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     const current = this.ws;
     this.ws = null;
     this.open = false;
-    this.latestJpegBase64 = null;
+    this.latestImage = undefined;
     this.latestFrameGetter = undefined;
     this.resetTurnState();
     if (current) {
