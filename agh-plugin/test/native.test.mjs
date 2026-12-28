@@ -163,7 +163,8 @@ function handoff(t, mode) {
         stdio: ['ignore', 'ignore', 'ignore', 3],
       })
       if ('${mode}' === 'overlap') {
-        pipe.pause()
+        // Keep the launcher alive without letting its socket buffer commands meant for the peer.
+        pipe.destroy()
         return setTimeout(() => process.exit(0), 900)
       }
       process.exit(0)
