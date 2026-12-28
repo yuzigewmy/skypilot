@@ -1103,6 +1103,7 @@ public final class LiveTypingTarget {
 /// synthetic clicks/drags, `0x534B5944` event tagging, and `< 2ms` nonisolated emergency release).
 public actor DesktopActionExecutor {
     @TaskLocal package static var requiredTarget: (pid: pid_t, windowID: CGWindowID?)?
+    @TaskLocal package static var keyboardFocus: (pid: pid_t, fieldID: Int?)?
     @TaskLocal package static var requiredDocument: (pid: pid_t, fieldID: Int)?
     @TaskLocal package static var verifiedFieldID: OSAllocatedUnfairLock<Int?>?
 
@@ -1546,9 +1547,13 @@ public actor DesktopActionExecutor {
     }
 
     private func requireForeground() async throws {
-        if let target = Self.requiredTarget, await windowTargetResolver.foregroundPID() != target.pid {
-            throw DesktopActionExecutorError.targetOccluded
+        guard let pid = Self.requiredTarget?.pid ?? Self.requiredDocument?.pid ?? Self.keyboardFocus?.pid else { return }
+        let current = await MainActor.run {
+            guard windowTargetResolver.foregroundPID() == pid else { return false }
+            guard let field = Self.requiredDocument?.fieldID ?? Self.keyboardFocus?.fieldID else { return true }
+            return windowTargetResolver.focusedField(pid).map { Int(bitPattern: CFHash($0)) } == field
         }
+        guard current else { throw DesktopActionExecutorError.targetOccluded }
     }
 
     private func restoreParkedPhysicalCursor(_ parked: CGPoint) {
@@ -1962,6 +1967,7 @@ public actor DesktopActionExecutor {
             if sleepBetweenFrames {
                 try await performCancellableWait(milliseconds: 12, generation: generation)
             }
+            try await requireForeground()
             try tapSingleKey(
                 keyCode: KeyCodeMapper.backspaceKeyCode,
                 flags: [],
@@ -2003,13 +2009,6 @@ public actor DesktopActionExecutor {
                     throw DesktopActionExecutorError.targetWindowUnavailable
                 }
                 keyPID = foregroundPID
-            }
-            if let document = Self.requiredDocument {
-                let current = await MainActor.run {
-                    windowTargetResolver.foregroundPID() == document.pid &&
-                    windowTargetResolver.focusedField(document.pid).map { Int(bitPattern: CFHash($0)) } == document.fieldID
-                }
-                guard current else { throw DesktopActionExecutorError.targetOccluded }
             }
             if let didType {
                 if let liveTarget {

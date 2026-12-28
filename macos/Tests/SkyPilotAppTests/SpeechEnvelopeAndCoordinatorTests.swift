@@ -944,6 +944,64 @@ struct SessionCoordinatorClosedLoopTests {
         return (coordinator, transport, voice, executor, capturer, inputMonitor, expectConfirmation)
     }
 
+    @Test("stolenFocus keeps unpositioned keys with the observed window and editor")
+    @MainActor
+    func stolenFocus() async throws {
+        let h = makeHarness()
+        let notes = FrameFocus(pid: 11, windowID: 21, fieldID: 31)
+        @MainActor final class Editor {
+            var focus = FrameFocus(pid: 11, windowID: 21, fieldID: 31)
+        }
+        let editor = Editor()
+        h.coordinator.foregroundPID = { editor.focus.pid }
+        h.coordinator.frontmostBundleId = { editor.focus.pid == 11 ? "com.apple.Notes" : "com.apple.Safari" }
+        h.coordinator.referenceWindow = { (editor.focus.pid, editor.focus.windowID!, .zero) }
+        h.coordinator.focusedFieldID = { _ in editor.focus.fieldID }
+        try await h.coordinator.startSession()
+        defer { Task { @MainActor in await h.coordinator.shutdown() } }
+        func observe(_ id: Int, _ focus: FrameFocus) async {
+            var frame = CapturedScreenFrame(frameId: id, captureNtpMs: Int64(id), displayGeneration: 1,
+                                            geometry: Self.sampleDisplay, widthPx: 10, heightPx: 10, jpegData: Data([1]))
+            frame.focus = focus
+            let count = h.transport.sentEnvelopes.count
+            h.capturer.emitFrame(frame)
+            _ = await h.transport.waitForSentCount(count + 1)
+        }
+        func send(_ action: DesktopAction, basis: Int, op: DispatchOperation = .ready) async -> CommandResultStatus? {
+            let count = h.transport.sentEnvelopes.count
+            h.transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
+                commandId: "key-\(count)", basisFrameId: basis, basisCaptureNtpMs: Int64(basis), displayGeneration: 1,
+                op: op, action: action
+            )))
+            return await h.transport.waitForSentCount(count + 1).last?.commandResultValue?.status
+        }
+        let write = DesktopAction.type(text: "上海")
+        let paste = DesktopAction.hotkey(keys: ["Command", "v"])
+        let safari = FrameFocus(pid: 12, windowID: 22, fieldID: 32)
+        let otherWindow = FrameFocus(pid: 11, windowID: 22, fieldID: 31)
+        let otherField = FrameFocus(pid: 11, windowID: 21, fieldID: 32)
+        for (index, pair) in [(safari, write), (safari, paste), (otherWindow, paste), (otherField, write)].enumerated() {
+            editor.focus = notes
+            await observe(index + 1, notes)
+            editor.focus = pair.0
+            #expect(await send(pair.1, basis: index + 1) == .skippedStale)
+        }
+        editor.focus = notes
+        await observe(5, notes)
+        editor.focus = otherField
+        #expect(await send(.type(text: ""), basis: 5, op: .begin) == .skippedStale)
+        await observe(6, otherField)
+        #expect(await send(write, basis: 5) == .skippedStale)
+        #expect(h.executor.executedActions.isEmpty)
+        await observe(7, otherField)
+        #expect(await send(write, basis: 7) == .ok)
+        #expect(await send(paste, basis: 7) == .ok)
+        editor.focus = FrameFocus(pid: 11, windowID: 21, fieldID: nil)
+        await observe(8, editor.focus)
+        #expect(await send(write, basis: 8) == .ok)
+        #expect(h.executor.executedActions == [write, paste, write])
+    }
+
     @Test("Frames carry the foreground app and opening requires fresh, safe authorization without local execution")
     @MainActor
     func instantOpenAuthorization() async throws {

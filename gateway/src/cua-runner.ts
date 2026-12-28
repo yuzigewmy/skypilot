@@ -2116,6 +2116,10 @@ export class CuaRunner {
         if (task) task.retries = (task.retries ?? 0) + 1;
         log?.({ stage: "model.retry", reason });
       };
+      const keyboardSurfaceChanged = (basis: RecordedFrame) => {
+        const latest = this.fence.latestFrame();
+        return latest && !sameTaskSurface(latest, basis);
+      };
       const nextTurn = async (request: CuaTurnRequest, inspected = false): Promise<CuaTurnResponse | undefined> => {
         if (routine) {
           signal.throwIfAborted();
@@ -2231,7 +2235,12 @@ export class CuaRunner {
           onToolPreview: ({ op, action, intent }) => {
             if (reference === "selection" || inspecting || task?.pendingEffect || previousEdit && action.kind === "type" || signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             // Only a ready command checks requiredBundleId on the client.
-            if (action.kind === "type" && (work || resuming || tracking() && focusedField(lastAXText ?? "")?.identity?.startsWith("AXTextArea") || openedApp && localizedApplications.has(openedApp.name))) return;
+            if (action.kind === "type" && (work || resuming || tracking() && focusedField(lastAXText ?? "")?.identity?.startsWith("AXTextArea") ||
+                openedApp && localizedApplications.has(openedApp.name))) return;
+            if (action.kind === "type" && !action.point && keyboardSurfaceChanged(basisFrame)) {
+              abortController.abort("target_changed");
+              return;
+            }
             guard?.();
             checkVisual?.();
             if (op === "begin") {
@@ -2440,6 +2449,7 @@ export class CuaRunner {
         correctingEmptyTurn = false;
         const functionResults: CuaFunctionResult[] = [];
         const turnBasis = basisFrame;
+        let keyboardBasis = turnBasis;
         let beforeAX = lastAXText;
         const turnAXRevision = this.ax.currentRevision;
         let submissionAX: string | undefined;
@@ -3128,11 +3138,16 @@ export class CuaRunner {
 
             const documentBundle = work?.destination.ref && document?.bundleId;
             const expectedApp = !documentBundle && openedApp && isMutatingAction(action) && localizedApplications.get(openedApp.name);
-            const fillAfterClick = expectedApp && action.kind === "type" && clicks.length && needsNewFrame && this.afterAction;
+            const keyboard = action.kind === "hotkey" || action.kind === "type" && !action.point;
+            const fillAfterClick = (keyboard || expectedApp && action.kind === "type") &&
+              (performedMutatingGuiAction === "click" || performedMutatingGuiAction === "double_click" || performedMutatingGuiAction === "right_click");
             if (fillAfterClick) {
-              const stale = await observeAfterAction();
-              checkStream?.();
-              if (stale) return stale;
+              if (needsNewFrame && this.afterAction) {
+                const stale = await observeAfterAction();
+                checkStream?.();
+                if (stale) return stale;
+              }
+              keyboardBasis = basisFrame;
             }
             // The model saw the original turn basis, even if an in-batch observation advanced the frame.
             const fenceCheck = this.fence.validateDispatch(
@@ -3142,7 +3157,8 @@ export class CuaRunner {
             );
             const requiredBundleId = expectedApp ? turnBasis.frontmostBundleId : documentBundle ?? original?.bundleId;
             const latest = expectedApp || documentBundle ? this.getValidLatestFrame() : null;
-            const changedApp = (expectedApp || documentBundle) && (turnBasis.isPeekingDisplay ||
+            const changedApp = keyboard && keyboardSurfaceChanged(turnBasis) ||
+              (expectedApp || documentBundle) && (turnBasis.isPeekingDisplay ||
               expectedApp && requiredBundleId?.toLowerCase() !== expectedApp.bundleId.toLowerCase() ||
               latest?.frontmostBundleId !== requiredBundleId ||
               (documentBundle || fillAfterClick) && (latest?.isPeekingDisplay || latest?.activeDisplayId !== turnBasis.activeDisplayId));
@@ -3153,7 +3169,7 @@ export class CuaRunner {
               callStatus = "skipped_stale";
               skipped(changedApp ? "changed_app" : "stale_frame");
               callDetail = changedApp
-                ? "Launch already requested. Locate the target in the requested application on the fresh frame."
+                ? "The active window changed. Locate the intended target on the fresh frame before acting."
                 : "Frame invalidated by physical user input or display switch; skipping stale action.";
               break;
             }
@@ -3244,7 +3260,7 @@ export class CuaRunner {
                 basisFrame.displayGeneration,
                 action,
               );
-              if (!postConfirmFence.allowed) {
+              if (!postConfirmFence.allowed || keyboard && keyboardSurfaceChanged(turnBasis)) {
                 skippedStaleCount += 1;
                 sawStaleThisTurn = true;
                 callStatus = "skipped_stale";
@@ -3376,7 +3392,7 @@ export class CuaRunner {
               const pending = this.callbacks.dispatchAndAwaitResult({
                 onTiming: timing?.command(ordinal, actionIndex),
                 ...(writing && (uncertain || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
-                basisFrame: matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
+                basisFrame: keyboard ? keyboardBasis : matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
                 ...(expectedRef && action.kind === "type" && { documentCheck: { expectedRef } }),
                 ...(pendingEffect && { onDispatched: pendingEffect }),

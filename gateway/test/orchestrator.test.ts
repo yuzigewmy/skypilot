@@ -739,7 +739,7 @@ describe("application evidence and Spotlight", () => {
     else expect(result.receipt).toEqual({ kind: "info", text: "已请求打开地图" });
   });
 
-  it.each(["ready", "late", "switched", "display", "peeking", "takeover", "timeout", "unbound"])(
+  it.each(["ready", "late", "switched", "display", "peeking", "takeover", "timeout", "unbound", "unbound-timeout"])(
     "checks the post-click frame before typing in the launched app (%s)", async scenario => {
       vi.useFakeTimers();
       const fence = new CausalFrameFence();
@@ -764,25 +764,25 @@ describe("application evidence and Spotlight", () => {
               runner.notifyFrameRecorded(fresh);
             };
             fence.recordFrame({ ...maps, frameId: 2, captureNtpMs: 15, sentAtNtpMs: 25 });
-            if (scenario === "ready") record();
-            else if (scenario !== "timeout" && scenario !== "unbound") setTimeout(record, 80);
+            if (scenario === "ready" || scenario === "unbound") record();
+            else if (!scenario.endsWith("timeout")) setTimeout(record, 80);
           }
           return { type: "command.result", commandId: action.kind, status: "ok", actionCompletedAtNtpMs: 20 };
         },
       } });
       const goal = "在搜索框输入上海";
-      const bound = scenario !== "unbound";
+      const bound = !scenario.startsWith("unbound");
       const [result] = await Promise.all([runner.run({ goal, progress: { goal, openedApp: bound ? "Maps" : undefined } }),
         vi.runAllTimersAsync()]);
       const bundle = bound ? maps.frontmostBundleId : undefined;
       expect.soft(adapter.requests).toHaveLength(1);
-      if (!bound || scenario === "ready" || scenario === "late") {
-        expect(dispatched).toEqual([["click", 1, bundle], ["type", bound ? 3 : 1, bundle]]);
+      if (scenario === "unbound" || scenario === "ready" || scenario === "late") {
+        expect(dispatched).toEqual([["click", 1, bundle], ["type", 3, bundle]]);
         expect(result.receipt).toMatchObject({ text: "已填写，尚未提交", commandId: "type" });
       } else {
         expect(dispatched).toEqual([["click", 1, bundle]]);
         expect(result.status).toBe("skipped_stale");
-        if (scenario === "timeout") expect(result.reason).toBe("post_action_frame_timeout");
+        if (scenario.endsWith("timeout")) expect(result.reason).toBe("post_action_frame_timeout");
       }
     },
   );

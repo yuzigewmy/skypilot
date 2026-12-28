@@ -126,6 +126,31 @@ struct HoldReleaseAndBackgroundFocusTests {
         }
     }
 
+    @Test("A lost foreground target between Select All and Delete stops the rest of the write", arguments: [true, false])
+    func stolenFocusDuringReplacement(_ sameApp: Bool) async throws {
+        let recorder = Recorder()
+        let executor = DesktopActionExecutor(
+            backend: CGEventPostingBackend(eventSink: { event in
+                let delivery = Delivery(nil, event)
+                recorder.events.withLock { $0.append(delivery) }
+            }),
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            windowTargetResolver: WindowTargetResolver(
+                foregroundPID: { sameApp || recorder.deliveries.isEmpty ? 71 : 72 },
+                focusedField: { _ in AXUIElementCreateApplication(recorder.deliveries.isEmpty ? 71 : 72) }
+            ),
+            sleepBetweenFrames: false
+        )
+        let field = Int(bitPattern: CFHash(AXUIElementCreateApplication(71)))
+        await DesktopActionExecutor.$keyboardFocus.withValue((71, field)) {
+            await #expect(throws: DesktopActionExecutorError.targetOccluded) {
+                try await executor.execute(.type(text: "draft", clearFirst: true), in: display) { _, _, _ in }
+            }
+        }
+        #expect(!recorder.deliveries.isEmpty)
+        #expect(!recorder.deliveries.contains { $0.code == KeyCodeMapper.backspaceKeyCode })
+    }
+
     @Test("Only a preflighted background single click performs the matching AX control action")
     func nativeControls() async throws {
         let recorder = Recorder()

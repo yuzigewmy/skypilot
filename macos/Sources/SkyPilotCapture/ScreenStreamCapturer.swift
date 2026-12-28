@@ -10,7 +10,20 @@ import SkyPilotProtocol
 
 // MARK: - Captured Screen Frame Payload
 
+package struct FrameFocus: Sendable, Equatable {
+    package let pid: pid_t
+    package let windowID: CGWindowID?
+    package let fieldID: Int?
+
+    package init(pid: pid_t, windowID: CGWindowID?, fieldID: Int?) {
+        self.pid = pid
+        self.windowID = windowID
+        self.fieldID = fieldID
+    }
+}
+
 public struct CapturedScreenFrame: Sendable, Equatable {
+    package var focus: FrameFocus?
     public let frameId: Int
     public let captureNtpMs: Int64
     public let displayGeneration: Int
@@ -1111,7 +1124,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
             guard state.frameOrder.commit(capturedInstant) else { return nil }
             let meta = Self.advanceSequenceLocked(&state, geometry: geometry, layout: layout)
             let delta = state.frameGate.publish(candidate)
-            let captured = CapturedScreenFrame(
+            var captured = CapturedScreenFrame(
                 frameId: meta.frameId,
                 captureNtpMs: captureNtpMs,
                 displayGeneration: meta.displayGeneration,
@@ -1124,6 +1137,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
                 busyAnimation: delta.busyAnimation,
                 captureScope: state.scope
             )
+            captured.focus = redactor.focus
             state.latestFrame = captured
             if switchTarget != nil {
                 _ = scheduleSerializedConfigSyncLocked(&state, expectedGeneration: snapshot.activeStreamGeneration)
@@ -1410,7 +1424,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
             let previousGeometry = state.currentGeometry
             let meta = Self.advanceSequenceLocked(&state, geometry: liveGeometry, layout: layout)
             let delta = state.frameGate.publish(candidate)
-            let frame = CapturedScreenFrame(
+            var frame = CapturedScreenFrame(
                 frameId: meta.frameId,
                 captureNtpMs: captureNtpMs,
                 displayGeneration: meta.displayGeneration,
@@ -1423,6 +1437,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
                 busyAnimation: delta.busyAnimation,
                 captureScope: state.scope
             )
+            frame.focus = redactor.focus
             state.latestFrame = frame
 
             if crop == nil, let previousGeometry,

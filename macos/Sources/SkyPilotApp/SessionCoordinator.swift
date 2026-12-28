@@ -454,6 +454,9 @@ public final class SessionCoordinator: ObservableObject {
     var currentSingleApp: @MainActor () -> SingleAppTarget? = SingleAppTarget.current
     var targetGeometry: @MainActor (SingleAppTarget) -> DisplayGeometry? = { $0.currentGeometry() }
     var foregroundPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var focusedFieldID: @MainActor (pid_t) -> Int? = { pid in
+        WindowTargetResolver.currentField(pid: pid).map { Int(bitPattern: CFHash($0)) }
+    }
     var isTopmost: (pid_t, CGPoint, CGWindowID?) -> Bool = WindowTargetResolver.isTopmost
     var userPointer: @MainActor () -> CGPoint? = { nil }
     var referenceWindow: @MainActor () -> (pid: pid_t, id: CGWindowID, bounds: CGRect)? = { nil }
@@ -503,6 +506,7 @@ public final class SessionCoordinator: ObservableObject {
     private var outboundDrainTask: Task<Void, Never>?
 
     private var lastRecordedFrameId: Int = 0
+    private var keyboardFocus: (since: Int, target: FrameFocus?) = (0, nil)
     private var invalidatedFrameId: Int = 0
     private var freshFrameRequested = false
     private var freshFrameTask: Task<Void, Never>?
@@ -1744,6 +1748,10 @@ public final class SessionCoordinator: ObservableObject {
                 launcherPanel.updateStatusText(recoveredStatus)
             }
         }
+        // Only the uninterrupted range of frames with the same keyboard target is usable.
+        if lastRecordedFrameId == 0 || keyboardFocus.target != frame.focus {
+            keyboardFocus = (frame.frameId, frame.focus)
+        }
         lastRecordedFrameId = frame.frameId
         if currentDisplayGeneration != frame.displayGeneration || currentDisplayGeometry != frame.geometry {
             clearReceiptTarget()
@@ -2385,7 +2393,7 @@ public final class SessionCoordinator: ObservableObject {
         case .release:
             guard payload.op == .ready else { return }
             await runMutatingControlAction(
-                commandId: payload.commandId, action: payload.action, in: currentDisplayGeometry
+                commandId: payload.commandId, action: payload.action, in: currentDisplayGeometry, basisFrameId: payload.basisFrameId
             )
 
         case .move, .click, .doubleClick, .rightClick, .drag, .scroll, .type, .hotkey, .authorizeOpen, .hold, .angle, .wait:
@@ -2544,7 +2552,7 @@ public final class SessionCoordinator: ObservableObject {
                     await self.runMutatingControlAction(
                         commandId: commandId,
                         action: action,
-                        in: displaySnapshot,
+                        in: displaySnapshot, basisFrameId: payload.basisFrameId,
                         documentCheck: payload.documentCheck, routine: routine
                     )
                 }
@@ -2558,7 +2566,7 @@ public final class SessionCoordinator: ObservableObject {
                     await self.runMutatingControlAction(
                         commandId: commandId,
                         action: action,
-                        in: displaySnapshot,
+                        in: displaySnapshot, basisFrameId: payload.basisFrameId,
                         documentCheck: payload.documentCheck, routine: routine
                     )
                 }
@@ -2647,12 +2655,15 @@ public final class SessionCoordinator: ObservableObject {
             let target: LiveTypingTarget?
             if case .block = decision { target = nil }
             else { target = try actionExecutor.prepareLiveTyping(at: point, in: display) }
+            _ = try checkKeyboardFocus(action, basis: begin.basisFrameId)
             if decision == .allow { target?.setBackgroundRouting(true, on: inputMonitor) }
             activeStream = stream
             stream.task = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.runLiveTyping(stream, point: point, in: display, target: target, decision: decision)
             }
+        } catch DesktopActionExecutorError.targetOccluded {
+            rejectStream(begin, .skippedStale, "target_occluded")
         } catch {
             rejectStream(begin, .error, String(describing: error))
         }
@@ -2743,6 +2754,9 @@ public final class SessionCoordinator: ObservableObject {
             let suffix = String(decoding: literal.utf8.dropFirst(sentBytes), as: UTF8.self)
             do {
                 if !suffix.isEmpty {
+                    if sentBytes == 0 || target == nil {
+                        _ = try checkKeyboardFocus(action, basis: stream.begin.basisFrameId)
+                    }
                     if gate != .allow { target?.setBackgroundRouting(true, on: inputMonitor) }
                     try await DesktopActionExecutor.$requiredTarget.withValue(scopedInputTarget) {
                         try await actionExecutor.executeLiveTyping(
@@ -2964,10 +2978,25 @@ public final class SessionCoordinator: ObservableObject {
         return primary.allSatisfy { $0.unicodeFallback == nil && codes.contains($0.keyCode) }
     }
 
+    private func checkKeyboardFocus(_ action: DesktopAction, basis: Int) throws -> FrameFocus? {
+        switch action {
+        case .type(_, nil, _, _), .hotkey: break
+        default: return nil
+        }
+        guard basis >= keyboardFocus.since else { throw DesktopActionExecutorError.targetOccluded }
+        guard let observed = keyboardFocus.target else { return nil }
+        guard observed.pid == foregroundPID(),
+              observed.windowID == nil || observed.windowID == referenceWindow()?.id,
+              observed.fieldID == nil || observed.fieldID == focusedFieldID(observed.pid)
+        else { throw DesktopActionExecutorError.targetOccluded }
+        return observed
+    }
+
     private func runMutatingControlAction(
         commandId: String,
         action: DesktopAction,
         in display: DisplayGeometry,
+        basisFrameId: Int,
         documentCheck: DocumentCheck? = nil,
         routine: RoutineTarget? = nil
     ) async {
@@ -3010,9 +3039,11 @@ public final class SessionCoordinator: ObservableObject {
                     document = (pid, current.fieldID)
                     documentWrite = current.offset.map { (commandId, lastRecordedFrameId, (ref, $0, text)) }
                 }
-                try await DesktopActionExecutor.$requiredDocument.withValue(document) {
-                 try await DesktopActionExecutor.$verifiedFieldID.withValue(readback) {
-                  try await DesktopActionExecutor.$requiredTarget.withValue(target) {
+                let focus = try checkKeyboardFocus(action, basis: basisFrameId)
+                try await DesktopActionExecutor.$keyboardFocus.withValue(focus.map { ($0.pid, $0.fieldID) }) {
+                 try await DesktopActionExecutor.$requiredDocument.withValue(document) {
+                  try await DesktopActionExecutor.$verifiedFieldID.withValue(readback) {
+                   try await DesktopActionExecutor.$requiredTarget.withValue(target) {
                     try await actionExecutor.execute(action, in: display) { [weak self] point, angle, isPressed in
                         guard let self else { return }
                         self.cursorCommandID = commandId
@@ -3025,6 +3056,7 @@ public final class SessionCoordinator: ObservableObject {
                         let normalizedCursor = self.compositeNormalizedModelCursorPoint(for: point, in: display)
                         self.screenCapturer.updateModelCursorNormalizedPosition(normalizedCursor)
                     }
+                   }
                   }
                  }
                 }

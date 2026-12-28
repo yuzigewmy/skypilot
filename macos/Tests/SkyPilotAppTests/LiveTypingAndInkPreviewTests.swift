@@ -67,6 +67,28 @@ struct LiveTypingAndInkPreviewTests {
         try #require(predicate())
     }
 
+    @Test("A preview cannot follow a switch to another editor in the same window")
+    func stolenFocusDuringPreview() async throws {
+        let coordinator = try await start()
+        defer { Task { await coordinator.shutdown() } }
+        coordinator.foregroundPID = { 71 }
+        coordinator.referenceWindow = { (71, 22, .zero) }
+        coordinator.focusedFieldID = { _ in 33 }
+        var captured = CapturedScreenFrame(frameId: 1, captureNtpMs: 1, displayGeneration: 1,
+            geometry: display, widthPx: 1000, heightPx: 800, jpegData: Data([1]))
+        captured.focus = FrameFocus(pid: 71, windowID: 22, fieldID: 33)
+        screen.emitFrame(captured)
+        send(.begin, .type(text: ""))
+        send(.delta, .type(text: "上"))
+        try await waitFor { typed == "上" }
+        coordinator.focusedFieldID = { _ in 44 }
+        send(.ready, .type(text: "上海"))
+        try await waitFor { !results.isEmpty }
+        #expect(typed == "上")
+        #expect(results.first?.status == .skippedStale)
+        #expect(results.first?.partialTypedText == "上")
+    }
+
     @Test("Ordered deltas survive ordinary frames and full ready consumes the exact UTF-8 prefix once")
     func orderedDeltas() async throws {
         let coordinator = try await start()

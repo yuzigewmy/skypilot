@@ -463,8 +463,9 @@ it("protects a newer Live snapshot installed before the write receipt arrives", 
   expect(d.runner.ax.current({ ...basis, frameId: 2 })?.lineageId).toBe("live-window");
 });
 
-it.each(["type", "hotkey"])("does not apply a confirmed %s to another app", async kind => {
-  const d = browser({ switchOnConfirm: true, calls: [call(kind, {
+it.each([["type", true], ["hotkey", true], ["type", false], ["hotkey", false]] as const)(
+  "does not apply a confirmed %s to another app (overlap=%s)", async (kind, visualOverlap) => {
+  const d = browser({ execution: { visualOverlap }, switchOnConfirm: true, calls: [call(kind, {
     ...(kind === "type" ? { text: "上海" } : { keys: ["Return"] }),
     safety_decision: { decision: "require_confirmation", explanation: "Confirm" }, done: true,
   })] });
@@ -528,4 +529,42 @@ it.each(["pending", "recovered"])("retains the verified window for a %s inferenc
   await tick(1200);
   expect(actions).toEqual(["scroll"]);
   expect((await result).skippedStaleCount).toBe(1);
+});
+
+it.each([true, false])("stolenFocus cancels the whole typing preview on a switch (started=%s)", async started => {
+  const fence = new CausalFrameFence();
+  fence.recordFrame(basis);
+  const effects: string[] = [];
+  const runner = new CuaRunner({
+    fence,
+    adapter: { modelName: "fake", async nextTurn(request) {
+      const action = { kind: "type", text: "", clearFirst: false, pressEnter: false } as const;
+      if (started) {
+        request.onToolPreview!({ op: "begin", action });
+        request.onToolPreview!({ op: "delta", action: { ...action, text: "甲" } });
+      }
+      fence.recordFrame({ ...basis, frameId: 2, captureNtpMs: 120, frontmostBundleId: "test.other" });
+      if (!started) request.onToolPreview!({ op: "begin", action });
+      request.onToolPreview!({ op: "delta", action: { ...action, text: "乙" } });
+      fence.recordFrame({ ...basis, frameId: 3, captureNtpMs: 130 });
+      request.onToolPreview!({ op: "delta", action: { ...action, text: "丙" } });
+      return { interactionId: "tool", calls: [call("type", { text: "甲乙丙", clearFirst: false, pressEnter: false, done: true })] };
+    } },
+    callbacks: {
+      updatePreview: (_, op, action) => effects.push(op === "delta" && action.kind === "type" ? action.text : op),
+      dispatchAndAwaitResult: async ({ preview, signal }) => {
+        effects.push(preview ? "begin" : "ready");
+        if (!preview) return ok("write");
+        return new Promise(resolve => signal.addEventListener("abort", () => {
+          effects.push("cancel");
+          resolve(ok("write", { status: "skipped_stale", partialTypedText: "甲" }));
+        }));
+      },
+      dispatchConfirmAndAwaitDecision: async () => "approved",
+    },
+  });
+  const progress = { goal: "输入甲乙丙" };
+  await runner.run({ goal: progress.goal, progress });
+  expect(effects).toEqual(started ? ["begin", "甲", "cancel"] : []);
+  expect(progress).toMatchObject({ paused: "takeover" });
 });

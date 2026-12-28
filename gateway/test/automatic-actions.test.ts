@@ -33,3 +33,46 @@ it.each([401, 510])("uses the full send button bounds without blocking adjacent 
   await d.run(1);
   expect(d.actions).toHaveLength(x === 401 ? 0 : 1);
 });
+
+it.each(["type", "hotkey", "unchanged", "positioned", "switch shortcut", "click then type", "click then shortcut", "double_click then type", "right_click then type"])(
+  "stolenFocus binds keyboard actions to the observed surface (%s)", async mode => {
+    let app = "com.apple.Notes";
+    const destination: string[] = [];
+    const d = replay({ goal: "输入上海" }, {
+      view: () => ({ app, window: app, labels: ["编辑"] }),
+      decide: () => {
+        if (mode === "type" || mode === "hotkey") {
+          app = "com.apple.Safari";
+          d.show();
+        }
+        const action = mode === "hotkey" || mode === "click then shortcut" ? call("hotkey", { keys: ["Command", "v"], done: true })
+          : mode === "switch shortcut" ? call("hotkey", { keys: ["Command", "Tab"], done: true })
+          : call("type", { text: "上海", ...(mode === "positioned" && { x: 100, y: 200 }), done: true });
+        return mode.includes(" then ") ? [call(mode.split(" ")[0]!, { x: 100, y: 200 }), action] : [action];
+      },
+      apply(action) {
+        destination.push(app);
+        if (mode === "switch shortcut") app = "com.apple.Safari";
+      },
+    });
+    await d.run(1);
+    if (mode === "type" || mode === "hotkey") expect(destination).toEqual([]);
+    else if (mode.includes(" then ")) expect(d.actions.map(c => c.basisFrame.frameId)).toEqual([1, 2]);
+    else expect(destination).toEqual(["com.apple.Notes"]);
+  },
+);
+
+it("stolenFocus keeps an in-batch screenshot from retargeting the model's keyboard decision", async () => {
+  let window = "A";
+  const d = replay({ goal: "输入上海" }, {
+    view: () => ({ app: "editor", window, labels: [] }),
+    decide: () => {
+      window = "B";
+      d.show();
+      return [call("take_screenshot", {}), call("type", { text: "上海", done: true })];
+    },
+    apply() {},
+  });
+  await d.run(1);
+  expect(d.actions.map(action => action.basisFrame.frameId)).toEqual([1]);
+});

@@ -11,14 +11,24 @@ actor SecureFieldMonitor {
         }
         let trusted = AXIsProcessTrusted()
         if targetPID != nil && !trusted { return nil }
-        let focused = trusted ? pid.flatMap { AXWindowInspector.focusedSecureFieldRect(pid: $0, targetPID: targetPID) } : nil
-        if secureInput && focused == nil { return nil }
-        guard let rects = trusted ? AXWindowInspector.visibleSecureFieldRects(displays: displays, targetPID: targetPID) : [] else { return nil }
-        return SecureFieldRedactor(rects: rects, focusedRect: focused, secureInput: secureInput, displays: displays)
+        let field = trusted ? pid.flatMap { AXWindowInspector.focusedField(pid: $0, targetPID: targetPID) } : nil
+        if secureInput && field?.secureRect == nil { return nil }
+        let info = trusted ? CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] : []
+        guard let info, let rects = AXWindowInspector.visibleSecureFieldRects(info: info, displays: displays, targetPID: targetPID)
+        else { return nil }
+        var redactor = SecureFieldRedactor(rects: rects, focusedRect: field?.secureRect, secureInput: secureInput, displays: displays)
+        if let pid {
+            let window = AXWindowInspector.referenceWindow(pid: pid, windows: info)
+            redactor?.focus = FrameFocus(pid: pid, windowID: window?.id, fieldID: field?.editorID)
+        }
+        return redactor
     }
 }
 
 struct SecureFieldRedactor: Sendable {
+    var focus: FrameFocus?
     private var rects: [CGRect]
 
     init?(rects: [CGRect], focusedRect: CGRect?, secureInput: Bool, displays: [DisplayGeometry]) {

@@ -147,8 +147,12 @@ public enum AXWindowInspector {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, isValidTargetProcess(pid: pid),
               let windows = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
-              ) as? [[String: Any]],
-              let window = windows.first(where: {
+              ) as? [[String: Any]] else { return nil }
+        return referenceWindow(pid: pid, windows: windows)
+    }
+
+    static func referenceWindow(pid: pid_t, windows: [[String: Any]]) -> (pid: pid_t, id: CGWindowID, bounds: CGRect)? {
+        guard let window = windows.first(where: {
                 ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
                     $0[kCGWindowLayer as String] as? Int == 0 && isVisibleApplicationWindow($0)
               }),
@@ -665,7 +669,7 @@ public enum AXWindowInspector {
         return copyElementBounds(window, aborted: &aborted)
     }
 
-    static func focusedSecureFieldRect(pid: pid_t, targetPID: pid_t? = nil) -> CGRect? {
+    static func focusedField(pid: pid_t, targetPID: pid_t? = nil) -> (secureRect: CGRect?, editorID: Int?)? {
         var aborted = false
         let app = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(app, 0.05)
@@ -674,8 +678,11 @@ public enum AXWindowInspector {
         ), belongsToTarget(field, pid: targetPID) else { return nil }
         _ = AXUIElementSetMessagingTimeout(field, 0.05)
         let role = copyStringAttribute(field, attribute: kAXRoleAttribute as CFString, aborted: &aborted)
-        guard isSecureTextField(field, role: role ?? "", aborted: &aborted) else { return nil }
-        return copyElementBounds(field, aborted: &aborted)
+        if isSecureTextField(field, role: role ?? "", aborted: &aborted) {
+            return (copyElementBounds(field, aborted: &aborted), nil)
+        }
+        guard let role, [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role) else { return nil }
+        return (nil, Int(bitPattern: CFHash(field)))
     }
 
     static func isVisibleApplicationWindow(_ item: [String: Any]) -> Bool {
@@ -737,12 +744,8 @@ public enum AXWindowInspector {
 
     // Capture also runs without an inspect command. Read structural attributes only.
     static func visibleSecureFieldRects(
-        displays: [DisplayGeometry] = [],
-        targetPID: pid_t? = nil
+        info: [[String: Any]], displays: [DisplayGeometry], targetPID: pid_t?
     ) -> [CGRect]? {
-        guard let info = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
-        ) as? [[String: Any]] else { return nil }
         let windows = info.compactMap { item -> (pid_t, CGRect, Bool)? in
             guard let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   isValidTargetProcess(pid: pid), isVisibleApplicationWindow(item),
