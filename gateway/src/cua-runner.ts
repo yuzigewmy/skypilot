@@ -1365,11 +1365,16 @@ function controlsAt(index: AXControls | null | undefined, point: NormalizedPoint
     point.y >= bounds.y1 && point.y <= bounds.y2) ?? [];
 }
 
+const searchLabel = /搜索|检索|查询|\b(?:search|query)\b/iu;
+
+function isSearchField(field: string): boolean {
+  return field.startsWith("AXSearchField") || /^(?:AXTextField|AXComboBox)/.test(field) && searchLabel.test(field);
+}
+
 function isSearchNavigation(action: DesktopAction, intent = "", tree?: string, draft?: { index?: AXControls }): boolean {
   if (!pressesEnter(action) && action.kind !== "click" && action.kind !== "double_click") return false;
   if (/发送|回复|提交(?:表单|订单)|支付|删除|发布|\b(?:send|reply|pay|delete|publish)\b/iu.test(intent)) return false;
-  const search = /搜索|检索|查询|\b(?:search|query)\b/iu;
-  if (!pressesEnter(action)) return search.test(intent);
+  if (!pressesEnter(action)) return searchLabel.test(intent);
   let field = focusedField(tree ?? "")?.identity ?? "";
   if (draft && action.kind === "type" && action.point) {
     const control = controlsAt(draft.index, action.point).find(c => editableRole.test(c.role));
@@ -1377,8 +1382,8 @@ function isSearchNavigation(action: DesktopAction, intent = "", tree?: string, d
     field = control ? control.role + " " + control.title :
       tree?.split("\n").find(row => editableRole.test(row.trimStart()) && row.includes(location))?.trimStart() ?? "";
   }
-  return field.startsWith("AXSearchField") || /^(?:AXTextField|AXComboBox)/.test(field) && search.test(field) ||
-    search.test(intent) && (draft ? !field && !/AX(?:Button|Link|MenuItem) .*\[focused\]/.test(tree ?? "") : !field.startsWith("AXTextArea"));
+  return isSearchField(field) ||
+    searchLabel.test(intent) && (draft ? !field && !/AX(?:Button|Link|MenuItem) .*\[focused\]/.test(tree ?? "") : !field.startsWith("AXTextArea"));
 }
 
 export interface CuaRunOutcome extends Record<string, unknown> {
@@ -2131,6 +2136,20 @@ export class CuaRunner {
       let lastAXText = localSnapshot;
       let observedTree: string | undefined;
       let observedAX = false;
+      let searchReceiptFrame: RecordedFrame | undefined;
+      const finishAction = async (reply?: string) => {
+        const result = finish(reply);
+        // Let the client anchor a confirmed fill. Missing readback must never reopen the action.
+        if (searchReceiptFrame && !observedAX && result.receipt?.commandId) {
+          const deadline = performance.now() + this.postActionFrameWaitMs;
+          const next = await this.waitForNewerValidFrame(searchReceiptFrame.frameId, this.postActionFrameWaitMs, signal);
+          const remaining = deadline - performance.now();
+          if (next && remaining > 0 && !signal.aborted && !next.busyAnimation && sameTaskSurface(next, searchReceiptFrame)) {
+            await this.tryFastInspectSnapshot(next, signal, remaining, true, timing);
+          }
+        }
+        return result;
+      };
       const rememberPartial = (text: string) => {
         // Keep the legacy fallback only when no initial inspection was requested.
         const field = observedAX && lastAXText ? focusedField(lastAXText)?.identity : partial?.field;
@@ -2615,7 +2634,7 @@ export class CuaRunner {
               continue;
             }
           }
-          return finish(turn.outputText);
+          return await finishAction(turn.outputText);
         }
 
         const functionResults: CuaFunctionResult[] = [];
@@ -3809,6 +3828,8 @@ export class CuaRunner {
                     result.commandId = execResult.commandId;
                   }
                   progress = result;
+                  searchReceiptFrame = action.kind === "type" && !action.point && !action.pressEnter &&
+                    field?.identity && isSearchField(field.identity) ? basisFrame : undefined;
                   if (allCallsSucceeded) failure = undefined;
                   if (userConfirmedCall || action.kind === "hotkey" || action.kind === "type") reportActionOnly = true;
                 }
@@ -3935,7 +3956,7 @@ export class CuaRunner {
           stepsExecuted > 0 &&
           allCallsSucceeded &&
           terminalDoneRequested && !work && !task?.pendingEffect?.submission && !steeringChanged(true) && (!task || canFinishGoal(task, "action", priorApp));
-        if (done && !lookForList) return finish();
+        if (done && !lookForList) return await finishAction();
 
         // Avoid wasting a post-action frame wait + unused extra LLM round-trip on the final allowed step.
         if (!work && visual && sawStaleThisTurn && stepIdx + 1 >= maxSteps()) {

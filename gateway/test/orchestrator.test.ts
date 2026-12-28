@@ -1103,6 +1103,35 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(cua.requests).toHaveLength(1);
       });
 
+      it.each([
+        ["search", 'AXSearchField "Find"', true],
+        ["next turn", 'AXComboBox "搜索"', true],
+        ["other field", 'AXTextField "标题"', false],
+        ["app switched", 'AXSearchField "Search"', false],
+        ["no frame", 'AXSearchField "Search"', false],
+      ] as const)("focusedSearchReceipt reads only the completed field on the current surface (%s)", async (mode, field, read) => {
+        const cua = new ScriptedCuaAdapter([
+          () => ({ interactionId: "fill", calls: [{ id: "fill", name: "type",
+            args: { text: "上海", press_enter: false, done: mode !== "next turn" } }] }),
+          () => ({ interactionId: "end", calls: [], outputText: "已填入" }),
+        ]);
+        await connect(cua, false);
+        startTask("在输入框输入上海，不要回车");
+        const tree = (value: string) => 'TREE:\nAXWindow "Maps"\n  ' + field + ' value="' + value + '" [focused] @(500,250)';
+        await observe(tree(""), "maps");
+        const fill = await client.waitFor("command.dispatch");
+        expect(fill.action).toMatchObject({ kind: "type", text: "上海", pressEnter: false });
+        client.send({ type: "command.result", commandId: fill.commandId, status: "ok", actionCompletedAtNtpMs: 1100 });
+        if (mode !== "no frame") client.send({ ...frame, frameId: 2, captureNtpMs: 1200, jpegBase64: "after",
+          frontmostBundleId: mode === "app switched" ? "test.other" : frame.frontmostBundleId });
+        if (read) expect((await observe(tree("上海"), "maps", 2)).action).toMatchObject({ localOnly: true });
+        const end = await client.waitFor("session.status", m => !!m.receipt);
+        expect(end.task?.phase).toBe("done");
+        expect(end.receipt).toMatchObject({ commandId: fill.commandId, text: "已填写，尚未提交" });
+        expect(cua.requests).toHaveLength(mode === "next turn" ? 2 : 1);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      });
+
       it("promoteObservedWork checkpoints an inferred list before each click on the same run", async () => {
         await connect(new ScriptedCuaAdapter([click(300), click(400)]), false);
         startTask("勾选清单里未勾选的项目");
