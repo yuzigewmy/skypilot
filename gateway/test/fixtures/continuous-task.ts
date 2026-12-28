@@ -20,6 +20,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
   apply: (action: Command["action"], id: string) => void | "error" | Promise<void>;
   tree?: () => string;
   controls?: AXControl[];
+  capture?: () => Pick<RecordedFrame, "changedRect" | "busyAnimation">;
   confirmActions?: boolean;
   document?: (id?: string) => CommandResultEnvelope["document"];
 }) {
@@ -68,7 +69,7 @@ export function replay<T extends Screen>(progress: DesktopTaskProgress, desktop:
     const screen = desktop.view();
     const frame = { frameId: ++frameId, displayGeneration: 1, activeDisplayId: 1,
       frontmostBundleId: screen.app, captureNtpMs: frameId * 10, widthPx: 1440, heightPx: 900,
-      jpegBase64: Buffer.from(JSON.stringify(screen)).toString("base64"), changedRect: region, ...changes };
+      jpegBase64: Buffer.from(JSON.stringify(screen)).toString("base64"), changedRect: region, ...desktop.capture?.(), ...changes };
     fence.recordFrame(frame);
     runner.notifyFrameRecorded(frame);
   }

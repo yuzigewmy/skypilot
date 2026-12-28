@@ -3418,8 +3418,13 @@ export class CuaRunner {
               /^(?:提交|submitted)$/iu.test(key) || /提交表单|\bsubmit form\b/iu.test(hint) ? "提交" : undefined;
             const submitting = userConfirmedCall || !!expected || enter && !search;
             const targetRecipient = recipient ?? (submitting && task ? addressed.exec(task.goal)?.[1] : undefined);
-            if (expected && lastSubmission?.expected && effectKey(lastSubmission.expected) === effectKey(expected) &&
-                lastSubmission.recipient === targetRecipient) {
+            // A click, Return and a combined type can submit the same edit. A status label can also
+            // be shared by two different messages, so compare the edit while it is still known.
+            const prior = lastSubmission?.submission;
+            const repeated = kind && prior?.kind === kind && (action.kind !== "type" || prior.text !== undefined)
+              ? submitting && (action.kind !== "type" || prior.text === action.text)
+              : expected && lastSubmission?.expected && effectKey(lastSubmission.expected) === key;
+            if (repeated && lastSubmission?.recipient === targetRecipient) {
               callDetail = "Already completed. Continue with the remaining steps.";
               continue;
             }
