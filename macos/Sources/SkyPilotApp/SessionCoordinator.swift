@@ -1141,6 +1141,7 @@ public final class SessionCoordinator: ObservableObject {
         clearUserReference()
         cancelAllInFlightCommandTasks()
         actionExecutor.emergencyReleaseAllHeldInputs()
+        annotationOverlay.cancelPendingAnnotations()
         cursorPanel.resolveActiveConfirmation(approved: false)
         inputMonitor.setConfirmationGate(isActive: false, pillScreenFrame: nil)
 
@@ -1645,6 +1646,11 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func cancelPendingAnnotations() {
+        annotationOverlay.cancelPendingAnnotations()
+        for canvas in canvasWindows.canvases.values { canvas.cancelPendingAnnotations() }
+    }
+
     private func retireStoppedRun() {
         if let taskView { retiredRunId = taskView.runId }
         taskView = nil
@@ -1788,18 +1794,21 @@ public final class SessionCoordinator: ObservableObject {
     private func refreshFocusRouting(frontmostPID: pid_t? = nil) {
         guard isSessionActive else { return }
         var rects = launcherAndConfirmationRects
+        var handles: [UUID: CGRect] = [:]
         for panel in [annotationOverlay] + canvasWindows.canvases.values where panel.isVisible {
             let content = panel.contentRect(forFrameRect: panel.frame)
             let height = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
-            rects += panel.dismissHitRectsInOverlay.map {
-                $0.offsetBy(dx: content.minX, dy: height - content.maxY)
-            }
+            func global(_ rect: CGRect) -> CGRect { rect.offsetBy(dx: content.minX, dy: height - content.maxY) }
+            rects += panel.dismissHitRectsInOverlay.map(global)
+            for (id, rect) in panel.dragHandlesInOverlay { handles[id] = global(rect) }
         }
-        inputMonitor.updateFocusRoutingSnapshot(FocusRoutingSnapshot(
+        var focus = FocusRoutingSnapshot(
             launcherIsKey: launcherPanel.isVisible && launcherPanel.isKeyWindow,
             frontmostPID: frontmostPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
             exemptClickScreenRects: rects
-        ))
+        )
+        focus.dragHandles = handles
+        inputMonitor.updateFocusRoutingSnapshot(focus)
     }
 
     private func syncConfirmationGateWithCursorPanel() {
@@ -1971,6 +1980,7 @@ public final class SessionCoordinator: ObservableObject {
         cancelAllInFlightCommandTasks(keepVisibleReceipt: scope == .pointer)
 
         if scope == .escape {
+            cancelPendingAnnotations()
             if interactionStatus == .inProgress || activeTaskDescription != nil || taskView?.phase == .paused {
                 retireStoppedRun()
                 launcherPanel.showStopped()
@@ -2100,7 +2110,9 @@ public final class SessionCoordinator: ObservableObject {
             let running = taskView?.isActive == true
             let status: InteractionStatus = running ? .inProgress : liveStatus
             let activeTask = description ?? (running && !newRun ? activeTaskDescription : nil)
-            if newRun || activeTask != nil && activeTask != activeTaskDescription {
+            let changedTask = activeTask != nil && activeTask != activeTaskDescription
+            if newRun || task?.phase == .stopped || (task == nil && changedTask) { cancelPendingAnnotations() }
+            if newRun || changedTask {
                 awaitingTaskReceipt = true
                 clearReceiptTarget()
                 cursorPanel.cancelReturn()

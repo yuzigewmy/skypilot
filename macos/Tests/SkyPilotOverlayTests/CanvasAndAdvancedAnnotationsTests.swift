@@ -216,6 +216,64 @@ struct CanvasAndAdvancedAnnotationsTests {
         #expect(desktop.activeAnnotationIDs == ["neighbor"])
     }
 
+    @Test("Ink labels wait for the previous stroke and keep graphemes and symbols in order")
+    func orderedInkLabels() async throws {
+        // AppKit pauses the display link for an entirely off-screen panel. Only a blank 10 pt edge is visible.
+        let display = DisplayGeometry(id: 1, originX: -490, originY: 50, widthPoints: 500, heightPoints: 500, scaleFactor: 1)
+        let panel = DesktopAnnotationOverlay()
+        defer { panel.close() }
+        panel.reduceMotion = { false }
+        panel.attachToDisplay(display)
+        panel.orderFrontRegardless()
+        panel.apply(.ink(tool: .bg, points: [], op: .off), in: display)
+        panel.apply(.ink(id: "line", points: corners, speed: 2), in: display)
+        panel.apply(.ink(id: "first", tool: .text1, points: [center], text: "👨‍👩‍👧‍👦您好[[sf:star]]"), in: display)
+        panel.apply(.label(id: "second", point: corners[0], text: "下一步"), in: display)
+        let view = try #require(panel.contentView)
+        let labels = view.subviews.filter { $0.subviews.first is NSTextField }
+        let fields = labels.compactMap { $0.subviews.first as? NSTextField }
+        try #require(fields.count == 2)
+        #expect(labels.allSatisfy { $0.isHidden })
+        var partial = false
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            let first = fields[0].attributedStringValue.string
+            if !labels[0].isHidden {
+                #expect("👨‍👩‍👧‍👦您好\u{FFFC}".hasPrefix(first))
+                if first != "👨‍👩‍👧‍👦您好\u{FFFC}" { partial = true }
+            }
+            if !labels[1].isHidden {
+                #expect(first == "👨‍👩‍👧‍👦您好\u{FFFC}")
+                if fields[1].stringValue == "下一步" { break }
+            }
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        #expect(partial)
+        #expect(fields[1].stringValue == "下一步" && !labels[1].isHidden)
+        #expect(panel.activeAnnotationIDs == ["line", "first", "second"])
+    }
+
+    @Test("Reduce motion and snapshot restore present complete ink text without a queue")
+    func staticInkLabel() throws {
+        let panel = DesktopAnnotationOverlay()
+        defer { panel.close() }
+        panel.reduceMotion = { true }
+        panel.apply(.ink(tool: .bg, points: [], op: .off), in: display)
+        panel.apply(.ink(id: "line", points: corners, speed: 1), in: display)
+        panel.apply(.ink(id: "first", tool: .text1, points: [center], text: "已选中"), in: display)
+        let view = try #require(panel.contentView)
+        func check() throws {
+            let label = try #require(view.subviews.first { $0.subviews.first is NSTextField })
+            #expect(!label.isHidden)
+            #expect((label.subviews.first as? NSTextField)?.stringValue == "已选中")
+        }
+        try check()
+        panel.reduceMotion = { false }
+        panel.attachToDisplay(other)
+        panel.attachToDisplay(display)
+        try check()
+    }
+
     @Test("bg marker gestures, text1 size, label backgrounds and SF Symbols survive redraw")
     func markerAndType() throws {
         let panel = DesktopAnnotationOverlay()

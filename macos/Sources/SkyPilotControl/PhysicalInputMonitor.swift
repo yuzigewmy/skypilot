@@ -46,6 +46,7 @@ public struct FocusRoutingSnapshot: Sendable, Equatable {
     public let launcherIsKey: Bool
     public let frontmostPID: pid_t?
     public let exemptClickScreenRects: [CGRect]
+    package var dragHandles: [UUID: CGRect] = [:]
     public fileprivate(set) var aiBackgroundTargetPID: pid_t?
 
     public init(launcherIsKey: Bool, frontmostPID: pid_t?, exemptClickScreenRects: [CGRect] = []) {
@@ -122,6 +123,7 @@ private func physicalInputEventTapCallback(
             button: .left,
             isDown: true,
             location: event.location,
+            flags: event.flags,
             now: now
         )
 
@@ -252,6 +254,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         var onHumanInterruption: (@Sendable (InterruptionScope) -> Void)?
         var expectedWarps: [ExpectedCursorWarp] = []
         var confirmationGate = ConfirmationGate()
+        var draggedHandle: UUID?
         var focus = FocusRoutingSnapshot(launcherIsKey: false, frontmostPID: nil)
         var nextSessionID: UInt64 = 0
         var session = TapSessionHandle()
@@ -292,6 +295,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         let activatedTarget = state.withLock { state in
             let previous = state.focus
             state.focus = snapshot
+            if let id = state.draggedHandle, snapshot.dragHandles[id] == nil { state.draggedHandle = nil }
             state.focus.aiBackgroundTargetPID = previous.aiBackgroundTargetPID
             return previous.aiBackgroundTargetPID != nil
                 && previous.aiBackgroundTargetPID == snapshot.frontmostPID
@@ -442,6 +446,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
         let callback = state.withLock { state -> (@Sendable (InterruptionScope) -> Void)? in
             state.expectedWarps.removeAll()
+            if scope == .escape { state.draggedHandle = nil }
             state.quietUntil = max(state.quietUntil, safeNow + duration)
             return state.onHumanInterruption
         }
@@ -455,18 +460,25 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         button: MouseButton = .left,
         isDown: Bool = true,
         location: CGPoint,
+        flags: CGEventFlags = [],
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         if Self.isSyntheticSkyPilotEvent(userData: userData) {
             return false
         }
-        guard isDown else {
-            return false
+        let exempt = state.withLock { state in
+            if button == .left { state.draggedHandle = nil }
+            guard isDown else { return true }
+            if let handle = state.focus.dragHandles.first(where: { $0.value.contains(location) }) {
+                guard button == .left, flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty else {
+                    return false
+                }
+                state.draggedHandle = handle.key
+                return true
+            }
+            return state.focus.exemptClickScreenRects.contains { $0.contains(location) }
         }
-
-        if state.withLock({ $0.focus.exemptClickScreenRects.contains { $0.contains(location) } }) {
-            return false
-        }
+        if exempt { return false }
         if button == .left, location.x.isFinite, location.y.isFinite {
             let insideActiveConfirmPill = state.withLock { state -> Bool in
                 guard state.confirmationGate.isActive,
@@ -506,7 +518,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             return false
         }
         if button == .left, location.x.isFinite, location.y.isFinite {
-            let insideConfirmPillDragZone = state.withLock { state -> Bool in
+            let exemptDrag = state.withLock { state -> Bool in
+                if state.draggedHandle != nil { return true }
                 guard state.confirmationGate.isActive,
                       let pillFrame = state.confirmationGate.pillScreenFrame
                 else {
@@ -519,7 +532,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
                     )
                     .contains(location)
             }
-            if insideConfirmPillDragZone {
+            if exemptDrag {
                 return false
             }
         }
@@ -724,6 +737,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         let oldSession = state.withLock { state -> TapSessionHandle in
             state.confirmationGate = ConfirmationGate()
             state.focus = FocusRoutingSnapshot(launcherIsKey: false, frontmostPID: nil)
+            state.draggedHandle = nil
             var current = state.session
             current.isStopped = true
             state.session = TapSessionHandle(

@@ -1515,6 +1515,96 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(h.inputMonitor.recordMouseClickEvent(userData: 0, location: moved))
     }
 
+    @MainActor
+    @Test("moveExplanationCard ignores only the left drag that started on this handle", arguments: ["receipt", "platter", "cancel", "escape", "modified", "right"])
+    func moveExplanationCard(_ scenario: String) async throws {
+        let h = makeHarness()
+        let c = h.coordinator
+        let monitor = h.inputMonitor
+        try await c.startSession()
+        let overlay = c.annotationOverlay
+        overlay.orderFrontRegardless()
+        if scenario == "receipt" {
+            overlay.showTaskReceipt(.init(kind: .info, text: "已选中"), anchor: CGRect(x: 150, y: 110, width: 200, height: 44))
+        } else {
+            overlay.apply(.platter(id: "tip", rect: .init(x1: 200, y1: 200, x2: 500, y2: 460),
+                                   title: "下一步", body: "在这里输入"), in: Self.sampleDisplay)
+        }
+        let canvas = try #require(overlay.contentView)
+        func buttons(in view: NSView) -> [NSButton] {
+            if let button = view as? NSButton { return [button] }
+            return view.subviews.flatMap(buttons)
+        }
+        let handle = buttons(in: canvas).first { $0.accessibilityLabel()?.contains("拖动") == true }
+        #expect(handle != nil)
+        if let handle {
+            let bounds = canvas.convert(handle.bounds, from: handle)
+            let point = CGPoint(x: bounds.midX, y: bounds.midY)
+            overlay.updatePointerHover(atOverlayPoint: point)
+            if scenario == "modified" || scenario == "right" {
+                let button: MouseButton = scenario == "right" ? .right : .left
+                #expect(monitor.recordMouseClickEvent(userData: 0, button: button, location: point, flags: scenario == "modified" ? .maskCommand : []))
+                #expect(monitor.recordMouseDragEvent(userData: 0, button: button, location: point, deltaPoints: 3))
+                await c.shutdown()
+                return
+            }
+            #expect(!monitor.recordMouseClickEvent(userData: 0, location: point))
+            var dragInterruptions = 0
+            let outside = CGPoint(x: point.x + 140, y: point.y)
+            for delta in [2.5, 3.5, 4, 140] {
+                if monitor.recordMouseDragEvent(userData: 0, location: CGPoint(x: point.x + delta, y: point.y), deltaPoints: delta) {
+                    dragInterruptions += 1
+                }
+            }
+            #expect(dragInterruptions == 0)
+            #expect(!monitor.isInQuietPeriod())
+            if scenario == "cancel" { overlay.dismissAnnotation(id: "tip") }
+            else if scenario == "escape" { #expect(monitor.recordKeyDownEvent(userData: 0, keyCode: 53)) }
+            else { _ = monitor.recordMouseClickEvent(userData: 0, isDown: false, location: outside) }
+            let outsideInterruptions = monitor.recordMouseDragEvent(userData: 0, location: outside, deltaPoints: 4) ? 1 : 0
+            #expect(outsideInterruptions == 1)
+            #expect(monitor.isInQuietPeriod())
+        }
+        await c.shutdown()
+    }
+
+    @MainActor
+    @Test("An old ink label cannot play into the next task, and completed drawings survive",
+          arguments: ["current", "other display", "replace"])
+    func switchDuringInkPlayback(_ scenario: String) async throws {
+        let h = makeHarness()
+        let c = h.coordinator
+        let panel = c.annotationOverlay
+        panel.reduceMotion = { false }
+        try await c.startSession()
+        func start(_ id: Int) async {
+            let task = TaskView(runId: id, revision: 1, phase: .acting, activity: .edit)
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "讲解", task: task))
+            let deadline = ContinuousClock.now + .seconds(1)
+            while c.taskView?.runId != id && ContinuousClock.now < deadline { await Task.yield() }
+            #expect(c.taskView?.runId == id)
+        }
+        await start(1)
+        let display = Self.sampleDisplay
+        let point = NormalizedPoint(x: 300, y: 300)
+        panel.orderFrontRegardless()
+        panel.apply(.label(id: "saved", point: point, text: "已完成"), in: display)
+        if scenario == "replace" { panel.apply(.label(id: "explanation", point: point, text: "旧标题"), in: display) }
+        panel.apply(.ink(id: "stroke", points: [point, .init(x: 400, y: 400)], speed: 1), in: display)
+        panel.apply(.ink(id: "old", tool: .text1, points: [point], text: "上个任务"), in: display)
+        panel.apply(.label(id: "explanation", point: point, text: "旧说明"), in: display)
+        panel.apply(.ink(id: "later", points: [point]), in: display)
+        #expect(panel.activeAnnotationIDs.contains("old"))
+        if scenario == "other display" {
+            panel.attachToDisplay(.init(id: 3, originX: -1700, widthPoints: 1400, heightPoints: 900, scaleFactor: 1))
+        }
+        await start(2)
+        if scenario == "other display" { panel.attachToDisplay(display) }
+        #expect(panel.activeAnnotationIDs == ["saved", "stroke"])
+        #expect(panel.snapshotsByDisplayID[display.id]?.actionsByID["old"] == nil)
+        await c.shutdown()
+    }
+
     @Test("Human interruption synchronously releases held inputs, sends input.nack, and rejects pre-interruption click as skipped_stale")
     @MainActor
     func humanInterruptionAndStaleCommandRejection() async throws {

@@ -35,7 +35,40 @@ struct TaskReceiptLifetime {
 @MainActor
 final class TaskReceiptButton: NSButton {
     var onFocus: ((Bool) -> Void)?
-    var onDrag: ((NSEvent) -> Void)?
+    var onDrag: ((NSEvent?) -> Void)?
+    private(set) var dragID = UUID()
+    private var press: (point: CGPoint, origin: CGPoint)?
+    var isTrackingDrag: Bool { press != nil }
+
+    func track(_ event: NSEvent?, moving card: NSView, within safe: CGRect, avoiding: [CGRect]) -> CGPoint? {
+        guard let event, let parent = card.superview else { return nil }
+        let point = parent.convert(event.locationInWindow, from: nil)
+        switch event.type {
+        case .leftMouseDown:
+            press = (point, card.frame.origin)
+        case .leftMouseDragged:
+            guard let press else { return nil }
+            let dx = point.x - press.point.x, dy = point.y - press.point.y
+            guard hypot(dx, dy) > 3.5 || card.frame.origin != press.origin else { return point }
+            let next = CGRect(x: min(max(press.origin.x + dx, safe.minX), safe.maxX - card.frame.width),
+                              y: min(max(press.origin.y + dy, safe.minY), safe.maxY - card.frame.height),
+                              width: card.frame.width, height: card.frame.height)
+            guard !avoiding.contains(where: { next.intersects($0) }) else { return point }
+            card.frame = next
+            parent.needsDisplay = true
+        case .leftMouseUp:
+            press = nil
+        default: return nil
+        }
+        return point
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        guard isTrackingDrag else { return }
+        press = nil
+        dragID = UUID()
+        onDrag?(nil)
+    }
 
     override func setAccessibilityFocused(_ focused: Bool) {
         super.setAccessibilityFocused(focused)
@@ -62,7 +95,6 @@ final class TaskReceiptView: NSView {
     let closeButton = TaskReceiptButton(frame: .zero)
     private let safe: CGRect
     private let avoiding: [CGRect]
-    private var press: (point: CGPoint, origin: CGPoint)?
     private var hovered = false
     private var focused = false
     private var lifetime: TaskReceiptLifetime
@@ -72,7 +104,7 @@ final class TaskReceiptView: NSView {
     var onInteractionChanged: ((CGPoint?) -> Void)?
 
     override var isFlipped: Bool { true }
-    var isTrackingDrag: Bool { press != nil }
+    var isTrackingDrag: Bool { handle.isTrackingDrag }
     var hitRects: [CGRect] {
         retiring ? [] : [handle, closeButton].map { convert($0.bounds, from: $0) }
     }
@@ -164,7 +196,6 @@ final class TaskReceiptView: NSView {
 
     func remove() {
         expiry?.cancel()
-        press = nil
         onDismiss = nil
         onInteractionChanged = nil
         removeFromSuperview()
@@ -210,26 +241,9 @@ final class TaskReceiptView: NSView {
         }
     }
 
-    private func drag(_ event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        switch event.type {
-        case .leftMouseDown:
-            press = (point, card.frame.origin)
-        case .leftMouseDragged:
-            guard let press else { return }
-            let dx = point.x - press.point.x, dy = point.y - press.point.y
-            guard hypot(dx, dy) > 3.5 || card.frame.origin != press.origin else { return }
-            let next = CGRect(x: min(max(press.origin.x + dx, safe.minX), safe.maxX - card.frame.width),
-                              y: min(max(press.origin.y + dy, safe.minY), safe.maxY - card.frame.height),
-                              width: card.frame.width, height: card.frame.height)
-            guard !next.intersects(anchor), !avoiding.contains(where: { next.intersects($0) }) else { return }
-            card.frame = next
-            needsDisplay = true
-        case .leftMouseUp:
-            press = nil
-        default: return
-        }
-        hovered = card.frame.contains(point)
+    private func drag(_ event: NSEvent?) {
+        let point = handle.track(event, moving: card, within: safe, avoiding: [anchor] + avoiding)
+        hovered = point.map(card.frame.contains) ?? false
         updateExpiry()
         onInteractionChanged?(point)
     }

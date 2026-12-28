@@ -8,6 +8,8 @@ public struct DisplayAnnotationSnapshot: Sendable, Equatable {
     public let displayID: UInt32
     public var orderedIDs: [String]
     public var actionsByID: [String: DesktopAction]
+    fileprivate var platterOffsets: [String: CGPoint] = [:]
+    fileprivate var pendingPlaybackIDs: [String] = []
 
     public init(
         displayID: UInt32,
@@ -36,7 +38,7 @@ private final class InkEditingState {
 /// Full-display transparent click-through co-pilot annotation panel excluded from `ScreenCaptureKit`.
 /// Renders `CADisplayLink`-animated Catmull-Rom ink strokes, vector shapes (`circle`, `box`, `arrow`,
 /// `line`, `polyline`), `ProgressiveGlassView` floating platters, and rich `[[sf:...]]` SF Symbol labels.
-/// Click-through everywhere except compact dismiss buttons (`×` on platters and `"× Clear"` floating pill).
+/// Click-through outside the dismiss buttons and drag handles.
 @MainActor
 public final class DesktopAnnotationOverlay: NSPanel {
     public var excludedWindowID: CGWindowID? {
@@ -57,6 +59,21 @@ public final class DesktopAnnotationOverlay: NSPanel {
     /// Overlay-local (flipped top-left) hit rectangles of currently visible dismiss controls.
     public var dismissHitRectsInOverlay: [CGRect] {
         canvasView.dismissHitRectsInCanvas() + (canvasView.receipt?.hitRects ?? [])
+    }
+
+    package var dragHandlesInOverlay: [UUID: CGRect] {
+        Dictionary(uniqueKeysWithValues: canvasView.handles.map { ($0.dragID, canvasView.convert($0.bounds, from: $0)) })
+    }
+
+    package var reduceMotion = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    package func cancelPendingAnnotations() {
+        for button in canvasView.handles where button.isTrackingDrag { button.cancelOperation(nil) }
+        for id in canvasView.pendingPlaybackIDs { dismissAnnotation(id: id) }
+        for (displayID, snapshot) in snapshotsByDisplayID where !snapshot.pendingPlaybackIDs.isEmpty {
+            for id in snapshot.pendingPlaybackIDs { removeIDFromSnapshot(id, displayID: displayID) }
+            snapshotsByDisplayID[displayID]?.pendingPlaybackIDs = []
+        }
     }
 
     public var taskReceiptAnchor: CGRect? { canvasView.receipt?.anchor }
@@ -91,12 +108,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
             setFrame(surface, display: true)
         }
         view.onDismiss = { [weak self] in self?.dismissTaskReceipt() }
-        view.onInteractionChanged = { [weak self] point in
-            guard let self else { return }
-            guard let point else { return self.syncMouseHoverMonitors() }
-            self.updatePointerHover(atOverlayPoint: point)
-            self.onDismissHitRectsChanged?()
-        }
+        view.onInteractionChanged = canvasView.onInteractionChanged
         canvasView.receipt = view
         canvasView.addSubview(view)
         view.present()
@@ -167,6 +179,17 @@ public final class DesktopAnnotationOverlay: NSPanel {
         self.isMovable = false
         self.contentView = canvas
 
+        canvas.onInteractionChanged = { [weak self] point in
+            guard let self else { return }
+            guard let point else { return self.syncMouseHoverMonitors() }
+            self.updatePointerHover(atOverlayPoint: point)
+            self.onDismissHitRectsChanged?()
+        }
+        canvas.onPlatterMoved = { [weak self] id, delta in
+            guard let self, let displayID = self.attachedDisplay?.id else { return }
+            let previous = self.snapshotsByDisplayID[displayID]?.platterOffsets[id] ?? .zero
+            self.snapshotsByDisplayID[displayID]?.platterOffsets[id] = CGPoint(x: previous.x + delta.x, y: previous.y + delta.y)
+        }
         canvas.onDismissRequested = { [weak self] targetID in
             guard let self else { return }
             if let targetID {
@@ -221,7 +244,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
     /// Dismisses a single annotation by `id` and restores click-through state if no annotations remain.
     public func dismissAnnotation(id: String) {
         canvasView.removeAnnotation(id: id)
-        removeIDFromCurrentDisplaySnapshot(id)
+        removeIDFromSnapshot(id, displayID: attachedDisplay?.id)
         syncMouseHoverMonitors()
     }
 
@@ -230,10 +253,13 @@ public final class DesktopAnnotationOverlay: NSPanel {
     public func updatePointerHover(atOverlayPoint overlayLocalPoint: CGPoint) {
         let receipt = canvasView.receipt
         receipt?.updateHover(overlayLocalPoint)
-        let hoveringDismiss = canvasView.dismissHitRectsInCanvas().contains {
+        let hoveringDismiss = canvasView.dismissHitRectsInCanvas(includeHandles: false).contains {
             $0.insetBy(dx: -2, dy: -2).contains(overlayLocalPoint)
         }
-        let desiredIgnore = !hoveringDismiss && receipt?.isTrackingDrag != true && receipt?.hitTest(overlayLocalPoint) == nil
+        let dragging = canvasView.handles.contains {
+            $0.isTrackingDrag || $0.bounds.contains($0.convert(overlayLocalPoint, from: canvasView))
+        }
+        let desiredIgnore = !hoveringDismiss && !dragging && receipt?.hitTest(overlayLocalPoint) == nil
         if ignoresMouseEvents != desiredIgnore {
             ignoresMouseEvents = desiredIgnore
         }
@@ -247,6 +273,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         let didChangeDisplay = previousDisplay != nil && previousDisplay != display
         if let prev = previousDisplay {
             syncActiveOrderIntoDisplaySnapshot(displayID: prev.id)
+            if didChangeDisplay { snapshotsByDisplayID[prev.id]?.pendingPlaybackIDs = canvasView.pendingPlaybackIDs }
         }
 
         self.attachedDisplay = display
@@ -330,7 +357,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         case let .clearAnnotations(targetId, _):
             if let targetId {
                 canvasView.removeAnnotation(id: targetId)
-                removeIDFromCurrentDisplaySnapshot(targetId)
+                removeIDFromSnapshot(targetId, displayID: display.id)
             } else {
                 onClearAll?()
                 canvasView.clearAll()
@@ -633,7 +660,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
             if !isRestoringDisplaySnapshot { state.textBackgrounds[resolvedID] = textBackground }
             applyLabel(id: resolvedID, point: points[0], text: ink.text!, style: nil, colorHex: colorHex,
                        emphasized: nil, backgroundHex: state.textBackgrounds[resolvedID], canvasId: ink.canvasId,
-                       size: lineWidth, in: display)
+                       size: lineWidth, inkText: state.preview == nil, in: display)
             return
 
         case .highlighter, .bg:
@@ -657,7 +684,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         canvasView.upsertVectorAnnotation(
             id: resolvedID,
             payload: payload,
-            immediateReveal: isRestoringDisplaySnapshot || state.preview != nil
+            immediateReveal: isRestoringDisplaySnapshot || state.preview != nil || reduceMotion()
         )
     }
 
@@ -767,7 +794,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         canvasView.upsertVectorAnnotation(
             id: resolvedID,
             payload: payload,
-            immediateReveal: isRestoringDisplaySnapshot
+            immediateReveal: isRestoringDisplaySnapshot || reduceMotion()
         )
         recordActionInDisplaySnapshot(displayID: display.id, id: resolvedID, action: .shape(action))
         return nil
@@ -802,7 +829,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         let requiredHeight = ceil(measuredBody.height) + pad * 2 + headerAllowance
         let platterHeight = max(max(76, rawLocalRect.height), requiredHeight)
 
-        let platterFrame = clampedOverlayFrame(
+        var platterFrame = clampedOverlayFrame(
             CGRect(
                 x: rawLocalRect.origin.x,
                 y: rawLocalRect.origin.y,
@@ -812,6 +839,9 @@ public final class DesktopAnnotationOverlay: NSPanel {
             canvasSize: canvasView.bounds.size
         )
 
+        if let offset = snapshotsByDisplayID[display.id]?.platterOffsets[resolvedID] {
+            platterFrame = clampedOverlayFrame(platterFrame.offsetBy(dx: offset.x, dy: offset.y), canvasSize: canvasView.bounds.size)
+        }
         let radius = (cornerRadius != nil && cornerRadius!.isFinite && cornerRadius! >= 0)
             ? CGFloat(cornerRadius!)
             : 18.0
@@ -853,6 +883,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         backgroundHex: String?,
         canvasId: String?,
         size: Double? = nil,
+        inkText: Bool = false,
         in display: DisplayGeometry
     ) {
         let resolvedID = id ?? nextAutoID(prefix: "label")
@@ -885,11 +916,14 @@ public final class DesktopAnnotationOverlay: NSPanel {
         )
         let clampedFrame = clampedOverlayFrame(rawFrame, canvasSize: canvasView.bounds.size)
 
+        let start = isRestoringDisplaySnapshot || reduceMotion() ? nil :
+            canvasView.playbackStart(afterInk: true) ?? (inkText ? CACurrentMediaTime() : nil)
         canvasView.upsertLabelAnnotation(
             id: resolvedID,
             frame: clampedFrame,
             attributedText: attributed,
             background: background,
+            playbackStart: start,
             padding: NSEdgeInsets(top: padY, left: padX, bottom: padY, right: padX)
         )
         recordActionInDisplaySnapshot(
@@ -920,6 +954,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         if !snapshot.orderedIDs.contains(id) {
             snapshot.orderedIDs.append(id)
         }
+        if action.kind != .platter { snapshot.platterOffsets[id] = nil }
         snapshot.actionsByID[id] = action
         snapshotsByDisplayID[displayID] = snapshot
     }
@@ -938,11 +973,12 @@ public final class DesktopAnnotationOverlay: NSPanel {
         }
     }
 
-    private func removeIDFromCurrentDisplaySnapshot(_ id: String) {
-        guard !isRestoringDisplaySnapshot, let displayID = attachedDisplay?.id else { return }
+    private func removeIDFromSnapshot(_ id: String, displayID: UInt32?) {
+        guard !isRestoringDisplaySnapshot, let displayID else { return }
         guard var snapshot = snapshotsByDisplayID[displayID] else { return }
         snapshot.orderedIDs.removeAll { $0 == id }
         snapshot.actionsByID.removeValue(forKey: id)
+        snapshot.platterOffsets[id] = nil
         if snapshot.orderedIDs.isEmpty {
             snapshotsByDisplayID.removeValue(forKey: displayID)
         } else {
@@ -960,6 +996,7 @@ public final class DesktopAnnotationOverlay: NSPanel {
         guard let snapshot = snapshotsByDisplayID[display.id], !snapshot.orderedIDs.isEmpty else {
             return
         }
+        snapshotsByDisplayID[display.id]?.pendingPlaybackIDs = []
         isRestoringDisplaySnapshot = true
         defer { isRestoringDisplaySnapshot = false }
 
@@ -1207,6 +1244,7 @@ private final class PlatterCardItem: NSObject {
     let titleField: NSTextField
     let bodyField: NSTextField
     let dismissButton: NSButton
+    let handle = TaskReceiptButton(frame: .zero)
     private let onDismiss: @MainActor (String) -> Void
 
     init(
@@ -1238,7 +1276,7 @@ private final class PlatterCardItem: NSObject {
         bodyField.cell?.isScrollable = false
         glass.contentView.addSubview(bodyField)
 
-        let dismissBtn = NSButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+        let dismissBtn = TaskReceiptButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
         dismissBtn.title = "×"
         dismissBtn.bezelStyle = .circular
         dismissBtn.isBordered = false
@@ -1257,7 +1295,13 @@ private final class PlatterCardItem: NSObject {
 
         dismissBtn.target = self
         dismissBtn.action = #selector(handleDismissClicked)
+        dismissBtn.setAccessibilityLabel("关闭讲解卡")
         glass.contentView.addSubview(dismissBtn)
+        handle.isBordered = false
+        handle.image = NSImage(systemSymbolName: "arrow.up.and.down.and.arrow.left.and.right", accessibilityDescription: "拖动讲解卡")
+        handle.setAccessibilityLabel("拖动讲解卡")
+        handle.contentTintColor = .white
+        glass.contentView.addSubview(handle)
 
         update(
             frame: frame,
@@ -1294,7 +1338,8 @@ private final class PlatterCardItem: NSObject {
         )
 
         let innerWidth = max(40, frame.width - pad * 2)
-        let titleWidth = max(40, innerWidth - dismissSize - 6)
+        handle.frame = dismissButton.frame.offsetBy(dx: -dismissSize - 6, dy: 0)
+        let titleWidth = max(40, innerWidth - 2 * (dismissSize + 6))
 
         if title.isEmpty {
             titleField.isHidden = true
@@ -1335,6 +1380,28 @@ private final class LabelPillItem {
     let glassView: NSView
     let textField: NSTextField
     let background: NSColor?
+    private(set) var playback: (start: CFTimeInterval, text: NSAttributedString, ends: [Int])?
+    static let duration: CFTimeInterval = 0.25
+
+    func queue(at start: CFTimeInterval, text: NSAttributedString) {
+        let string = text.string
+        let ends = string.indices.map { string.index(after: $0).utf16Offset(in: string) }
+        playback = (start, text, ends)
+        glassView.isHidden = true
+    }
+
+    func reveal(at now: CFTimeInterval) {
+        guard let playback, now >= playback.start else { return }
+        glassView.isHidden = false
+        let fraction = (now - playback.start) / Self.duration
+        let count = Int(fraction * Double(playback.ends.count))
+        if count >= playback.ends.count {
+            textField.attributedStringValue = playback.text
+            self.playback = nil
+        } else {
+            textField.attributedStringValue = playback.text.attributedSubstring(from: NSRange(location: 0, length: playback.ends[count]))
+        }
+    }
 
     init(
         frame: CGRect,
@@ -1380,6 +1447,8 @@ private final class LabelPillItem {
         } else {
             glassView.layer?.cornerRadius = min(18, frame.height * 0.5)
         }
+        playback = nil
+        glassView.isHidden = false
         textField.attributedStringValue = attributedText
         textField.frame = NSRect(
             x: padding.left,
@@ -1421,6 +1490,16 @@ private final class AnnotationOverlayCanvasView: NSView {
     var isEmpty: Bool {
         orderedIDs.isEmpty && selectionOutline.superlayer == nil && eraserCursor.animation(forKey: "erase") == nil
     }
+    var handles: [TaskReceiptButton] {
+        var result: [TaskReceiptButton] = []
+        if let receipt, !receipt.hitRects.isEmpty { result.append(receipt.handle) }
+        for id in orderedIDs {
+            if case let .platter(item) = entries[id] { result.append(item.handle) }
+        }
+        return result
+    }
+    var onInteractionChanged: ((CGPoint?) -> Void)?
+    var onPlatterMoved: ((String, CGPoint) -> Void)?
     var teachingFrames: [CGRect] {
         entries.values.compactMap {
             switch $0 {
@@ -1465,8 +1544,7 @@ private final class AnnotationOverlayCanvasView: NSView {
         }
     }
 
-    /// Click-through hit-testing: ONLY active dismiss controls (`"× Clear"` pill and per-platter `"×"` buttons)
-    /// accept mouse events; platter bodies, labels, and ink/shape drawings pass straight through.
+    /// Only drag handles and dismiss controls receive clicks. Card bodies and drawings pass through.
     override func hitTest(_ point: NSPoint) -> NSView? {
         let localPoint = superview != nil ? convert(point, from: superview) : point
         guard bounds.contains(localPoint) else { return nil }
@@ -1480,19 +1558,18 @@ private final class AnnotationOverlayCanvasView: NSView {
             return clearButton
         }
 
-        // Hit-test platter dismiss buttons in reverse order (topmost platter first)
+        // Hit-test the topmost platter first.
         for id in orderedIDs.reversed() {
             guard case let .platter(item) = entries[id] else { continue }
-            let pointInButton = item.dismissButton.convert(localPoint, from: self)
-            if item.dismissButton.bounds.contains(pointInButton) {
-                return item.dismissButton
+            for button in [item.dismissButton, item.handle] where button.bounds.contains(button.convert(localPoint, from: self)) {
+                return button
             }
         }
 
         return nil
     }
 
-    func dismissHitRectsInCanvas() -> [CGRect] {
+    func dismissHitRectsInCanvas(includeHandles: Bool = true) -> [CGRect] {
         guard !orderedIDs.isEmpty else { return [] }
         var rects: [CGRect] = []
 
@@ -1503,8 +1580,8 @@ private final class AnnotationOverlayCanvasView: NSView {
         for id in orderedIDs {
             guard case let .platter(item) = entries[id] else { continue }
             item.glassView.layoutSubtreeIfNeeded()
-            let rectInCanvas = convert(item.dismissButton.bounds, from: item.dismissButton)
-            rects.append(rectInCanvas)
+            rects.append(convert(item.dismissButton.bounds, from: item.dismissButton))
+            if includeHandles { rects.append(convert(item.handle.bounds, from: item.handle)) }
         }
         return rects
     }
@@ -1551,12 +1628,40 @@ private final class AnnotationOverlayCanvasView: NSView {
         onDismissRequested?(nil)
     }
 
+    var pendingPlaybackIDs: [String] {
+        let now = CACurrentMediaTime()
+        return orderedIDs.filter { id in
+            switch entries[id] {
+            case let .label(item): return item.playback != nil
+            case let .vector(_, start, progress): return progress == 0 && start > now
+            default: return false
+            }
+        }
+    }
+
+    // Keep streaming previews immediate. Only queued text separates consecutive pen strokes.
+    func playbackStart(afterInk: Bool) -> CFTimeInterval? {
+        let now = CACurrentMediaTime()
+        var start = now
+        for entry in entries.values {
+            switch entry {
+            case let .label(item):
+                if let playback = item.playback { start = max(start, playback.start + LabelPillItem.duration) }
+            case let .vector(payload, time, progress) where afterInk && progress < 1:
+                if case .ink = payload { start = max(start, time + payload.revealDuration) }
+            default: break
+            }
+        }
+        return start > now ? start : nil
+    }
+
     func upsertVectorAnnotation(
         id: String,
         payload: VectorAnnotationPayload,
         immediateReveal: Bool = false
     ) {
-        let now = CACurrentMediaTime()
+        var now = CACurrentMediaTime()
+        if case .ink = payload, !immediateReveal, let afterLabel = playbackStart(afterInk: false) { now = afterLabel }
         let initialProgress: CGFloat = immediateReveal ? 1.0 : 0.0
         if let existing = entries[id] {
             switch existing {
@@ -1622,6 +1727,17 @@ private final class AnnotationOverlayCanvasView: NSView {
         ) { [weak self] platterID in
             self?.onDismissRequested?(platterID)
         }
+        item.handle.onDrag = { [weak self, weak item] event in
+            guard let self, let item else { return }
+            let old = item.glassView.frame.origin
+            let point = item.handle.track(event, moving: item.glassView, within: self.bounds,
+                                          avoiding: [self.clearAllPillView?.frame, self.receipt?.card.frame].compactMap { $0 })
+            let origin = item.glassView.frame.origin
+            if origin != old {
+                self.onPlatterMoved?(id, CGPoint(x: origin.x - old.x, y: origin.y - old.y))
+            }
+            self.onInteractionChanged?(point)
+        }
         if let clearPill = clearAllPillView {
             addSubview(item.glassView, positioned: .below, relativeTo: clearPill)
         } else {
@@ -1637,13 +1753,19 @@ private final class AnnotationOverlayCanvasView: NSView {
         frame: CGRect,
         attributedText: NSAttributedString,
         background: NSColor?,
+        playbackStart: CFTimeInterval?,
         padding: NSEdgeInsets
     ) {
         if let existing = entries[id] {
             switch existing {
             case let .label(item):
                 if item.background == background {
+                    let start = item.playback?.start
                     item.update(frame: frame, attributedText: attributedText, padding: padding)
+                    if let playbackStart {
+                        item.queue(at: start ?? playbackStart, text: attributedText)
+                        ensureDisplayLinkRunningIfNeeded()
+                    }
                     relayoutClearPill()
                     return
                 }
@@ -1663,9 +1785,10 @@ private final class AnnotationOverlayCanvasView: NSView {
         } else {
             addSubview(item.glassView)
         }
+        if let playbackStart { item.queue(at: playbackStart, text: attributedText) }
         entries[id] = .label(item)
         relayoutClearPill()
-        stopDisplayLinkIfIdle()
+        ensureDisplayLinkRunningIfNeeded()
     }
 
     private let selectionOutline = CAShapeLayer()
@@ -1786,17 +1909,18 @@ private final class AnnotationOverlayCanvasView: NSView {
 
     // MARK: - CADisplayLink Stroke Reveal Animation
 
-    private var hasIncompleteVectorReveal: Bool {
+    private var hasIncompleteReveal: Bool {
         entries.values.contains { entry in
             if case let .vector(payload, _, progress) = entry {
                 return payload.pulses || progress < 1.0
             }
+            if case let .label(item) = entry { return item.playback != nil }
             return false
         }
     }
 
     private func ensureDisplayLinkRunningIfNeeded() {
-        guard window != nil, hasIncompleteVectorReveal else {
+        guard window != nil, hasIncompleteReveal else {
             stopDisplayLinkIfIdle()
             return
         }
@@ -1815,7 +1939,7 @@ private final class AnnotationOverlayCanvasView: NSView {
     }
 
     private func stopDisplayLinkIfIdle() {
-        if window == nil || !hasIncompleteVectorReveal {
+        if window == nil || !hasIncompleteReveal {
             stopDisplayLink()
         }
     }
@@ -1826,10 +1950,15 @@ private final class AnnotationOverlayCanvasView: NSView {
             return
         }
 
-        let now = CACurrentMediaTime()
+        let now = timestamp
         var stillAnimating = false
 
         for id in orderedIDs {
+            if case let .label(item) = entries[id] {
+                item.reveal(at: now)
+                if item.playback != nil { stillAnimating = true }
+                continue
+            }
             guard case let .vector(payload, startTime, currentProgress) = entries[id] else {
                 continue
             }
@@ -1863,9 +1992,8 @@ private final class AnnotationOverlayCanvasView: NSView {
         guard let cgContext = NSGraphicsContext.current?.cgContext else { return }
 
         for id in orderedIDs {
-            guard case let .vector(payload, _, rawProgress) = entries[id] else {
-                continue
-            }
+            guard case let .vector(payload, startTime, rawProgress) = entries[id],
+                  rawProgress > 0 || startTime <= CACurrentMediaTime() else { continue }
             // Guarantee even freshly inserted strokes before the first displayLink tick render a visible seed
             let progress = max(0.04, min(1.0, rawProgress))
 

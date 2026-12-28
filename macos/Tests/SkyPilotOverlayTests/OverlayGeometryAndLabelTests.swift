@@ -558,6 +558,117 @@ struct OverlayGeometryAndLabelTests {
     }
 
     @MainActor
+    @Test("moveExplanationCard captures just the handle, keeps the body transparent and leaves the task alone")
+    func moveExplanationCard() throws {
+        let overlay = DesktopAnnotationOverlay()
+        defer { overlay.close() }
+        let action = DesktopAction.platter(id: "step", rect: .init(x1: 200, y1: 200, x2: 500, y2: 460),
+                                           title: "下一步", body: "在这里输入")
+        overlay.apply(action, in: sampleDisplay)
+        let canvas = try #require(overlay.contentView)
+        let card = try #require(canvas.subviews.compactMap { $0 as? ProgressiveGlassView }.first { $0.frame.width > 180 })
+        let buttons = card.contentView.subviews.compactMap { $0 as? NSButton }
+        #expect(buttons.count == 2)
+        let handle = try #require(buttons.first { $0.accessibilityLabel() == "拖动讲解卡" })
+        let close = try #require(buttons.first { $0 !== handle })
+        let original = card.frame
+        func point(_ button: NSButton) -> CGPoint {
+            button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: canvas)
+        }
+        func hit(_ p: CGPoint) -> NSView? { canvas.hitTest(canvas.convert(p, to: canvas.superview)) }
+        #expect(hit(point(handle)) === handle)
+        #expect(hit(point(close)) === close)
+        let edge = handle.convert(CGPoint(x: -1, y: handle.bounds.midY), to: canvas)
+        #expect(hit(edge) == nil)
+        overlay.updatePointerHover(atOverlayPoint: edge)
+        #expect(overlay.ignoresMouseEvents)
+        let modified = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: canvas.convert(point(close), to: nil),
+            modifierFlags: .command, timestamp: 0, windowNumber: overlay.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 1))
+        close.mouseDown(with: modified)
+        #expect(overlay.activeAnnotationIDs == ["step"])
+        let start = canvas.convert(point(handle), to: nil)
+        func event(_ kind: NSEvent.EventType, _ dx: CGFloat) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: kind, location: CGPoint(x: start.x + dx, y: start.y),
+                                            modifierFlags: [], timestamp: 0, windowNumber: overlay.windowNumber,
+                                            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        handle.mouseDown(with: try event(.leftMouseDown, 0))
+        for dx in [2.5, 3.5] {
+            handle.mouseDragged(with: try event(.leftMouseDragged, dx))
+            #expect(card.frame == original)
+        }
+        overlay.updatePointerHover(atOverlayPoint: .zero)
+        #expect(!overlay.ignoresMouseEvents)
+        handle.mouseDragged(with: try event(.leftMouseDragged, 4))
+        #expect(card.frame == original.offsetBy(dx: 4, dy: 0))
+        handle.mouseDragged(with: try event(.leftMouseDragged, 160))
+        handle.mouseUp(with: try event(.leftMouseUp, 160))
+        let moved = original.offsetBy(dx: 160, dy: 0)
+        #expect(card.frame == moved)
+        #expect(overlay.dismissHitRectsInOverlay.contains(canvas.convert(handle.bounds, from: handle)))
+        let body = CGPoint(x: moved.midX, y: moved.midY)
+        #expect(hit(body) == nil)
+        overlay.updatePointerHover(atOverlayPoint: body)
+        #expect(overlay.ignoresMouseEvents)
+        overlay.apply(action, in: sampleDisplay)
+        #expect(card.frame == moved)
+        handle.mouseDown(with: try event(.leftMouseDown, 160))
+        handle.cancelOperation(nil)
+        handle.mouseDragged(with: try event(.leftMouseDragged, 240))
+        #expect(card.frame == moved)
+        overlay.updatePointerHover(atOverlayPoint: body)
+        #expect(overlay.ignoresMouseEvents)
+        overlay.attachToDisplay(secondaryDisplay)
+        overlay.attachToDisplay(sampleDisplay)
+        let restored = try #require(canvas.subviews.compactMap { $0 as? ProgressiveGlassView }.first { $0.frame.width > 180 })
+        #expect(restored.frame == moved)
+        let dismiss = try #require(restored.contentView.subviews.compactMap { $0 as? NSButton }.first { $0.title == "×" })
+        dismiss.performClick(nil)
+        #expect(overlay.activeAnnotationIDs.isEmpty)
+        #expect(overlay.dismissHitRectsInOverlay.isEmpty)
+    }
+
+    @MainActor
+    @Test("A platter initially clamped at the edge keeps the drag relative to its visible position")
+    func clampedPlatterOffset() throws {
+        let overlay = DesktopAnnotationOverlay()
+        defer { overlay.close() }
+        let action = DesktopAction.platter(id: "tip", rect: .init(x1: 950, y1: 960, x2: 990, y2: 995), title: "操作", body: "说明")
+        overlay.apply(action, in: sampleDisplay)
+        let card = try #require(overlay.contentView?.subviews.compactMap { $0 as? ProgressiveGlassView }.first { $0.frame.width >= 180 })
+        let handle = try #require(card.contentView.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "拖动讲解卡" })
+        let start = handle.convert(CGPoint(x: 11, y: 11), to: nil)
+        let target = card.frame.offsetBy(dx: -80, dy: -80)
+        func event(_ kind: NSEvent.EventType, _ delta: CGFloat) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: kind, location: CGPoint(x: start.x - delta, y: start.y + delta),
+                                            modifierFlags: [], timestamp: 0, windowNumber: overlay.windowNumber,
+                                            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        handle.mouseDown(with: try event(.leftMouseDown, 0))
+        handle.mouseDragged(with: try event(.leftMouseDragged, 80))
+        handle.mouseUp(with: try event(.leftMouseUp, 80))
+        #expect(card.frame == target)
+        overlay.apply(action, in: sampleDisplay)
+        #expect(card.frame == target)
+    }
+
+    @MainActor
+    @Test("A receipt stays readable while an accessibility control has focus")
+    func focusedReceiptLifetime() async throws {
+        let overlay = DesktopAnnotationOverlay()
+        defer { overlay.close() }
+        overlay.attachToDisplay(sampleDisplay)
+        overlay.showTaskReceipt(.init(kind: .info, text: "已选中"), anchor: CGRect(x: 200, y: 180, width: 120, height: 30))
+        let receipt = try #require(overlay.contentView?.subviews.compactMap { $0 as? TaskReceiptView }.first)
+        receipt.closeButton.setAccessibilityFocused(true)
+        try await Task.sleep(for: .seconds(3.1))
+        #expect(overlay.taskReceiptAnchor != nil)
+        #expect(!receipt.hitRects.isEmpty)
+        receipt.closeButton.setAccessibilityFocused(false)
+    }
+
+    @MainActor
     @Test("Switching displays restores the original circle without restoring its receipt")
     func receiptIsNeverRestoredFromDisplaySnapshot() throws {
         let overlay = DesktopAnnotationOverlay()
