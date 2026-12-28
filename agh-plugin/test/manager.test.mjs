@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { once } from 'node:events'
+import { on, once } from 'node:events'
 import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -463,6 +463,98 @@ test('the bundled gateway accepts reconnects only for the live native instance a
   assert.deepEqual(await disable(), { state: 'settled' })
   await assert.rejects(connect(token), { code: 'ECONNREFUSED' })
   assert.deepEqual(readdirSync(stateDirectory), ['tasks.sqlite'])
+})
+
+test('the bundled gateway rechecks an interrupted click after relaunch before continuing the list', { timeout: 10000 }, async t => {
+  const file = join(directory(t), 'gateway.mjs')
+  await bundle('src/manager.mjs', file)
+  const { createPlugin } = await import(file)
+  let live, turns = 0
+  const models = { snapshot: () => ({
+    liveFactory: () => ({
+      async connect({ callbacks }) {
+        live = callbacks
+        live.onReady()
+      },
+      isOpen: () => true, sendVideoFrame() {}, sendToolResponse() {}, close() {},
+    }),
+    cuaFactory: () => ({
+      async nextTurn() {
+        const point = [{ x: 100, y: 200 }, { x: 400, y: 300 }][turns++]
+        return { interactionId: String(turns), calls: [{ id: 'hit', name: 'click', args: { ...point, done: true } }] }
+      },
+    }),
+  }) }
+  const { call, natives } = await fixture(t, { createGatewayServer: undefined, models }, createPlugin)
+  async function launch(x) {
+    await call('launch')
+    const { endpoint, token } = natives.at(-1).params
+    const socket = new WebSocket(endpoint, { headers: { Authorization: 'Bearer ' + token } })
+    const messages = on(socket, 'message', { close: ['close'], signal: t.signal })
+    await once(socket, 'open')
+    const send = message => socket.send(JSON.stringify(message))
+    async function next(type, phase) {
+      while (true) {
+        const { value: [raw] } = await messages.next()
+        const message = JSON.parse(raw)
+        assert.notEqual(message.type, 'session.error')
+        if (message.type === 'command.dispatch' && message.op !== 'ready') continue
+        if (message.type === 'command.dispatch') assert.equal(type, message.type)
+        if (message.type === type && (!phase || message.task?.phase === phase)) return message
+      }
+    }
+    send({ type: 'session.start', sessionId: 'list', singleWindow: false,
+      display: { id: 1, widthPoints: 1440, heightPoints: 900, scaleFactor: 2 } })
+    const ready = await next('session.ready')
+    assert.ok(ready.features?.includes('task-control'))
+    const frame = frameId => send({ type: 'media.frame', frameId, captureNtpMs: 1000 + frameId * 100,
+      displayGeneration: 1, widthPx: 1440, heightPx: 900, jpegBase64: 'list' + frameId, frontmostBundleId: 'test.list' })
+    frame(1)
+    socket.ping()
+    await once(socket, 'pong')
+    async function inspect(count, frameId) {
+      const command = await next('command.dispatch')
+      assert.equal(command.action.kind, 'inspect')
+      const axSnapshot = 'TREE:\nAXWindow "list"\n' + ['one', 'two'].map((name, i) =>
+        '  AXCheckBox "' + name + '" value="' + Number(i < count) + '" @(' + x + ',' + (200 + i * 100) + ')').join('\n')
+      send({ type: 'command.result', commandId: command.commandId, status: 'ok', axSnapshot,
+        axControls: { frameId, activeDisplayId: 1, displayGeneration: 1, bundleId: 'test.list', lineageId: 'window' + x, controls: [] } })
+      return command.action
+    }
+    return { send, next, frame, inspect }
+  }
+  const first = await launch(100)
+  const goal = '勾选前两项'
+  live.onTranscript({ role: 'user', text: goal, final: true })
+  live.onToolCall([{ id: 'do', name: 'run_desktop_automation', args: { goal } }])
+  await first.inspect(0, 1)
+  const hit = await first.next('command.dispatch')
+  assert.equal(hit.action.kind, 'click')
+  assert.deepEqual(hit.action.point, { x: 100, y: 200 })
+  first.send({ type: 'input.nack', scope: 'click', revision: 1, latestValidFrameId: 2, observedAtNtpMs: 1150 })
+  first.send({ type: 'command.result', commandId: hit.commandId, status: 'ok', actionCompletedAtNtpMs: 1140 })
+  const interrupted = await first.next('session.status', 'paused')
+  assert.equal(interrupted.task.reason, 'takeover')
+  await call('stop')
+  const second = await launch(400)
+  const { task } = await second.next('session.status', 'paused')
+  assert.equal(task.taskId, interrupted.task.taskId)
+  assert.equal(task.reason, 'uncertain')
+  assert.equal(task.verified, 0)
+  assert.equal(turns, 1)
+  second.send({ type: 'task.control', action: 'resume', taskId: task.taskId, runId: task.runId })
+  assert.equal((await second.inspect(1, 1)).localOnly, true)
+  assert.equal((await second.next('session.status', 'thinking')).task.verified, 1)
+  const next = await second.next('command.dispatch')
+  assert.equal(next.action.kind, 'click')
+  assert.deepEqual(next.action.point, { x: 400, y: 300 })
+  second.send({ type: 'command.result', commandId: next.commandId, status: 'ok', actionCompletedAtNtpMs: 1150 })
+  second.frame(2)
+  await second.inspect(2, 2)
+  const done = await second.next('session.status', 'done')
+  assert.equal(done.task.taskId, task.taskId)
+  assert.equal(done.task.verified, 2)
+  assert.equal(turns, 2)
 })
 
 test('revocation during model lookup prevents gateway creation', async t => {
