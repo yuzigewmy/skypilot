@@ -1538,6 +1538,7 @@ package struct DocumentInspection: Sendable {
             } else if let actual = read(CFRange(location: start, length: length)) {
                 func normalized(_ text: String) -> String {
                     text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                        .replacingOccurrences(of: "\u{2028}", with: "\n")
                 }
                 let expected = normalized(write.text)
                 let added = normalized(actual)

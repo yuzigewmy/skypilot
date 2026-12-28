@@ -56,6 +56,8 @@ struct DocumentInspectionTests {
                 }.observation
         }
         #expect(inspect("🌲\n−2").writeMatch == "full")
+        #expect(inspect("🌲\u{2028}−2").writeMatch == "full")
+        #expect(inspect("🌲\u{2028}").prefixLength == 4)
         #expect(inspect("🌲\n−2", ref: "other").writeMatch == nil)
         #expect(inspect("🌲\n+2").writeMatch == "mismatch")
         #expect(inspect("🌲\n").writeMatch == "prefix")

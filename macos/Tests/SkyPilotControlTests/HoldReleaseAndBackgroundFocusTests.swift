@@ -531,7 +531,9 @@ struct HoldReleaseAndBackgroundFocusTests {
         #expect(prepared.withLock { $0 })
         #expect(recorder.deliveries.count == 12)
         #expect(recorder.deliveries.allSatisfy { $0.pid == 72 })
-        #expect(recorder.deliveries.filter { $0.type == .keyDown }.map(\.code).suffix(4) == [48, 36, 255, 36])
+        let codes = recorder.deliveries.filter { $0.type == .keyDown }.map(\.code)
+        #expect(codes.suffix(4) == [48, 255, 255, 36])
+        #expect(codes.filter { $0 == 36 }.count == 1)
         #expect(monitor.recordKeyDownEvent(userData: 0, keyCode: 0))
     }
 

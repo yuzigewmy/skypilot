@@ -110,7 +110,7 @@ public final class CGEventPostingBackend: EventPostingBackend, Sendable {
         }()
     }
 
-    private static let maxUTF16ChunkSize = 20
+    fileprivate static let maxUTF16ChunkSize = 20
 
     private let sourceLock = OSAllocatedUnfairLock(initialState: EventSourceState())
     private let cursorLocationProvider: @Sendable () -> CGPoint?
@@ -933,6 +933,7 @@ public struct BackgroundAX: Sendable {
 
     var control: @Sendable (pid_t, CGPoint) throws -> Control? = { _, _ in nil }
     var field: @Sendable (pid_t, CGPoint) throws -> Field? = { _, _ in nil }
+    var insertBreaks: (@MainActor @Sendable (AXUIElement, String) throws -> Bool)?
 
     private static func actions(_ element: AXUIElement) -> [String] {
         var names: CFArray?
@@ -1013,6 +1014,14 @@ public struct BackgroundAX: Sendable {
         }, confirm: actions(element).contains(kAXConfirmAction) ? {
             AXUIElementPerformAction(element, kAXConfirmAction as CFString)
         } : nil, elementID: Int(CFHash(element)))
+    }, insertBreaks: { field, text in
+        let selected = kAXSelectedTextAttribute as CFString
+        var writable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(field, selected, &writable) == .success, writable.boolValue else { return false }
+        guard AXUIElementSetAttributeValue(field, selected, text as CFString) == .success else {
+            throw DesktopActionExecutorError.targetWindowUnavailable
+        }
+        return true
     })
 }
 
@@ -1023,7 +1032,7 @@ public final class LiveTypingTarget {
     let point: CGPoint?
     let background: Bool
     let generation: UInt64
-    private let field: AXUIElement
+    fileprivate let field: AXUIElement
     private var didFocus = false
 
     init(
@@ -1994,14 +2003,27 @@ public actor DesktopActionExecutor {
             typingSnapshot = baseSnapshot
         }
 
-        for character in text {
+        func lineBreak(_ character: Character?) -> Bool {
+            character == "\n" || character == "\r" || character == "\r\n"
+        }
+        var remaining = text[...]
+        while let character = remaining.first {
             try ensureActive(generation: generation)
             try await requireForeground()
+            let start = remaining.startIndex
+            remaining.removeFirst()
             let key: (keyCode: CGKeyCode, flags: CGEventFlags, unicodeText: String?)
-            if character == "\n" || character == "\r" || character == "\r\n" {
-                key = (KeyCodeMapper.returnKeyCode, [], nil)
-            } else if character == "\t" {
+            if character == "\t" {
                 key = (KeyCodeMapper.tabKeyCode, [], nil)
+            } else if lineBreak(character) || lineBreak(remaining.first) {
+                // AppKit interprets even an unmapped key starting with LF as insertNewline:.
+                // Keep breaks with the preceding text. A new stream suffix can start at a break.
+                var literal = lineBreak(character) ? "\u{2028}" : String(character)
+                while lineBreak(remaining.first), literal.utf16.count < CGEventPostingBackend.maxUTF16ChunkSize {
+                    literal += "\n"
+                    remaining.removeFirst()
+                }
+                key = (DesktopTextLayout.unmappedUnicodeKeyCode, .maskNonCoalesced, literal)
             } else {
                 key = DesktopTextLayout.resolveTypingEvent(for: character, snapshot: typingSnapshot)
             }
@@ -2013,13 +2035,28 @@ public actor DesktopActionExecutor {
                 }
                 keyPID = foregroundPID
             }
-            if let didType {
-                if let liveTarget {
-                    try await liveTarget.validateField(windowTargetResolver)
+            if let liveTarget {
+                try await liveTarget.validateField(windowTargetResolver)
+            }
+            let burst = text[start..<remaining.startIndex]
+            if start == text.startIndex, lineBreak(character), let insert = backgroundAX?.insertBreaks, let pid = keyPID {
+                let inserted = try await MainActor.run {
+                    guard let field = liveTarget?.field ?? windowTargetResolver.focusedField(pid) else { return false }
+                    if let expected = Self.requiredDocument?.fieldID ?? Self.keyboardFocus?.fieldID,
+                       Int(bitPattern: CFHash(field)) != expected { throw DesktopActionExecutorError.targetOccluded }
+                    try ensureActive(generation: generation)
+                    return try insert(field, String(repeating: "\n", count: burst.count))
                 }
+                if inserted {
+                    if let didType { burst.forEach(didType) }
+                    try ensureActive(generation: generation)
+                    continue
+                }
+            }
+            if let didType {
                 try pressKey(
                     keyCode: key.keyCode, flags: key.flags, unicodeText: key.unicodeText,
-                    generation: generation, targetPID: keyPID, onPosted: { didType(character) }
+                    generation: generation, targetPID: keyPID, onPosted: { burst.forEach(didType) }
                 )
                 do {
                     defer { releaseKey(keyCode: key.keyCode, flags: key.flags) }
@@ -2293,14 +2330,14 @@ public actor DesktopActionExecutor {
         }
     }
 
-    private func isStillActive(generation: UInt64) -> Bool {
+    nonisolated private func isStillActive(generation: UInt64) -> Bool {
         if Task.isCancelled {
             return false
         }
         return syncHeldState.withLock { $0.interruptionGeneration == generation }
     }
 
-    private func ensureActive(generation: UInt64) throws {
+    nonisolated private func ensureActive(generation: UInt64) throws {
         guard isStillActive(generation: generation) else {
             throw DesktopActionExecutorError.cancelledByInterruption
         }

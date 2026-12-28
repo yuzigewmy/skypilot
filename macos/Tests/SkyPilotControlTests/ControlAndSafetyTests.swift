@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -685,6 +686,110 @@ struct ControlAndSafetyTests {
         ] {
             #expect(SafetyGuard.evaluate(action: .type(text: text), context: context) == .allow)
         }
+    }
+
+    @Test("Draft newlines insert text without a physical Return, including with a Chinese IME",
+          arguments: ["\n", "\r", "\r\n"], [false, true])
+    func multilineDraft(_ newline: String, _ ime: Bool) async throws {
+        for submit in [false, true] {
+            let backend = MockEventPostingBackend()
+            let executor = DesktopActionExecutor(
+                backend: backend, periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+                windowTargetResolver: WindowTargetResolver(foregroundPID: { 71 }),
+                sleepBetweenFrames: false, isInputMethodActiveProvider: { ime }
+            )
+            let text = "一🚀" + newline + "第二行"
+            try await executor.execute(.type(text: text, pressEnter: submit), in: sampleDisplay) { _, _, _ in }
+            var field = "", sent: [String] = []
+            for event in backend.recordedEvents {
+                guard case let .key(code, true, _, literal) = event.payload else { continue }
+                if code == KeyCodeMapper.returnKeyCode {
+                    sent.append(field)
+                    field = ""
+                } else if let literal {
+                    field += literal
+                }
+            }
+            #expect(sent == (submit ? ["一🚀\n第二行"] : []))
+            #expect(field == (submit ? "" : "一🚀\n第二行"))
+        }
+    }
+
+    @Test("AppKit inserts the streamed suffix into the selection without invoking a submit command",
+          arguments: [true, false])
+    @MainActor
+    func multilineDraftInAppKit(_ writable: Bool) async throws {
+        final class Editor: NSTextView {
+            var commands: [String] = []
+            override func doCommand(by selector: Selector) { commands.append(NSStringFromSelector(selector)) }
+        }
+        let editor = Editor(frame: NSRect(x: 0, y: 0, width: 300, height: 180))
+        editor.string = "甲原选区乙"
+        editor.setSelectedRange(NSRange(location: 1, length: 3))
+        let events = OSAllocatedUnfairLock(initialState: [Data]())
+        let sent = OSAllocatedUnfairLock(initialState: "")
+        let executor = DesktopActionExecutor(
+            backend: CGEventPostingBackend(
+                eventSink: { _ in Issue.record("Unexpected global input") },
+                targetedEventSink: { event, pid in
+                    #expect(pid == 71)
+                    if event.type == .keyDown, let data = event.data as Data? { events.withLock { $0.append(data) } }
+                }
+            ),
+            periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            windowTargetResolver: WindowTargetResolver(
+                foregroundPID: { 71 }, focusedField: { _ in AXUIElementCreateApplication(71) }
+            ),
+            sleepBetweenFrames: false, isInputMethodActiveProvider: { true },
+            backgroundAX: BackgroundAX(insertBreaks: { _, breaks in
+                guard writable else { return false }
+                editor.insertText(breaks, replacementRange: editor.selectedRange())
+                return true
+            })
+        )
+        let target = try executor.prepareLiveTyping(at: nil, in: sampleDisplay)
+        let suffix = "\r\n第🚀\n二行" + String(repeating: "甲", count: 20) + "\r尾"
+        try await executor.executeLiveTyping(suffix, point: nil, target: target, in: sampleDisplay,
+            didType: { c in sent.withLock { $0.append(c) } }) { _, _, _ in }
+        for data in events.withLock({ $0 }) {
+            let key = try #require(CGEvent(withDataAllocator: nil, data: data as CFData))
+            editor.interpretKeyEvents([try #require(NSEvent(cgEvent: key))])
+        }
+        #expect(editor.commands.isEmpty)
+        #expect(editor.string == "甲" + (writable ? "\n" : "\u{2028}") + "第🚀\n二行" + String(repeating: "甲", count: 20) + "\n尾乙")
+        #expect(sent.withLock { $0 } == suffix)
+    }
+
+    @Test("A live break stays with the validated editor and honors a concurrent stop", arguments: [false, true])
+    @MainActor
+    func multilineDraftFocusChange(_ stop: Bool) async throws {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let backend = MockEventPostingBackend()
+        let executor = DesktopActionExecutor(
+            backend: backend, periodSubstitutionGuard: PeriodSubstitutionGuard(store: InMemoryDefaultsStore()),
+            windowTargetResolver: WindowTargetResolver(foregroundPID: { 71 }, focusedField: { _ in
+                let count = reads.withLock { value in value += 1; return value }
+                return AXUIElementCreateApplication(count <= 2 ? 71 : 72)
+            }),
+            sleepBetweenFrames: false, backgroundAX: BackgroundAX(insertBreaks: { field, _ in
+                #expect(CFEqual(field, AXUIElementCreateApplication(71)))
+                return true
+            })
+        )
+        let target = try executor.prepareLiveTyping(at: nil, in: sampleDisplay)
+        let sent = OSAllocatedUnfairLock(initialState: "")
+        do {
+            try await executor.executeLiveTyping("\n", point: nil, target: target, in: sampleDisplay,
+                didType: { c in
+                    sent.withLock { $0.append(c) }
+                    if stop { executor.emergencyReleaseAllHeldInputs() }
+                }) { _, _, _ in }
+            #expect(!stop)
+        } catch DesktopActionExecutorError.cancelledByInterruption {
+            #expect(stop)
+        }
+        #expect(sent.withLock { $0 } == "\n")
+        #expect(backend.recordedEvents.isEmpty)
     }
 
     @Test("Newlines require confirmation in foreground and background script and chat apps")
