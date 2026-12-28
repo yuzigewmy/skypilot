@@ -228,6 +228,71 @@ struct PermissionGuideAndFlightTests {
         await coordinator.shutdown()
     }
 
+    @Test("flightAndFocus lands on the current application tile away from the center of the Dock")
+    func flightAndFocus() throws {
+        let screen = CGRect(x: -1440, y: 200, width: 1440, height: 900)
+        let visible = CGRect(x: -1440, y: 260, width: 1440, height: 816)
+        let launcher = CGRect(x: -980, y: 992, width: 556, height: 68)
+        let icon = CGPoint(x: -1032, y: 231)
+        let app = URL(fileURLWithPath: "/Applications/SkyPilot.app")
+        var origin = CGPoint(x: -1053, y: 648), size = CGSize(width: 42, height: 42)
+        let role = kAXApplicationDockItemSubrole as NSString
+        let position = try #require(AXValueCreate(.cgPoint, &origin))
+        let dimensions = try #require(AXValueCreate(.cgSize, &size))
+        let values = [role, app as NSURL, position, dimensions] as CFArray
+        let tile = try #require(DockIcon.tile(values as [AnyObject]))
+        #expect(DockIcon.tile([kAXMinimizedWindowDockItemSubrole as NSString, app as NSURL, position, dimensions]) == nil)
+        #expect(DockIcon.tile([role, app as NSURL, NSNull(), dimensions]) == nil)
+        let path = FlightPath(launcher: launcher, screen: screen, visible: visible) {
+            DockIcon.center(for: app, primaryHeight: 900, trusted: true) {
+                [(URL(fileURLWithPath: "/Other/SkyPilot.app"), CGRect(x: -800, y: 648, width: 42, height: 42)),
+                 tile]
+            }
+        }
+        #expect(path.frame(at: 0).midX == icon.x)
+        #expect(path.frame(at: 0).midY == icon.y)
+        #expect(path.frame(at: 1) == launcher)
+    }
+
+    @Test("flightAndFocus keeps the existing edge fallback for hidden, inaccessible or ambiguous tiles")
+    func flightAndFocusFallback() {
+        let screen = CGRect(x: 0, y: -900, width: 1440, height: 900)
+        let launcher = CGRect(x: 360, y: -200, width: 556, height: 68)
+        let app = URL(fileURLWithPath: "/Applications/SkyPilot.app")
+        for edge in ["left", "right", "bottom", "hidden"] {
+            let side = edge == "left" || edge == "right"
+            let visible = CGRect(x: edge == "left" ? 60 : 0, y: edge == "bottom" ? -840 : -900,
+                                 width: side ? 1380 : 1440, height: edge == "bottom" ? 816 : 876)
+            let fallback = FlightPath(launcher: launcher, screen: screen, visible: visible)
+            let point = CGPoint(x: side ? (edge == "left" ? 30 : 1410) : 1100, y: side ? -584 : -870)
+            let tile = CGRect(x: point.x - 21, y: 900 - point.y - 21, width: 42, height: 42)
+            for mode in ["exact", "denied", "absent", "duplicate", "other screen", "same name", "outside dock"] {
+                var requests = 0
+                let path = FlightPath(launcher: launcher, screen: screen, visible: visible) {
+                    DockIcon.center(for: app, primaryHeight: 900, trusted: mode != "denied") {
+                        requests += 1
+                        switch mode {
+                        case "absent": return []
+                        case "duplicate": return [(app, tile), (app, tile.offsetBy(dx: 3, dy: 3))]
+                        case "other screen": return [(app, tile.offsetBy(dx: -1440, dy: 0))]
+                        case "same name": return [(URL(fileURLWithPath: "/Other/SkyPilot.app"), tile)]
+                        case "outside dock": return [(app, CGRect(x: 200, y: 1200, width: 42, height: 42))]
+                        default: return [(app, tile)]
+                        }
+                    }
+                }
+                #expect(requests == (mode == "denied" || edge == "hidden" ? 0 : 1))
+                let origin = path.frame(at: 0)
+                if mode == "exact" && edge != "hidden" {
+                    #expect(CGPoint(x: origin.midX, y: origin.midY) == point)
+                } else {
+                    #expect(origin == fallback.frame(at: 0))
+                }
+                #expect(path.frame(at: 1) == launcher)
+            }
+        }
+    }
+
     @Test("A critically damped flight reverses in place, without escaping the trajectory panel")
     func flightGeometry() {
         let screen = CGRect(x: -1440, y: 200, width: 1440, height: 900)
@@ -408,6 +473,33 @@ struct HelperPackagingTests {
 @Suite("Hotkey ownership")
 @MainActor
 struct HotKeyOwnershipTests {
+    @Test("flightAndFocus hides immediately with reduced motion and releases both companion shortcuts on exit")
+    func flightAndFocusReducedMotion() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.reduceMotion = { true }
+        panel.promptText = "保留草稿"
+        panel.setFrameOrigin(CGPoint(x: -12000, y: -12000))
+        panel.showLauncher(focusPrompt: false, reposition: false)
+        let controller = ComposerFlightController(launcher: panel)
+        let monitor = GlobalHotKeyMonitor(register: { _, _ in {} })
+        var stops = 0
+        monitor.start(onToggleLauncher: { controller.toggle() }, onEmergencyStop: { stops += 1 }, helperOwnsToggle: true)
+        let connection = ShortcutConnection(hotKeys: monitor, notifications: NotificationCenter())
+        connection.updateCompanionToggle([SkyPilotMain.companionBundleID])
+        let signature = GlobalHotKeyMonitor.hotKeySignature
+        #expect(panel.isVisible && !panel.isKeyWindow)
+        #expect(monitor.dispatchHotKey(signature: signature, id: 1))
+        #expect(!panel.isVisible && !controller.overlay.isVisible)
+        #expect(panel.alphaValue == 1 && !panel.ignoresMouseEvents)
+        #expect(monitor.dispatchHotKey(signature: signature, id: 2))
+        #expect(stops == 1 && panel.promptText == "保留草稿")
+        connection.stop()
+        #expect(!monitor.dispatchHotKey(signature: signature, id: 1))
+        #expect(!monitor.dispatchHotKey(signature: signature, id: 2))
+        #expect(!panel.isVisible && stops == 1)
+    }
+
     @Test("A standalone launch racing the companion release recovers Option+Space without disturbing emergency stop")
     func delayedCompanionRelease() {
         let notifications = NotificationCenter()

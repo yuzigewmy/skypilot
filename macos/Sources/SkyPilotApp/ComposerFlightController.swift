@@ -1,20 +1,76 @@
 import AppKit
 import Metal
 import QuartzCore
+import SkyPilotOverlay
+
+enum DockIcon {
+    static func tile(_ values: [AnyObject]) -> (URL, CGRect)? {
+        var origin = CGPoint.zero, size = CGSize.zero
+        guard values[0] as? String == kAXApplicationDockItemSubrole, let url = values[1] as? URL,
+              CFGetTypeID(values[2]) == AXValueGetTypeID(), CFGetTypeID(values[3]) == AXValueGetTypeID(),
+              AXValueGetValue(unsafeDowncast(values[2], to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(values[3], to: AXValue.self), .cgSize, &size) else { return nil }
+        return (url, CGRect(origin: origin, size: size))
+    }
+
+    static func center(for app: URL, primaryHeight: CGFloat, trusted: Bool,
+                       items: () -> [(url: URL, frame: CGRect)]) -> CGPoint? {
+        guard trusted else { return nil }
+        let path = app.standardizedFileURL.path
+        let matches = items().filter { $0.url.isFileURL && $0.url.standardizedFileURL.path == path }
+        guard matches.count == 1, let frame = matches.first?.frame, !frame.isEmpty else { return nil }
+        return OverlayCoordinateSpace.cgPointToAppKitGlobal(CGPoint(x: frame.midX, y: frame.midY),
+                                                            primaryScreenHeight: primaryHeight)
+    }
+
+    @MainActor
+    static func current() -> CGPoint? {
+        guard let app = NSRunningApplication.current.bundleURL, app.pathExtension == "app" else { return nil }
+        return center(for: app, primaryHeight: CGDisplayBounds(CGMainDisplayID()).height, trusted: AXIsProcessTrusted()) {
+            guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return [] }
+            // Share a single frame across the optional Dock queries on the hotkey path.
+            let deadline = CACurrentMediaTime() + 1.0 / 60
+            func canRead(_ element: AXUIElement) -> Bool {
+                let remaining = deadline - CACurrentMediaTime()
+                guard remaining > 0 else { return false }
+                AXUIElementSetMessagingTimeout(element, Float(remaining))
+                return true
+            }
+            func children(_ parent: AXUIElement, _ key: String) -> [AXUIElement] {
+                guard canRead(parent) else { return [] }
+                var value: CFTypeRef?
+                AXUIElementCopyAttributeValue(parent, key as CFString, &value)
+                return value as? [AXUIElement] ?? []
+            }
+            let lists = children(AXUIElementCreateApplication(dock.processIdentifier), kAXChildrenAttribute)
+            let attributes = [kAXSubroleAttribute, kAXURLAttribute, kAXPositionAttribute, kAXSizeAttribute] as CFArray
+            var tiles: [(URL, CGRect)] = []
+            for item in lists.flatMap({ children($0, kAXVisibleChildrenAttribute) }) {
+                var result: CFArray?
+                guard canRead(item), AXUIElementCopyMultipleAttributeValues(item, attributes, [], &result) == .success,
+                      let values = result as? [AnyObject] else { return [] }
+                if let match = tile(values) { tiles.append(match) }
+            }
+            return tiles
+        }
+    }
+}
 
 struct FlightPath {
     private let dock: CGRect
     private let launcher: CGRect
     var bounds: CGRect { dock.union(launcher).insetBy(dx: -2, dy: -2).integral }
 
-    init(launcher: CGRect, screen: CGRect, visible: CGRect) {
+    init(launcher: CGRect, screen: CGRect, visible: CGRect, dockIcon: () -> CGPoint? = { nil }) {
         self.launcher = launcher
-        // The menu-bar app has no Dock tile. Use the center of the reserved Dock edge.
         let left = visible.minX - screen.minX
         let right = screen.maxX - visible.maxX
         let bottom = visible.minY - screen.minY
         let anchor: CGPoint
-        if max(left, right) > bottom {
+        if max(left, right, bottom) > 0, let icon = dockIcon(), screen.contains(icon),
+           icon.x < visible.minX || icon.x > visible.maxX || icon.y < visible.minY {
+            anchor = icon
+        } else if max(left, right) > bottom {
             anchor = CGPoint(x: left > right ? screen.minX + left / 2 : screen.maxX - right / 2, y: visible.midY)
         } else {
             anchor = CGPoint(x: visible.midX, y: screen.minY + max(16, bottom / 2))
@@ -240,7 +296,8 @@ final class ComposerFlightController: NSObject {
                 launcher.positionAtTopCenter()
             }
             if let screen = launcher.screen ?? NSScreen.main, let image = renderer?.snapshot(launcher) {
-                let path = FlightPath(launcher: launcher.frame, screen: screen.frame, visible: screen.visibleFrame)
+                let path = FlightPath(launcher: launcher.frame, screen: screen.frame, visible: screen.visibleFrame,
+                                      dockIcon: DockIcon.current)
                 overlay.prepare(path: path, device: image.device, scale: screen.backingScaleFactor)
                 flight = Flight(path: path, image: image, motion: FlightSpring(show: show), lastTime: CACurrentMediaTime())
                 launcher.alphaValue = 0
