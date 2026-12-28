@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { DesktopTaskProgress } from "../src/cua-runner.js";
 import { identifyChecklist, projectCheckpoint, decideResume } from "../src/task-checkpoint.js";
 import { createDocumentWork } from "../src/document-work.js";
-import { TaskCheckpointStore } from "../src/task-store.js";
+import { TaskCheckpointStore, executeManageTaskToolCall, executeVfsMemoryToolCall } from "../src/task-store.js";
 
 describe("task checkpoints", () => {
   let dir: string;
@@ -103,6 +103,66 @@ describe("task checkpoints", () => {
     const saved = projectCheckpoint(task, "other");
     expect(saved.verified).toEqual([]);
     expect(saved.goal).toMatchObject({ total: 2, scope: "reselect" });
+  });
+
+  it("queues a dependent without activating it, changing the current run or adding its history", () => {
+    store = new TaskCheckpointStore({ dbPath });
+    const first = store.startTask(projectCheckpoint({ goal: "整理一批文件" }, "organize"));
+    const history = store.listHistoryEntries();
+    const generation = store.getGeneration();
+    const work = { ...projectCheckpoint({ goal: "导出表格" }, "edit"), afterTaskId: first.taskId, queueOrder: 1 };
+    const second = store.createQueuedTask("导出文件", work);
+    expect(store.getActiveTask()?.id).toBe(first.taskId);
+    expect(store.readCheckpoint(first.taskId)).toEqual(first);
+    expect(store.getTask(second)?.status).toBe("paused");
+    expect(store.readCheckpoint(second)).toEqual({ ...work, taskId: second });
+    expect(store.listHistoryEntries()).toEqual(history);
+    expect(store.getGeneration()).toBe(generation);
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TRIGGER reject_next BEFORE INSERT ON task_progress BEGIN SELECT RAISE(ABORT, 'full'); END");
+    expect(() => store.createQueuedTask("导出文件", work)).toThrow("full");
+    db.exec("DROP TRIGGER reject_next");
+    db.close();
+    expect(store.listTasks()).toHaveLength(2);
+    store.transitionTask({ action: "finish", taskId: first.taskId }, { ...first, revision: 2 });
+    store.transitionTask({ action: "activate", taskId: second }, { ...work, taskId: second, revision: 2 });
+    expect(store.listHistoryEntries(second).map(e => e.action)).toEqual(["activate"]);
+  });
+
+  it("taskMemoryScope binds implicit and explicit VFS operations, patches, search and management to the active ID", () => {
+    store = new TaskCheckpointStore({ dbPath });
+    const a = store.startTask(projectCheckpoint({ goal: "整理文件" }, "organize"));
+    const access = (id: number | null, action: string, args = {}) => executeVfsMemoryToolCall(store, { action, ...args }, id);
+    access(a.taskId, "write", { path: "notes.md", contents: "alpha 哨兵" });
+    access(a.taskId, "write", { path: "preferences.md", contents: "shared 哨兵" });
+    access(a.taskId, "write", { path: "memory.md", contents: "public 哨兵" });
+    const b = store.startTask(projectCheckpoint({ goal: "整理文件" }, "organize"));
+    access(b.taskId, "write", { path: "notes.md", contents: "beta 哨兵" });
+    const other = "task" + a.taskId + "/notes.md";
+    expect(JSON.stringify(access(b.taskId, "list"))).not.toContain(other);
+    expect(JSON.stringify(access(null, "list"))).not.toContain("notes.md");
+    expect(JSON.stringify(access(b.taskId, "search", { query: "alpha" }))).not.toContain("alpha");
+    expect((access(b.taskId, "search", { query: "哨兵" }).matches as object[])).toHaveLength(3);
+    expect((access(null, "search", { query: "哨兵" }).matches as object[])).toHaveLength(2);
+    expect(access(b.taskId, "read", { path: "notes.md" }).contents).toContain("beta");
+    expect(access(b.taskId, "read", { path: "preferences.md" }).contents).toContain("shared");
+    expect(() => access(b.taskId, "list", { task_id: a.taskId })).toThrow();
+    for (const action of ["read", "write", "append"]) {
+      expect(() => access(b.taskId, action, { path: other, contents: "bad" })).toThrow();
+      expect(() => access(a.taskId, action, { path: "notes.md", contents: "stale" })).toThrow();
+    }
+    expect(() => access(b.taskId, "patch", { patch: "*** Begin Patch\n*** Add File: b.md\n+test\n*** Delete File: " +
+      other + "\n*** End Patch" })).toThrow();
+    expect(() => store.read("b.md")).toThrow();
+    for (const action of ["activate", "finish", "pause", "dismiss"]) {
+      expect(() => executeManageTaskToolCall(store, { action, task_id: a.taskId }, b.taskId)).toThrow();
+      expect(() => executeManageTaskToolCall(store, { action }, a.taskId)).toThrow();
+    }
+    expect(() => executeManageTaskToolCall(store, { action: "finish" }, b.taskId)).toThrow();
+    expect(store.getActiveTask()?.id).toBe(b.taskId);
+    expect(store.read(other).contents).toBe("alpha 哨兵");
+    expect(store.buildBootstrapMemoryContext(b.taskId)).toContain("beta");
+    expect(store.buildBootstrapMemoryContext(null)).not.toContain("beta");
   });
 
   it("rolls back progress, activation, history and generation together on a failed save or stale revision", () => {

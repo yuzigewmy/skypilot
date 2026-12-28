@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   InstantRouter,
   classifyTaskInterjection,
+  classifyTaskChange,
+  taskChangeGoal,
   extractCompletedLeadingClause,
   extractTargetLabelHint,
   forbidsSubmission,
@@ -19,6 +21,47 @@ import { resolveMacOpen } from "../src/macos-open.js";
 
 describe("InstantRouter", () => {
   const router = new InstantRouter(() => false);
+
+  it.each([
+    ["不对，按日期排", "refine", "按日期排"],
+    ["改成只做前三项", "refine", "改成只做前三项"],
+    ["做完这个再做 B", "queue", "B"],
+    ["做完归类再导出清单", "queue", "导出清单"],
+    [" 做完归类再导出清单 ", "queue", "导出清单"],
+    ["做完再做下一项", "queue", "下一项"],
+    ["等页面加载完再点击下一步", "none", "等页面加载完再点击下一步"],
+    ["做完归类再导出清单吗？", "none", "做完归类再导出清单吗？"],
+    ["等当前任务完成后，再导出结果", "queue", "导出结果"],
+    ["做完这个再输入“先做别的，再回来”", "queue", "输入“先做别的，再回来”"],
+    ["先做 B，再回来", "insertAndReturn", "B"],
+    ["先点击第二项，然后回来继续", "insertAndReturn", "点击第二项"],
+    ["先做 B", "insert", "B"],
+    ["先帮我打开地图", "insert", "帮我打开地图"],
+    ["不要 A 了，改做 B", "replace", "B"],
+    ["算了，改成点击下一页", "replace", "点击下一页"],
+    ["暂停一下", "pause", "暂停一下"], ["继续", "resume", "继续"], ["继续任务 3", "resume", "继续任务 3"],
+    ["停一下", "stop", "停一下"], ["停止当前任务", "stop", "停止当前任务"],
+    ["输入“先做 B，再回来”", "none", "输入“先做 B，再回来”"],
+    ["先做这个会怎么样？", "none", "先做这个会怎么样？"],
+    ["先别提交", "none", "先别提交"], ["先不要切换窗口", "none", "先不要切换窗口"],
+    ["给我解释做完这个再做 B", "none", "给我解释做完这个再做 B"],
+    ["好", "none", "好"], ["有什么进展？", "none", "有什么进展？"],
+    ["继续这盘棋，直到终局", "none", "继续这盘棋，直到终局"],
+    ["打开地图", "none", "打开地图"],
+  ] as const)("classifies task changes outside of payloads: %s", (text, change, goal) => {
+    expect(classifyTaskChange(text)).toBe(change);
+    expect(taskChangeGoal(text, change)).toBe(goal);
+  });
+
+  it("matches a named task with a classifier before the object", () => {
+    expect(classifyTaskChange("做完归类再导出清单", "不同类型的图片归类")).toBe("queue");
+  });
+
+  it.each(["编辑文档", "勾选前两项，备注写“归类”", "勾选前两项，先不要归类", "先别归类，勾选前两项",
+    "先不归类，勾选前两项", "勾选前两项，不归类", "勾选前两项，不做归类"])(
+    "never schedules an export on an unrelated or excluded predecessor: %s", active => {
+      expect(classifyTaskChange("做完归类再导出清单", active)).toBe("none");
+    });
 
   it.each([
     ["帮我下一盘象棋", true],

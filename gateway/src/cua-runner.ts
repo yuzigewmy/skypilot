@@ -1389,7 +1389,10 @@ export interface CuaRunOutcome extends Record<string, unknown> {
 }
 
 // Local to the current request. A successful tool response alone does not imply completion.
+type TypingState = { partialTypedText?: { goal: string; text: string; field?: string | null } };
+
 export interface DesktopTaskProgress {
+  typing?: TypingState;
   work?: DocumentWork;
   goal: string;
   currentStep?: string;
@@ -1459,7 +1462,7 @@ export class CuaRunner {
   private routineTarget?: { bundleId?: string; displayGeneration?: number };
   private afterAction?: { frameId: number; completedAtNtpMs: number };
   private streamGeneration?: number;
-  private partialTypedText?: { goal: string; text: string; field?: string | null };
+  private readonly typing: TypingState = {};
   private previewReceipt?: Promise<void>;
   private holdCleanup?: Promise<void>;
   private unsettledRuns = 0;
@@ -1563,6 +1566,10 @@ export class CuaRunner {
 
   public stopPointerRecovery(): void {
     if (this.pointerRecovery) this.activeAbortController?.abort("superseded");
+  }
+
+  public get inputCleanup(): Promise<void> | undefined {
+    return this.holdCleanup ?? this.previewReceipt;
   }
 
   public abortActive(reason: CuaAbortReason = "teardown"): void {
@@ -1696,6 +1703,7 @@ export class CuaRunner {
     referenceIsCurrent?: () => boolean;
     onModelRequest?: () => void;
     checkpoint?: Checkpoint;
+    taskOwner?: number | null;
     singleWindow?: boolean;
     restarting?: boolean;
     onVerified?: () => void;
@@ -1734,6 +1742,12 @@ export class CuaRunner {
     this.routineTarget = params.routine ? {} : undefined;
     const { signal } = abortController;
     const task = params.progress;
+    const typing = task && params.taskOwner !== undefined ? task.typing ??= {} : this.typing;
+    const takePartialTypedText = (goal?: string) => {
+      const prefix = typing.partialTypedText;
+      typing.partialTypedText = undefined;
+      if (!goal || prefix?.goal === goal) return prefix?.text;
+    };
     const work = task?.work;
     const log = params.onOperation;
     const skipped = (reason: string) => log?.({ stage: "tool.skipped", reason });
@@ -2001,7 +2015,7 @@ export class CuaRunner {
       if (reference === "destination" || params.userReference === null && requestedReference(params.goal) === "destination") {
         return clarify("请说明要拖到哪里");
       }
-      const partial = !params.restarting && !work && resuming && this.partialTypedText?.goal === userGoal ? this.partialTypedText : undefined;
+      const partial = !params.restarting && !work && resuming && typing.partialTypedText?.goal === userGoal ? typing.partialTypedText : undefined;
       let prefix = partial?.text;
       let localSnapshot: string | undefined;
       const readDocument = async (writeCommandId?: string) => {
@@ -2029,7 +2043,10 @@ export class CuaRunner {
         edit = { requested, remaining: requested.slice(value.length), commandId: inspection.commandId };
       } else if (!routine && (reference || this.autoInspectOnStart) && !signal.aborted) {
         if (!reference || params.referenceIsCurrent?.() !== false) {
+          this.observation = abortController;
           initialInspect = await this.tryFastInspectSnapshot(basisFrame, signal, 550, params.restarting, timing, reference);
+          signal.throwIfAborted();
+          this.observation = undefined;
         }
         if (reference && initialInspect?.status !== "ok") {
           signal.throwIfAborted();
@@ -2079,7 +2096,7 @@ export class CuaRunner {
         }
       }
       if (edit?.remaining === "") {
-        this.partialTypedText = undefined;
+        typing.partialTypedText = undefined;
         if (!tracking() && !task!.steering) {
           task!.completed = true;
           const summary = "已有内容，尚未提交";
@@ -2101,7 +2118,7 @@ export class CuaRunner {
       const rememberPartial = (text: string) => {
         // Keep the legacy fallback only when no initial inspection was requested.
         const field = observedAX && lastAXText ? focusedField(lastAXText)?.identity : partial?.field;
-        this.partialTypedText = { goal: userGoal, text, field: field ?? (this.autoInspectOnStart || observedAX ? null : undefined) };
+        typing.partialTypedText = { goal: userGoal, text, field: field ?? (this.autoInspectOnStart || observedAX ? null : undefined) };
       };
       let checkBrowser = false;
       const observeAX = (inspection?: CommandResultEnvelope) => {
@@ -2138,7 +2155,8 @@ export class CuaRunner {
       let lastInjectedMemoryGeneration = this.taskStore
         ? this.taskStore.getGeneration()
         : -1;
-      const bootstrapMemory = !routine && this.taskStore?.buildBootstrapMemoryContext();
+      let taskOwner = params.taskOwner;
+      const bootstrapMemory = !routine && this.taskStore?.buildBootstrapMemoryContext(taskOwner);
 
       let context: Parameters<typeof formatSkydivePromptMetadata>[0];
       const metadataForTurn = (state: typeof context) => {
@@ -2470,7 +2488,7 @@ export class CuaRunner {
           userPoint: reference ? initialInspect?.userPoint : undefined,
           recentCommands: recentConfirmedCommands,
           initialAxSnapshot,
-          partialTypedText: routine || work ? undefined : prefix ?? this.takePartialTypedText(task?.goal),
+          partialTypedText: routine || work ? undefined : prefix ?? takePartialTypedText(task?.goal),
           sawStaleInterruption: !!resuming,
           ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
@@ -2636,7 +2654,7 @@ export class CuaRunner {
         let failedTarget: "window" | "field" | undefined;
         const failedWrite = (kind: DesktopAction["kind"]) => {
           failedTarget = kind === "authorize_open" ? "window" : "field";
-          failure = kind === "type" && this.partialTypedText
+          failure = kind === "type" && typing.partialTypedText
             ? { kind: "paused", text: "仅输入了部分内容" }
             : { kind: "error", text: kind === "authorize_open" ? "未能打开" : kind === "type" ? "未能输入" : "操作未完成" };
         };
@@ -2809,8 +2827,11 @@ export class CuaRunner {
               }
               const out =
                 call.name === "vfs_memory"
-                  ? executeVfsMemoryToolCall(this.taskStore, call.args)
-                  : executeManageTaskToolCall(this.taskStore, call.args);
+                  ? executeVfsMemoryToolCall(this.taskStore, call.args, taskOwner)
+                  : executeManageTaskToolCall(this.taskStore, call.args, taskOwner);
+              if (call.name === "manage_task" && taskOwner !== undefined) {
+                taskOwner = call.args.action === "activate" ? (out.task as { id: number }).id : null;
+              }
               stepsExecuted += 1;
               recentConfirmedCommands.push(
                 `${call.name}(${String(call.args.action ?? "")}) [ok]`,
@@ -3471,7 +3492,7 @@ export class CuaRunner {
             const key = effectKey(expected ?? "");
             const kind = recipient || /发送|\bsend\b/iu.test(hint) || /^(?:发送|sent)$/iu.test(key) ? "发送" :
               /发布|\bpublish\b/iu.test(hint) || /^(?:发布|published)$/iu.test(key) ? "发布" :
-              /^(?:提交|submitted)$/iu.test(key) || /提交表单|\bsubmit form\b/iu.test(hint) ? "提交" : undefined;
+              /^(?:提交|submitted)$/iu.test(key) || /提交表单|按下?回车键?提交|\bsubmit form\b/iu.test(hint) ? "提交" : undefined;
             const submitting = userConfirmedCall || !!expected || enter && !search;
             const targetRecipient = recipient ?? (submitting && task ? addressed.exec(task.goal)?.[1] : undefined);
             // A click, Return and a combined type can submit the same edit. A status label can also
@@ -3744,7 +3765,7 @@ export class CuaRunner {
                   if (action.kind === "scroll" && !action.deltaX) task.scrollDeltaY = action.deltaY;
                 }
                 if (edit && action.kind === "type") {
-                  this.partialTypedText = undefined;
+                  typing.partialTypedText = undefined;
                   edit = undefined;
                   prefix = undefined;
                   if (!tracking() && !task?.steering) return finish();
@@ -4197,7 +4218,7 @@ export class CuaRunner {
           const currentMemGen = this.taskStore.getGeneration();
           if (currentMemGen !== lastInjectedMemoryGeneration) {
             lastInjectedMemoryGeneration = currentMemGen;
-            refreshedMemoryContext = this.taskStore.buildBootstrapMemoryContext();
+            refreshedMemoryContext = this.taskStore.buildBootstrapMemoryContext(taskOwner);
           }
         }
 
@@ -4215,7 +4236,7 @@ export class CuaRunner {
             visualChanged,
             feedback,
             sawStaleInterruption: sawStaleThisTurn,
-            partialTypedText: routine || work ? undefined : prefix ?? this.takePartialTypedText(),
+            partialTypedText: routine || work ? undefined : prefix ?? takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
               ? { memoryLoopNudge: true }
               : {}),
@@ -4268,7 +4289,7 @@ export class CuaRunner {
       if (task && (["pointer", "keyboard", "click", "pointer_timeout", "target_changed", "unverified_target"].includes(signal.reason) ||
           work && ["uncertain_effect", "stale_stream", "stale_observation", "display_changed"].includes(signal.reason) ||
           signal.reason === "uncertain_effect" && task.lastEdit ||
-          signal.reason === "preview_rejected" && this.partialTypedText)) {
+          signal.reason === "preview_rejected" && typing.partialTypedText)) {
         task.paused = task.submitted ? "uncertain" : "takeover";
       }
       params.signal?.removeEventListener("abort", onExternalAbort);
@@ -4294,12 +4315,6 @@ export class CuaRunner {
         this.activeAbortController = null;
       }
     }
-  }
-
-  private takePartialTypedText(goal?: string): string | undefined {
-    const prefix = this.partialTypedText;
-    this.partialTypedText = undefined;
-    if (!goal || prefix?.goal === goal) return prefix?.text;
   }
 
   public async inspectReference(frame: RecordedFrame, reference: UserReference, request: Promise<CommandResultEnvelope>): Promise<CommandResultEnvelope> {

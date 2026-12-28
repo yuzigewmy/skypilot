@@ -55,6 +55,11 @@ private final class LauncherStatusLabel: NSTextField {
 }
 
 @MainActor
+private final class TaskListView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor
 private final class FirstMouseButton: NSButton {
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -378,6 +383,9 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     public let promptTextView: LauncherPromptTextView
     public let promptTextField: NSTextField
     public let statusLabel: NSTextField
+    let pendingScrollView = NSScrollView()
+    private let pendingRows = TaskListView()
+    private var pendingHeight: CGFloat { min(84, pendingRows.frame.height) }
     public let replyScrollView: NSScrollView
     public let replyTextView: NSTextView
     public let sendButton: NSButton
@@ -449,7 +457,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     private var unsentDraft: String?
     private var shelvedDraft: String?
     private var sessionModels: String?
-    private var hasDrawerContent: Bool { !transcriptEntries.isEmpty || sessionModels != nil || notice.isDeliveryFailure }
+    private var hasDrawerContent: Bool { pendingHeight > 0 || !transcriptEntries.isEmpty || sessionModels != nil || notice.isDeliveryFailure }
     private var promptHistory: [String] = []
     private var promptHistoryCursor: Int?
     private var stashedLiveDraft: String = ""
@@ -742,6 +750,11 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         self.isMovableByWindowBackground = false
         self.becomesKeyOnlyIfNeeded = true
 
+        pendingScrollView.drawsBackground = false
+        pendingScrollView.hasVerticalScroller = true
+        pendingScrollView.autohidesScrollers = true
+        pendingScrollView.documentView = pendingRows
+        pendingScrollView.isHidden = true
         glass.autoresizingMask = [.width, .height]
         for subview in [
             orb,
@@ -760,6 +773,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             drawerHeader,
             copyBtn,
             dismissBtn,
+            pendingScrollView,
             replyScroll,
             detailLabel,
             sharingButton
@@ -1143,6 +1157,47 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             unsentDraft = draft
             refreshPresentation()
         }
+    }
+
+    func updatePendingTasks(_ tasks: [PendingTask]) {
+        guard !tasks.isEmpty || pendingHeight > 0 else { return }
+        pendingRows.subviews.forEach { $0.removeFromSuperview() }
+        let width = Self.minimumPanelSize.width - 40
+        pendingRows.frame.size = NSSize(width: width, height: CGFloat(tasks.count) * 28)
+        for (i, task) in tasks.enumerated() {
+            let y = CGFloat(i) * 28
+            let state = task.state == .queued ? LauncherPresentation.label("排队", "Queued") : LauncherPresentation.label("已暂停", "Paused")
+            let count = task.verified.map { " \($0)" + (task.total.map { "/\($0)" } ?? "") } ?? ""
+            let after = task.afterTaskId.map { LauncherPresentation.label(" · 等 #\($0)", " · After #\($0)") } ?? ""
+            let title = "#\(task.taskId)  \(LauncherPresentation.activityLabels(task.activity).name)\(count) · \(state)\(after)"
+            let label = NSTextField(labelWithString: title)
+            label.toolTip = title
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.textColor = Self.normalStatusTextColor
+            label.lineBreakMode = .byTruncatingTail
+            label.frame = NSRect(x: 0, y: y + 5, width: width - 62, height: 18)
+            label.autoresizingMask = [.width]
+            pendingRows.addSubview(label)
+            for resume in [true, false] {
+                let name = resume ? LauncherPresentation.label("继续", "Resume") : LauncherPresentation.label("移除", "Remove")
+                let button = Self.makeSmallUtilityButton(symbolName: resume ? "play.fill" : "xmark", toolTip: name + " " + title)
+                button.tag = task.taskId
+                button.target = self
+                button.action = resume ? #selector(resumePendingTask) : #selector(dismissPendingTask)
+                button.frame.origin = CGPoint(x: width - (resume ? 56 : 28), y: y + 3)
+                button.autoresizingMask = [.minXMargin]
+                pendingRows.addSubview(button)
+            }
+        }
+        refreshPresentation()
+    }
+
+    @objc private func resumePendingTask(_ sender: NSButton) {
+        onTaskControl?(.init(action: .resume, taskId: sender.tag))
+    }
+
+    @objc private func dismissPendingTask(_ sender: NSButton) {
+        onTaskControl?(.init(action: .dismiss, taskId: sender.tag))
     }
 
     func updateSessionModels(live: String, cua: String) {
@@ -1718,7 +1773,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             let replyWidth = max(80.0, w - 28.0)
             let naturalReplyH = measuredReplyNaturalHeight(forWidth: replyWidth)
             let replyViewportH = min(Self.maxAutoReplyViewportHeight, naturalReplyH)
-            let chrome = topPad + promptViewportH + 10.0 + 4.0 + 28.0 + 2.0 + 10.0
+            let chrome = topPad + promptViewportH + 10.0 + 4.0 + 28.0 + 2.0 + 10.0 + pendingHeight
             totalHeight = max(chrome + detailHeight + Self.minReplyViewportHeight,
                               userPreferredDrawerHeight ?? (chrome + detailHeight + replyViewportH))
         } else if shouldShowInlineStatusStrip() {
@@ -1751,7 +1806,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         if let position {
             let visible = position.area.visibleFrame
             let rect = LauncherPlacement.frame(for: glassForm, size: targetSize, orbCenter: position.center,
-                                               visibleFrame: visible, detailHeight: detailHeight)
+                                               visibleFrame: visible, detailHeight: detailHeight + pendingHeight)
             let right = position.center.x > visible.midX
             let up = rect.midY > position.center.y
             let sameSize = frame.size == rect.size
@@ -1863,7 +1918,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
         let promptViewportH: CGFloat
         if isDrawerOpen {
-            promptViewportH = min(Self.maxAutoPromptEditorHeight, naturalPromptH, max(Self.minPromptEditorHeight, h - 68 - detailHeight - Self.minReplyViewportHeight))
+            promptViewportH = min(Self.maxAutoPromptEditorHeight, naturalPromptH, max(Self.minPromptEditorHeight, h - 68 - detailHeight - pendingHeight - Self.minReplyViewportHeight))
         } else {
             let reservedBottom: CGFloat = showsInlineStatus ? stripHeight : 12.0
             let availableForPrompt = max(Self.minPromptEditorHeight, h - topPad - reservedBottom)
@@ -1930,8 +1985,12 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             drawerHeaderLabel.isHidden = false
             layoutStatus(drawerHeaderLabel, from: 14.0, to: headerRightEdge, midY: toolbarY + utilSize * 0.5)
 
-            let replyY = toolbarY + utilSize + 2.0 + detailHeight
+            let listY = toolbarY + utilSize + 2.0 + detailHeight
             let replyWidth = max(80.0, w - 28.0)
+            pendingScrollView.isHidden = pendingHeight == 0
+            pendingScrollView.frame = NSRect(x: 14, y: listY, width: replyWidth, height: pendingHeight)
+            pendingRows.frame.size.width = pendingScrollView.contentSize.width
+            let replyY = listY + pendingHeight
             let replyViewportH = max(Self.minReplyViewportHeight, (expandsUp ? dividerY - 4 : h - 10) - replyY)
             let naturalReplyH = measuredReplyNaturalHeight(forWidth: replyWidth)
 
@@ -1952,6 +2011,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             copyReplyButton.isHidden = true
             dismissReplyButton.isHidden = true
             replyScrollView.isHidden = true
+            pendingScrollView.isHidden = true
         }
     }
 
@@ -1969,6 +2029,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         copyReplyButton.isHidden = true
         dismissReplyButton.isHidden = true
         replyScrollView.isHidden = true
+        pendingScrollView.isHidden = true
 
         let isExpandedOrbPill = w > Self.miniOrbSize.width + 20.0
         let orbSize: CGFloat = isExpandedOrbPill ? 30.0 : 36.0

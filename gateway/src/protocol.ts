@@ -485,6 +485,12 @@ export const TaskViewSchema = z.object({
 });
 export type TaskView = z.infer<typeof TaskViewSchema>;
 
+export const PendingTaskSchema = z.object({
+  taskId: taskNumber, activity: TaskActivitySchema, state: z.enum(["queued", "paused"]),
+  verified: taskNumber.optional(), total: taskNumber.optional(), afterTaskId: taskNumber.optional(),
+});
+export type PendingTask = z.infer<typeof PendingTaskSchema>;
+
 export const TaskControlSchema = z.object({
   type: z.literal("task.control"),
   action: z.enum(["pause", "resume", "dismiss"]),
@@ -511,7 +517,7 @@ export const SessionReadyEnvelopeSchema = z.object({
   sessionId: z.string().min(1),
   modelLive: z.string().min(1),
   modelCua: z.string().min(1),
-  features: z.array(z.enum(["task-control"])).optional(),
+  features: z.array(z.enum(["task-control", "task-list"])).optional(),
 });
 export type SessionReadyEnvelope = z.infer<typeof SessionReadyEnvelopeSchema>;
 
@@ -540,6 +546,8 @@ export const SessionStatusEnvelopeSchema = z.object({
   interactionStatus: InteractionStatusSchema,
   activeTask: z.string().optional(),
   task: TaskViewSchema.optional(),
+  pendingTasks: z.array(PendingTaskSchema).optional(),
+  inputId: z.string().uuid().optional(),
   receipt: z.object({
     kind: z.enum(["success", "info", "paused", "error"]),
     text: z.string(),

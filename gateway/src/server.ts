@@ -31,6 +31,8 @@ import { ExecutionTiming, operationOutcome, type CommandTiming, type RouteKind }
 import {
   InstantRouter,
   classifyTaskInterjection,
+  classifyTaskChange,
+  taskChangeGoal,
   extractCompletedLeadingClause,
   extractTargetLabelHint,
   correction,
@@ -83,6 +85,7 @@ import {
   type SessionStartEnvelope,
   type TaskView,
   type TaskControl,
+  type PendingTask,
 } from "./protocol.js";
 import {
   TaskCheckpointStore,
@@ -427,6 +430,7 @@ interface PendingConfirmEntry {
 interface ActiveToolCallEntry {
   inputTurn: number;
   desktopTask?: LiveTurn;
+  gesture?: boolean;
   timing?: ExecutionTiming;
   controller: AbortController;
   cancelledByServer: boolean;
@@ -466,7 +470,7 @@ type LiveTurn = {
   checkpointFailed?: boolean;
   restarting?: boolean;
   earlyReceipt?: TaskReceipt;
-  finishOpen?: (receipt?: TaskReceipt) => void;
+  finishOpen?: (receipt?: TaskReceipt, phase?: TaskView["phase"], reason?: TaskView["reason"]) => void;
   toolQuestionId?: string;
 };
 
@@ -569,6 +573,9 @@ class GatewaySessionConnection {
   private readonly liveFrameChecks = new Set<() => void>();
   private readonly instantRouter = new InstantRouter();
   private liveTurn?: LiveTurn;
+  private readonly pendingTurns = new Map<number, LiveTurn>();
+  private queueOrder = 0;
+  private inputWhileWorking?: "answer" | "control" | "retiredAnswer";
   private earlyClauseTurn?: LiveTurn;
   private interimText?: string;
   private interimReference?: TurnReference;
@@ -589,6 +596,7 @@ class GatewaySessionConnection {
   private speechInvalidated = false;
   private interruptedTurn?: Pick<LiveTurn, "key" | "goal" | "toolFirst">;
   private liveInputHeld = false;
+  private liveRelease?: Promise<CommandResultEnvelope>;
   private fieldRequest?: FieldRequest;
   private actionRequest?: FieldRequest & { clarify?: boolean };
   private pendingContinuationSteering?: LiveTurn;
@@ -810,6 +818,7 @@ class GatewaySessionConnection {
     this.inputId = inputId;
     this.completedAuxiliary.clear();
     this.inputTaskId = undefined;
+    this.inputWhileWorking = undefined;
     if (!this.pendingAnswer?.late || source === "text") this.pendingAnswer = undefined;
     this.inputPlan = undefined;
     this.speechPending = source === "speech";
@@ -822,7 +831,7 @@ class GatewaySessionConnection {
     if (this.speechPending) return;
     const text = this.pendingAnswer?.text;
     this.pendingAnswer = undefined;
-    if (text && this.liveTurn && !this.liveTurn.result && !this.actionRequest && !this.fieldRequest) {
+    if (text && (this.inputWhileWorking === "answer" || this.inputWhileWorking === "retiredAnswer" || this.liveTurn && !this.liveTurn.result && !this.actionRequest && !this.fieldRequest)) {
       this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text });
     }
   }
@@ -889,21 +898,25 @@ class GatewaySessionConnection {
     return url?.[1] ?? goal.toLowerCase();
   }
 
-  private checkpointTurn(turn: LiveTurn, change: ManageTaskAction | "verified" | "waiting" | DesktopAction, intent?: string): boolean {
+  private checkpointTurn(turn: LiveTurn, change: ManageTaskAction | "interrupt" | "verified" | "waiting" | DesktopAction, intent?: string): boolean {
     const task = turn.progress;
     if (!this.managed || !task || turn.checkpointStatus === "ended") return true;
     const saved = turn.checkpoint;
     const effect = typeof change === "object" ? checkpointEffect(task, change, intent) : undefined;
     if (typeof change === "object" && !effect) return true;
     if (!saved && !(change === "activate" && (task.work || requiresGoalVerification(task.goal, task.openedUrl || task.openedApp)) ||
-        change === "waiting" || effect && (task.work || task.pendingEffect?.submission || requiresGoalVerification(task.goal)))) return true;
-    if (turn.checkpointStatus === "paused" && change === "pause") return true;
+        change === "interrupt" || change === "waiting" || effect && (task.work || task.pendingEffect?.submission || requiresGoalVerification(task.goal)))) return true;
+    if (turn.checkpointStatus === "paused" && change === "pause" && !saved?.afterTaskId) return true;
 
     const value = (turn.restarting || turn.checkpointFailed) && saved && change !== "verified" ? { ...saved }
       : projectCheckpoint(task, task.work ? "edit" : taskActivity(task.goal));
     if (saved && !task.work && !task.verifiedItems) {
       value.verified = saved.verified;
       if (change === "verified" && saved.pending) value.verified = [...value.verified, "effect:" + (value.verified.length + 1)];
+    }
+    if (change === "pause" && saved?.afterTaskId) {
+      value.afterTaskId = saved.afterTaskId;
+      value.queueOrder = saved.queueOrder;
     }
     if (change !== "verified") value.pending = effect ?? saved?.pending;
     if (change === "waiting") value.wait = { object: value.next ?? "target", condition: "external", timeoutMs: taskWaitMs(task.goal) };
@@ -929,23 +942,169 @@ class GatewaySessionConnection {
     }
   }
 
-  private showPausedCheckpoint(value: Checkpoint): void {
+  private memoryOwner(): number | null | undefined {
+    if (!this.managed) return;
+    const turn = this.liveTurn;
+    return turn?.checkpointStatus === "active" ? turn.checkpoint!.taskId : this.inputTaskId ?? null;
+  }
+
+  private publishPending(inputId?: string): void {
+    const tasks = [...this.pendingTurns.values()].map(t => t.checkpoint!);
+    const depth = (task: Checkpoint) => {
+      let order = 0;
+      let parent = task.afterTaskId;
+      while (parent && this.pendingTurns.has(parent)) {
+        order++;
+        parent = this.pendingTurns.get(parent)!.checkpoint?.afterTaskId;
+      }
+      return task.afterTaskId ? order : Infinity;
+    };
+    tasks.sort((a, b) => depth(a) - depth(b) || (a.queueOrder ?? 0) - (b.queueOrder ?? 0) || b.taskId - a.taskId);
+    const pendingTasks: PendingTask[] = tasks.map(({ taskId, activity, goal, afterTaskId, verified }) => ({
+      taskId, activity, state: afterTaskId ? "queued" : "paused", afterTaskId,
+      verified: verified.length || undefined, total: goal.total,
+    }));
+    this.sendEnvelope({ type: "session.status", interactionStatus: this.activeAutomationGoal ? "IN_PROGRESS" : this.lastLiveStatus,
+      pendingTasks, inputId });
+  }
+
+  private dependent(taskId: number): LiveTurn | undefined {
+    return [...this.pendingTurns.values()].find(t => t.checkpoint?.afterTaskId === taskId);
+  }
+
+  private freezeQueue(taskId?: number): void {
+    if (!taskId) return;
+    let next = this.dependent(taskId);
+    if (!next) return;
+    while (next) {
+      const saved = next.checkpoint!;
+      next.checkpoint = { ...saved, queueOrder: undefined, afterTaskId: undefined };
+      next = this.dependent(saved.taskId);
+    }
+    this.publishPending();
+    this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "前一项未完成，后续任务已暂停" });
+  }
+
+  private parkTask(turn: LiveTurn, returnAfter?: number): boolean {
+    if (!this.managed || !turn.progress || turn.checkpointStatus === "ended" ||
+        !(turn.progress.paused || turn.controller || turn.checkpointStatus === "paused" || turn.result === this.activeAutomationPromise)) return true;
+    if (!turn.checkpoint) this.checkpointTurn(turn, "interrupt");
+    const saved = turn.checkpoint;
+    if (!saved) return false;
+    if (returnAfter) turn.checkpoint = { ...saved, queueOrder: ++this.queueOrder, afterTaskId: returnAfter };
+    if (!this.checkpointTurn(turn, "pause")) {
+      turn.checkpoint = saved;
+      return false;
+    }
+    const progress = structuredClone(turn.progress);
+    // The native client may still be returning A's prefix while B waits for input cleanup.
+    progress.typing = turn.progress.typing;
+    progress.paused ??= progress.submitted ? "uncertain" : "takeover";
+    this.pendingTurns.set(saved.taskId, {
+      goal: turn.goal, key: turn.key, progress, inputTurn: turn.inputTurn, toolFirst: false,
+      checkpoint: turn.checkpoint, checkpointStatus: "paused", restarting: turn.restarting,
+    });
+    this.publishPending();
+    return true;
+  }
+
+  private newPending(goal: string, afterTaskId?: number): LiveTurn {
+    const progress = { goal, stepLimit: executionStepLimit(goal) };
+    const value = projectCheckpoint(progress, taskActivity(goal));
+    if (afterTaskId) {
+      let last = afterTaskId;
+      while (this.dependent(last)) last = this.dependent(last)!.checkpoint!.taskId;
+      value.afterTaskId = last;
+      value.queueOrder = ++this.queueOrder;
+    }
+    const taskId = this.taskStore.createQueuedTask(checkpointTitle(value), value);
+    return { goal, key: this.turnKey(goal), inputTurn: this.inputTurn, toolFirst: false, progress,
+      checkpoint: { taskId, ...value }, checkpointStatus: "paused" };
+  }
+
+  private startPending(next: LiveTurn, returnAfter = false): void {
+    const saved = next.checkpoint!;
+    const selected = this.pendingTurns.delete(saved.taskId);
+    const previous = this.liveTurn;
+    this.trackActionRequest();
+    this.trackFieldRequest();
+    this.speculativeHoverController?.abort();
+    if (previous && !this.parkTask(previous, returnAfter ? saved.taskId : undefined)) {
+      this.pendingTurns.set(saved.taskId, next);
+      if (!selected) this.publishPending();
+      this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "无法保存当前任务，未切换" });
+      this.pauseTask(previous, previous.progress!);
+      return;
+    }
+    this.clearTurn(false, previous);
+    this.cuaRunner?.abortActive("superseded");
+    this.supervisor.touchActivity();
+    this.inputPlan = planRequest(next.goal);
+    this.liveTurn = next;
+    next.inputTurn = next.joinedInput = this.inputTurn;
+    next.checkpoint = { ...saved, queueOrder: undefined, afterTaskId: undefined };
+    if (selected && (!previous?.checkpoint || !this.pendingTurns.has(previous.checkpoint.taskId))) this.publishPending();
+    const start = () => {
+      const action = !next.restarting && !next.progress?.paused && this.routeInstant(next.goal);
+      return action ? this.startInstant(action, next) :
+        this.runDesktopTask(undefined, { goal: next.goal, allowPointerRecovery: this.execution?.recoverPointer });
+    };
+    if (this.inputCleanup) {
+      const controller = next.controller = new AbortController();
+      next.result = this.inputCleanup.then<InstantResult>(() => {
+        if (controller.signal.aborted || this.closed || this.liveTurn !== next) return { status: "cancelled_by_user" } as const;
+        next.controller = undefined;
+        next.result = undefined;
+        return start();
+      });
+    } else void start();
+  }
+
+  private finishDependency(turn: LiveTurn, success: boolean): void {
+    const taskId = turn.checkpoint?.taskId;
+    if (!taskId || this.liveTurn !== turn || this.closed) return;
+    const next = this.dependent(taskId);
+    if (!next) return;
+    if (success) {
+      this.inputWhileWorking = this.inputWhileWorking === "answer" ? "retiredAnswer" : "control";
+      this.startPending(next);
+    } else this.freezeQueue(taskId);
+  }
+
+  private selectPending(taskId: number, action: TaskControl["action"]): void {
+    const next = this.pendingTurns.get(taskId);
+    if (!next) return;
+    if (action === "resume") {
+      this.beginInput("text");
+      this.speechInvalidated = true;
+      this.inputWhileWorking = "control";
+      this.supervisor.cancelActiveToolCalls();
+      this.startPending(next);
+    } else if (action === "dismiss" && this.checkpointTurn(next, "dismiss")) {
+      this.pendingTurns.delete(taskId);
+      if (this.dependent(taskId)) this.freezeQueue(taskId);
+      else this.publishPending();
+    }
+  }
+
+  private restoreCheckpoint(value: Checkpoint): LiveTurn {
     const goal = value.goal.operation === "select_first" ? "勾选前" + value.goal.total + "项" : checkpointTitle(value);
     const { rounds, activeMs, limit } = value.budget;
-    const runId = ++this.runSequence;
-    const turn: LiveTurn = this.liveTurn = {
-      goal, key: this.turnKey(goal), inputTurn: this.inputTurn, toolFirst: false, runId,
-      checkpoint: value, checkpointStatus: "paused", restarting: true,
+    return {
+      goal, key: this.turnKey(goal), inputTurn: this.inputTurn, toolFirst: false,
+      checkpoint: { ...value, afterTaskId: undefined, queueOrder: undefined }, checkpointStatus: "paused", restarting: true,
       progress: { goal, rounds, activeMs, stepLimit: limit, paused: "takeover" },
       result: Promise.resolve({ status: "ok" }),
     };
-    this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus,
-      task: taskSnapshot(turn, runId, "paused", value.pending ? "uncertain" : "offline") });
   }
 
   private clearTurn(stopped = false, continuing?: LiveTurn): void {
     const turn = this.liveTurn;
-    if (turn) this.checkpointTurn(turn, stopped ? "dismiss" : "pause");
+    if (turn && !this.pendingTurns.has(turn.checkpoint?.taskId ?? 0)) this.checkpointTurn(turn, stopped ? "dismiss" : "pause");
+    if (stopped) {
+      if (this.managed) this.inputWhileWorking = "control";
+      this.freezeQueue(turn?.checkpoint?.taskId);
+    }
     if (stopped && (this.activeAutomationToken || this.liveTurn?.controller || this.liveTurn?.progress?.paused ||
         this.earlyClauseTurn || this.liveInputHeld)) {
       this.finishAutomation({ kind: "info", text: "已停止" },
@@ -965,6 +1124,7 @@ class GatewaySessionConnection {
     }
     this.interimText = undefined;
     this.interimReference = undefined;
+    this.releaseLiveInput();
     this.liveTurn?.controller?.abort();
     this.liveTurn?.resumeDependent?.(false);
     this.liveTurn = undefined;
@@ -996,6 +1156,7 @@ class GatewaySessionConnection {
     const leadingKey = prior === this.earlyClauseTurn ? prior?.key : undefined;
     this.interimText = undefined;
     // A replacement run publishes its own snapshot synchronously, without an intervening idle status.
+    if (!prior && this.liveTurn && !this.pendingTurns.has(this.liveTurn.checkpoint?.taskId ?? 0)) this.parkTask(this.liveTurn);
     this.clearTurn(false, startsRun ? this.liveTurn : prior);
     if (this.activeAutomationPromise) this.onOperation?.({ stage: "cancel", turn: this.automationTurn, reason: "superseded" });
     this.cuaRunner?.abortActive("superseded");
@@ -1195,6 +1356,12 @@ class GatewaySessionConnection {
     callId ??= crypto.randomUUID();
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
     const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
+    if (this.inputCleanup) {
+      await this.inputCleanup;
+      if (this.closed || this.liveTurn !== turn || params.signal?.aborted || this.takeoverTurn === inputTurn) {
+        return { status: "cancelled_by_user" as const, stepsExecuted: 0, skippedStaleCount: 0, summary: "操作已取消" };
+      }
+    }
     turn.waitState = undefined;
     const run = { requestId: inputTurn, runId: ++this.runSequence, round: 0, taskId: turn.checkpoint?.taskId };
     turn.runId = run.runId;
@@ -1212,6 +1379,10 @@ class GatewaySessionConnection {
       progress.goal = params.goal;
       turn.joinedInput = inputTurn;
     }
+    const pending = turn.checkpoint?.pending;
+    if (!progress.work && (progress.paused === "uncertain" ||
+        progress.paused && pending && pending.effect !== "select" &&
+        !(pending.effect === "write" && (progress.typing?.partialTypedText || progress.lastEdit)))) turn.restarting = true;
     if (progress.paused && !progress.steering && turn.checkpoint?.goal.operation === "select_first" &&
         turn.checkpoint.goal.scope !== "reselect") turn.restarting = true;
     turn.checkpointFailed = false;
@@ -1247,12 +1418,13 @@ class GatewaySessionConnection {
     if (this.supervisor.supportsTaskWait) armWait();
     const execute = (maxSteps = params.maxSteps) => this.executionContext.run(run, () => this.ensureCuaRunner().runner.run({
       checkpoint: turn.checkpoint, restarting: turn.restarting, singleWindow: this.singleWindow,
+      taskOwner: this.memoryOwner(),
       onVerified: () => {
         if (this.closed || this.liveTurn !== turn || turn.runId !== run.runId) return;
         if (!this.checkpointTurn(turn, "verified")) this.cuaRunner?.abortActive("tool_cancelled");
       },
       onTaskWait: phase => {
-        if (turn.waitState === "disconnected") {
+        if (this.liveTurn !== turn || turn.waitState === "disconnected") {
           this.activeToolCalls.delete(callId);
           return false;
         }
@@ -1283,7 +1455,14 @@ class GatewaySessionConnection {
       ...params, maxSteps, ...(progress.work && { goal: progress.goal }), progress,
       referenceIsCurrent: () => this.currentReference() === reference,
     }, timing));
-    const taskPromise = execute().then(async (outcome): Promise<CuaRunOutcome> => {
+    const remaining = turn.checkpoint && progress.paused ? remainingSteps(progress.stepLimit, progress.rounds ?? 0) : undefined;
+    const resume = (): Promise<CuaRunOutcome> => {
+      if (remaining === undefined || remaining > 0) return execute(remaining);
+      progress.paused = "step_limit";
+      const summary = "已达指定步数上限";
+      return Promise.resolve({ status: "ok", summary, receipt: { kind: "paused", text: summary }, stepsExecuted: 0, skippedStaleCount: 0 });
+    };
+    const taskPromise = resume().then(async (outcome): Promise<CuaRunOutcome> => {
       if (turn.checkpointFailed) return storageFailure(outcome);
       if (turn.pausing && this.liveTurn === turn) {
         reason = "user";
@@ -1370,6 +1549,7 @@ class GatewaySessionConnection {
       turn.waitNotice = undefined;
       finish(receipt, phase, reason);
       const resumeInput = turn.pausing?.resumeInput;
+      if (resumeInput !== this.inputTurn) this.finishDependency(turn, turn.view?.phase === "done" && turn.checkpointStatus === "ended");
       turn.pausing = undefined;
       if (this.liveTurn === turn && resumeInput === this.inputTurn) this.continueTask(turn, true);
     }
@@ -1398,18 +1578,33 @@ class GatewaySessionConnection {
       active.controller.abort(reason);
     }
     this.cuaRunner?.abortActive(reason);
-    if (this.liveInputHeld) {
-      this.liveInputHeld = false;
-      const frame = this.fence.latestFrame()!;
-      void this.dispatchActionAndAwaitResult({
-        action: { kind: "release" }, basisFrameId: frame.frameId,
-        basisCaptureNtpMs: frame.captureNtpMs, displayGeneration: frame.displayGeneration,
-      });
+  }
+
+  private releaseLiveInput(): void {
+    for (const active of this.activeToolCalls.values()) {
+      if (!active.gesture) continue;
+      active.cancelledByServer = true;
+      active.controller.abort("superseded");
     }
+    if (!this.liveInputHeld) return;
+    this.liveInputHeld = false;
+    const frame = this.fence.latestFrame()!;
+    this.liveRelease = this.dispatchActionAndAwaitResult({
+      action: { kind: "release" }, basisFrameId: frame.frameId,
+      basisCaptureNtpMs: frame.captureNtpMs, displayGeneration: frame.displayGeneration,
+    }).finally(() => { this.liveRelease = undefined; });
+  }
+
+  private get inputCleanup() {
+    return this.liveRelease ?? this.cuaRunner?.inputCleanup;
   }
 
   private handleInterimLiveTranscript(text: string, stabilizedText?: string): void {
     if (isAbortOrCorrectionSpeech(text)) {
+      if (this.managed && this.liveTurn?.progress && /^(不对|不是这个|算了)(?:[，,。！!\s]|$)/u.test(text)) {
+        if (!this.liveTurn.pausing) this.pauseTask(this.liveTurn, this.liveTurn.progress);
+        return;
+      }
       if (!this.interimAborted) {
         this.pushTrace({ kind: "speech.abort", text });
         this.abortActiveLiveAndCuaTasks(text);
@@ -1613,9 +1808,22 @@ class GatewaySessionConnection {
   }
 
   private pauseTask(turn: LiveTurn, progress: DesktopTaskProgress): void {
+    this.releaseLiveInput();
     this.pendingContinuationSteering = undefined;
     turn.joinedInput = this.inputTurn;
-    if (turn.result === this.activeAutomationPromise) {
+    if (turn.controller) {
+      turn.controller.abort();
+      turn.controller = undefined;
+      progress.paused = "takeover";
+      if (!turn.checkpoint) this.checkpointTurn(turn, "interrupt");
+      this.checkpointTurn(turn, "pause");
+      if (turn.finishOpen) turn.finishOpen({ kind: "paused", text: "已暂停" }, "paused", "user");
+      else {
+        turn.runId = ++this.runSequence;
+        this.finishAutomation({ kind: "paused", text: "已暂停" }, taskSnapshot(turn, turn.runId, "paused", "user"));
+      }
+      this.freezeQueue(turn.checkpoint?.taskId);
+    } else if (turn.result === this.activeAutomationPromise) {
       turn.pausing = {};
       progress.paused = progress.submitted ? "uncertain" : "takeover";
       this.cuaRunner?.abortActive("tool_cancelled");
@@ -1636,27 +1844,130 @@ class GatewaySessionConnection {
     }
     if (turn.progress?.paused === "uncertain" && !(resume && turn.progress.work?.pending?.kind === "write")) {
       this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: unverifiedAction });
-    } else if (turn.progress?.paused && !this.activeAutomationPromise) {
-      delete turn.progress.stepLimit;
+    } else if (turn.progress?.paused && turn.result !== this.activeAutomationPromise) {
+      const action = !turn.restarting && !turn.progress.work && !turn.progress.lastCommand && this.routeInstant(turn.goal);
+      if (action) {
+        turn.progress.paused = undefined;
+        this.startInstant(action, turn);
+        return;
+      }
+      if (!turn.checkpoint || turn.progress.paused === "step_limit" && !turn.progress.steering) delete turn.progress.stepLimit;
       void this.checkMissedActionRequest({ text: turn.goal });
     }
   }
 
   private handleTaskControl(control: TaskControl): void {
+    if (control.taskId !== undefined && control.runId === undefined) {
+      this.selectPending(control.taskId, control.action);
+      return;
+    }
     const turn = this.liveTurn;
     if (!turn?.progress || !turn.runId || control.runId !== turn.runId ||
         control.taskId !== undefined && control.taskId !== turn.view?.taskId) return;
     this.supervisor.touchActivity();
-    if (control.action === "pause" && turn.result === this.activeAutomationPromise) this.pauseTask(turn, turn.progress);
+    if (control.action === "pause" && (turn.controller || turn.result === this.activeAutomationPromise)) this.pauseTask(turn, turn.progress);
     if (control.action === "resume" && (turn.pausing || turn.progress.paused)) this.continueTask(turn, true);
-    if (control.action === "dismiss" && (turn.result === this.activeAutomationPromise || turn.progress.paused)) {
+    if (control.action === "dismiss" && (turn.controller || turn.result === this.activeAutomationPromise || turn.progress.paused)) {
       this.abortActiveLiveAndCuaTasks("停止");
+    }
+  }
+
+  private taskChange(text: string): boolean | undefined {
+    const turn = this.liveTurn;
+    if (!this.managed) return;
+    const change = classifyTaskChange(text, turn?.goal);
+    if (turn && !turn.result && !turn.toolFirst && turn.inputTurn !== this.inputTurn && turn.inputTurn !== this.takeoverTurn && isDesktopActionRequest(turn.goal)) {
+      // A second utterance can retire Live before it calls the first, already authorized tool.
+      if (change === "queue" || change === "refine" || classifyTaskInterjection(text) ||
+          change === "none" && planRequest(text).intent === "answer" && !this.routeInstant(text)) {
+        this.trackActionRequest();
+        this.trackFieldRequest();
+        if (isFieldEntryRequest(turn.goal)) void this.checkMissedFieldRequest({ text: turn.goal });
+        else void this.checkMissedActionRequest({ text: turn.goal });
+      } else if (change === "insert" || change === "insertAndReturn" || change === "pause" ||
+          change === "none" && !this.continuesTurn(text) && (isDesktopActionRequest(text) || this.routeInstant(text))) {
+        turn.progress = { goal: turn.goal, paused: "takeover" };
+        turn.result = Promise.resolve({ status: "ok" });
+        this.checkpointTurn(turn, "interrupt");
+        if (change === "pause") {
+          this.checkpointTurn(turn, "pause");
+          turn.runId = ++this.runSequence;
+          this.finishAutomation({ kind: "paused", text: "已暂停" }, taskSnapshot(turn, turn.runId, "paused", "user"));
+        }
+      }
+    }
+    const working = turn?.result && (turn.result === this.activeAutomationPromise || turn.progress?.paused || turn.controller);
+    if (!working && !this.pendingTurns.size) return;
+    const name = /^继续(?:任务)?\s*([^，。！？,!?]+?)[。！!]*$/u.exec(text)?.[1];
+    const matches = name ? [...this.pendingTurns.values()].filter(t => t.goal === name || checkpointTitle(t.checkpoint!) === name) : [];
+    if (change === "resume" || matches.length) {
+      const id = /^继续(?:任务)?\s*#?(\d+)[。！!]?$/u.exec(text)?.[1];
+      if (!id && !matches.length && working) return;
+      const selected = id ? this.pendingTurns.get(Number(id)) : matches.length === 1 && (!working || turn.goal !== name) ? matches[0] :
+        !working && !matches.length && this.pendingTurns.size === 1 ? this.pendingTurns.values().next().value : undefined;
+      this.inputWhileWorking = "control";
+      if (selected) this.startPending(selected);
+      else if (id && working && Number(id) === turn.checkpoint?.taskId) this.continueTask(turn, true);
+      else this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "请按编号选择要继续的任务" });
+      return true;
+    }
+    if (!working) return;
+    if (turn.controller) turn.progress ??= { goal: turn.goal };
+    if (!turn.progress) return;
+    if (change === "queue" || change === "insert" || change === "insertAndReturn" || change === "replace") {
+      const goal = taskChangeGoal(text, change);
+      if (planRequest(goal).intent !== "act" && !this.routeInstant(goal)) {
+        this.inputWhileWorking = "answer";
+        return false;
+      }
+      this.inputWhileWorking = "control";
+      this.interimText = undefined;
+      this.pendingContinuationSteering = undefined;
+      this.supervisor.touchActivity();
+      if (!turn.checkpoint && !this.checkpointTurn(turn, "interrupt")) {
+        this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "无法保存当前任务，未切换" });
+        return true;
+      }
+      let next: LiveTurn;
+      try {
+        next = this.newPending(goal, change === "queue" ? turn.checkpoint!.taskId : undefined);
+      } catch {
+        this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "无法保存新任务" });
+        return true;
+      }
+      if (change === "queue") {
+        this.pendingTurns.set(next.checkpoint!.taskId, next);
+        this.publishPending(this.inputId);
+      } else {
+        if (change === "replace") this.abortActiveLiveAndCuaTasks("停止");
+        this.startPending(next, change === "insertAndReturn");
+      }
+      return true;
+    }
+    if (change === "refine" && isAbortOrCorrectionSpeech(text)) {
+      const steering = taskChangeGoal(text, change);
+      if (turn.progress.work) reviseDocumentWork(turn.progress.work, steering);
+      turn.progress.steering = turn.lastSteering = steering;
+      this.pauseTask(turn, turn.progress);
+      this.continueTask(turn, true);
+      this.inputWhileWorking = "control";
+      return true;
+    }
+    if (change === "none" && !classifyTaskInterjection(text) && !this.continuesTurn(text) && !this.routeInstant(text)) {
+      const plan = planRequest(text);
+      if (plan.intent === "annotate" || plan.intent === "answer") {
+        if (this.takeoverTurn === this.automationTurn) this.cuaRunner?.stopPointerRecovery();
+        this.inputWhileWorking = "answer";
+        return false;
+      }
     }
   }
 
   private acceptRequest(text: string, speech: boolean, timing?: ExecutionTiming): boolean {
     const alreadyAborted = speech && this.interimAborted;
     this.interimAborted = false;
+    const handled = this.taskChange(text);
+    if (handled !== undefined) return handled;
     if (isAbortOrCorrectionSpeech(text)) {
       if (!alreadyAborted) this.abortActiveLiveAndCuaTasks(text);
       const replacement = correction.exec(text);
@@ -1727,6 +2038,12 @@ class GatewaySessionConnection {
       return false;
     }
 
+    if (turn && !this.parkTask(turn)) {
+      this.inputWhileWorking = "control";
+      this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: "无法保存当前任务，未切换" });
+      this.pauseTask(turn, turn.progress!);
+      return true;
+    }
     const next = this.newTurn(text, key);
     next.reference = incoming ?? (kind && { kind });
     this.trackFieldRequest(text);
@@ -1821,11 +2138,19 @@ class GatewaySessionConnection {
   private startInstant(action: InstantAction, turn: LiveTurn, timing?: ExecutionTiming): Promise<InstantResult> {
     this.supervisor.touchActivity();
     const controller = turn.controller = new AbortController();
-    if (action.kind === "authorize_open") turn.finishOpen = this.beginAutomation(turn.goal);
+    if (turn.checkpoint) {
+      turn.runId = ++this.runSequence;
+      turn.finishOpen = this.beginAutomation(turn.goal, turn.runId);
+      if (!this.checkpointTurn(turn, "activate")) {
+        turn.finishOpen({ kind: "paused", text: "无法保存进度，已暂停" }, "paused", "offline");
+        return turn.result = Promise.resolve({ status: "error" });
+      }
+    } else if (action.kind === "authorize_open") turn.finishOpen = this.beginAutomation(turn.goal);
     return turn.result = this.executeInstant(action, controller.signal, timing).then(result => {
+      if (turn.controller !== controller) return { status: "cancelled_by_user" } as const;
       turn.controller = undefined;
       if (controller.signal.aborted || this.liveTurn !== turn) {
-        turn.finishOpen?.();
+        if (!turn.progress?.paused) turn.finishOpen?.();
         return { status: "cancelled_by_user" } as const;
       }
       if (result.status === "ok") {
@@ -1837,7 +2162,16 @@ class GatewaySessionConnection {
           text: result.detail || result.status,
         });
       }
-      if (action.kind === "authorize_open") this.finishInstant(turn, result);
+      if (turn.checkpoint) {
+        const success = result.status === "ok" && this.checkpointTurn(turn, "finish");
+        if (!success) {
+          this.checkpointTurn(turn, "pause");
+          turn.progress!.paused = "takeover";
+        }
+        turn.finishOpen?.(success ? action.kind === "authorize_open" ? openReceipt(result) : undefined :
+          { kind: "paused", text: "操作未完成" }, success ? "done" : "paused");
+        this.finishDependency(turn, success);
+      } else if (action.kind === "authorize_open") this.finishInstant(turn, result);
       else if (result.status !== "ok") this.finishInstant(turn, result, { kind: "error", text: "操作未完成" });
       return result;
     });
@@ -1848,6 +2182,10 @@ class GatewaySessionConnection {
     signal?: AbortSignal,
     timing?: ExecutionTiming,
   ): Promise<InstantResult> {
+    if (this.inputCleanup) {
+      await this.inputCleanup;
+      if (signal?.aborted) return { status: "cancelled_by_user" };
+    }
     let frame = this.fence.latestFrame();
     if (!frame) {
       const wait = this.firstFrameWait ??= new AbortController();
@@ -2122,6 +2460,12 @@ class GatewaySessionConnection {
       }
 
       case "input.nack": {
+        if (msg.scope !== "escape" && this.liveTurn?.controller && this.inputCleanup) {
+          const turn = this.liveTurn;
+          this.pauseTask(turn, turn.progress ??= { goal: turn.goal });
+        }
+        if (this.inputWhileWorking === "answer") this.cuaRunner?.stopPointerRecovery();
+        this.freezeQueue(this.liveTurn?.checkpoint?.taskId);
         if (this.liveTurn?.pausing) delete this.liveTurn.pausing.resumeInput;
         if (msg.scope === "escape" || (this.takeoverTurn !== this.inputTurn &&
             (this.activeAutomationToken || this.pendingCommands.size || this.activeToolCalls.size ||
@@ -2352,11 +2696,11 @@ class GatewaySessionConnection {
 
     try {
       const { adapter: cuaAdapter } = this.ensureCuaRunner();
-      const bootstrapMemory = this.taskStore.buildBootstrapMemoryContext();
+      const bootstrapMemory = this.taskStore.buildBootstrapMemoryContext(this.managed ? null : undefined);
       await this.supervisor.start({
         customInstructions: msg.customInstructions,
         ...(bootstrapMemory.length > 0 ? { memoryContext: bootstrapMemory } : {}),
-        getMemoryContext: () => this.taskStore.buildBootstrapMemoryContext(),
+        getMemoryContext: () => this.taskStore.buildBootstrapMemoryContext(this.managed ? null : undefined),
         voiceName: this.managed ? undefined : msg.voiceName,
         latestFrame: () => this.latestLiveFrame(),
         afterToolFrame: (basis, signal) => this.afterToolFrame(basis, signal),
@@ -2427,7 +2771,7 @@ class GatewaySessionConnection {
               // A typed replacement can arrive after IDLE was queued for the interrupted audio.
               turn.reference = replacementText === turn.goal ? { kind: turn.reference.kind } : undefined;
             }
-            if (replacementText) {
+            if (replacementText && this.inputWhileWorking !== "answer") {
               this.cuaRunner?.stopPointerRecovery();
               this.trackFieldRequest(replacementText);
               this.trackActionRequest(replacementText);
@@ -2508,6 +2852,7 @@ class GatewaySessionConnection {
                   calls.slice(0, index).some(other => other.name === call.name)) this.liveTurn.joinedInput = this.inputTurn;
               const entry: ActiveToolCallEntry = {
                 inputTurn: this.inputTurn,
+                gesture: call.name === "hold" || call.name === "release",
                 timing: this.startTiming("liveTool", call.name === "run_desktop_automation"
                   ? this.cuaAdapter?.routeKind ?? "manual" : "live"),
                 controller: new AbortController(),
@@ -2530,7 +2875,17 @@ class GatewaySessionConnection {
               if (active) {
                 this.onOperation?.({ stage: "cancel", turn: this.inputTurn, reason: "tool_cancelled" });
                 active.cancelledByServer = true;
-                active.controller.abort("tool_cancelled" satisfies CuaAbortReason);
+                if (!this.managed || !active.desktopTask) {
+                  active.controller.abort("tool_cancelled" satisfies CuaAbortReason);
+                  continue;
+                }
+                // Some adapters retire the Live call immediately before reporting speech start.
+                queueMicrotask(() => {
+                  const turn = active.desktopTask;
+                  if (turn === this.liveTurn && active.inputTurn !== this.inputTurn &&
+                      (this.speechPending || this.inputWhileWorking || turn?.joinedInput === this.inputTurn)) return;
+                  active.controller.abort("tool_cancelled" satisfies CuaAbortReason);
+                });
               }
             }
           },
@@ -2555,11 +2910,19 @@ class GatewaySessionConnection {
         sessionId: msg.sessionId,
         modelLive: this.supervisor.modelName,
         modelCua: cuaAdapter.modelName,
-        features: ["task-control"],
+        features: this.managed ? ["task-control", "task-list"] : ["task-control"],
       });
       if (this.managed) {
         const paused = this.taskStore.pausedCheckpoints();
-        if (paused.length === 1) this.showPausedCheckpoint(paused[0]!);
+        if (paused.length === 1) {
+          const turn = this.liveTurn = this.restoreCheckpoint(paused[0]!);
+          turn.runId = ++this.runSequence;
+          this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus,
+            task: taskSnapshot(turn, turn.runId, "paused", turn.checkpoint?.pending ? "uncertain" : "offline") });
+        } else if (paused.length) {
+          for (const value of paused) this.pendingTurns.set(value.taskId, this.restoreCheckpoint(value));
+          this.publishPending();
+        }
       }
     } catch (error) {
       this.reportUpstreamError("LIVE_CONNECT_FAILED", error);
@@ -2600,7 +2963,7 @@ class GatewaySessionConnection {
       const readingReference = this.speechPending && this.interimReference?.kind === "selection" &&
         !this.interimReference.ended && call.name === "run_desktop_automation";
       const intent = this.inputPlan?.intent;
-      const control = intent === "pause" || intent === "clarify" || (intent === "steer" && !this.liveTurn);
+      const control = this.inputWhileWorking || intent === "pause" || intent === "clarify" || (intent === "steer" && !this.liveTurn);
       if ((call.awaitingTranscript || control || instruction && !readingReference && isGuidanceOnly(instruction)) &&
           (call.name === "open_application_or_url" || call.name === "hold" || call.name === "run_desktop_automation")) {
         // The tool did no desktop work. A final transcript can still add a positive instruction.
@@ -2724,6 +3087,7 @@ class GatewaySessionConnection {
           const hint = typeof call.args.maxSteps === "number" && Number.isFinite(call.args.maxSteps) ? call.args.maxSteps : undefined;
           applyProvisionalStepLimit(turn, finalInstruction ?? "", hint);
         }
+        toolEntry.desktopTask = turn;
         const pending = this.runDesktopTask(call.id, {
           goal: original ?? goal,
           userReference: reference ?? null,
@@ -2746,6 +3110,10 @@ class GatewaySessionConnection {
       }
 
       if (call.name === "vfs_memory" || call.name === "manage_task") {
+        if (this.inputWhileWorking === "control" || this.inputWhileWorking === "retiredAnswer") {
+          await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response: { status: "not_executed" } }]);
+          return;
+        }
         const instruction = this.currentInstruction();
         if ((this.liveTurn?.progress?.work && this.liveTurn.joinedInput === this.inputTurn) ||
             (instruction && isDocumentRequest(instruction)) ||
@@ -2760,8 +3128,8 @@ class GatewaySessionConnection {
         try {
           const response =
             call.name === "vfs_memory"
-              ? executeVfsMemoryToolCall(this.taskStore, call.args)
-              : executeManageTaskToolCall(this.taskStore, call.args);
+              ? executeVfsMemoryToolCall(this.taskStore, call.args, this.memoryOwner())
+              : executeManageTaskToolCall(this.taskStore, call.args, this.memoryOwner());
           if (response.status === "ok") {
             if (call.name === "manage_task") {
               this.completedAuxiliary.add(String(call.args.action));
@@ -3017,6 +3385,9 @@ class GatewaySessionConnection {
     const discardLocal = params.discardLocal && params.action.kind === "inspect" && params.action.localOnly;
     const turn = this.inputTurn;
     const owner = this.executionContext.getStore();
+    if (owner && owner.runId !== pending?.runId && params.action.kind !== "release") {
+      return { type: "command.result", commandId, status: "cancelled_by_user" };
+    }
     const task = pending?.progress;
     const lastEdit = task?.lastEdit;
     const documentEffect = task?.work?.pending;

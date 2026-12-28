@@ -20,6 +20,8 @@ export type Checkpoint = {
   pending?: { effect: "submit" | "write" | "create" | "save" | "move" | "select" | "action"; object: string };
   wait?: { object: string; condition: "external"; timeoutMs: number };
   budget: { rounds: number; activeMs: number; limit?: number };
+  queueOrder?: number;
+  afterTaskId?: number;
 };
 
 export type InitialCheckpoint = Omit<Checkpoint, "taskId">;

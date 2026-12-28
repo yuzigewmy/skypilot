@@ -458,6 +458,7 @@ public final class SessionCoordinator: ObservableObject {
     @Published public private(set) var interactionStatus: InteractionStatus = .idle
     @Published public private(set) var activeTaskDescription: String?
     @Published public private(set) var taskView: TaskView?
+    @Published public private(set) var pendingTasks: [PendingTask] = []
     private var sessionFeatures: [String] = []
     private var retiredRunId: Int?
     @Published public private(set) var latestTranscript: String = ""
@@ -1192,6 +1193,8 @@ public final class SessionCoordinator: ObservableObject {
         documentWrite = nil
         activeTaskDescription = nil
         taskView = nil
+        pendingTasks = []
+        launcherPanel.updatePendingTasks([])
         sessionFeatures = []
         retiredRunId = nil
         awaitingTaskReceipt = false
@@ -1284,7 +1287,11 @@ public final class SessionCoordinator: ObservableObject {
 
     public func sendTaskControl(_ control: TaskControl) {
         guard isConnected else { return }
-        if sessionFeatures.contains("task-control"), control.runId != nil || control.taskId != nil {
+        if let taskId = control.taskId, control.runId == nil {
+            guard sessionFeatures.contains("task-list"), pendingTasks.contains(where: { $0.taskId == taskId }) else { return }
+            if control.action == .resume { actionExecutor.emergencyReleaseAllHeldInputs() }
+            sendOutboundAsync(.taskControl(control))
+        } else if sessionFeatures.contains("task-control"), control.runId != nil {
             if control.action == .pause, control.runId == taskView?.runId {
                 actionExecutor.emergencyReleaseAllHeldInputs()
             }
@@ -2096,7 +2103,7 @@ public final class SessionCoordinator: ObservableObject {
             if userReference?.fromSpeech == true { userReference = nil }
             voiceEngine.flushPlaybackImmediately()
 
-        case let .sessionStatus(liveStatus, description, receipt, task):
+        case let .sessionStatus(liveStatus, description, receipt, task, pendingTasks, inputId):
             let newRun = task != nil && task?.runId != taskView?.runId
             if let task {
                 if let retiredRunId, task.runId <= retiredRunId { return }
@@ -2106,6 +2113,14 @@ public final class SessionCoordinator: ObservableObject {
             } else if let previous = taskView, !previous.isActive, description != nil || receipt != nil {
                 retiredRunId = previous.runId
                 taskView = nil
+            }
+            if let pendingTasks {
+                if let inputId, pendingText?.prompt.id == inputId { pendingText = nil }
+                if sessionFeatures.contains("task-list") {
+                    self.pendingTasks = pendingTasks
+                    launcherPanel.updatePendingTasks(pendingTasks)
+                }
+                if task == nil && description == nil && receipt == nil { return }
             }
             // Live idle or a partial receipt does not retire a running desktop task.
             let running = taskView?.isActive == true

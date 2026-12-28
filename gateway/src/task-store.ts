@@ -1211,6 +1211,18 @@ export class TaskCheckpointStore {
     });
   }
 
+  public createQueuedTask(title: string, value: InitialCheckpoint): number {
+    return this.runInTransaction(() => {
+      const now = Date.now();
+      const row = this.db.prepare(
+        "INSERT INTO tasks(title, status, created_at_ms, updated_at_ms) VALUES(?, 'paused', ?, ?)"
+      ).run(title, now, now);
+      const taskId = Number(row.lastInsertRowid);
+      this.saveCheckpoint({ ...value, taskId });
+      return taskId;
+    });
+  }
+
   public transitionTask(change: ManageTaskInput, value: Checkpoint): ManageTaskResult {
     return this.runInTransaction(() => {
       if (change.taskId !== value.taskId) throw new Error("Task progress belongs to a different task.");
@@ -1723,6 +1735,7 @@ export class TaskCheckpointStore {
     query: string;
     limit?: number;
     characters?: number;
+    owner?: number | null;
   }): VfsSearchMatch[] {
     this.assertOpen();
     const rawQuery = typeof options.query === "string" ? options.query : "";
@@ -1750,6 +1763,7 @@ export class TaskCheckpointStore {
       ),
     );
 
+    const owner = options.owner === null ? 0 : options.owner ?? null;
     const { ftsMatch, tokens, hasCjk, hasSymbols } = sanitizeFts5Query(trimmed);
     const rawWhitespaceTerms = trimmed.split(/\s+/).filter((t) => t.length > 0);
     const normalizedTerms = rawWhitespaceTerms
@@ -1779,10 +1793,10 @@ export class TaskCheckpointStore {
              bm25(note_files_fts) AS bm25_score
            FROM note_files_fts
            JOIN note_files nf ON nf.rowid = note_files_fts.rowid
-           WHERE note_files_fts MATCH ?
+           WHERE note_files_fts MATCH ? AND (? IS NULL OR nf.task_id IN (0, ?))
            ORDER BY bm25(note_files_fts) ASC`,
         )
-        .all(ftsMatch) as Array<{
+        .all(ftsMatch, owner, owner) as Array<{
         rowid: number;
         task_id: number;
         path: string;
@@ -1822,9 +1836,9 @@ export class TaskCheckpointStore {
         .prepare(
           `SELECT rowid, task_id, path, contents
            FROM note_files
-           WHERE ${whereClauses.join(" AND ")}`,
+           WHERE (? IS NULL OR task_id IN (0, ?)) AND ${whereClauses.join(" AND ")}`,
         )
-        .all(...bindParams) as unknown as RawNoteFileRow[];
+        .all(owner, owner, ...bindParams) as unknown as RawNoteFileRow[];
 
       for (const row of likeRows) {
         const rowid = Number(row.rowid);
@@ -1901,8 +1915,9 @@ export class TaskCheckpointStore {
     return ranked.slice(0, limit);
   }
 
-  public patch(patchText: string): VfsPatchResult {
+  public patch(patchText: string, owner?: number | null): VfsPatchResult {
     const operations = parseVfsPatchOperations(patchText);
+    for (const op of operations) requireTaskPath(op.rawPath, owner);
     return this.runInTransaction(() => {
       const added: string[] = [];
       const updated: string[] = [];
@@ -2024,7 +2039,7 @@ export class TaskCheckpointStore {
     };
   }
 
-  public buildBootstrapMemoryContext(): string {
+  public buildBootstrapMemoryContext(owner?: number | null): string {
     this.assertOpen();
     const permanentRows = this.db
       .prepare(
@@ -2049,7 +2064,7 @@ export class TaskCheckpointStore {
     }
 
     const activeTask = this.getActiveTask();
-    if (activeTask !== null) {
+    if (activeTask !== null && (owner === undefined || activeTask.id === owner)) {
       const taskRows = this.db
         .prepare(
           "SELECT path, contents FROM note_files WHERE task_id = ? ORDER BY path ASC",
@@ -2090,13 +2105,29 @@ export class TaskCheckpointStore {
   }
 }
 
+// An unscoped legacy tool keeps the original API. A session without a task can only see shared notes.
+function requireTaskOwner(store: TaskCheckpointStore, owner: number | null | undefined) {
+  if (owner != null && store.getActiveTask()?.id !== owner) throw new Error("The task is no longer active.");
+}
+
+function requireTaskPath(path: string, owner: number | null | undefined) {
+  if (owner === undefined) return;
+  const target = parseVfsPath(path);
+  if (target.kind !== "permanent" && (!owner || target.kind === "explicit_task" && target.taskId !== owner)) {
+    throw new Error("This note belongs to a different task.");
+  }
+}
+
 export function executeVfsMemoryToolCall(
   store: TaskCheckpointStore,
   args: Record<string, unknown>,
+  owner?: number | null,
 ): Record<string, unknown> {
+  requireTaskOwner(store, owner);
   const action =
     typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
   const rawPath = typeof args.path === "string" ? args.path : "";
+  if (["read", "write", "append"].includes(action)) requireTaskPath(rawPath, owner);
   const explicitTextPayload =
     typeof args.contents === "string"
       ? args.contents
@@ -2110,10 +2141,13 @@ export function executeVfsMemoryToolCall(
     case "list": {
       const rawTaskId = args.taskId ?? args.task_id;
       const taskId = parseOptionalPositiveTaskId(rawTaskId);
+      if (owner !== undefined && taskId !== undefined && taskId !== owner) throw new Error("This task is not active.");
+      const files = owner === undefined || taskId !== undefined ? store.list({ taskId }) :
+        [...store.list({ taskId: 0 }), ...owner ? store.list({ taskId: owner }) : []];
       return {
         status: "ok",
-        files: store.list(taskId !== undefined ? { taskId } : {}),
-        activeTask: store.getActiveTask(),
+        files,
+        activeTask: owner === null ? null : store.getActiveTask(),
         generation: store.getGeneration(),
       };
     }
@@ -2172,7 +2206,7 @@ export function executeVfsMemoryToolCall(
           ? Number(args.characters)
           : undefined;
       const matches = store.search({
-        query,
+        query, owner,
         ...(limit !== undefined ? { limit } : {}),
         ...(characters !== undefined ? { characters } : {}),
       });
@@ -2188,7 +2222,7 @@ export function executeVfsMemoryToolCall(
       if (patchBody === undefined) {
         throw new Error(VFS_PATCH_ENVELOPE_MESSAGE);
       }
-      const res = store.patch(patchBody);
+      const res = store.patch(patchBody, owner);
       return {
         status: "ok",
         ...res,
@@ -2205,7 +2239,9 @@ export function executeVfsMemoryToolCall(
 export function executeManageTaskToolCall(
   store: TaskCheckpointStore,
   args: Record<string, unknown>,
+  owner?: number | null,
 ): Record<string, unknown> {
+  requireTaskOwner(store, owner);
   const rawAction =
     typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
   if (
@@ -2236,6 +2272,16 @@ export function executeManageTaskToolCall(
 
   const title = typeof args.title === "string" ? args.title : undefined;
   const summary = typeof args.summary === "string" ? args.summary : undefined;
+
+  if (owner !== undefined) {
+    if (taskId !== undefined && taskId !== owner) throw new Error("This task is not active.");
+    const active = store.getActiveTask();
+    if (active && store.readCheckpoint(active.id)) {
+      if (rawAction !== "activate" || active.id !== owner) throw new Error("Use the task controls to change desktop work.");
+      return { status: "ok", task: active, activeTask: active, generation: store.getGeneration() };
+    }
+    if (!owner && rawAction !== "activate") throw new Error("No active task.");
+  }
 
   const res = store.manageTask({
     action: rawAction,

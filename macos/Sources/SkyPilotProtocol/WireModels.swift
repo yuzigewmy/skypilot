@@ -299,6 +299,29 @@ public struct TaskView: Codable, Sendable, Equatable {
     }
 }
 
+public struct PendingTask: Codable, Sendable, Equatable {
+    public enum State: String, Codable, Sendable {
+        case queued, paused
+    }
+
+    public let taskId: Int
+    public let activity: TaskView.Activity
+    public let state: State
+    public let verified: Int?
+    public let total: Int?
+    public let afterTaskId: Int?
+
+    public init(taskId: Int, activity: TaskView.Activity, state: State,
+                verified: Int? = nil, total: Int? = nil, afterTaskId: Int? = nil) {
+        self.taskId = taskId
+        self.activity = activity
+        self.state = state
+        self.verified = verified
+        self.total = total
+        self.afterTaskId = afterTaskId
+    }
+}
+
 public struct TaskControl: Codable, Sendable, Equatable {
     public enum Action: String, Codable, Sendable {
         case pause, resume, dismiss
@@ -1757,7 +1780,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
     case voiceAudio(pcm24Base64: String, playbackId: String? = nil)
     case voiceTranscript(role: TranscriptRole, text: String, `final`: Bool)
     case voiceInterrupted
-    case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil, receipt: TaskReceipt? = nil, task: TaskView? = nil)
+    case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil, receipt: TaskReceipt? = nil, task: TaskView? = nil, pendingTasks: [PendingTask]? = nil, inputId: UUID? = nil)
     case commandDispatch(CommandDispatchPayload)
     case applicationOpened(appName: String? = nil, urlScheme: String? = nil)
     case sessionError(code: String, message: String, inputId: UUID? = nil)
@@ -1780,6 +1803,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case modelCua
         case features
         case task
+        case pendingTasks
         case pcm24Base64
         case playbackId
         case role
@@ -1843,7 +1867,9 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
                 interactionStatus: try container.decode(InteractionStatus.self, forKey: .interactionStatus),
                 activeTask: try container.decodeIfPresent(String.self, forKey: .activeTask),
                 receipt: try container.decodeIfPresent(TaskReceipt.self, forKey: .receipt),
-                task: try container.decodeIfPresent(TaskView.self, forKey: .task)
+                task: try container.decodeIfPresent(TaskView.self, forKey: .task),
+                pendingTasks: try container.decodeIfPresent([PendingTask].self, forKey: .pendingTasks),
+                inputId: try container.decodeIfPresent(UUID.self, forKey: .inputId)
             )
 
         case .commandDispatch:
@@ -1902,12 +1928,14 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case .voiceInterrupted:
             try container.encode(MessageType.voiceInterrupted, forKey: .type)
 
-        case let .sessionStatus(interactionStatus, activeTask, receipt, task):
+        case let .sessionStatus(interactionStatus, activeTask, receipt, task, pendingTasks, inputId):
             try container.encode(MessageType.sessionStatus, forKey: .type)
             try container.encode(interactionStatus, forKey: .interactionStatus)
             try container.encodeIfPresent(activeTask, forKey: .activeTask)
             try container.encodeIfPresent(receipt, forKey: .receipt)
             try container.encodeIfPresent(task, forKey: .task)
+            try container.encodeIfPresent(pendingTasks, forKey: .pendingTasks)
+            try container.encodeIfPresent(inputId, forKey: .inputId)
 
         case let .commandDispatch(payload):
             try container.encode(MessageType.commandDispatch, forKey: .type)

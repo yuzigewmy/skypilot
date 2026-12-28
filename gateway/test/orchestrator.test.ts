@@ -1046,6 +1046,653 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         rmSync(dir, { force: true, recursive: true });
       });
 
+      const say = (text: string) => live.callbacks!.onTranscript!({ role: "user", text, final: true });
+      const pendingList = async (count: number) =>
+        (await client.waitFor("session.status", m => m.pendingTasks?.length === count, 1200)).pendingTasks!;
+      const advance = (commandId: string, frameId: number) => {
+        client.send({ type: "command.result", status: "ok", commandId, actionCompletedAtNtpMs: 900 + frameId * 100 });
+        client.send({ ...frame, frameId, captureNtpMs: 1000 + frameId * 100, jpegBase64: "screen" + frameId });
+      };
+
+      it.each(["success", "failure", "stop", "restart"])("queueAfterSuccess preserves the owner and history until %s", async mode => {
+        const cua = new ScriptedCuaAdapter([click(300)]);
+        await connect(cua, false);
+        startTask("勾选前两项");
+        const a = (await client.waitFor("session.status", m => m.task?.phase === "accepted")).task!;
+        const history = store.listHistoryEntries();
+        say("做完这个再做勾选前三项");
+        const tasks = await pendingList(1);
+        expect(tasks).toEqual([{ taskId: 2, activity: "other", state: "queued", afterTaskId: 1, total: 3 }]);
+        expect(store.getActiveTask()?.id).toBe(a.taskId);
+        expect(store.listHistoryEntries()).toEqual(history);
+        expect(store.readCheckpoint(2)).toMatchObject({ afterTaskId: 1, queueOrder: 1, goal: { operation: "select_first" } });
+        live.callbacks!.onToolCall!([{ id: "echo", name: "run_desktop_automation", args: { goal: "勾选前三项" } }]);
+        await waitForCondition(() => live.toolResponses.some(batch => batch[0]?.id === "echo"));
+        expect(live.toolResponses.at(-1)?.[0]?.response.status).toBe("not_executed");
+        if (mode === "restart") {
+          await disconnect();
+          await connect(cua, false);
+          expect((await pendingList(2)).every(t => t.state === "paused" && !t.afterTaskId)).toBe(true);
+          say("继续");
+          await client.waitFor("voice.transcript", m => m.role === "assistant" && m.text.includes("任务"));
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+          expect(cua.requests).toHaveLength(0);
+          return;
+        }
+        if (mode === "stop") {
+          say("停止");
+        } else {
+          await observe(rows(1, 100), "list");
+          const command = await client.waitFor("command.dispatch");
+          if (mode === "success") {
+            advance(command.commandId, 2);
+            await observe(rows(2, 100), "list", 2);
+            await client.waitFor("session.status", m => m.task?.runId === a.runId && m.task.phase === "done");
+            expect(await pendingList(0)).toEqual([]);
+            expect(store.getActiveTask()?.id).toBe(2);
+            expect(store.listHistoryEntries(2).map(h => h.action)).toEqual(["activate"]);
+            await observe(rows(3, 100), "list", 2);
+            await client.waitFor("session.status", m => m.task?.taskId === 2 && m.task.phase === "done");
+            expect(store.getTask(2)?.status).toBe("finished");
+            return;
+          }
+          client.send({ type: "command.result", commandId: command.commandId, status: "cancelled_by_user" });
+        }
+        expect(await pendingList(1)).toMatchObject([{ taskId: 2, state: "paused" }]);
+        expect(store.listHistoryEntries(2)).toEqual([]);
+        expect(store.getTask(2)?.status).toBe("paused");
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch" && m.op !== "cancelled" && mode !== "stop")).toEqual([]);
+        client.send({ type: "task.control", action: "dismiss", taskId: 2 });
+        expect(await pendingList(0)).toEqual([]);
+        expect(store.getTask(2)?.status).toBe("dismissed");
+      });
+
+      it.each(["insert", "explicitReturn", "replace", "takeover", "ordinary"])(
+        "sameTitleABA verifies two items, interrupts item three and isolates late outcomes (%s)", async mode => {
+          const cua = new ScriptedCuaAdapter([click(200), click(300), click(400), click(400, 400)]);
+          await connect(cua, false);
+          startTask("勾选前三项");
+          await observe(rows(0, 100), "list");
+          for (let i = 1; i <= 2; i++) {
+            const hit = await client.waitFor("command.dispatch");
+            advance(hit.commandId, i + 1);
+            await observe(rows(i, 100), "list", i + 1);
+          }
+          const old = await client.waitFor("command.dispatch");
+          expect(store.readCheckpoint(1)).toMatchObject({ verified: ["item:1", "item:2"], pending: { object: "item:3" } });
+          if (mode === "ordinary") {
+            say("勾选前三项");
+            live.callbacks!.onToolCall!([{ id: "other", name: "run_desktop_automation", args: { goal: "勾选前三项" } }]);
+          } else say(mode === "replace" ? "不要这个了，改做勾选前三项" : mode === "insert" ? "先做勾选前三项" : "先做勾选前三项，再回来");
+          await client.waitFor("command.dispatch", m => m.commandId === old.commandId && m.op === "cancelled");
+          const b = (await client.waitFor("session.status", m => m.task?.phase === "accepted" && m.task.taskId === 2)).task!;
+          expect(b.runId).toBeGreaterThan(1);
+          expect(store.getActiveTask()?.id).toBe(2);
+          client.send({ type: "command.result", commandId: old.commandId, status: "ok" });
+          const auto = mode === "explicitReturn" || mode === "takeover";
+          if (mode !== "replace") {
+            const list = await pendingList(1);
+            expect(list).toEqual([{ taskId: 1, activity: "other", state: auto ? "queued" : "paused",
+              verified: 2, total: 3, ...(auto && { afterTaskId: 2 }) }]);
+          }
+          if (mode === "takeover") {
+            client.send({ type: "input.nack", revision: 1, scope: "keyboard", latestValidFrameId: 3, observedAtNtpMs: 1320 });
+            expect(await pendingList(1)).toMatchObject([{ taskId: 1, state: "paused" }]);
+            await client.waitFor("session.status", m => m.task?.runId === b.runId && m.task.phase === "paused");
+            expect(store.getTask(1)?.status).toBe("paused");
+            expect(store.listHistoryEntries(1).filter(h => h.action === "activate")).toHaveLength(1);
+            return;
+          }
+          await observe(rows(3, 350, "different"), "other", 3);
+          await client.waitFor("session.status", m => m.task?.runId === b.runId && m.task.phase === "done");
+          expect(store.getTask(2)?.status).toBe("finished");
+          expect(store.getTask(1)?.status).toBe(mode === "replace" ? "dismissed" : auto ? "active" : "paused");
+          if (!auto) {
+            expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+            if (mode === "replace") return;
+            if (mode === "ordinary") say("继续任务 #1");
+            else client.send({ type: "task.control", action: "resume", taskId: 1 });
+          }
+          expect(await pendingList(0)).toEqual([]);
+          await observe(rows(2, 400), "list", 3);
+          const next = await client.waitFor("command.dispatch");
+          expect(next.action).toMatchObject({ kind: "click", point: { x: 400, y: 400 } });
+          expect(store.getActiveTask()?.id).toBe(1);
+          advance(next.commandId, 4);
+          await observe(rows(3, 400), "list", 4);
+          await client.waitFor("session.status", m => m.task?.taskId === 1 && m.task.phase === "done");
+          expect(store.getTask(1)?.status).toBe("finished");
+          expect(cua.requests).toHaveLength(4);
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+        });
+
+      it.each(["before", "after", "ack", "question"])("retains ownership for questions, acknowledgments and attempted tool echoes (%s)", async mode => {
+        const cua = new ScriptedCuaAdapter([click(300)]);
+        await connect(cua, false);
+        startTask("勾选前两项");
+        await observe(rows(1, 100), "list");
+        const pending = await client.waitFor("command.dispatch");
+        if (mode === "before") live.callbacks!.onToolCallCancellation!(["do"]);
+        live.callbacks!.onInterrupted!();
+        if (mode === "after") live.callbacks!.onToolCallCancellation!(["do"]);
+        if (mode !== "ack") await Promise.resolve();
+        say("嗯");
+        if (mode === "ack") live.callbacks!.onToolCallCancellation!(["do"]);
+        await Promise.resolve();
+        say("已经做了多少？");
+        if (mode === "question") live.callbacks!.onToolCallCancellation!(["do"]);
+        live.callbacks!.onToolCall!([{ id: "extra", name: "run_desktop_automation", args: { goal: "再做一个" } }]);
+        live.callbacks!.onTranscript!({ role: "assistant", final: true, text: "已经一项" });
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        await client.waitFor("voice.transcript", m => m.role === "assistant" && m.text === "已经一项");
+        expect(store.getActiveTask()?.id).toBe(1);
+        expect(cua.requests).toHaveLength(1);
+        advance(pending.commandId, 2);
+        await observe(rows(2, 100), "list", 2);
+        await client.waitFor("session.status", m => m.task?.phase === "done");
+        expect(store.listTasks()).toHaveLength(1);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+      });
+
+      it("sameTitleABA leaves ambiguous task names to the drawer and resumes the selected ID only", async () => {
+        const cua = new ScriptedCuaAdapter([click(200), click(300)]);
+        await connect(cua, false);
+        startTask("整理文件");
+        await observe(rows(0, 100), "a");
+        const first = await client.waitFor("command.dispatch");
+        say("先做整理文件");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId);
+        await observe(rows(0, 300), "b");
+        const other = await client.waitFor("command.dispatch");
+        expect(await pendingList(1)).toMatchObject([{ activity: "organize", taskId: 1 }]);
+        say("继续整理文件");
+        await client.waitFor("voice.transcript", m => m.role === "assistant" && m.text.includes("编号"), 600);
+        expect(store.getActiveTask()?.id).toBe(2);
+        client.send({ type: "task.control", taskId: 1, action: "resume" });
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === other.commandId);
+        expect(await pendingList(1)).toMatchObject([{ taskId: 2, state: "paused" }]);
+        expect(store.getActiveTask()?.id).toBe(1);
+        expect(store.getTask(2)?.status).toBe("paused");
+        expect(cua.requests.map(r => r.goal)).toEqual(["整理文件", "整理文件"]);
+      });
+
+      it("sameTitleABA pauses running B when the user names A and rejects a stale command from B", async () => {
+        const cua = new ScriptedCuaAdapter([click(200), click(300)]);
+        await connect(cua, false);
+        startTask("勾选前三项");
+        await observe(rows(0, 100), "a");
+        const a = await client.waitFor("command.dispatch");
+        say("先做整理文件");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === a.commandId);
+        await observe(rows(0, 100), "b");
+        const b = await client.waitFor("command.dispatch");
+        say("继续勾选前三项");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === b.commandId, 600);
+        expect(store.getActiveTask()?.id).toBe(1);
+        expect(store.getTask(2)?.status).toBe("paused");
+        client.send({ type: "command.result", commandId: b.commandId, status: "ok" });
+        await observe(rows(3, 300), "a");
+        await client.waitFor("session.status", m => m.task?.phase === "done" && m.task.taskId === 1);
+        expect(cua.requests).toHaveLength(2);
+        expect(store.readCheckpoint(2)?.verified).toEqual([]);
+      });
+
+      it.each(["text", "speech"])("refineRunning applies a correction to the same ID after a fresh observation via %s", async mode => {
+        const cua = new ScriptedCuaAdapter([click(200), click(300)]);
+        await connect(cua, false);
+        startTask("整理文件");
+        await observe(rows(0, 100), "a");
+        const first = await client.waitFor("command.dispatch");
+        if (mode === "speech") {
+          live.callbacks!.onTranscript!({ role: "user", text: "不对", final: false });
+          say("不对，按日期排");
+        } else client.send({ type: "input.text", text: "不对，按日期排" });
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId);
+        await observe(rows(0, 100), "a");
+        const next = await client.waitFor("command.dispatch");
+        expect(next.action).toMatchObject({ kind: "click", point: { y: 300 } });
+        expect(cua.requests[1]?.promptMetadata).toContain("按日期排");
+        expect(store.listTasks().map(t => t.id)).toEqual([1]);
+        expect(store.getActiveTask()?.id).toBe(1);
+      });
+
+      it.each(["ordinary", "pause", "instant"])("pending task releases a Live hold before %s input", async mode => {
+        const cua = new ScriptedCuaAdapter([click(200)]);
+        await connect(cua, false);
+        live.callbacks!.onToolCall!([{ id: "hold", name: "hold", args: { point: { x: 120, y: 300 }, keys: ["Shift"] } }]);
+        const hold = await client.waitFor("command.dispatch", m => m.action.kind === "hold");
+        client.send({ type: "command.result", commandId: hold.commandId, status: "ok" });
+        await waitForCondition(() => !!live.toolResponses.length);
+        if (mode === "ordinary") startTask("勾选前两项");
+        else client.send({ type: "input.text", text: mode === "instant" ? "往下滚" : "暂停一下" });
+        const cleanup = await client.waitFor("command.dispatch", undefined, 600);
+        expect(cleanup.action.kind).toBe("release");
+        expect(store.getActiveTask()).toBeNull();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+        client.send({ type: "command.result", commandId: cleanup.commandId, status: "ok" });
+        if (mode === "pause") {
+          expect(cua.requests).toHaveLength(0);
+          return;
+        }
+        const next = await client.waitFor("command.dispatch");
+        expect(next.action.kind).toBe(mode === "ordinary" ? "inspect" : "scroll");
+      });
+
+      it("taskMemoryScope isolates Live and CUA notes when a slow owner is superseded", async () => {
+        let finish!: (result: CuaTurnResponse) => void;
+        const stale = new Promise<CuaTurnResponse>(resolve => { finish = resolve; });
+        const other = "task1/notes.md";
+        const access = [
+          { id: "ls", name: "vfs_memory", args: { action: "list" } },
+          { id: "search", name: "vfs_memory", args: { action: "search", query: "marker" } },
+          { id: "read", name: "vfs_memory", args: { action: "read", path: other } },
+          { id: "write", name: "vfs_memory", args: { action: "write", path: other, contents: "wrong" } },
+          { id: "patch", name: "vfs_memory", args: { action: "patch", patch: "*** Begin Patch\n*** Delete File: " + other + "\n*** End Patch" } },
+          { id: "activate", name: "manage_task", args: { action: "activate", task_id: 1 } },
+        ];
+        const cua = new ScriptedCuaAdapter([() => stale, () => ({ interactionId: "notes", calls: access }), click(300)]);
+        await connect(cua, false);
+        startTask("整理文件");
+        await observe(rows(0, 100), "a");
+        await waitForCondition(() => cua.requests.length === 1);
+        store.write("preferences.md", "shared marker");
+        store.write("notes.md", "private A marker");
+        expect(live.connectCalls[0]?.getMemoryContext?.()).not.toContain("private A marker");
+        expect(live.connectCalls[0]?.getMemoryContext?.()).toContain("shared marker");
+        say("整理文件");
+        live.callbacks!.onToolCall!([{ id: "b", name: "run_desktop_automation", args: { goal: "整理文件" } }]);
+        await observe(rows(0, 100), "b");
+        await waitForCondition(() => cua.requests.length === 3);
+        const b = await client.waitFor("command.dispatch");
+        expect(b.action.kind).toBe("click");
+        expect(store.getActiveTask()?.id).toBe(2);
+        expect(cua.requests[1]?.promptMetadata).toContain("shared marker");
+        expect(cua.requests[1]?.promptMetadata).not.toContain("private A");
+        const response = cua.requests[2]!.functionResults!;
+        expect(response.slice(2).every(r => r.isError)).toBe(true);
+        expect(JSON.stringify(response)).not.toContain("private A");
+        live.callbacks!.onToolCall!(access);
+        await waitForCondition(() => live.toolResponses.length >= access.length);
+        expect(live.connectCalls[0]?.getMemoryContext?.()).not.toContain("private A");
+        expect(JSON.stringify(live.toolResponses)).not.toContain("private A");
+        expect(live.toolResponses.flat().filter(r => r.response.status === "error")).toHaveLength(4);
+        finish({ interactionId: "late", calls: [
+          { id: "late", name: "vfs_memory", args: { action: "write", path: "notes.md", contents: "late" } },
+          { id: "click", name: "click", args: { x: 700, y: 800 } },
+        ] });
+        await waitForCondition(() => operations.some(e => "stage" in e && e.stage === "automation.result"));
+        expect(store.getActiveTask()?.id).toBe(2);
+        expect(store.read(other).contents).toBe("private A marker");
+        expect(() => store.read("notes.md")).toThrow();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      });
+
+      it("sameTitleABA keeps a late typing prefix private to its task even when the new goal is identical", async () => {
+        const goal = "输入草稿，然后整理文件";
+        const cua = new ScriptedCuaAdapter([async req => {
+          const action = { kind: "type", text: "", clearFirst: false, pressEnter: false } as const;
+          req.onToolPreview?.({ op: "begin", action, intent: "输入" });
+          req.onToolPreview?.({ op: "delta", action: { ...action, text: "草" } });
+          await new Promise<void>(resolve => req.abortSignal!.addEventListener("abort", () => resolve(), { once: true }));
+          return { interactionId: "old", calls: [] };
+        }, click(200), click(300)]);
+        await connect(cua, false);
+        startTask(goal);
+        await observe('TREE:\nAXTextField "正文" [focused]', "a");
+        const begin = await client.waitFor("command.dispatch", m => m.op === "begin");
+        await client.waitFor("command.dispatch", m => m.op === "delta");
+        say("先做" + goal);
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === begin.commandId);
+        expect(store.getActiveTask()).toBeNull();
+        client.send({ type: "command.result", commandId: begin.commandId, status: "cancelled_by_user", partialTypedText: "草" });
+        await observe('TREE:\nAXTextField "正文" [focused]', "b");
+        const b = await client.waitFor("command.dispatch");
+        expect(cua.requests[1]?.promptMetadata).not.toContain("partialTypedText");
+        client.send({ type: "task.control", taskId: 1, action: "resume" });
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === b.commandId);
+        const read = await observe('TREE:\nAXTextField "正文" [focused] value="草"', "a");
+        expect(read.action).toMatchObject({ kind: "inspect", localOnly: true });
+        expect(JSON.stringify(store.readCheckpoint(1))).not.toContain("草");
+      });
+
+      it.each(["pause", "insert", "shortcut"])("explicitReturn never forgets a live shortcut during %s", async mode => {
+        const cua = new ScriptedCuaAdapter([click(200)]);
+        await connect(cua, false);
+        startTask("勾选前两项");
+        await observe(rows(0, 100), "list");
+        const a = await client.waitFor("command.dispatch");
+        say("先做放大，再回来");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === a.commandId);
+        const key = await client.waitFor("command.dispatch");
+        expect(key.action.kind).toBe("hotkey");
+        expect(await pendingList(1)).toMatchObject([{ taskId: 1, state: "queued", afterTaskId: 2 }]);
+        if (mode === "shortcut") {
+          client.send({ type: "command.result", commandId: key.commandId, status: "ok" });
+          await observe(rows(2, 300), "list");
+          await client.waitFor("session.status", m => m.task?.taskId === 1 && m.task.phase === "done");
+          expect(store.getTask(2)?.status).toBe("finished");
+          return;
+        }
+        say(mode === "pause" ? "暂停一下" : "先做整理文件");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === key.commandId, 600);
+        client.send({ type: "command.result", commandId: key.commandId, status: "ok" });
+        if (mode === "pause") {
+          expect(await pendingList(1)).toMatchObject([{ taskId: 1, state: "paused" }]);
+          const paused = await client.waitFor("session.status", m => m.task?.taskId === 2 && m.task.phase === "paused");
+          expect(store.getActiveTask()).toBeNull();
+          client.send({ type: "task.control", action: "resume", runId: paused.task!.runId });
+          const again = await client.waitFor("command.dispatch");
+          expect(again.action).toEqual(key.action);
+        } else {
+          expect((await pendingList(2)).map(t => t.taskId)).toEqual([1, 2]);
+          expect(store.getActiveTask()?.id).toBe(3);
+        }
+        expect(store.getTask(1)?.status).toBe("paused");
+      });
+
+      it("taskMemoryScope ignores retired Live writes after selecting a queued task with a button", async () => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        startTask("勾选前两项");
+        await observe(rows(0, 100), "a");
+        await client.waitFor("command.dispatch");
+        say("做完这个再做整理文件");
+        await pendingList(1);
+        client.send({ type: "task.control", action: "resume", taskId: 2 });
+        await client.waitFor("session.status", m => m.task?.taskId === 2);
+        live.callbacks!.onToolCall!([{ id: "stale", name: "vfs_memory", args: { action: "write", path: "notes.md", contents: "old" } }]);
+        expect(() => store.read("notes.md")).toThrow();
+        expect(store.getActiveTask()?.id).toBe(2);
+      });
+
+      it.each(["submit", "move"])("explicitReturn rechecks a pending %s without replaying it", async mode => {
+        const send = mode === "submit";
+        const step = () => ({ interactionId: "act", calls: [send
+          ? { id: "enter", name: "hotkey", args: { keys: ["Return"], done: true } }
+          : { id: "move", name: "drag_and_drop", args: { start_x: 100, start_y: 200, end_x: 200, end_y: 400 } }] });
+        const cua = new ScriptedCuaAdapter([step, step]);
+        await connect(cua, false);
+        startTask(send ? "按回车提交" : "把图片拖动归类");
+        await observe('TREE:\nAXWindow "test"', "a");
+        const old = await client.waitFor("command.dispatch");
+        expect(store.readCheckpoint(1)?.pending?.effect).toBe(mode);
+        say("先做放大，再回来");
+        await client.waitFor("command.dispatch", m => m.commandId === old.commandId && m.op === "cancelled");
+        const key = await client.waitFor("command.dispatch");
+        expect(key.action.kind).toBe("hotkey");
+        advance(key.commandId, 2);
+        const inspect = await client.waitFor("command.dispatch");
+        expect(inspect.action).toMatchObject({ kind: "inspect", localOnly: true });
+        client.send({ type: "command.result", commandId: inspect.commandId, status: "ok", axSnapshot: 'TREE:\nAXWindow "test"',
+          axControls: { frameId: inspect.basisFrameId, activeDisplayId: 1, displayGeneration: 1,
+            bundleId: frame.frontmostBundleId, lineageId: "a", controls: [] } });
+        await client.waitFor("session.status", m => m.task?.taskId === 1 && m.task.phase === "paused");
+        expect(store.readCheckpoint(1)?.pending?.effect).toBe(mode);
+        expect(cua.requests).toHaveLength(1);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+      });
+
+      it.each(["总结这些内容", "先做总结这些内容", "翻译这两项", "先做打开", "做完这个再做解释这几项"])(
+        "retains ownership when %s has no desktop action", async text => {
+          await connect(new ScriptedCuaAdapter([click(300)]), false);
+          startTask("勾选前两项");
+          await observe(rows(1, 100), "list");
+          const a = await client.waitFor("command.dispatch");
+          say(text);
+          live.callbacks!.onToolCall!([{ id: "wrong", name: "run_desktop_automation", args: { goal: text } }]);
+          await waitForCondition(() => live.toolResponses.flat().some(r => r.id === "wrong"));
+          expect(store.listTasks().map(t => t.id)).toEqual([1]);
+          advance(a.commandId, 2);
+          await observe(rows(2, 100), "list", 2);
+          await client.waitFor("session.status", m => m.task?.phase === "done");
+        });
+
+      it.each(["嗯", "做完这个再做勾选前三项", "现在做到哪了？"])("retains ownership before the first Live tool on %s", async text => {
+        const cua = new ScriptedCuaAdapter([click(300)]);
+        await connect(cua, false);
+        say("勾选前两项");
+        live.callbacks!.onInterrupted!();
+        say(text);
+        live.callbacks!.onToolCall!([{ id: "first", name: "run_desktop_automation", args: { goal: "勾选前两项" } }]);
+        await observe(rows(1, 100), "list");
+        const a = await client.waitFor("command.dispatch");
+        expect(store.getActiveTask()?.id).toBe(1);
+        expect(cua.requests.map(r => r.goal)).toEqual(["勾选前两项"]);
+        expect(store.listTasks()).toHaveLength(text.startsWith("做完") ? 2 : 1);
+        advance(a.commandId, 2);
+        await observe(rows(2, 100), "list", 2);
+        await client.waitFor("session.status", m => m.task?.phase === "done" && m.task.taskId === 1);
+      });
+
+      it("pending task acknowledges only the queued text input and preserves the active run revision", async () => {
+        await connect(new ScriptedCuaAdapter([click(300)]), false);
+        startTask("勾选前两项");
+        await observe(rows(1, 100), "list");
+        const hit = await client.waitFor("command.dispatch");
+        const inputId = "00000000-0000-4000-8000-000000000333";
+        client.send({ type: "input.text", text: "做完这个再做勾选前三项", inputId });
+        const status = await client.waitFor("session.status", m => !!m.pendingTasks?.length);
+        expect(status).toMatchObject({ inputId, interactionStatus: "IN_PROGRESS" });
+        expect(status.task).toBeUndefined();
+        expect(store.getActiveTask()?.id).toBe(1);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch" && m.commandId === hit.commandId)).toEqual([]);
+      });
+
+      it.each(["slow", "immediate"])("pending task can pause and resume a shortcut while A is %s", async mode => {
+        let unblock!: () => void;
+        const blocked = new Promise<void>(resolve => { unblock = resolve; });
+        const cua = new ScriptedCuaAdapter([async () => { await blocked; return click(300)(); }]);
+        await connect(cua, false);
+        startTask("勾选前两项");
+        await observe(rows(1, 100), "a");
+        await waitForCondition(() => cua.requests.length === 1);
+        say("先做放大");
+        const key = await client.waitFor("command.dispatch");
+        expect(key.action.kind).toBe("hotkey");
+        say("暂停一下");
+        if (mode === "slow") await client.waitFor("session.status", m => m.task?.phase === "paused");
+        else unblock();
+        say("继续");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === key.commandId);
+        unblock();
+        const again = await client.waitFor("command.dispatch", undefined, 600);
+        expect(again.action).toEqual(key.action);
+        client.send({ type: "command.result", commandId: again.commandId, status: "ok" });
+        await client.waitFor("session.status", m => m.task?.taskId === 2 && m.task.phase === "done", 600);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch" || m.type === "session.status" && m.task?.phase === "failed")).toEqual([]);
+      });
+
+      it.each(["ordinary", "return"])("pending task cannot take ownership if A could not save its checkpoint (%s)", async mode => {
+        await connect(new ScriptedCuaAdapter([]), false);
+        startTask("整理文件");
+        await client.waitFor("session.status", m => m.task?.phase === "accepted");
+        const db = new DatabaseSync(dbPath);
+        db.exec("CREATE TRIGGER reject_pause BEFORE INSERT ON task_progress WHEN NEW.task_id = 1 BEGIN SELECT RAISE(ABORT, 'full'); END");
+        db.close();
+        if (mode === "ordinary") startTask("勾选前三项");
+        else say("先做勾选前三项，再回来");
+        expect(store.getActiveTask()?.id).not.toBe(2);
+        expect(store.listHistoryEntries(2)).toHaveLength(0);
+        await client.waitFor("voice.transcript", m => m.role === "assistant" && m.text.includes("无法保存"));
+        if (mode === "return") expect(await pendingList(1)).toMatchObject([{ state: "paused", taskId: 2 }]);
+      });
+
+      it("explicitReturn preserves an exhausted user step limit", async () => {
+        const cua = new ScriptedCuaAdapter([click(200), click(300)]);
+        await connect(cua, false);
+        startTask("整理文件，最多执行1步");
+        await observe(rows(0, 100), "a");
+        const old = await client.waitFor("command.dispatch");
+        say("先做放大，再回来");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === old.commandId);
+        const key = await client.waitFor("command.dispatch");
+        expect(store.readCheckpoint(1)?.budget).toMatchObject({ rounds: 1, limit: 1 });
+        client.send({ type: "command.result", commandId: key.commandId, status: "ok" });
+        await client.waitFor("session.status", m => m.task?.taskId === 1 && m.task.reason === "step_limit", 700);
+        expect(cua.requests).toHaveLength(1);
+        expect(store.getActiveTask()).toBeNull();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
+      });
+
+      it("queueAfterSuccess keeps dependent tasks ordered through a correction and explicit return", async () => {
+        const cua = new ScriptedCuaAdapter([click(200), click(300)]);
+        await connect(cua, false);
+        startTask("整理文件");
+        await observe(rows(0, 100), "a");
+        const first = await client.waitFor("command.dispatch");
+        say("做完这个再做勾选前两项");
+        expect(await pendingList(1)).toMatchObject([{ state: "queued", taskId: 2 }]);
+        say("不对，按日期排");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId);
+        await observe(rows(0, 100), "a");
+        await client.waitFor("command.dispatch");
+        say("先做放大，再回来");
+        const list = await pendingList(2);
+        expect(list).toMatchObject([{ taskId: 1, afterTaskId: 3 }, { taskId: 2, afterTaskId: 1 }]);
+        expect(client.drainReceived().filter(m => m.type === "session.status" && m.pendingTasks)).toEqual([]);
+      });
+
+      it.each(["先做放大，再回来", "先做勾选前三项，再回来", "放大", "缩小"])(
+        "pending task %s cannot start after keyboard takeover during input release", async goal => {
+          const cua = new ScriptedCuaAdapter([click(200)]);
+          await connect(cua, false);
+          startTask("勾选前两项");
+          await observe(rows(0, 100), "a");
+          const a = await client.waitFor("command.dispatch");
+          live.callbacks!.onToolCall!([{ id: "hold", name: "hold", args: { point: { x: 120, y: 300 }, keys: ["Shift"] } }]);
+          const hold = await client.waitFor("command.dispatch", m => m.action.kind === "hold");
+          client.send({ type: "command.result", commandId: hold.commandId, status: "ok" });
+          await waitForCondition(() => live.toolResponses.flat().some(r => r.id === "hold"));
+          say(goal);
+          await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === a.commandId);
+          const release = await client.waitFor("command.dispatch", m => m.action.kind === "release");
+          expect(store.getActiveTask()).toBeNull();
+          client.send({ type: "input.nack", scope: "keyboard", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 1100 });
+          client.send({ ...frame, frameId: 2, captureNtpMs: 1200 });
+          client.send({ type: "command.result", commandId: release.commandId, status: "ok" });
+          await client.waitFor("session.status", m => m.task?.taskId === 2 && m.task.phase === "paused", 600);
+          client.send({ type: "task.control", taskId: 1, action: "dismiss" });
+          await pendingList(0);
+          expect(store.getActiveTask()).toBeNull();
+          if (goal.startsWith("先做")) expect(store.listHistoryEntries(2)).toHaveLength(0);
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch" && m.op !== "cancelled")).toHaveLength(0);
+        });
+
+      it.each(["question", "pause"])("pending task preserves an ordinary shortcut on %s", async mode => {
+        const cua = new ScriptedCuaAdapter([]);
+        await connect(cua, false);
+        say("放大");
+        const first = await client.waitFor("command.dispatch");
+        expect(first.action.kind).toBe("hotkey");
+        if (mode === "pause") {
+          say("暂停一下");
+          await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === first.commandId);
+          say("继续");
+          const resumed = await client.waitFor("command.dispatch");
+          expect(resumed.action).toEqual(first.action);
+          client.send({ type: "command.result", commandId: resumed.commandId, status: "ok" });
+          await client.waitFor("session.status", m => m.task?.phase === "done");
+        } else {
+          say("总体进度如何？");
+          live.callbacks!.onTranscript!({ role: "assistant", final: true, text: "正在放大" });
+          live.callbacks!.onInteractionStatus!("IDLE", true);
+          await client.waitFor("voice.transcript", m => m.text === "正在放大");
+          client.send({ type: "command.result", commandId: first.commandId, status: "ok" });
+        }
+        expect(cua.requests).toHaveLength(0);
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+      });
+
+      it.each(["嗯", "已经做了多少？"])("taskMemoryScope cannot retarget Live calls after an automatic handoff (%s)", async text => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        startTask("整理文件");
+        await observe(rows(0, 100), "a");
+        const old = await client.waitFor("command.dispatch");
+        store.write("notes.md", "original");
+        say("先做放大，再回来");
+        await client.waitFor("command.dispatch", m => m.commandId === old.commandId && m.op === "cancelled");
+        const b = await client.waitFor("command.dispatch");
+        say(text);
+        client.send({ type: "command.result", commandId: b.commandId, status: "ok" });
+        await client.waitFor("session.status", m => m.task?.taskId === 1 && m.task.runId > 2);
+        live.callbacks!.onToolCall!([{ id: "stale", name: "vfs_memory", args: { action: "append", path: "notes.md", contents: "late" } }]);
+        await waitForCondition(() => live.toolResponses.flat().some(r => r.id === "stale"));
+        expect(store.read("notes.md").contents).toBe("original");
+        expect(live.toolResponses.flat().find(r => r.id === "stale")?.response.status).toBe("not_executed");
+      });
+
+      it.each(["停止", "别动"])("retains ownership of a stop after a paraphrased tool echo (%s)", async text => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        startTask("整理文件");
+        await observe(rows(0, 100), "a");
+        const old = await client.waitFor("command.dispatch");
+        say(text);
+        await client.waitFor("command.dispatch", m => m.commandId === old.commandId && m.op === "cancelled");
+        live.callbacks!.onToolCall!([{ id: "old", name: "run_desktop_automation", args: { goal: "整理这批文件" } }]);
+        expect(store.getActiveTask()).toBeNull();
+        expect(store.listTasks()).toHaveLength(1);
+        say("勾选前三项");
+        live.callbacks!.onToolCall!([{ id: "new", name: "run_desktop_automation", args: { goal: "勾选前三项" } }]);
+        await observe(rows(3, 100), "new");
+        await client.waitFor("session.status", m => m.task?.taskId === 2 && m.task.phase === "done");
+      });
+
+      it("pending task never retires B's keys through the release suffix of an old Live batch", async () => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        startTask("整理文件");
+        await observe(rows(0, 100), "a");
+        const a = await client.waitFor("command.dispatch");
+        live.callbacks!.onToolCall!([
+          { id: "hold", name: "hold", args: { point: { x: 120, y: 300 }, keys: ["Shift"] } },
+          { id: "release", name: "release", args: {} },
+        ]);
+        const hold = await client.waitFor("command.dispatch", m => m.action.kind === "hold");
+        say("先做放大");
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === hold.commandId);
+        await client.waitFor("command.dispatch", m => m.op === "cancelled" && m.commandId === a.commandId);
+        const key = await client.waitFor("command.dispatch");
+        expect(key.action.kind).toBe("hotkey");
+        client.send({ type: "command.result", commandId: key.commandId, status: "ok" });
+        await client.waitFor("session.status", m => m.task?.taskId === 2 && m.task.phase === "done");
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+      });
+
+      it.each(["嗯", "已经做了多少？"])("retains ownership after takeover before Live starts (%s)", async text => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        say("整理文件");
+        client.send({ type: "input.nack", scope: "keyboard", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 1100 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 1200 });
+        await waitForCondition(() => operations.some(e => "stage" in e && e.stage === "cancel"));
+        say(text);
+        live.callbacks!.onInteractionStatus!("IDLE", true);
+        expect(store.getActiveTask()).toBeNull();
+        expect(store.listTasks()).toHaveLength(0);
+      });
+
+      it.each(["勾选前三项", "放大"])("pending task preserves an accepted request before a direct switch to %s", async text => {
+        await connect(new ScriptedCuaAdapter([]), false);
+        say("整理文件");
+        live.callbacks!.onInterrupted!();
+        say(text);
+        if (text !== "放大") live.callbacks!.onToolCall!([{ id: "b", name: "run_desktop_automation", args: { goal: text } }]);
+        const first = await client.waitFor("command.dispatch");
+        expect(first.action.kind).toBe(text === "放大" ? "hotkey" : "inspect");
+        expect(store.getTask(1)?.status).toBe("paused");
+        expect(await pendingList(1)).toMatchObject([{ taskId: 1, activity: "organize", state: "paused" }]);
+        expect(store.getActiveTask()?.id).toBe(text === "放大" ? undefined : 2);
+      });
+
+      it("queueAfterSuccess binds a named predecessor without activating the export", async () => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        startTask("把这些图片归类");
+        await observe(rows(0, 100), "a");
+        await client.waitFor("command.dispatch");
+        say(" 做完归类再导出清单 ");
+        expect(store.getActiveTask()?.id).toBe(1);
+        expect(store.readCheckpoint(2)).toMatchObject({ goal: { operation: "export" }, afterTaskId: 1 });
+        expect(await pendingList(1)).toMatchObject([{ taskId: 2, state: "queued" }]);
+        expect(store.listHistoryEntries(2)).toHaveLength(0);
+      });
+
       it.each(["pending", "applied", "other rows", "other scope", "legacy", "repeat", "middle_click", "triple_click", "open_application_or_url"])(
         "resumeWithNewReference inspects after an explicit request and reconciles the remaining items (%s)", async mode => {
           await connect(new ScriptedCuaAdapter([click(200), click(300)]), false);

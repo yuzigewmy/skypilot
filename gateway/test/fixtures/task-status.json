@@ -9,5 +9,8 @@
   {"type":"session.status","interactionStatus":"IN_PROGRESS","activeTask":"整理文件","task":{"runId":2,"taskId":41,"revision":1,"phase":"acting","activity":"organize"}},
   {"type":"task.control","action":"pause","runId":2},
   {"type":"task.control","action":"resume","taskId":41},
-  {"type":"task.control","action":"dismiss","runId":2,"taskId":41}
+  {"type":"task.control","action":"dismiss","runId":2,"taskId":41},
+  {"type":"session.ready","sessionId":"two","modelLive":"live","modelCua":"cua","features":["task-control","task-list"]},
+  {"type":"session.status","interactionStatus":"IN_PROGRESS","inputId":"00000000-0000-4000-8000-000000000333","pendingTasks":[{"taskId":3,"activity":"organize","state":"queued","afterTaskId":2},{"taskId":1,"activity":"organize","state":"paused","verified":2,"total":3}]},
+  {"type":"session.status","interactionStatus":"IDLE","pendingTasks":[]}
 ]

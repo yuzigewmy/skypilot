@@ -154,9 +154,20 @@ struct LauncherPresentation {
             return (label("正在分析", "Thinking"), label("等待模型响应", "Waiting for a model response"))
         default: break
         }
+        let (name, action) = activityLabels(task.activity)
+        let checking = label("正在核对结果", "Checking the result")
+        if let n = task.verified {
+            let title = task.total == nil ? label("已处理 \(n) 项", "\(n) processed") : name + countText
+            let next = task.phase == .checking || task.total == n ? checking : label("正在处理第 \(n + 1) 项", "Working on item \(n + 1)")
+            return (title, next)
+        }
+        return task.phase == .checking ? (checking, name) : (action, checking)
+    }
+
+    static func activityLabels(_ activity: TaskView.Activity) -> (name: String, action: String) {
         let name: String
         let action: String
-        switch task.activity {
+        switch activity {
         case .open: (name, action) = (label("打开", "Open"), label("正在打开", "Opening"))
         case .search: (name, action) = (label("搜索", "Search"), label("正在搜索", "Searching"))
         case .edit: (name, action) = (label("填写", "Edit"), label("正在填写", "Filling in"))
@@ -165,13 +176,7 @@ struct LauncherPresentation {
         case .submit: (name, action) = (label("提交", "Submit"), label("正在提交", "Submitting"))
         case .other: (name, action) = (label("处理", "Process"), label("正在处理", "Working"))
         }
-        let checking = label("正在核对结果", "Checking the result")
-        if let n = task.verified {
-            let title = task.total == nil ? label("已处理 \(n) 项", "\(n) processed") : name + countText
-            let next = task.phase == .checking || task.total == n ? checking : label("正在处理第 \(n + 1) 项", "Working on item \(n + 1)")
-            return (title, next)
-        }
-        return task.phase == .checking ? (checking, name) : (action, checking)
+        return (name, action)
     }
 
     private static let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true

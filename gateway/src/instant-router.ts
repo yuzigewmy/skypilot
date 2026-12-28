@@ -77,6 +77,50 @@ export function classifyTaskRefinement(raw: string): "scope" | "format" | undefi
       /^(?:(?:后面|接下来|剩下的)(?:每项|只要|改成|不要|只写)|再加上|格式改成|also include )\S+/iu.test(text)) return "format";
 }
 
+export type TaskChange = "refine" | "queue" | "insert" | "insertAndReturn" | "replace" | "pause" | "resume" | "stop" | "none";
+
+const queuePrefix = /^(?:请)?(?:(?:做完|完成|等)(?:这个|这一项|当前(?:的)?任务)(?:做完|完成|结束)?|做完([\p{L}\d]*?))(?:之后|后)?[，,、\s]*再(?:做(?!完))?\s*/u;
+const replacePrefix = /^(?:不要[^，,。！？]+了|算了|取消(?:这个|当前)?任务)[，,\s]*(?:改做|改成|换成)\s*/u;
+const insertPrefix = /^(?:请)?先(?:做|去)?\s*/u;
+const returnSuffix = /[，,、\s]*(?:然后|再)(?:回来(?:继续)?|继续(?:这个|刚才的|原来的)(?:任务)?)[。！!]*$/u;
+const refinePrefix = /^(?:不对|不是这个)[，,。！!\s]+/u;
+
+export function taskChangeGoal(raw: string, change: TaskChange): string {
+  const text = raw.trim();
+  switch (change) {
+    case "refine": return text.replace(refinePrefix, "");
+    case "queue": return text.replace(queuePrefix, "");
+    case "replace": return text.replace(replacePrefix, "");
+    case "insertAndReturn": return text.replace(insertPrefix, "").replace(returnSuffix, "");
+    case "insert": return text.replace(insertPrefix, "");
+    default: return text;
+  }
+}
+
+// Only the outer instruction can change an existing desktop task.
+export function classifyTaskChange(raw: string, activeGoal?: string): TaskChange {
+  const text = raw.trim().replace(quotedText, "内容");
+  if (isPauseRequest(text)) return "pause";
+  if (isBareContinuation(text) || /^继续(?:任务)?\s*#?\d+[。！!]?$/u.test(text)) return "resume";
+  if (classifyTaskRefinement(text.replace(refinePrefix, ""))) return "refine";
+  if (replacePrefix.test(text) && text.replace(replacePrefix, "") && !/[?？]$/u.test(text)) return "replace";
+  if (isAbortOrCorrectionSpeech(text)) return "stop";
+  if (/[?？]|[吗呢][。！!]*$/u.test(text)) return "none";
+  const queue = queuePrefix.exec(text);
+  if (queue && text.length > queue[0].length) {
+    const name = queue[1];
+    if (!name || !activeGoal || activeGoal.replace(quotedText, "").split(/[，,。；;]/u).some(part => {
+      const index = part.split(restriction, 1)[0]!.indexOf(name);
+      return index >= 0 && !/不(?:做)?\s*$/u.test(part.slice(0, index));
+    })) return "queue";
+  }
+  if (insertPrefix.test(text) && !/^(?:请)?先(?:别|不|暂停|停|等|确认|只|告诉我|问)/u.test(text)) {
+    if (returnSuffix.test(text)) return "insertAndReturn";
+    if (/^(?:请)?先做/u.test(text) || isDesktopActionRequest(text.replace(insertPrefix, ""))) return "insert";
+  }
+  return "none";
+}
+
 export function classifyTaskInterjection(raw: string): "ack" | "steer" | undefined {
   const text = raw.trim().replace(/\s*[，,。！!]\s*/gu, "");
   const context = text.replace(/(?:对{1,4}|嗯{1,4}|好|可以|行|是的|没问题|ok)的?[呀啊]?(?:继续吧?)?$/iu, "").trim();
@@ -166,7 +210,8 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
 
   // Use the positive instruction for routing only. The executor still receives the complete request.
   let command = intent.split(restriction, 1)[0]!.replace(/[，,。；;\s]*(?:但|先)?$/u, "");
-  if (isDocumentRequest(command) || isFieldEntryRequest(text)) return "act";
+  if (isDocumentRequest(command) || isFieldEntryRequest(text) ||
+      /^整理(?:好)?(?:这[些个]|选中|当前|所有|全部|桌面|文件|目录|文档|资料|照片)/u.test(command)) return "act";
   if (/^只(?:做|写|整理|保留|处理|要)\s*(?:第|前|后|最后|\d)/u.test(request) && !/[，,。；;]/u.test(command)) return "steer";
   if (text.length < 2) return "answer";
   if (/^(?:点击|打开|按住|打包|导出|(?:现在就?)?开始一[次场轮]|(?:在.+(?:框|栏)(?:里|中|内)?)?(?:输入|键入|填入))$/u.test(command) ||

@@ -3861,12 +3861,12 @@ struct SessionCoordinatorClosedLoopTests {
     }
 
     @Test("A confirmed reply or shortcut does not need a second check after disconnect",
-          arguments: ["final", "shortcut", "done", "previous", "pause", "mismatched", "superseded"])
+          arguments: ["final", "shortcut", "done", "previous", "pause", "mismatched", "superseded", "queued", "otherQueue"])
     @MainActor
     func recoverTypedDraftAfterResult(_ mode: String) async throws {
         let h = makeHarness()
         try await h.coordinator.startSession()
-        if mode == "previous" || mode == "pause" {
+        if mode == "previous" || mode == "pause" || mode == "queued" || mode == "otherQueue" {
             h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "A",
                 task: .init(runId: 1, revision: 1, phase: .acting, activity: .other)))
             try await Task.sleep(for: .milliseconds(15))
@@ -3881,6 +3881,10 @@ struct SessionCoordinatorClosedLoopTests {
             h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: nil,
                 receipt: .init(kind: .paused, text: "已暂停"),
                 task: .init(runId: 1, revision: 2, phase: .paused, activity: .other, reason: .user, inputId: id)))
+        } else if mode == "queued" || mode == "otherQueue" {
+            h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress,
+                pendingTasks: [.init(taskId: 2, activity: .organize, state: .queued, afterTaskId: 1)],
+                inputId: mode == "queued" ? id : UUID()))
         } else if mode == "superseded" {
             h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "A",
                 task: .init(runId: 1, revision: 1, phase: .accepted, activity: .other)))
@@ -3906,7 +3910,7 @@ struct SessionCoordinatorClosedLoopTests {
         }
         h.transport.simulateUnexpectedDisconnect()
         try await Task.sleep(for: .milliseconds(40))
-        #expect(h.coordinator.launcherPanel.notice.isDeliveryFailure == ["previous", "mismatched", "superseded"].contains(mode))
+        #expect(h.coordinator.launcherPanel.notice.isDeliveryFailure == ["previous", "mismatched", "superseded", "otherQueue"].contains(mode))
         await h.coordinator.shutdown()
     }
 
@@ -4747,6 +4751,56 @@ struct SessionCoordinatorClosedLoopTests {
         try await deliver(1)
         try await deliver(2)
         #expect(h.coordinator.taskView?.runId == 1)
+        await h.coordinator.stopSession()
+    }
+
+    @Test("Pending tasks retain order, disambiguate by number and never submit a draft")
+    @MainActor
+    func pendingTaskControls() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        let list = [PendingTask(taskId: 3, activity: .organize, state: .queued, afterTaskId: 2),
+                    PendingTask(taskId: 1, activity: .organize, state: .paused, verified: 2, total: 3)]
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "one", modelLive: "live", modelCua: "cua", features: ["task-control"]))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, pendingTasks: list))
+        try await Task.sleep(for: .milliseconds(30))
+        h.coordinator.sendTaskControl(.init(action: .resume, taskId: 3))
+        #expect(h.coordinator.pendingTasks.isEmpty)
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "two", modelLive: "live", modelCua: "cua", features: ["task-control", "task-list"]))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "整理文件",
+            task: .init(runId: 2, revision: 2, phase: .acting, activity: .organize)))
+        panel.setPromptText("尚未发送")
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, pendingTasks: list))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle,
+            task: .init(runId: 1, revision: 9, phase: .done, activity: .organize), pendingTasks: []))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(h.coordinator.pendingTasks == list)
+        #expect(h.coordinator.activeTaskDescription == "整理文件")
+        #expect(h.coordinator.interactionStatus == .inProgress)
+        panel.setGlassForm(.expanded)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let rows = try #require(panel.pendingScrollView.documentView)
+        let labels = rows.subviews.compactMap { $0 as? NSTextField }
+        let buttons = rows.subviews.compactMap { $0 as? NSButton }
+        #expect(!panel.pendingScrollView.isHidden)
+        #expect(labels.first?.stringValue.contains("#3") == true && labels.first?.stringValue.contains("#2") == true)
+        #expect(labels.last?.stringValue.contains("#1") == true && labels.last?.stringValue.contains("2/3") == true)
+        #expect(buttons.map(\.tag) == [3, 3, 1, 1])
+        #expect(!panel.pendingScrollView.frame.intersects(panel.replyScrollView.frame))
+        #expect(buttons.allSatisfy { rows.bounds.contains($0.frame) })
+        buttons.last?.performClick(nil)
+        buttons.first?.performClick(nil)
+        let sent = await h.transport.waitForSentCount(3)
+        #expect(Array(sent.dropFirst()) == [.taskControl(.init(action: .dismiss, taskId: 1)), .taskControl(.init(action: .resume, taskId: 3))])
+        #expect(panel.promptText == "尚未发送")
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(h.coordinator.pendingTasks == list)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, pendingTasks: []))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(h.coordinator.pendingTasks.isEmpty)
+        #expect(panel.pendingScrollView.isHidden)
         await h.coordinator.stopSession()
     }
 
