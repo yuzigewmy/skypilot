@@ -19,7 +19,7 @@ import { observePostAction, sameTaskSurface, waitForTaskChange, type Observation
 import { PointerRecovery } from "./pointer-recovery.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { SavedRoutine, type RoutineCommand } from "./saved-routines.js";
-import { browserForBundleId, forbidsSubmission, isDesktopActionRequest, isFillWithoutEnter } from "./instant-router.js";
+import { browserForBundleId, forbidsSubmission, isDesktopActionRequest, isFillWithoutEnter, quotedText } from "./instant-router.js";
 import {
   canonicalApplicationName, findSpotlightApplications, isMissingApplication, launchMacApplication, launchMacUrl, launchSpotlightApplication,
   localizedApplications, resolveMacOpen, spotlightApplication, supportsAuthorizeOpen,
@@ -1318,6 +1318,24 @@ function focusedField(tree: string) {
   return { identity: label + position, value };
 }
 
+function fieldAlreadyMatches(goal: string, snapshot: string): boolean {
+  const field = focusedField(snapshot);
+  if (!field?.value) return false;
+  const input = /^(?:请)?(?:帮我)?(?:在(搜索|输入|文本|地址)[框栏](?:中|里|内)?)?(?:输入|键入|填入)\s*(.+?)(?:[，,]\s*先?(?:别|不要|不用)(?:按)?(?:回车|发|发送|提交))?[。！!]?$/u.exec(goal);
+  if (!input) return false;
+  const text = input[2]!;
+  if (field.value !== (text.match(quotedText)?.[0] === text ? text.slice(1, -1) : text)) return false;
+  const target = input[1];
+  return !target || target === "输入" || target === "文本" || field.identity.includes(target) ||
+    target === "搜索" && field.identity.startsWith("AXSearchField");
+}
+
+function promisesAction(reply: string): boolean {
+  const statement = reply.replace(/^(?:好的?|没问题|稍等|sure|ok(?:ay)?)(?:[，。！!,. ]+|$)/iu, "");
+  return !statement || /^(?:我(?:现在|马上)?(?:来|会|将|帮)|正在|接下来|i(?:['’]ll| will)\b)/iu.test(statement) &&
+    !/(?:不[到能]|没有|无法|权限|需要|请(?:先|提供|指定)|[?？])|\b(?:need|cannot|permission)\b/iu.test(statement);
+}
+
 function navigationChanged(before: string, after: string, visited: Set<string>): boolean {
   const states = (tree: string) => tree.split("\n").flatMap(row => {
     const title = visibleAXTitle(row);
@@ -2094,6 +2112,10 @@ export class CuaRunner {
           verifyDocumentAction(work, document);
         }
       };
+      const retry = (reason?: string) => {
+        if (task) task.retries = (task.retries ?? 0) + 1;
+        log?.({ stage: "model.retry", reason });
+      };
       const nextTurn = async (request: CuaTurnRequest, inspected = false): Promise<CuaTurnResponse | undefined> => {
         if (routine) {
           signal.throwIfAborted();
@@ -2166,10 +2188,6 @@ export class CuaRunner {
           request.promptMetadata = [tracking() ? goalContext(task, !request.goal) : "Updated goal: " + appliedGoal, request.promptMetadata].join("\n");
           request.verifyGoal = tracking();
         }
-        const retry = () => {
-          if (task) task.retries = (task.retries ?? 0) + 1;
-          log?.({ stage: "model.retry" });
-        };
         if (request.regroundAfterPointer) retry();
         if (task) task.requests = (task.requests ?? 0) + 1;
         params.onModelRequest?.();
@@ -2328,7 +2346,7 @@ export class CuaRunner {
         if (!signal.aborted) timing?.mark("turnAccepted", { count: turn!.calls.length });
         return turn!;
       };
-      let turn = await nextTurn({
+      const initialRequest: CuaTurnRequest = {
         goal: currentGoal(),
         promptMetadata: metadataForTurn({
           frame: basisFrame,
@@ -2345,7 +2363,9 @@ export class CuaRunner {
           mimeType: "image/jpeg",
         },
         abortSignal: signal,
-      });
+      };
+      let turn = await nextTurn({ ...initialRequest });
+      let correctingEmptyTurn = false;
 
       for (; stepIdx < maxSteps(); stepIdx += 1) {
         if (signal.aborted) {
@@ -2380,9 +2400,44 @@ export class CuaRunner {
           }
         }
         if (!refused && !steeringChanged() && turn.calls.length === 0) {
+          if (correctingEmptyTurn) {
+            const summary = "未执行，未取得下一步操作";
+            if (task && sustained()) task.paused = "goal_check";
+            return { status: "ok", executed: false, summary, receipt: { kind: task?.paused ? "paused" : "info", text: summary },
+              stepsExecuted, skippedStaleCount };
+          }
+          // Only recover the initial decision, never a report after a tool or a resumed effect.
+          const latest = this.getValidLatestFrame();
+          if (stepIdx === 0 && !routine && !resuming && params.afterFrameId === undefined &&
+              !work?.pending && !task?.pendingEffect && !task?.lastCommand && !task?.submitted && !task?.completed &&
+              latest && sameTaskSurface(latest, basisFrame) && isDesktopActionRequest(currentGoal()) &&
+              applicationReceipt(openGoal(), latest, initialAxSnapshot).kind !== "success") {
+            if (initialAxSnapshot && fieldAlreadyMatches(currentGoal(), initialAxSnapshot)) {
+              if (task) task.completed = true;
+              const summary = "输入框内容已符合要求";
+              return { status: "ok", summary, receipt: { kind: "info", text: summary }, evidence: "goal", stepsExecuted, skippedStaleCount };
+            }
+            // A tool-less legacy response with no text may simply close a standalone observation.
+            const reply = turn.outputText?.trim();
+            if (stepIdx + 1 < maxSteps() && (reply === undefined ? task : promisesAction(reply))) {
+              if (task && timeSpent() >= activeTimeBudget) {
+                task.paused = "active_time";
+                log?.({ stage: "automation.limit", reason: "active_time", step: stepIdx + 1 });
+                return finish();
+              }
+              correctingEmptyTurn = true;
+              retry("no_action");
+              turn = await nextTurn({
+                ...initialRequest, promptMetadata: [initialRequest.promptMetadata,
+                  "No action was taken. Use this observation to take the next step, verify an already satisfied goal, or identify the specific blocker."].join("\n"),
+              });
+              continue;
+            }
+          }
           return finish(turn.outputText);
         }
 
+        correctingEmptyTurn = false;
         const functionResults: CuaFunctionResult[] = [];
         const turnBasis = basisFrame;
         let beforeAX = lastAXText;

@@ -1,7 +1,7 @@
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import {
-  CuaRunner, type CuaFunctionCall, type DispatchActionCallbacks,
+  CuaRunner, type CuaFunctionCall, type CuaTurnRequest, type DispatchActionCallbacks,
 } from "../src/cua-runner.js";
 import type { ExecutionPolicy } from "../src/execution-policy.js";
 import type { TimingSample } from "../src/execution-timing.js";
@@ -678,4 +678,103 @@ it.each([
   expect(d.samples.filter(s => s.stage === "postFrame")).toHaveLength(1);
   expect(d.commands.map(c => c.action.kind)).toEqual([initial.name]);
   expect(outcome.status).toBe("cancelled_by_user");
+});
+
+it.each(["promise", "empty", "twice", "question", "already open", "already filled", "missing", "permission",
+  "pending", "cancelled", "budget", "time limit", "after write", "no text", "wrong field", "unclear", "switch", "display"])("emptyExecutionTurn: %s", async mode => {
+  const goal = mode === "question" ? "怎么输入上海" : mode === "already open" ? "打开地图" : "在搜索框输入上海";
+  const fence = new CausalFrameFence();
+  fence.recordFrame({ ...frame, frontmostBundleId: mode === "already open" ? "com.apple.Maps" : "test.editor" });
+  const value = mode === "already filled" || mode === "wrong field" ? "上海" : "";
+  const axSnapshot = mode === "wrong field" ? 'TREE:\nAXTextArea "正文" value="上海" [focused] @(100,100)' : 'TREE:\nAXSearchField "搜索" value="' + value + '" [focused] @(100,100)';
+  const controller = new AbortController();
+  const write = { id: "write", name: "type", args: { text: "上海", done: mode !== "after write" } };
+  const actions: DesktopAction[] = [];
+  const requests: CuaTurnRequest[] = [];
+  const progress = { goal, activeMs: 0, ...(mode === "pending" && { pendingEffect: { frameId: 1, commandId: "earlier" } }) };
+  const runner = new CuaRunner({
+    fence, autoInspectOnStart: true,
+    adapter: { modelName: "test", async nextTurn(request) {
+      requests.push(request);
+      if (mode === "cancelled") controller.abort();
+      if (mode === "time limit") progress.activeMs = 600010;
+      if (mode === "switch" || mode === "display") fence.recordFrame({ ...frame, frameId: 2, captureNtpMs: 6,
+        displayGeneration: mode === "display" ? 2 : 1, frontmostBundleId: mode === "switch" ? "test.other" : "test.editor" });
+      const perform = mode === "after write" ? requests.length === 1 : mode !== "twice" && requests.length === 2;
+      const outputText = mode === "no text" ? undefined : mode === "unclear" ? "好像没有可用的搜索框。"
+        : mode === "empty" ? "" : mode === "missing" ? "没找到搜索框，请指定目标。"
+        : mode === "permission" ? "请先授予权限。" : "好的，我来处理。";
+      return { interactionId: String(requests.length), calls: perform ? [write] : [], outputText };
+    } },
+    callbacks: {
+      dispatchConfirmAndAwaitDecision: vi.fn(),
+      async dispatchAndAwaitResult({ action }) {
+        if (action.kind === "inspect") return { ...result, axSnapshot };
+        actions.push(action);
+        fence.recordFrame({ ...frame, frameId: 2, captureNtpMs: 3, jpegBase64: "REVG", frontmostBundleId: "test.editor" });
+        return { ...result, actionCompletedAtNtpMs: 2 };
+      },
+    },
+  });
+  const outcome = await runner.run({ goal, progress, signal: controller.signal, maxSteps: mode === "budget" ? 1 : 4 });
+  const corrected = ["promise", "empty", "twice", "no text", "wrong field"].includes(mode);
+  expect(requests).toHaveLength(corrected || mode === "after write" ? 2 : 1);
+  expect(actions.map(action => action.kind)).toEqual(["promise", "empty", "after write", "no text", "wrong field"].includes(mode) ? ["type"] : []);
+  if (corrected) {
+    expect(requests[1]?.goal).toBe(goal);
+    expect(requests[1]?.screenshot).toEqual(requests[0]?.screenshot);
+    expect(requests[1]?.promptMetadata).toContain(mode === "wrong field" ? "AXTextArea" : "AXSearchField");
+    expect(requests[1]?.promptMetadata).toContain("No action");
+  }
+  if (corrected) expect(progress).toMatchObject({ requests: 2, retries: 1 });
+  if (mode === "twice") {
+    expect(outcome.executed).toBe(false);
+    expect(outcome.receipt?.kind).not.toBe("success");
+    expect(outcome.summary).toContain("未执行，未取得下一步操作");
+  }
+  if (mode === "time limit") expect(progress).toMatchObject({ paused: "active_time" });
+  if (mode === "already open") expect(outcome.evidence).toBe("application");
+  if (mode === "already filled") expect(outcome.summary).toContain("已符合");
+  if (mode === "cancelled") expect(outcome.status).toBe("cancelled_by_user");
+});
+
+it.each([
+  ["我现在还不能确定目标。", false],
+  ["我现在看不到搜索框。", false],
+  ["我现在需要你先选择输入框。", false],
+  ["好的，我来处理，但需要先解锁屏幕。", false],
+  ["好的，请告诉我应在哪个窗口输入。", false],
+  ["好的，当前页面没有输入框。", false],
+  ["I’ll need permission to access this window.", false],
+  ["没问题，我来处理。", true],
+  ["稍等，我来处理。", true],
+  ["Sure, I’ll enter Shanghai.", true],
+] as const)("emptyExecutionTurn distinguishes a commitment from a missing requirement (%s)", async (outputText, retry) => {
+  const fence = new CausalFrameFence();
+  fence.recordFrame(frame);
+  const nextTurn = vi.fn(async () => ({ interactionId: "answer", calls: [], outputText }));
+  const runner = new CuaRunner({ fence, adapter: { modelName: "test", nextTurn }, callbacks: {
+    dispatchAndAwaitResult: vi.fn(), dispatchConfirmAndAwaitDecision: vi.fn(),
+  } });
+  await runner.run({ goal: "在搜索框输入上海" });
+  expect(nextTurn).toHaveBeenCalledTimes(retry ? 2 : 1);
+});
+
+it.each([
+  ["在搜索框输入“上海，北京”", "AXSearchField"],
+  ["在搜索框输入上海，先不要提交", "AXSearchField"],
+  ["在搜索框输入‘上海’", "AXSearchField"],
+  ["在输入框输入上海", "AXTextField"],
+] as const)("emptyExecutionTurn reads the fulfilled field before retrying (%s)", async (goal, role) => {
+  const fence = new CausalFrameFence();
+  fence.recordFrame(frame);
+  const nextTurn = vi.fn(async () => ({ interactionId: "answer", calls: [], outputText: "好的，我来处理。" }));
+  const expected = goal.includes("北京") ? "上海，北京" : "上海";
+  const runner = new CuaRunner({ fence, autoInspectOnStart: true, adapter: { modelName: "test", nextTurn }, callbacks: {
+    dispatchAndAwaitResult: async () => ({ ...result, axSnapshot: 'TREE:\n' + role + ' "城市" value="' + expected + '" [focused] @(1,1)' }),
+    dispatchConfirmAndAwaitDecision: vi.fn(),
+  } });
+  const outcome = await runner.run({ goal });
+  expect(nextTurn).toHaveBeenCalledOnce();
+  expect(outcome.evidence).toBe("goal");
 });
