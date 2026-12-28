@@ -14,29 +14,30 @@ async function openGateway(options) {
 }
 
 async function manager(init, { createGatewayServer = openGateway, startNative, models, supported }, log) {
-  let instance
+  let instance, lastShutdown
   let operationWrites = Promise.resolve()
 
-  async function cleanup(run, restart) {
+  async function cleanup(run, reason) {
     run.controller.abort()
     const results = await Promise.allSettled([run.gateway?.close(), run.native?.stop()])
     await operationWrites
     if (results.some(result => result.status === 'rejected')) throw new Error('SkyPilot shutdown unconfirmed')
+    lastShutdown = results[1].value ?? reason ?? lastShutdown
     instance = undefined
-    if (restart && !run.stopped && !init.signal.aborted) {
+    if (reason === 'restart' && !run.stopped && !init.signal.aborted) {
       init.assertCurrent()
       await launch(undefined, true)
     }
   }
 
-  function release(run, restart = false) {
-    return run.closing ??= cleanup(run, restart)
+  function release(run, reason) {
+    return run.closing ??= cleanup(run, reason)
   }
 
   function exited(run, reason) {
     if (run.signal.aborted) return
     run.native = undefined
-    return release(run, reason === 'restart')
+    return release(run, reason)
   }
 
   async function start(run, request, afterRestart) {
@@ -95,13 +96,14 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
         endpoint: `ws://127.0.0.1:${port}/v1/session`,
         token, hostGrant, afterRestart, stateDirectory, signal, assertCurrent,
       })
+      lastShutdown = undefined
       assertCurrent()
       run.native.exited
         .then(reason => exited(run, reason))
         .catch(() => log.warn('SkyPilot failed to close or restart'))
       return { action: 'launched' }
     } catch (error) {
-      await release(run)
+      await release(run, error?.shutdown === 'unknown' ? 'unknown' : undefined)
       throw error
     } finally {
       request?.removeEventListener('abort', cancel)
@@ -125,11 +127,13 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
 
   async function stop() {
     const run = instance
-    if (!run) return
-    run.stopped = true
-    run.controller.abort()
-    await run.start.catch(() => {})
-    await release(run)
+    if (run) {
+      run.stopped = true
+      run.controller.abort()
+      await run.start.catch(() => {})
+      await release(run)
+    }
+    if (lastShutdown === 'unknown') throw new Error('SkyPilot shutdown unconfirmed')
   }
 
   init.onShutdown(() => stop().then(
@@ -146,7 +150,7 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
     init.assertCurrent()
     switch (name) {
       case 'skypilot.companion.status':
-        return { supported, configured: await models.configured(), running: !!instance?.native }
+        return { supported, configured: await models.configured(), running: !!instance?.native && !instance.signal.aborted }
       case 'skypilot.companion.attest':
         return { digest: createHash('sha256').update(hostGrant, 'utf8').digest('hex') }
       case 'skypilot.launch':

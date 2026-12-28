@@ -40,7 +40,7 @@ export function createNativeLauncher({
     const id = randomUUID()
     const pipe = child.stdio[3]
     const replies = createInterface({ input: pipe })
-    let running = false, restart = false, stopping = false, pending, killTimer
+    let running = false, restart = false, stopping = false, pending, killTimer, unconfirmed = false
     const send = (type, data) => pipe.write(JSON.stringify({ type, id, ...data }) + '\n')
 
     function expect(type, timeout) {
@@ -58,8 +58,12 @@ export function createNativeLauncher({
       clearTimeout(pending?.timer)
       pending?.reject(new Error('SkyPilot control channel closed'))
       pending = undefined
-      if (child.exitCode === null && child.signalCode === null)
-        killTimer ??= setTimeout(() => child.kill('SIGKILL'), stopGraceMs)
+      killTimer ??= setTimeout(() => {
+        // LaunchServices may have inherited the pipe after our child exited.
+        unconfirmed = !pipe.destroyed
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        pipe.destroy()
+      }, stopGraceMs)
     }
 
     function stop() {
@@ -71,10 +75,10 @@ export function createNativeLauncher({
 
     const exited = new Promise(resolve => {
       child.once('close', code => {
-        clearTimeout(killTimer)
         signal.removeEventListener('abort', stop)
         disconnect()
-        resolve(code === 0 && restart && !stopping ? 'restart' : 'exit')
+        clearTimeout(killTimer)
+        resolve(unconfirmed ? 'unknown' : code === 0 && restart && !stopping ? 'restart' : 'exit')
       })
     })
     replies.on('error', disconnect)
@@ -102,7 +106,8 @@ export function createNativeLauncher({
       if (Date.now() >= expiresAt) throw new Error('SkyPilot launch ticket expired')
       assertCurrent()
     } catch (error) {
-      await stop()
+      if (await stop() === 'unknown')
+        throw Object.assign(new Error('SkyPilot shutdown unconfirmed', { cause: error }), { shutdown: 'unknown' })
       throw error
     }
 

@@ -488,3 +488,57 @@ test('an unconfirmed native stop still closes the gateway and reports unknown to
   assert.equal(gateways[0].closed, 1)
   assert.throws(gateways[0].opts.managed.assertActive)
 })
+
+test('handoffStop invalidates the session and reports an unconfirmed handoff to AGH', async t => {
+  const { call, gateways, natives, disable } = await fixture(t)
+  await call('launch')
+  natives[0].stop = async () => 'unknown'
+  await assert.rejects(call('stop'), /shutdown unconfirmed/)
+  assert.equal(gateways[0].closed, 1)
+  assert.throws(gateways[0].opts.managed.assertCurrent)
+  assert.equal((await call('companion.status')).running, false)
+  assert.deepEqual(await disable(), { state: 'unknown' })
+})
+
+test('handoffStop does not acknowledge disable while the failed start reports an unconfirmed exit', async t => {
+  const started = Promise.withResolvers()
+  const { call, disable, gateways } = await fixture(t, {
+    async startNative({ signal }) {
+      started.resolve()
+      await once(signal, 'abort')
+      throw Object.assign(new Error('SkyPilot shutdown unconfirmed'), { shutdown: 'unknown' })
+    },
+  })
+  const launch = assert.rejects(call('launch'))
+  await started.promise
+  assert.deepEqual(await disable(), { state: 'unknown' })
+  await launch
+  assert.equal(gateways[0].closed, 1)
+})
+
+test('handoffStop keeps an unconfirmed exit through later shutdown, including a failed start', async t => {
+  for (const pending of [true, false]) {
+    const { call, natives, disable, gateways } = await fixture(t, pending ? {
+      async startNative() { throw Object.assign(new Error('SkyPilot shutdown unconfirmed'), { shutdown: 'unknown' }) },
+    } : {})
+    if (pending) await assert.rejects(call('launch'), /shutdown unconfirmed/)
+    else {
+      await call('launch')
+      natives[0].exit('unknown')
+      await setImmediate()
+    }
+    assert.equal(gateways[0].closed, 1)
+    await assert.rejects(call('stop'), /shutdown unconfirmed/)
+    assert.deepEqual(await disable(), { state: 'unknown' })
+  }
+})
+
+test('handoffStop permits an explicit fresh launch after an unconfirmed stop', async t => {
+  const { call, gateways, natives, disable } = await fixture(t)
+  await call('launch')
+  natives[0].stop = async () => 'unknown'
+  await assert.rejects(call('stop'), /shutdown unconfirmed/)
+  assert.deepEqual(await call('launch'), { action: 'launched' })
+  assert.notEqual(gateways[0].opts.managed.token, gateways[1].opts.managed.token)
+  assert.deepEqual(await disable(), { state: 'settled' })
+})

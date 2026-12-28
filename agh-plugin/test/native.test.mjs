@@ -139,6 +139,67 @@ test('a hung handoff is bounded and a running child stops on revocation', async 
   assert.deepEqual(active.events(), ['launch ' + native.pid, 'stop ' + native.pid])
 })
 
+function handoff(t, mode) {
+  const app = fixture(t, `
+    if (type === 'launch') {
+      require('node:child_process').spawn(process.execPath, [__filename + '.peer.cjs', id], {
+        stdio: ['ignore', 'ignore', 'ignore', 3],
+      })
+      if ('${mode}' === 'overlap') {
+        pipe.pause()
+        return setTimeout(() => process.exit(0), 900)
+      }
+      process.exit(0)
+    }
+  `)
+  writeFileSync(app.binary + '.cjs.peer.cjs', `
+    const id = process.argv[2]
+    const pipe = new (require('node:net').Socket)({ fd: 3, readable: true, writable: true })
+    const log = event => require('node:fs').appendFileSync('events', event + ' ' + process.pid + '\\n')
+    const reply = type => pipe.write(JSON.stringify({ type, id }) + '\\n')
+    pipe.on('end', () => { log('disconnected'); process.exit(0) })
+    require('node:readline').createInterface({ input: pipe }).on('line', line => {
+      const { type } = JSON.parse(line)
+      log(type)
+      if (type === 'focus') reply('focused')
+      if (type === 'stop' && '${mode}' === 'normal') process.exit(0)
+    })
+    setTimeout(() => { log('expired'); process.exit(0) }, 705)
+    reply('${mode}' === 'invalid' ? 'unexpected' : 'ready')
+  `)
+  return app
+}
+
+for (const mode of ['normal', 'stop', 'revoke', 'overlap']) {
+  test('handoffStop bounds the private channel after launcher exit: ' + mode, async t => {
+    const { start, events, controller } = handoff(t, mode)
+    const native = await start({ stopGraceMs: 50 })
+    await native.focus()
+    const peer = events()[1].split(' ')[1]
+    assert.notEqual(peer, String(native.pid))
+    const began = performance.now()
+    if (mode === 'revoke') controller.abort()
+    const [stopped, again, exited] = await Promise.all([native.stop(), native.stop(), native.exited])
+    const elapsed = performance.now() - began
+    t.diagnostic('handoffStop ' + mode + ' elapsedMs=' + Math.round(elapsed) + ' result=' + exited)
+    assert.ok(elapsed < 400)
+    assert.equal(stopped, mode === 'normal' ? 'exit' : 'unknown')
+    assert.equal(again, stopped)
+    assert.equal(exited, stopped)
+    await assert.rejects(native.focus())
+    if (mode !== 'normal') {
+      for (let i = 0; i < 50 && !events().includes('disconnected ' + peer); i++) await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.deepEqual(events(), ['launch ' + native.pid, 'focus ' + peer, 'stop ' + peer,
+      ...(mode === 'normal' ? [] : ['disconnected ' + peer])])
+  })
+}
+
+test('handoffStop preserves an unconfirmed shutdown when the handoff never became ready', async t => {
+  const { start } = handoff(t, 'invalid')
+  await assert.rejects(start({ stopGraceMs: 50 }), { shutdown: 'unknown' })
+})
+
 test('a late ready cannot revive an expired ticket after sleep', async t => {
   const { start } = fixture(t)
   const now = Date.now()
