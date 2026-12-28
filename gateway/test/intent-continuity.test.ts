@@ -161,6 +161,52 @@ it.each(["tool first", "final first", "inspect only", "late tool", "late final",
   },
 );
 
+it.each(["escape", "停止", "别动"].flatMap(stop =>
+  ["tool", "fallback", "late only", "old VAD", "old commit", "switch", "question"].map(mode => ({ stop, mode }))))(
+  "oneOwnerForInput distinguishes new final-only speech from a replay after $stop ($mode)", async ({ stop, mode }) => {
+    const text = "点击第一个结果";
+    let release!: (turn: CuaTurnResponse) => void;
+    const pending = new Promise<CuaTurnResponse>(resolve => { release = resolve; });
+    let request = 0;
+    const s = await session("第一项", async req => ++request === 1 ? pending : click(req.goal?.includes("第二") ? 710 : 610));
+    try {
+      await s.input("voice", text, "a");
+      s.reply("first", [desktop(text, "old")]);
+      await s.flush(5);
+      expect(s.requests).toHaveLength(1);
+      if (stop === "escape") {
+        s.send({ type: "input.nack", scope: "escape", revision: 1, observedAtNtpMs: 2030, latestValidFrameId: 2 });
+      } else await s.input("voice", stop, "stop");
+      s.send({ type: "media.frame", frameId: 2, captureNtpMs: 2040, displayGeneration: 1,
+        widthPx: 1440, heightPx: 900, jpegBase64: "page2", frontmostBundleId: "test.app" });
+      await s.flush(2);
+      release(click(310));
+      if (mode === "old VAD") s.speech("a");
+      else if (mode !== "late only" && mode !== "old commit") s.speech("b");
+      if (mode === "old commit" || mode === "switch" || mode === "question") {
+        s.receive("input_audio_buffer.committed", { item_id: "a" });
+      }
+      s.final("a", text);
+      s.receive("response.done", { response: { id: "first", status: "completed", output: [desktop(text, "late")] } });
+      await s.flush(3);
+      expect(s.actions).toEqual([]);
+      expect(s.requests).toHaveLength(1);
+      if (mode === "late only") return;
+      const next = mode === "switch" ? "点击第二个结果" : mode === "question" ? "怎么点击第二个结果" : text;
+      if (!mode.startsWith("old")) s.final("b", next);
+      s.reply("second", mode === "tool" || mode === "switch" ? [desktop(next, "fresh")] : []);
+      await s.flush(6);
+      if (mode.startsWith("old") || mode === "question") {
+        expect(s.requests).toHaveLength(1);
+        expect(s.actions).toEqual([]);
+      } else {
+        expect(s.requests).toHaveLength(2);
+        expect(s.actions).toMatchObject([{ kind: "click", point: { x: mode === "switch" ? 710 : 610 } }]);
+      }
+    } finally { await s.close(); }
+  },
+);
+
 it("oneOwnerForInput abandons a pending recovery on Escape and still takes the next input", async () => {
   let release!: (turn: CuaTurnResponse) => void;
   const pending = new Promise<CuaTurnResponse>(resolve => { release = resolve; });

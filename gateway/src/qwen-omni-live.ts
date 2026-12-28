@@ -257,8 +257,10 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
   private screenQuestion?: { text: string; image: QwenImage; speaking: boolean; hadImage: boolean };
   private awaitingUserResponse = false;
   private responseId?: string;
+  private readonly speechItems = new Set<string>();
   private speech?: {
     itemId?: string;
+    committed?: boolean;
     interruptedResponse: boolean;
     stopped?: true | "interim";
     final?: boolean;
@@ -811,9 +813,22 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     if (type !== "response.created" && responseId && this.responseId &&
         (responseId !== this.responseId || !this.responseCreated)) return;
     const itemId = typeof msg.item_id === "string" ? msg.item_id : undefined;
-    if (type.startsWith("conversation.item.input_audio_transcription.") &&
+    const transcription = type.startsWith("conversation.item.input_audio_transcription.");
+    if (transcription &&
         (this.speech === null || this.speech?.stopped === true || this.speech?.final ||
           (itemId && this.speech?.itemId && itemId !== this.speech.itemId))) return;
+    // VAD and transcription can precede the first commit. An item belongs to just one speech turn.
+    if (itemId && (transcription || type.startsWith("input_audio_buffer."))) {
+      if (this.speechItems.has(itemId)) {
+        if (this.speech?.itemId !== itemId || type === "input_audio_buffer.speech_started") return;
+        if (!transcription && (this.speech.committed || this.speech.stopped === true)) return;
+      }
+      if (this.speech && (transcription || type === "input_audio_buffer.speech_stopped" && this.userSpeaking)) {
+        this.speech.itemId ??= itemId;
+      }
+      if (type === "input_audio_buffer.speech_started" || type === "input_audio_buffer.committed" ||
+          this.speech?.itemId === itemId) this.speechItems.add(itemId);
+    }
 
     switch (type) {
       case "input_audio_buffer.speech_started": {
@@ -866,6 +881,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
         } else if (this.speech) {
           this.speech.itemId ??= itemId;
         }
+        if (this.speech) this.speech.committed = true;
         // Committing a new user audio turn invalidates earlier unanswered function_call IDs
         // on DashScope; drop upstream ID tracking without cancelling in-flight local CUA work.
         this.activeServerToolCallIds.clear();
@@ -1328,6 +1344,7 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
     this.awaitingUserResponse = false;
     this.responseId = undefined;
     this.speech = undefined;
+    this.speechItems.clear();
     this.retryingAnnotation = false;
     this.assistantTurnTranscriptBuffer = "";
     this.pendingAssistantTranscriptOpen = false;

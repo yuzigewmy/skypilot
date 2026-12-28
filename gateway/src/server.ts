@@ -2734,6 +2734,8 @@ class GatewaySessionConnection {
             });
           },
           onTranscript: ({ role, text, final, stabilizedText, completedWithoutTools, afterDesktopTool, notice }) => {
+            // A new speech turn can repeat the stopped request without an interim transcript.
+            const freshSpeech = this.speechPending && !this.speechInvalidated;
             if (role === "user") {
               // Some providers only signal an interruption when a response is playing.
               if (!this.speechPending) {
@@ -2749,7 +2751,7 @@ class GatewaySessionConnection {
               stage: "transcript", turn: this.inputTurn, source: role,
               status: completedWithoutTools ? "late" : afterDesktopTool ? "after_tool" : undefined,
             });
-            if (role === "user" && final && this.interrupted(this.turnKey(text))) return;
+            if (role === "user" && final && !freshSpeech && this.interrupted(this.turnKey(text))) return;
             if (this.managed && role === "assistant" && !notice) {
               if (final) this.pendingAnswer = { text };
               return;

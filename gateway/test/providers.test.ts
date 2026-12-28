@@ -697,6 +697,35 @@ describe("Alibaba Cloud Qwen-Omni Live & GPT-6.2-Sol CUA Providers", () => {
     q.adapter.close();
   });
 
+  it("keeps a Qwen final when the first transcript precedes all VAD events", async () => {
+    const q = await qwenTurn();
+    q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.text", item_id: "input", text: "点击" });
+    q.final("input");
+    expect(q.transcripts).toMatchObject([{ text: "点击", final: false }, { text: "点击第一个结果", final: true }]);
+    q.adapter.close();
+  });
+
+  it.each(["late commit", "late final", "unnumbered start", "manual"])(
+    "does not let retired Qwen speech reclaim a new input (%s)", async mode => {
+      const q = await qwenTurn();
+      q.start("first");
+      if (mode === "unnumbered start") q.commit("first");
+      if (mode === "late final") q.final("first");
+      q.adapter.cancelActiveToolCalls();
+      if (mode === "manual") q.ws.serverEmit({ type: "input_audio_buffer.committed", item_id: "second" });
+      else if (mode === "unnumbered start") q.start();
+      else q.start("second");
+      if (mode !== "unnumbered start") q.ws.serverEmit({ type: "input_audio_buffer.committed", item_id: "first" });
+      q.final("first");
+      if (mode !== "manual") q.commit("second");
+      q.ws.serverEmit({ type: "conversation.item.input_audio_transcription.completed", item_id: "second", transcript: "怎么点击第二项" });
+      expect(q.transcripts).toMatchObject([
+        ...(mode === "late final" ? [{ text: "点击第一个结果", final: true }] : []), { text: "怎么点击第二项", final: true },
+      ]);
+      q.adapter.close();
+    },
+  );
+
   it("ignores stale Qwen item and response IDs without finishing the new request", async () => {
     const q = await qwenTurn();
     q.start("first");
