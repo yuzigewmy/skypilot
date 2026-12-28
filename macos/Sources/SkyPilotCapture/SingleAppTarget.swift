@@ -53,7 +53,7 @@ public struct SingleAppTarget: Sendable, Equatable {
         return (matches[0][kCGWindowNumber as String] as? NSNumber)?.uint32Value
     }
 
-    private static func processStartTime(_ pid: pid_t) -> Int64? {
+    static func processStartTime(_ pid: pid_t) -> Int64? {
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.size
@@ -74,13 +74,12 @@ public struct SingleAppTarget: Sendable, Equatable {
 
     func filter(in shareable: SCShareableContent, displayID: CGDirectDisplayID) throws -> SCContentFilter {
         guard let display = shareable.displays.first(where: { $0.displayID == displayID }),
-              let app = shareable.applications.first(where: { $0.processID == pid }),
-              shareable.windows.contains(where: {
+              let window = shareable.windows.first(where: {
                   $0.windowID == windowID && $0.owningApplication?.processID == pid && $0.isOnScreen
               }), Self.processStartTime(pid) == startTime else {
             throw ScreenStreamCaptureError.singleAppUnavailable
         }
-        return SCContentFilter(display: display, including: [app], exceptingWindows: [])
+        return SCContentFilter(display: display, including: [window])
     }
 
     public func currentGeometry() -> DisplayGeometry? {

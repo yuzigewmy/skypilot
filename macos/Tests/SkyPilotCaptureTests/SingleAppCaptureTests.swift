@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import Foundation
 import os
 import Testing
@@ -18,6 +19,69 @@ struct SingleAppCaptureTests {
             kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: 0,
             kCGWindowIsOnscreen as String: visible, kCGWindowBounds as String: frame.dictionaryRepresentation
         ]
+    }
+
+    // Build Tests/Fixtures/SingleWindowPanels.swift with swiftc. Only the fixture process is shared.
+    @Test("Overlapping panels from the same process stay out of every capture path",
+          .enabled(if: ProcessInfo.processInfo.environment["SKYPILOT_TEST_WINDOW_HELPER"] != nil))
+    func selectedWindowPixels() async throws {
+        let panels = Process()
+        panels.executableURL = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["SKYPILOT_TEST_WINDOW_HELPER"]))
+        let input = Pipe(), output = Pipe()
+        panels.standardInput = input
+        panels.standardOutput = output
+        try panels.run()
+        defer { if panels.isRunning { panels.terminate() } }
+        let ids = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
+            .split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
+        try #require(ids.count == 3 && ids[0] == panels.processIdentifier && ids[1] != ids[2])
+        let pid = panels.processIdentifier
+        let start = try #require(SingleAppTarget.processStartTime(pid))
+        let target = SingleAppTarget(pid: pid, startTime: start, windowID: CGWindowID(ids[1]), bundleIdentifier: nil)
+        let capture = ScreenStreamCapturer()
+        let samples = OSAllocatedUnfairLock(initialState: [CapturedScreenFrame]())
+        let lost = OSAllocatedUnfairLock(initialState: false)
+        capture.setCaptureScope(.singleApp(target)) { lost.withLock { $0 = true } }
+        try await capture.start(excludedWindowIDs: [], fps: 3) { frame in samples.withLock { $0.append(frame) } }
+        func waitFor(_ condition: () -> Bool) async throws {
+            for _ in 0..<150 {
+                if condition() { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            Issue.record("Window capture did not reach the expected state")
+        }
+        try await waitFor { samples.withLock { !$0.isEmpty } }
+        let still = await capture.captureNow()
+        let zoom = if let still {
+            await capture.captureReticle(at: .init(x: 500, y: 500), in: still.geometry, generation: still.displayGeneration)
+        } else { nil as Data? }
+        try input.fileHandleForWriting.write(contentsOf: Data([1]))
+        try await waitFor { samples.withLock { $0.last?.geometry.widthPoints == 184 } }
+        try input.fileHandleForWriting.write(contentsOf: Data([2]))
+        try await waitFor { lost.withLock { $0 } }
+        #expect(await capture.captureNow() == nil)
+        await capture.stop()
+        let frames = samples.withLock { $0 }
+        let initial = try #require(frames.first)
+        let moved = try #require(frames.last)
+        #expect(initial.geometry.widthPoints == 160 && moved.displayGeneration > initial.displayGeneration)
+        #expect(moved.geometry.originX == initial.geometry.originX + 4)
+        #expect(still?.frameId != initial.frameId)
+        let images = frames.map(\.jpegData) + [try #require(still?.jpegData), try #require(zoom)]
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        for (path, data) in images.enumerated() {
+            let image = try #require(CIImage(data: data))
+            let stride = Int(image.extent.width) * 4
+            var rgba = [UInt8](repeating: 0, count: stride * Int(image.extent.height))
+            context.render(image, toBitmap: &rgba, rowBytes: stride, bounds: image.extent,
+                           format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+            let pixels = Swift.stride(from: 0, to: rgba.count, by: 4)
+            let pixelsFromB = pixels.filter { rgba[$0 + 2] > 150 && rgba[$0] < 80 }.count
+            let pixelsFromA = pixels.filter { rgba[$0] > 150 && rgba[$0 + 2] < 80 }.count
+            print("selectedWindowPixels", path, "A", pixelsFromA, "B", pixelsFromB)
+            #expect(pixelsFromA > 1000, "missing selected panel in sample \(path)")
+            #expect(pixelsFromB == 0, "covered panel leaked into sample \(path)")
+        }
     }
 
     @Test("Only the foreground application's unambiguous main window can be selected")
