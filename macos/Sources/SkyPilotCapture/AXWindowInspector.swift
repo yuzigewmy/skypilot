@@ -1240,7 +1240,7 @@ public enum AXWindowInspector {
         return labels.compactMap { $0 }.joined(separator: " ")
     }
 
-    private static func sensitiveReference(_ text: String) -> Bool {
+    package static func sensitiveReference(_ text: String) -> Bool {
         text.range(of: #"密码|口令|验证码|校验码|安全(?:代)?码|动态码|一次性代码|密钥|令牌|私钥|银行卡|信用卡|身份证|password|passcode|otp|pin\b|secret|token|api.?key|(?:verification|security|one.time).?code|credit.?card|[•●]|^\d{4,8}$"#,
                    options: [.regularExpression, .caseInsensitive]) != nil
     }

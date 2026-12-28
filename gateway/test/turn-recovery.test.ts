@@ -2238,7 +2238,7 @@ it.each(["model", "receipt"])("lastSecondCorrectionSurvivesDone during the %s", 
   revised.resolve(reply());
   await tick(10);
   expect(d.progress.steering).toBeUndefined();
-  expect((await d.result).receipt).toMatchObject({ kind: "success", text: "已选中 1/1 项" });
+  expect((await d.result).receipt).toMatchObject({ kind: "success", text: "已选中 1/1 项", commandId: "synthetic" });
   expect(d.writes).toEqual([[10, 50]]);
 });
 

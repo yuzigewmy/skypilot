@@ -1957,7 +1957,9 @@ export class CuaRunner {
             return { status: "ok", summary, receipt: { kind: "paused", text: summary }, ...counts };
           }
           const summary = task.lastVerified!;
-          return { status: "ok", summary, receipt: { kind: "success", text: summary }, evidence: "goal", ...counts };
+          const commandId = task.verifiedItems?.size && summary.startsWith("已选中 ") ? progress?.commandId : undefined;
+          return { status: "ok", summary, receipt: { kind: "success", text: summary, ...(commandId && { commandId }) },
+            evidence: "goal", ...counts };
         }
         if (task?.pendingEffect?.submission) return pause(unverifiedAction);
         if (task) task.completed = !!task.lastCommand;
@@ -3657,7 +3659,7 @@ export class CuaRunner {
                   progress ??= { kind: "info", text: "已移动指针" };
                 }
                 if (result) {
-                  if (action.kind === "click" && /开关|开启|关闭|启用|停用|禁用|\b(?:switch|turn on|turn off|enable|disable)\b/i.test(userGoal)) {
+                  if (action.kind === "click" && /开关|开启|关闭|启用|停用|禁用|勾选|点选|选中|选择|\b(?:switch|turn on|turn off|enable|disable|select|check)\b/i.test(userGoal)) {
                     result.commandId = execResult.commandId;
                   }
                   progress = result;

@@ -491,7 +491,9 @@ describe("verified document delivery", () => {
     expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A", "B"]);
     expect(d.requests).toHaveLength(plan.length);
     expect(d.progress.completed).toBe(true);
-    expect(result.receipt).toEqual({ kind: "success", text: expect.stringContaining("2 项") });
+    expect(d.progress.work?.destination.lastWrite?.commandId).toBeDefined();
+    expect(result.receipt).toEqual({ kind: "success", text: expect.stringContaining("2 项"),
+      commandId: d.progress.work?.destination.lastWrite?.commandId });
   });
 
   it("does not write back into the source before creating the destination", async () => {

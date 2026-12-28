@@ -295,7 +295,7 @@ export function workReceipt(work: DocumentWork): TaskReceipt {
   if (work.verified.some(v => v.evidence === "partial")) {
     return { kind: "info", text: `共 ${count} 项，部分内容仅核对首尾，未逐字核验` };
   }
-  return { kind: "success", text: `已将 ${count} 项写入新文档，未保存` };
+  return { kind: "success", text: `已将 ${count} 项写入新文档，未保存`, commandId: work.destination.lastWrite?.commandId };
 }
 
 function activeDocument(work: DocumentWork, ref?: string) {

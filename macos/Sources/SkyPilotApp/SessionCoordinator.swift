@@ -273,24 +273,50 @@ public final class URLSessionWebSocketTransport: SessionWebSocketTransport, @unc
 
 /// Only the current operation and one unambiguous local target can produce a card.
 private struct ReceiptTarget: Sendable {
-    typealias Operation = (id: String, point: CGPoint?, query: String?)
+    typealias Operation = (id: String, point: CGPoint?, query: String?, elementID: Int?, windowID: CGWindowID?)
     enum Evidence: Sendable {
         case searchField(Int)
+        case renameItem(Int, String)
+        case selection(String, named: Bool)
+        case document(String)
         case confirmed(id: String, summary: String, label: String)
     }
     let anchor: CGRect
     let evidence: Evidence
 
+    var commandID: String? {
+        switch evidence {
+        case .searchField, .renameItem: return nil
+        case let .confirmed(id, _, _), let .selection(id, _), let .document(id): return id
+        }
+    }
+
+    func label(for summary: String) -> String? {
+        switch evidence {
+        case let .confirmed(_, expected, label) where expected == summary: return label
+        case .selection(_, true) where summary == "已点击": return "已选中"
+        case .selection where summary.wholeMatch(of: /已选中 [0-9]+\/[0-9]+ 项/) != nil: return summary
+        case .document where summary.wholeMatch(of: /已将 [0-9]+ 项写入新文档，未保存/) != nil: return "已写入新文档\n未保存"
+        default: return nil
+        }
+    }
+
     static func isSensitive(_ text: String) -> Bool {
-        text.range(of: #"密码|口令|验证码|校验码|安全(?:代)?码|动态码|一次性代码|密钥|令牌|私钥|银行卡|信用卡|身份证|password|passcode|otp|pin\b|secret|token|api.?key|(?:verification|security|one.time).?code|credit.?card|[•●]|删除|(?<!不要)(?<!别)(?<!不用)(?:发送|提交)|\b(?:send|submit|delete)\b"#,
+        AXWindowInspector.sensitiveReference(text) || text.range(of: #"删除|(?<!不要)(?<!别)(?<!不用)(?:发送|提交)|\b(?:send|submit|delete)\b"#,
                    options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    static func requestedQuery(_ text: String, in goal: String) -> Bool {
-        guard (1...24).contains(text.count), text.allSatisfy({ $0.isLetter || $0 == " " }),
-              !isSensitive(goal) else { return false }
-        return goal.range(of: #"(?:输入(?!框)|键入|填入|填写|填|type +|enter +)[ “「"]*"# + text + #"(?:[”」"，,。！？;；.!?]|(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)|$)"#,
+    static func requestedValue(_ text: String, in goal: String, rename: Bool = false) -> Bool {
+        guard !text.isEmpty, !isSensitive(goal), !AXWindowInspector.sensitiveReference(text) else { return false }
+        let verb = rename ? #"(?:改名|重命名)(?:为|成)?|rename (?:.+? to )?"# : #"输入(?!框)|键入|填入|填写|填|type +|enter +"#
+        let value = NSRegularExpression.escapedPattern(for: text)
+        let end = #"(?:[”」"]|[，,。！？;；.!?]?\s*(?:$|(?:先)?(?:别|不要)(?:按)?(?:回车|提交|发送)|(?:do not|don't|without)\b))"#
+        return goal.range(of: "(?:" + verb + #")[ “「"]*"# + value + end,
                           options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func isRename(_ goal: String) -> Bool {
+        goal.contains("改名") || goal.contains("重命名") || goal.localizedCaseInsensitiveContains("rename")
     }
 
     static func match(
@@ -300,30 +326,57 @@ private struct ReceiptTarget: Sendable {
         guard node.isEnabled else { return nil }
         let title = node.title ?? ""
         let evidence: Evidence
+        let name = title + " " + (node.identifier ?? "")
         switch node.role {
         case "AXSearchField", "AXTextField", "AXComboBox":
-            let name = title + " " + (node.identifier ?? "")
-            guard goal.range(of: #"输入|键入|填|type |enter "#, options: [.regularExpression, .caseInsensitive]) != nil,
-                  node.role == "AXSearchField" || name.localizedCaseInsensitiveContains("search") || name.contains("搜索"),
-                  !isSensitive(name) else { return nil }
-            if node.isFocused, action?.point.map(frame.contains) ?? true,
-               let value = node.value, requestedQuery(value, in: goal) {
-                if let action, action.query == value {
-                    evidence = .confirmed(id: action.id, summary: "已填写，尚未提交", label: "已填入「\(value)」\n未提交")
-                } else if action == nil && localOnly {
-                    evidence = .confirmed(id: commandID, summary: "已有内容，尚未提交", label: "已有「\(value)」")
-                } else { return nil }
-            } else {
-                evidence = .searchField(elementID)
+            guard !isSensitive(name), action?.elementID == nil || action?.elementID == elementID else { return nil }
+            if node.role == "AXTextField", isRename(goal), node.isFocused, let action,
+               name.firstMatch(of: /(?i)文件名|名称|改名|命名|\b(?:file ?name|rename|name)\b/) != nil,
+               let text = action.query, node.value == text,
+               action.point.map(frame.contains) ?? true {
+                return Self(anchor: frame, evidence: .confirmed(id: action.id, summary: "已填写，尚未提交", label: "已填入新名称\n未提交"))
             }
-        case "AXSwitch", "AXCheckBox":
+            guard goal.range(of: #"输入|键入|填|type |enter "#, options: [.regularExpression, .caseInsensitive]) != nil,
+                  node.role == "AXSearchField" || name.localizedCaseInsensitiveContains("search") || name.contains("搜索") else { return nil }
+            if node.isFocused, action?.point.map(frame.contains) ?? true,
+               let value = node.value, requestedValue(value, in: goal) {
+                if let action, action.query == value {
+                    evidence = .confirmed(id: action.id, summary: "已填写，尚未提交", label: "已填入\n未提交")
+                } else if action == nil && localOnly {
+                    evidence = .confirmed(id: commandID, summary: "已有内容，尚未提交", label: "已有内容\n未提交")
+                } else { return nil }
+            } else if action == nil && !localOnly {
+                evidence = .searchField(elementID)
+            } else { return nil }
+        case "AXRow", "AXCell":
+            guard node.isSelected, !isSensitive(name) else { return nil }
+            if isRename(goal) {
+                guard !title.isEmpty else { return nil }
+                if let action {
+                    guard action.elementID == elementID, action.query == title else { return nil }
+                    evidence = .confirmed(id: action.id, summary: "已输入，已按回车", label: "已改名")
+                } else {
+                    evidence = .renameItem(elementID, title)
+                }
+                break
+            }
+            fallthrough
+        case "AXRadioButton", "AXSwitch", "AXCheckBox":
             guard let action, action.query == nil, let point = action.point, frame.contains(point),
-                  !title.isEmpty, !isSensitive(title) else { return nil }
+                  !title.isEmpty, !isSensitive(name) else { return nil }
             func requested(_ verbs: String) -> Bool {
                 let name = NSRegularExpression.escapedPattern(for: title)
                 let pattern = #"(?:^|[，,])\s*(?:请)?(?:帮我)?(?:please )?(?:"# + verbs + #")\s*"# + name + #"(?:开关| switch)?\s*[。.!！]?$"#
                 return goal.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
             }
+            let selected = node.role == "AXRow" || node.role == "AXCell" ? node.isSelected : node.value == "1"
+            if node.role != "AXSwitch", selected {
+                let named = requested("勾选|点选|选中|选择|select|check")
+                if named || goal.firstMatch(of: /(?i)勾选|点选|选中|选择|\b(?:select|check)\b/) != nil {
+                    return Self(anchor: frame, evidence: .selection(action.id, named: named))
+                }
+            }
+            guard node.role == "AXSwitch" || node.role == "AXCheckBox" else { return nil }
             let on = requested("开启|打开|启用|turn on|enable")
             let off = requested("关闭|停用|禁用|turn off|disable")
             guard on != off, node.value == (on ? "1" : "0") else { return nil }
@@ -531,7 +584,7 @@ public final class SessionCoordinator: ObservableObject {
     private var receiptAction: ReceiptTarget.Operation?
     private var receiptTarget: ReceiptTarget?
     private var awaitingTaskReceipt = false
-    private var receiptWindow: (owner: String, lineage: String)?
+    private var receiptWindow: (owner: String, lineage: String, displayID: UInt32, window: (pid_t, CGWindowID, CGRect)?)?
     private var receiptInspectionID: String?
     private var lastModelCursorCGPoint: CGPoint?
     private var cursorCommandID: String?
@@ -2357,6 +2410,14 @@ public final class SessionCoordinator: ObservableObject {
                     $0.commandID == check.writeCommandId && frameId > $0.frameID ? $0.write : nil
                 }
                 let document = documentInspector(pid, target?.windowID, write, targetDisplay)?.observation
+                if case .document = receiptTarget?.evidence { receiptTarget = nil }
+                if let goal = activeTaskDescription, !ReceiptTarget.isSensitive(goal),
+                   let write, let id = check.writeCommandId, document?.writeMatch == "full",
+                   document?.ref == write.ref, document?.bodyFocused == true,
+                   let window = referenceWindow(), window.pid == pid, target == nil || target?.windowID == window.id {
+                    receiptWindow = (foreground, write.ref, targetDisplay.id, window)
+                    receiptTarget = ReceiptTarget(anchor: window.bounds, evidence: .document(id))
+                }
                 sendOutboundAsync(.commandResult(CommandResultPayload(
                     commandId: commandId, status: .ok, document: document
                 )), geometry: targetDisplay)
@@ -2454,12 +2515,13 @@ public final class SessionCoordinator: ObservableObject {
                     if let snapshot, let owner = snapshot.bundleId, owner == foreground,
                        !SafetyGuard.blockedBundleIDs.contains(where: { $0.caseInsensitiveCompare(owner) == .orderedSame }),
                        !SafetyGuard.privateBrowsingTitleMarkers.contains(where: { result.lineageID?.localizedCaseInsensitiveContains($0) == true }) {
-                        self.receiptWindow = (owner, snapshot.lineageId)
                         self.receiptTarget = match.withLock { $0.target }
+                        self.receiptWindow = (owner, snapshot.lineageId, targetDisplay.id,
+                                              self.receiptTarget == nil ? nil : self.referenceWindow())
                         // A new page can identify its own heading, never a field or switch from the previous window.
                         if changedWindow, let action {
                             self.receiptAction = nil
-                            if case let .confirmed(id, _, _) = self.receiptTarget?.evidence, id == action.id {
+                            if self.receiptTarget?.commandID == action.id {
                                 self.receiptTarget = nil
                             }
                         }
@@ -2790,6 +2852,7 @@ public final class SessionCoordinator: ObservableObject {
         var gate = decision
         var literal = ""
         let sent = stream.sent
+        let inputFocus = keyboardFocus.target
         launcherPanel.updateTaskAction(.type, commandId: id)
         defer {
             if activeStream === stream {
@@ -2799,7 +2862,7 @@ public final class SessionCoordinator: ObservableObject {
                 if let interruption = stream.interruption { result = interruption }
                 if isSessionActive {
                     finishCursor(for: id, action: .type, status: result.0)
-                    if result.0 == .ok { recordReceiptAction(id, .type(text: literal, point: point)) }
+                    if result.0 == .ok { recordReceiptAction(id, .type(text: literal, point: point), focus: inputFocus) }
                     sendOutboundAsync(.commandResult(CommandResultPayload(
                         commandId: id, status: result.0, detail: result.1,
                         partialTypedText: result.0 == .ok ? nil : sent.withLock { $0 },
@@ -2920,24 +2983,44 @@ public final class SessionCoordinator: ObservableObject {
         receiptWindow = nil
     }
 
-    private func recordReceiptAction(_ id: String, _ action: DesktopAction, verifiedFieldID: Int? = nil) {
+    private func recordReceiptAction(_ id: String, _ action: DesktopAction, focus: FrameFocus?, verifiedFieldID: Int? = nil) {
         guard let goal = activeTaskDescription else { return }
         let previous = receiptTarget
         receiptTarget = nil
+        func windowID() -> CGWindowID? { focus?.windowID ?? referenceWindow()?.id }
         switch action {
-        case let .type(text, point, false, _) where ReceiptTarget.requestedQuery(text, in: goal):
+        case let .type(text, point, enter, _) where ReceiptTarget.isRename(goal) && ReceiptTarget.requestedValue(text, in: goal, rename: true):
+            var item = point == nil ? focus?.fieldID : verifiedFieldID
+            if enter {
+                guard case let .renameItem(element, title) = previous?.evidence, text != title else { return }
+                item = element
+            }
+            receiptAction = (id, point.map { CoordinateMapper.toScreenPoint($0, in: currentDisplayGeometry) }, text, item, windowID())
+        case let .type(text, point, false, _) where ReceiptTarget.requestedValue(text, in: goal):
             let location = point.map { CoordinateMapper.toScreenPoint($0, in: currentDisplayGeometry) }
-            receiptAction = (id, location, text)
+            receiptAction = (id, location, text, point == nil ? focus?.fieldID : verifiedFieldID, windowID())
             if let previous, case let .searchField(fieldID) = previous.evidence, fieldID == verifiedFieldID,
                let location, previous.anchor.contains(location) {
                 receiptTarget = ReceiptTarget(anchor: previous.anchor, evidence: .confirmed(
-                    id: id, summary: "已填写，尚未提交", label: "已填入「\(text)」\n未提交"
+                    id: id, summary: "已填写，尚未提交", label: "已填入\n未提交"
                 ))
             }
         case let .click(point, .left, _):
-            receiptAction = (id, CoordinateMapper.toScreenPoint(point, in: currentDisplayGeometry), nil)
+            receiptAction = (id, CoordinateMapper.toScreenPoint(point, in: currentDisplayGeometry), nil, nil, windowID())
         default: break
         }
+    }
+
+    private func receiptAnchor(for commandID: String, in geometry: DisplayGeometry) -> CGRect? {
+        guard let target = receiptTarget, target.commandID == commandID,
+              let binding = receiptWindow, binding.displayID == geometry.id else { return nil }
+        guard let window = binding.window, let current = referenceWindow(), current == window else { return nil }
+        if let action = receiptAction, action.id == commandID, action.windowID != current.id { return nil }
+        if let scoped = captureScope.target {
+            guard scoped.bundleIdentifier == binding.owner, scoped.pid == foregroundPID(),
+                  scoped.pid == current.pid, scoped.windowID == current.id else { return nil }
+        } else if frontmostBundleId() != binding.owner { return nil }
+        return OverlayCoordinateSpace.cgRectToOverlayLocal(target.anchor, in: geometry)
     }
 
     private func presentReceipt(_ receipt: TaskReceipt) {
@@ -2948,16 +3031,10 @@ public final class SessionCoordinator: ObservableObject {
         }
         let display = currentDisplayGeometry
         let avoiding = launcherAndConfirmationRects.map { OverlayCoordinateSpace.cgRectToOverlayLocal($0, in: display) }
-        if receipt.kind == .success || receipt.kind == .info, let target = receiptTarget, let window = receiptWindow,
-           case let .confirmed(id, summary, label) = target.evidence,
-           id == receipt.commandId, summary == receipt.text {
-            if let scoped = captureScope.target {
-                guard scoped.bundleIdentifier == window.owner, scoped.pid == foregroundPID() else { return }
-            } else if frontmostBundleId() != window.owner { return }
+        if receipt.kind == .success || receipt.kind == .info, let id = receipt.commandId,
+           let label = receiptTarget?.label(for: receipt.text), let anchor = receiptAnchor(for: id, in: display) {
             annotationOverlay.showTaskReceipt(
-                TaskReceipt(kind: receipt.kind, text: label, commandId: id),
-                anchor: OverlayCoordinateSpace.cgRectToOverlayLocal(target.anchor, in: display),
-                avoiding: avoiding
+                TaskReceipt(kind: receipt.kind, text: label, commandId: id), anchor: anchor, avoiding: avoiding
             )
         }
         if annotationOverlay.taskReceiptAnchor == nil, launcherPanel.isVisible, !launcherPanel.ignoresMouseEvents,
@@ -3133,6 +3210,7 @@ public final class SessionCoordinator: ObservableObject {
         }
         let revision = scopeRevision
         let promptId = pendingText?.prompt.id
+        let inputFocus = keyboardFocus.target
         if case .type(_, nil, _, _) = action, launcherPanel.isKeyWindow {
             inFlightCommandTasks.removeValue(forKey: commandId)
             sendOutboundAsync(.commandResult(
@@ -3226,7 +3304,7 @@ public final class SessionCoordinator: ObservableObject {
         guard isSessionActive else { return }
         finishCursor(for: commandId, action: action.kind, status: status)
         if status == .ok && (action.kind == .type || action.kind == .click) {
-            recordReceiptAction(commandId, action, verifiedFieldID: readback?.withLock { $0 })
+            recordReceiptAction(commandId, action, focus: inputFocus, verifiedFieldID: readback?.withLock { $0 })
         }
         if status == .ok, case let .authorizeOpen(name) = action {
             // A failed open has no completion notice. Allow the gateway's 5s timeout plus transit.

@@ -530,7 +530,8 @@ describe("continuous desktop tasks", () => {
       expect(tabText.draft).toBe(pages.slice(0, i).join(""));
       await wake(d, () => { tabText.source = text; });
     }
-    expect((await done).receipt).toEqual({ kind: "success", text: "已将 4 项写入新文档，未保存" });
+    expect(insertion).toBeDefined();
+    expect((await done).receipt).toEqual({ kind: "success", text: "已将 4 项写入新文档，未保存", commandId: insertion?.id });
     expect(creates).toBe(1);
     expect(tabText).toEqual({ source: pages.at(-1), chooser: "原有文件", draft: pages.join("") });
     expect(d.actions.filter(c => c.action.kind === "type").map(c => c.documentCheck?.expectedRef))

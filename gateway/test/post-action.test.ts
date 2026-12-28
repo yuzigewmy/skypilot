@@ -395,6 +395,11 @@ describe("post-action observations", () => {
     expect(outcome.receipt).toEqual({ kind: "success", text: "已打开 PR #957", commandId: "new-page" });
   });
 
+  it.each(["选中第一项", "选择草图", "Select Draft"])("retains the selected row command for native readback (%s)", async goal => {
+    const { outcome } = await run([[click()]], undefined, frame, false, goal);
+    expect(outcome.receipt).toMatchObject({ commandId: "c", text: "已点击" });
+  });
+
   it.each(["开启通知开关", "启用声音", "停用声音", "禁用声音"])("links an explicit switch click for local value verification (%s)", async goal => {
     const { actions, outcome } = await run([[click()]], undefined, frame, false, goal);
     expect(actions.map(a => a.kind)).toEqual(["inspect", "click"]);
