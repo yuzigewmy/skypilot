@@ -26,27 +26,35 @@ function executable(stateDirectory, app) {
 export function createNativeLauncher({
   ensureApp, readyTimeoutMs = 20000, focusTimeoutMs = 5000, stopGraceMs = 1500,
 }) {
-  return async ({ endpoint, token, hostGrant, afterRestart, stateDirectory, signal, assertCurrent }) => {
+  return async ({ endpoint, token, hostGrant, afterRestart, stateDirectory, signal, assertCurrent, launchDeadline = Infinity }) => {
     assertCurrent()
     const app = await ensureApp({ stateDirectory, signal, assertCurrent })
     assertCurrent()
-    const child = spawn(executable(stateDirectory, app), [], {
-      cwd: stateDirectory,
-      env: { HOME: homedir(), TMPDIR: tmpdir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
-      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
-    })
-    await once(child, 'spawn')
+    let child
+    try {
+      child = spawn(executable(stateDirectory, app), [], {
+        cwd: stateDirectory,
+        env: { HOME: homedir(), TMPDIR: tmpdir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+        stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+      })
+      await once(child, 'spawn')
+    } catch (error) {
+      throw Object.assign(error, { launchStage: 'app' })
+    }
 
     const id = randomUUID()
     const pipe = child.stdio[3]
     const replies = createInterface({ input: pipe })
     let running = false, restart = false, stopping = false, pending, killTimer, unconfirmed = false
+    const withinLaunch = ms => Math.max(0, Math.min(ms, launchDeadline - performance.now()))
     const send = (type, data) => pipe.write(JSON.stringify({ type, id, ...data }) + '\n')
 
     function expect(type, timeout) {
       const { promise, resolve, reject } = Promise.withResolvers()
       const timer = setTimeout(() => {
-        reject(new Error(`SkyPilot ${type} timed out`))
+        const error = new Error(`SkyPilot ${type} timed out`)
+        if (type === 'ready') error.launchStage = 'ready'
+        reject(error)
         stop()
       }, timeout)
       pending = { type, promise, resolve, reject, timer }
@@ -63,7 +71,7 @@ export function createNativeLauncher({
         unconfirmed = !pipe.destroyed
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
         pipe.destroy()
-      }, stopGraceMs)
+      }, withinLaunch(stopGraceMs))
     }
 
     function stop() {
@@ -102,13 +110,17 @@ export function createNativeLauncher({
       assertCurrent()
       const expiresAt = Date.now() + 30000
       send('launch', { endpoint, token, hostGrant, afterRestart, parentPid: process.pid, expiresAt })
-      await expect('ready', readyTimeoutMs)
+      await expect('ready', withinLaunch(readyTimeoutMs))
       if (Date.now() >= expiresAt) throw new Error('SkyPilot launch ticket expired')
       assertCurrent()
+      launchDeadline = Infinity
     } catch (error) {
+      // The native side closes silently if it cannot verify the desktop before ready.
+      const launchStage = error.launchStage ?? 'host'
       if (await stop() === 'unknown')
-        throw Object.assign(new Error('SkyPilot shutdown unconfirmed', { cause: error }), { shutdown: 'unknown' })
-      throw error
+        throw Object.assign(new Error('SkyPilot shutdown unconfirmed', { cause: error }), { shutdown: 'unknown', launchStage })
+      if (signal.aborted) throw error
+      throw Object.assign(error, { launchStage })
     }
 
     return {

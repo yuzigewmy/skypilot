@@ -168,7 +168,6 @@ function checkCache(root, release) {
 
 export function createInstaller(release, { fetch = globalThis.fetch, verifyApp: verify = verifyApp } = {}) {
   return async ({ stateDirectory, signal, assertCurrent }) => {
-    validateRelease(release)
     // Leave the native ready handshake its 20 seconds within the 30-second launch effect.
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)])
     const root = join(stateDirectory, 'releases')
@@ -184,26 +183,36 @@ export function createInstaller(release, { fetch = globalThis.fetch, verifyApp: 
       check()
       checkCache(directory, release)
     }
-    check()
-    const destination = join(root, release.sha256)
-    const app = join(destination, 'SkyPilot.app')
-    if (lstatSync(destination, { throwIfNoEntry: false })) {
-      checkCache(destination, release)
-      await verifyInstallation(destination)
-      return app
-    }
+    let launchStage = 'app'
+    try {
+      validateRelease(release)
+      check()
+      const destination = join(root, release.sha256)
+      const app = join(destination, 'SkyPilot.app')
+      if (lstatSync(destination, { throwIfNoEntry: false })) {
+        checkCache(destination, release)
+        await verifyInstallation(destination)
+        return app
+      }
 
-    const bytes = await download(release, fetch, deadline)
-    check()
-    const contents = validateArchive(bytes, release)
-    using stage = mkdtempDisposableSync(join(root, '.stage-'))
-    writeFileSync(join(stage.path, 'archive.tar.gz'), bytes, { mode: 0o600, flag: 'wx' })
-    for (const dir of directories) mkdirSync(join(stage.path, dir), { mode: 0o700 })
-    for (const [name, data] of contents)
-      writeFileSync(join(stage.path, name), data, { mode: name === executable ? 0o700 : 0o600, flag: 'wx' })
-    await verifyInstallation(stage.path)
-    renameSync(stage.path, destination)
-    return app
+      launchStage = 'download'
+      const bytes = await download(release, fetch, deadline)
+      check()
+      launchStage = 'unpack'
+      const contents = validateArchive(bytes, release)
+      using stage = mkdtempDisposableSync(join(root, '.stage-'))
+      writeFileSync(join(stage.path, 'archive.tar.gz'), bytes, { mode: 0o600, flag: 'wx' })
+      for (const dir of directories) mkdirSync(join(stage.path, dir), { mode: 0o700 })
+      for (const [name, data] of contents)
+        writeFileSync(join(stage.path, name), data, { mode: name === executable ? 0o700 : 0o600, flag: 'wx' })
+      launchStage = 'app'
+      await verifyInstallation(stage.path)
+      renameSync(stage.path, destination)
+      return app
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw Object.assign(error, { launchStage })
+    }
   }
 }
 
@@ -241,10 +250,15 @@ export function createMarketInstaller(release) {
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(9500)])
     const app = await install({ ...context, signal })
     if (release.signing === 'adhoc') {
-      const desktop = resolve(process.execPath, '../../../..')
-      const { stderr } = await run('/usr/bin/codesign', ['-dvvv', desktop], { signal, env: {} })
-      const hash = stderr.match(/^CDHash=([a-f0-9]{40})$/m)?.[1]
-      await ensureHostProof(dirname(app), release, hash, { signal, assertCurrent: context.assertCurrent })
+      try {
+        const desktop = resolve(process.execPath, '../../../..')
+        const { stderr } = await run('/usr/bin/codesign', ['-dvvv', desktop], { signal, env: {} })
+        const hash = stderr.match(/^CDHash=([a-f0-9]{40})$/m)?.[1]
+        await ensureHostProof(dirname(app), release, hash, { signal, assertCurrent: context.assertCurrent })
+      } catch (error) {
+        if (context.signal.aborted) throw error
+        throw Object.assign(error, { launchStage: 'host' })
+      }
     }
     return app
   }

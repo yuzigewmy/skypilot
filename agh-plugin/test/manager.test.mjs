@@ -26,9 +26,10 @@ function directory(t) {
 
 function register(plugin) {
   let definition, runtime
+  const warnings = []
   const services = new Map()
   plugin.apply({
-    self: { info: { profileName: 'home' }, log: { warn() {} } },
+    self: { info: { profileName: 'home' }, log: { warn(...args) { warnings.push(args) } } },
     profileRuntime: {
       register(value) {
         definition = value
@@ -43,7 +44,7 @@ function register(plugin) {
     },
   })
   return {
-    definition, services,
+    definition, services, warnings,
     async start(init) { runtime = await definition.start(init) },
     call(name, overrides = {}, input = {}) {
       const service = services.get('skypilot.' + name)
@@ -327,6 +328,39 @@ test('one launch per instance, later clicks focus, and repeated stop releases th
   assert.equal(gateways[0].closed, 1)
   assert.throws(opts.managed.assertCurrent)
   assert.equal((await call('companion.status')).running, false)
+})
+
+test('launchStageFailure reports only a fixed stage and manual retry, releasing each gateway', async t => {
+  const stages = { download: '下载', unpack: '解包', app: '应用校验', host: '宿主校验', ready: '就绪超时' }
+  let launchStage
+  const { call, gateways, warnings } = await fixture(t, {
+    async startNative({ token }) {
+      throw Object.assign(new Error('private-url?token=' + token), { launchStage })
+    },
+  })
+  for (launchStage of Object.keys(stages)) {
+    const index = warnings.length
+    await assert.rejects(call('launch'), error => {
+      assert.match(error.message, new RegExp(stages[launchStage] + '.*再次启动'))
+      assert.doesNotMatch(error.message, /private-url|token/)
+      assert.deepEqual(warnings[index], [error.message])
+      return true
+    })
+    assert.equal(gateways.length, index + 1)
+    assert.equal(gateways[index].closed, 1)
+    assert.equal((await call('companion.status')).running, false)
+  }
+})
+
+test('launchStageFailure keeps an unconfirmed stop distinct from a normal retry', async t => {
+  const { call, disable, warnings } = await fixture(t, {
+    async startNative() {
+      throw Object.assign(new Error('private detail'), { launchStage: 'ready', shutdown: 'unknown' })
+    },
+  })
+  await assert.rejects(call('launch'), /就绪超时.*退出未确认/)
+  assert.doesNotMatch(warnings[0][0], /private|刷新状态后再次启动/)
+  assert.deepEqual(await disable(), { state: 'unknown' })
 })
 
 test('a failed native handoff closes the gateway and a retry uses a fresh token', async t => {

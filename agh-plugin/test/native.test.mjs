@@ -81,13 +81,13 @@ function fixture(t, behavior = '') {
     hostGrant: randomBytes(32).toString('hex'),
     afterRestart: false, stateDirectory, signal, assertCurrent() { signal.throwIfAborted() },
   }
-  const start = (options = {}) => createNativeLauncher({
+  const start = (options = {}, launchDeadline) => createNativeLauncher({
     ensureApp: async context => {
       assert.deepEqual(context, { stateDirectory, signal, assertCurrent: params.assertCurrent })
       return app
     },
     ...options,
-  })(params)
+  })({ ...params, launchDeadline })
   return {
     start, app, binary, controller,
     events: () => readFileSync(join(stateDirectory, 'events'), 'utf8').trim().split('\n'),
@@ -127,6 +127,23 @@ test('failed spawn, invalid ready replies and early exit fail the handoff', asyn
     "if (type === 'launch') process.exit(1)",
     "if (type === 'launch') return reply('restart')",
   ]) await assert.rejects(fixture(t, behavior).start({ readyTimeoutMs: 1000 }))
+})
+
+test('launchStageFailure distinguishes a rejected host handshake from a ready timeout', async t => {
+  const rejected = fixture(t, "if (type === 'launch') process.exit(1)")
+  await assert.rejects(rejected.start(), { launchStage: 'host', message: /channel closed/ })
+  const stalled = fixture(t, "if (type === 'launch') return")
+  await assert.rejects(stalled.start({ readyTimeoutMs: 200 }), { launchStage: 'ready', message: /timed out/ })
+  assert.deepEqual(stalled.events().map(line => line.split(' ')[0]), ['launch', 'stop'])
+})
+
+test('launchStageFailure fits the failed ready handshake and shutdown into the remaining launch budget', async t => {
+  const hung = fixture(t, 'return')
+  const began = performance.now()
+  await assert.rejects(hung.start({ readyTimeoutMs: 200 }, began + 400), { launchStage: 'ready', shutdown: 'unknown' })
+  const elapsed = performance.now() - began
+  t.diagnostic('launchStageFailure shutdown elapsedMs=' + Math.round(elapsed))
+  assert.ok(elapsed < 1000)
 })
 
 test('a hung handoff is bounded and a running child stops on revocation', async t => {

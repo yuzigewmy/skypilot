@@ -6,7 +6,15 @@ import pkg from '../package.json' with { type: 'json' }
 const [row] = pkg.agnes.plugins
 const [managed] = row.capabilities.managedServices
 const services = row.capabilities.services.filter(service => row.services.includes(service.name))
+const launchTimeoutMs = services.find(service => service.name === 'skypilot.launch').timeoutMs
 const configSchema = row.capabilities.services.find(service => service.name === 'skypilot.configure').inputSchema
+const launchFailures = {
+  download: '下载失败，请检查网络',
+  unpack: '解包失败，请检查可用空间',
+  app: '应用校验或启动失败，请检查插件版本',
+  host: 'AGH 宿主校验或启动握手中断，请检查宿主授权',
+  ready: '等待就绪超时，请检查是否还有待处理的授权',
+}
 
 async function openGateway(options) {
   const { createGatewayServer } = await import('../../gateway/src/server.ts')
@@ -94,7 +102,7 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
       assertCurrent()
       run.native = await startNative({
         endpoint: `ws://127.0.0.1:${port}/v1/session`,
-        token, hostGrant, afterRestart, stateDirectory, signal, assertCurrent,
+        token, hostGrant, afterRestart, stateDirectory, signal, assertCurrent, launchDeadline: run.launchDeadline,
       })
       lastShutdown = undefined
       assertCurrent()
@@ -103,14 +111,21 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
         .catch(() => log.warn('SkyPilot failed to close or restart'))
       return { action: 'launched' }
     } catch (error) {
+      const failure = !signal.aborted && launchFailures[error?.launchStage]
       await release(run, error?.shutdown === 'unknown' ? 'unknown' : undefined)
+      if (failure) {
+        const hint = error.shutdown === 'unknown' ? '退出未确认，请确认已退出后再启动' : '刷新状态后再次启动'
+        const message = `SkyPilot ${failure}。${hint}。`
+        log.warn(message)
+        throw new Error(message)
+      }
       throw error
     } finally {
       request?.removeEventListener('abort', cancel)
     }
   }
 
-  async function launch(request, afterRestart = false) {
+  async function launch(request, afterRestart = false, startedAt = performance.now()) {
     if (!supported) throw new Error('SkyPilot requires AGH Desktop on macOS 14 or later on Apple silicon')
     if (instance) {
       instance.signal.throwIfAborted()
@@ -119,7 +134,9 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
       return { action: 'focused' }
     }
     const controller = new AbortController()
-    const run = { controller, signal: AbortSignal.any([controller.signal, init.signal]) }
+    // Leave the last half-second after preparation and ready for gateway cleanup and the host reply.
+    const launchDeadline = startedAt + launchTimeoutMs - 500
+    const run = { controller, signal: AbortSignal.any([controller.signal, init.signal]), launchDeadline }
     instance = run
     run.start = start(run, request, afterRestart)
     return run.start
@@ -146,7 +163,7 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
   init.assertCurrent()
   const hostGrant = randomBytes(32).toString('hex')
   init.ready()
-  return async (name, signal, input) => {
+  return async (name, signal, input, startedAt) => {
     init.assertCurrent()
     switch (name) {
       case 'skypilot.companion.status':
@@ -154,7 +171,7 @@ async function manager(init, { createGatewayServer = openGateway, startNative, m
       case 'skypilot.companion.attest':
         return { digest: createHash('sha256').update(hostGrant, 'utf8').digest('hex') }
       case 'skypilot.launch':
-        return launch(signal)
+        return launch(signal, false, startedAt)
       case 'skypilot.stop':
         await stop()
         return { action: 'stopped' }
@@ -193,9 +210,10 @@ export function createPlugin(adapters) {
           if (context.source !== 'client-web' || context.scope?.kind !== 'profile' ||
               context.scope.profileId !== profile || (service.kind === 'effect' && !context.admission))
             throw new Error('SkyPilot requires a local AGH profile request')
+          const startedAt = performance.now()
           const invoke = await resource.get()
           context.signal.throwIfAborted()
-          return invoke(service.name, context.signal, input)
+          return invoke(service.name, context.signal, input, startedAt)
         },
       })
     },

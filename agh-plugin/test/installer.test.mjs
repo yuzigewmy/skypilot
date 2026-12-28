@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { gzipSync } from 'node:zlib'
-import { createInstaller, validateArchive, validateRelease, verifyApp, ensureHostProof } from '../src/installer.mjs'
+import { createInstaller, createMarketInstaller, validateArchive, validateRelease, verifyApp, ensureHostProof } from '../src/installer.mjs'
 
 import pkg from '../package.json' with { type: 'json' }
 
@@ -131,6 +131,37 @@ test('only complete, checksummed ustar contents with canonical paths and types a
     ...[badChecksum, entry(binary, '', '1'), entry(binary, '', '2'), entry(binary, '', '5'), entry(binary + '\0x')]
       .map(last => archive(...files.slice(0, -1), last)),
   ]) assert.throws(() => validateArchive(malformed, metadata(malformed)))
+})
+
+test('launchStageFailure distinguishes download, unpack and verification including a cached app', async t => {
+  const { install, releases } = fixture(t)
+  await assert.rejects(install({ fetch: async () => new Response('', { status: 503 }) }), { launchStage: 'download' })
+  const broken = archive(...files.slice(1))
+  await assert.rejects(install({ fetch: async () => new Response(broken) }, metadata(broken)), { launchStage: 'unpack' })
+  const verifyApp = () => { throw new Error('revoked signature') }
+  await assert.rejects(install({ verifyApp }), { launchStage: 'app' })
+  assert.deepEqual(readdirSync(releases), [])
+  const app = await install()
+  await assert.rejects(install({ fetch: assert.fail, verifyApp }), { launchStage: 'app', message: 'revoked signature' })
+  assert.equal(await install({ fetch: assert.fail }), app)
+})
+
+test('launchStageFailure keeps both market preparation deadlines and never retries a timed-out download', async t => {
+  const { context } = fixture(t)
+  const budget = new Map()
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const timeout = new AbortController()
+    budget.set(ms, timeout)
+    return timeout.signal
+  })
+  const fetch = t.mock.method(globalThis, 'fetch', async (_, { signal }) => {
+    budget.get(8000).abort(new DOMException('slow download', 'TimeoutError'))
+    signal.throwIfAborted()
+  })
+  await assert.rejects(createMarketInstaller(release)(context), { launchStage: 'download', name: 'TimeoutError' })
+  assert.deepEqual([...budget.keys()], [9500, 8000])
+  assert.equal(fetch.mock.callCount(), 1)
+  assert.equal(context.signal.aborted, false)
 })
 
 test('private staging, cache verification and an interrupted upgrade leave the verified version intact', async t => {
