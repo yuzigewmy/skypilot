@@ -738,6 +738,60 @@ it.each(["promise", "empty", "twice", "question", "already open", "already fille
   if (mode === "cancelled") expect(outcome.status).toBe("cancelled_by_user");
 });
 
+it.each(["same", "app", "back", "display", "preview", "preview back", "confirmation", "confirmed"])(
+  "emptyExecutionTurn keeps the correction on its original surface (%s)", async mode => {
+    const fence = new CausalFrameFence();
+    const initial = { ...frame, activeDisplayId: 1, frontmostBundleId: "test.editor" };
+    fence.recordFrame(initial);
+    const goal = mode.startsWith("preview") ? "在搜索框输入上海" : "点击第一个结果";
+    const sent: string[] = [];
+    const confirm = mode === "confirmation" || mode === "confirmed";
+    const stayed = mode === "same" || mode === "confirmed";
+    let requests = 0;
+    const runner = new CuaRunner({
+      fence, execution: { ...enabled, visualOverlap: true, recoverPointer: true },
+      adapter: { modelName: "fixture", async nextTurn(request) {
+        if (++requests !== 2) return { interactionId: "promise", calls: [], outputText: "好的，我来处理。" };
+        await setImmediate();
+        const moved = { ...initial, frameId: 2, captureNtpMs: 2,
+          activeDisplayId: mode === "display" ? 2 : 1,
+          frontmostBundleId: stayed || confirm || mode === "display" ? "test.editor" : "test.other" };
+        for (const fresh of mode.endsWith("back") ? [moved, { ...initial, frameId: 3, captureNtpMs: 3 }] : [moved]) {
+          fence.recordFrame(fresh);
+          runner.notifyFrameRecorded(fresh);
+        }
+        if (mode.startsWith("preview")) {
+          const action = { kind: "type", point: { x: 310, y: 300 }, text: "", clearFirst: false, pressEnter: false } as const;
+          request.onToolPreview?.({ op: "begin", action });
+          request.onToolPreview?.({ op: "delta", action: { ...action, text: "上海" } });
+        }
+        return { interactionId: "next", calls: [confirm ? {
+          ...click, args: { ...click.args, safety_decision: { decision: "require_confirmation" } },
+        } : click] };
+      } },
+      callbacks: {
+        async dispatchConfirmAndAwaitDecision() {
+          if (!stayed) {
+            const fresh = { ...initial, frameId: 3, captureNtpMs: 3, frontmostBundleId: "test.other" };
+            fence.recordFrame(fresh);
+            runner.notifyFrameRecorded(fresh);
+          }
+          return "approved";
+        },
+        updatePreview: (_, op) => { sent.push(op); },
+        async dispatchAndAwaitResult({ action, preview }) {
+          if (action.kind !== "inspect") sent.push(preview ? "begin" : action.kind);
+          return result;
+        },
+      },
+    });
+    const outcome = await runner.run({ goal, progress: { goal }, maxSteps: 4, allowPointerRecovery: true });
+    expect(requests).toBe(2);
+    expect(sent).toEqual(stayed ? ["click"] : []);
+    expect(outcome.status).toBe(stayed ? "ok" : "cancelled_by_user");
+  },
+);
+
 it.each([
   ["我现在还不能确定目标。", false],
   ["我现在看不到搜索框。", false],

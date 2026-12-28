@@ -2191,8 +2191,10 @@ export class CuaRunner {
       let leftTarget = false;
       const rememberChange = (frame: RecordedFrame) => {
         if (this.getValidLatestFrame()?.frameId !== frame.frameId) return;
-        if (!sameTaskSurface(frame, basisFrame)) leftTarget = true;
-        else if (frame.changedRect) {
+        if (!sameTaskSurface(frame, basisFrame)) {
+          leftTarget = true;
+          if (correctingEmptyTurn) abortController.abort("target_changed");
+        } else if (frame.changedRect) {
           duringDecision.push({ changedRect: frame.changedRect, busyAnimation: frame.busyAnimation });
         }
       };
@@ -2445,10 +2447,10 @@ export class CuaRunner {
           },
         };
         attachMemory(input);
-        const pending = this.adapter.nextTurn(input);
         duringDecision.length = 0;
         leftTarget = false;
-        if (work || request.verifyGoal) this.frameListeners.add(rememberChange);
+        if (work || request.verifyGoal || correctingEmptyTurn) this.frameListeners.add(rememberChange);
+        const pending = this.adapter.nextTurn(input);
         const timed = (attempt && recovery ? recovery.wait(pending) : pending).finally(() => {
           this.frameListeners.delete(rememberChange);
           if (task) task.activeMs = (task.activeMs ?? 0) + performance.now() - startedAt;
@@ -2610,7 +2612,6 @@ export class CuaRunner {
           return finish(turn.outputText);
         }
 
-        correctingEmptyTurn = false;
         const functionResults: CuaFunctionResult[] = [];
         memoryReads.clear();
         const turnBasis = basisFrame;
@@ -3476,6 +3477,10 @@ export class CuaRunner {
               }
 
               // Re-verify fence after user approved confirmation!
+              if (correctingEmptyTurn && keyboardSurfaceChanged(turnBasis)) {
+                abortController.abort("target_changed");
+                signal.throwIfAborted();
+              }
               const postConfirmFence = this.fence.validateDispatch(
                 basisFrame.frameId,
                 basisFrame.displayGeneration,
@@ -4277,6 +4282,7 @@ export class CuaRunner {
         if (heldFrame && heldFrame.displayGeneration !== basisFrame.displayGeneration) {
           await releaseHeldInputs();
         }
+        correctingEmptyTurn = false;
         turn = await nextTurn({
           previousInteractionId: turn.interactionId,
           ...(turn.calls.length === 0 ? { goal: currentGoal(), screenshot: screenshotPayload } : {}),
