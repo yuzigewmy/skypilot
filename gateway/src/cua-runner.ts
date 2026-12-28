@@ -84,6 +84,7 @@ export interface CuaTurnRequest {
   abortSignal?: AbortSignal;
   onStreamStart?: () => void;
   onRetry?: (input: CuaTurnRequest) => void;
+  acceptEmptyTurn?: () => boolean;
   onFirstCandidate?: (call: CuaFunctionCall) => void;
   onTiming?: (stage: ModelStage, ordinal?: number) => void;
   onToolPreview?: (preview: ToolPreview) => void;
@@ -2522,8 +2523,17 @@ export class CuaRunner {
         if (!signal.aborted) timing?.mark("turnAccepted", { count: turn!.calls.length });
         return turn!;
       };
+      const canCorrectInitialTurn = () => {
+        const latest = this.getValidLatestFrame();
+        return stepIdx === 0 && !routine && !resuming && !preview && params.afterFrameId === undefined &&
+          !work?.pending && !task?.pendingEffect && !task?.lastCommand && !task?.submitted && !task?.completed &&
+          !!latest && sameTaskSurface(latest, basisFrame) && isDesktopActionRequest(currentGoal()) &&
+          applicationReceipt(openGoal(), latest, initialAxSnapshot).kind !== "success";
+      };
       const initialRequest: CuaTurnRequest = {
         goal: currentGoal(),
+        acceptEmptyTurn: () => !!task && !preview && !steeringChanged() &&
+          (correctingEmptyTurn || canCorrectInitialTurn()),
         promptMetadata: metadataForTurn({
           frame: basisFrame,
           cursorPosition,
@@ -2582,11 +2592,7 @@ export class CuaRunner {
               stepsExecuted, skippedStaleCount };
           }
           // Only recover the initial decision, never a report after a tool or a resumed effect.
-          const latest = this.getValidLatestFrame();
-          if (stepIdx === 0 && !routine && !resuming && params.afterFrameId === undefined &&
-              !work?.pending && !task?.pendingEffect && !task?.lastCommand && !task?.submitted && !task?.completed &&
-              latest && sameTaskSurface(latest, basisFrame) && isDesktopActionRequest(currentGoal()) &&
-              applicationReceipt(openGoal(), latest, initialAxSnapshot).kind !== "success") {
+          if (canCorrectInitialTurn()) {
             if (initialAxSnapshot && fieldAlreadyMatches(currentGoal(), initialAxSnapshot)) {
               if (task) task.completed = true;
               const summary = "输入框内容已符合要求";

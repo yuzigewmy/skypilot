@@ -800,6 +800,73 @@ test('manual transports pin credentials, reject redirects and send only syntheti
   }
 })
 
+test('emptyExecutionTurn corrects only a complete empty first decision through the managed model', async () => {
+  const stream = choices => new Response((choices ? 'data: ' + JSON.stringify({ choices }) + '\n\n' : '') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } })
+  const malformed = {
+    done: () => stream(),
+    skipped: () => stream([{ index: 1, delta: { content: ' ' } }]),
+    missing: () => Response.json({ choices: [] }),
+    incomplete: () => Response.json({ choices: [{ message: {} }] }),
+    content: () => Response.json({ choices: [{ message: { content: 123 } }] }),
+    tools: () => Response.json({ choices: [{ message: { content: '', tool_calls: 'bad' } }] }),
+  }
+  for (const mode of ['reuse', 'manual', 'stream', 'twice', 'after', 'interrupted', 'switched', ...Object.keys(malformed)]) {
+    let requests = 0
+    const writes = []
+    const fence = new CausalFrameFence()
+    const frame = { frameId: 1, captureNtpMs: 100, displayGeneration: 1, frontmostBundleId: 'test.app',
+      widthPx: 800, heightPx: 600, jpegBase64: 'FRAME' }
+    fence.recordFrame(frame)
+    const args = { x: 310, y: 300, done: mode !== 'after' }
+    const { models, input } = fixture({
+      async *infer() {
+        requests++
+        if (mode === 'interrupted') throw new Error('interrupted')
+        if (mode === 'switched') fence.recordFrame({ ...frame, frameId: 2, captureNtpMs: 200, frontmostBundleId: 'other.app' })
+        if (mode === 'after' ? requests === 1 : mode !== 'twice' && requests === 2)
+          yield { type: 'toolcall_end', call: { ordinal: 0, toolUseId: 'export', name: 'click', args } }
+        else yield { type: 'text_delta', delta: ' ' }
+      },
+      fetchImpl() {
+        requests++
+        if (malformed[mode]) return malformed[mode]()
+        if (mode === 'stream' && requests === 1) return stream([{ index: 0, delta: { content: ' ' }, finish_reason: 'stop' }])
+        const message = requests === 1 ? { content: '' } : {
+          tool_calls: [{ id: 'export', function: { name: 'click', arguments: JSON.stringify(args) } }],
+        }
+        return Response.json({ choices: [{ message, finish_reason: requests === 1 ? 'stop' : 'tool_calls' }] })
+      },
+    })
+    if (mode === 'manual' || mode === 'stream' || malformed[mode]) input.mode = 'manual'
+    assert.equal(models.save(input).action, 'saved')
+    const runner = new CuaRunner({
+      adapter: models.snapshot().cuaFactory(), fence, autoInspectOnStart: true,
+      callbacks: {
+        async dispatchAndAwaitResult({ action }) {
+          const result = { type: 'command.result', commandId: 'test', status: 'ok' }
+          if (action.kind === 'inspect') return { ...result, axSnapshot: 'TREE:\nAXButton "导出" @(310,300)' }
+          writes.push(action.point.x)
+          fence.recordFrame({ ...frame, frameId: 2, captureNtpMs: 200, jpegBase64: 'NEXT' })
+          return { ...result, actionCompletedAtNtpMs: 180 }
+        },
+      },
+    })
+    const goal = '点击导出按钮'
+    const progress = { goal }
+    const outcome = await runner.run({ goal, progress, maxSteps: 4 })
+    const retry = ['reuse', 'manual', 'stream', 'twice'].includes(mode)
+    assert.equal(requests, retry || mode === 'after' ? 2 : 1, mode)
+    assert.equal(progress.retries ?? 0, retry ? 1 : 0, mode)
+    assert.deepEqual(writes, ['reuse', 'manual', 'stream', 'after'].includes(mode) ? [310] : [], mode)
+    if (mode === 'twice') {
+      assert.equal(outcome.executed, false)
+      assert.match(outcome.summary, /未执行/)
+    }
+    if (!retry) assert.equal(outcome.status, 'error', mode)
+  }
+})
+
 test('execution model errors expose a fixed diagnostic category without upstream details', async () => {
   for (const [message, code] of [
     [{ content: '' }, 'model_empty'],

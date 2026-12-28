@@ -827,6 +827,8 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       : [];
     const finish = firstChoice?.finish_reason;
     if (this.requireCompleteResponse && (responseJson.error ||
+        (message.tool_calls != null && !Array.isArray(message.tool_calls)) ||
+        (!rawToolCalls.length && typeof message.content !== "string" && !Array.isArray(message.content) && !message.refusal) ||
         (finish !== undefined && finish !== "stop" && finish !== "tool_calls") ||
         (finish === "tool_calls" && !rawToolCalls.length))) {
       throw new Error("Incomplete CUA response");
@@ -1112,6 +1114,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     let refusal = "";
     let buffer = "";
     let finished = false;
+    let sawChoice = false;
     let finishReason: string | undefined;
     let firstDelta = request.onTiming;
     request.onStreamStart?.();
@@ -1140,6 +1143,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
           }
           const choice = packet.choices?.[0];
           if (!choice || (choice.index ?? 0) !== 0) continue;
+          sawChoice = true;
           if (choice.finish_reason) {
             if (!["stop", "tool_calls"].includes(choice.finish_reason)) throw new Error("Incomplete CUA stream");
             finishReason = choice.finish_reason;
@@ -1189,7 +1193,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         }
         if (done || finished) break;
       }
-      if (!finished) throw new Error("Interrupted CUA stream");
+      if (!finished || this.requireCompleteResponse && !sawChoice) throw new Error("Interrupted CUA stream");
       request.onTiming?.("streamEnd");
       const tool_calls = [...calls.keys()].sort((a, b) => a - b).map(index => calls.get(index)!);
       for (const call of tool_calls) {

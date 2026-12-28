@@ -134,7 +134,8 @@ export function createModels(init, { fetchImpl = fetch, webSocketFactory } = {})
             const turn = await adapter.nextTurn({ ...request, abortSignal })
             abortSignal.throwIfAborted()
             init.companion.assertActive()
-            if (!turn.outputText?.trim() && !turn.calls.length) throw new Error('Empty model reply')
+            if (!turn.outputText?.trim() && !turn.calls.length && !request.acceptEmptyTurn?.())
+              throw new Error('Empty model reply')
             return turn
           } catch (error) {
             const message = error?.message
