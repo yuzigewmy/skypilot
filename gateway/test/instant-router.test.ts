@@ -55,6 +55,14 @@ describe("InstantRouter", () => {
       expect(isFillWithoutEnter(text, true)).toBe(false);
     });
 
+  it.each([
+    ["只填上海", true], ["只填上海，不要按回车", true], ["请在表单里只填写姓名", true], ["先只填入内容", true],
+    ["只填写姓名，然后提交", false], ["输入“只填草稿”并发送", false], ["不只填姓名，还要提交", false],
+  ] as const)("keeps explicit fill-only scope in %s", (text, restricted) => {
+    expect(forbidsSubmission(text)).toBe(restricted);
+    expect(isFillWithoutEnter(text)).toBe(restricted);
+  });
+
   it.each(["搜索好友，不要回车", "搜索上海，别按回车键", "搜索好友，不要按回车发送", "Find them without pressing Enter"])(
     "still honors an explicit no-Enter request during search: %s", text => {
       expect(isFillWithoutEnter(text, true)).toBe(true);

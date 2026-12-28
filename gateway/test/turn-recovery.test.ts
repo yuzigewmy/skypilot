@@ -2492,3 +2492,32 @@ it("does not post a preview or a click while explaining the user's selection", a
   await result;
   expect(d.commands.map(c => c.action.kind)).toEqual(["inspect"]);
 });
+
+it.each(["submit", "unknown", "field", "focused"])("draftButtonBounds checks the target before the first preview write (%s)", async target => {
+  const updatePreview = vi.fn();
+  const d = desktop({ initial: { activeDisplayId: 7 }, callbacks: {
+    updatePreview,
+    async dispatchAndAwaitResult({ action, basisFrame }) {
+      if (action.kind !== "inspect") return receipt();
+      const field = target === "field";
+      return receipt({ axControls: { ...ax(basisFrame), controls: target === "unknown" ? [] : [{
+        role: field ? "AXTextField" : "AXButton", title: field ? "内容" : "发送", enabled: true,
+        bounds: { x1: 350, y1: 390, x2: 450, y2: 410 },
+      }] } });
+    },
+  } });
+  const run = d.runner.run({ goal: "填写草稿，不要发送", maxSteps: 1 });
+  await tick();
+  const point = target === "focused" ? undefined : { x: 401, y: 400 };
+  const turn = d.turns[0]!;
+  turn.onToolPreview!({ op: "begin", action: { ...typed, point }, intent: "输入" });
+  turn.onToolPreview!({ op: "delta", action: { ...typed, point, text: "草稿" } });
+  turn.resolve(reply(call("type", { ...point, text: "草稿", clear_before_typing: false, press_enter: false, intent: "输入",
+    safety_decision: { decision: "allow" }, done: true })));
+  await tick(30);
+  await run;
+  const streamed = target === "field" || target === "focused";
+  expect(updatePreview.mock.calls.some(([, op]) => op === "delta")).toBe(streamed);
+  expect(d.commands.filter(c => c.preview)).toHaveLength(streamed ? 1 : 0);
+  if (target === "submit") expect(d.commands.filter(c => c.action.kind === "type")).toHaveLength(0);
+});

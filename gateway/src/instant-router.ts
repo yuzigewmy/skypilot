@@ -36,14 +36,18 @@ export function isFieldEntryRequest(raw: string): boolean {
 
 export const quotedText = /“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?<![a-zA-Z0-9])'[^']*'(?![a-zA-Z0-9])/gu;
 
+const noEnter = /(?:(?:别|不要|不用|不|禁止|无需|勿)\s*(?:按下?|敲)?\s*(?:回车|enter|return)(?:键)?|\b(?:do not|don['’]?t|without)\s+(?:press(?:ing)?|hit(?:ting)?)\s+(?:enter|return))(?=$|[\s，,。.!！；;]|发送|提交)/iu;
+
 export function forbidsSubmission(text: string): boolean {
   const instruction = text.replace(/(点击?|按下?)\s*[“「"](提交|发送|发布)[”」"]/gu, "$1$2").replace(quotedText, "内容");
+  if (/(?<!不)(?:只|仅)填/u.test(instruction) && !/发送|提交|发布|发出去/iu.test(instruction) &&
+      (!/回车|\benter\b/iu.test(instruction) || noEnter.test(instruction))) return true;
   return /(?:别|不要|不用|不|禁止|无需|勿)\s*(?:点击?|按下?)?\s*(?:提交|发送|发出去|发布|发(?=$|[\s，,。.!！；;]))|\b(?:do not|don['’]?t|without|never)\s+(?:submit(?:ting)?|send(?:ing)?|publish(?:ing)?)\b/iu.test(instruction);
 }
 
 export function isFillWithoutEnter(text: string, search = false): boolean {
   return !search && forbidsSubmission(text) ||
-    /(?:(?:别|不要|不用|不|禁止|无需|勿)\s*(?:按下?|敲)?\s*(?:回车|enter|return)(?:键)?|\b(?:do not|don['’]?t|without)\s+(?:press(?:ing)?|hit(?:ting)?)\s+(?:enter|return))(?=$|[\s，,。.!！；;]|发送|提交)/iu.test(text.replace(quotedText, "内容"));
+    noEnter.test(text.replace(quotedText, "内容"));
 }
 
 export const correction = /^(?:(?:不对|不是这个|改成|换一?个|wrong one)\s*[，,。！!\s]+\S|算了[，,。！!\s]+(?:换成|改成)\s*(\S.*))/iu;

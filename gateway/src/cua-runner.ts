@@ -31,6 +31,7 @@ import {
   NormalizedPointSchema,
   NormalizedRectSchema,
   type ApplicationOpenedEnvelope,
+  type AXControls,
   type CommandDispatch,
   type CommandResultEnvelope,
   type DesktopAction,
@@ -1289,6 +1290,9 @@ export function pressesEnter(action: DesktopAction): boolean {
     (action.keys ?? []).some(key => key.split("+").some(part => /^(?:enter|return|kp_enter|numpadenter)$/i.test(part.trim())));
 }
 
+const editableRole = /^AX(?:TextField|TextArea|SearchField|ComboBox)\b/;
+const submissionLabel = /发送|提交|发布|发出去|\b(?:send|submit|publish)\b/iu;
+
 function actionReceipt(action: DesktopAction, commandId: string, clickOnly: boolean): TaskReceipt | undefined {
   switch (action.kind) {
     case "click":
@@ -1351,14 +1355,25 @@ function navigationChanged(before: string, after: string, visited: Set<string>):
   return changed;
 }
 
-function isSearchNavigation(action: DesktopAction, intent = "", tree?: string): boolean {
+function controlsAt(index: AXControls | null | undefined, point: NormalizedPoint) {
+  return index?.controls.filter(({ bounds }) => point.x >= bounds.x1 && point.x <= bounds.x2 &&
+    point.y >= bounds.y1 && point.y <= bounds.y2) ?? [];
+}
+
+function isSearchNavigation(action: DesktopAction, intent = "", tree?: string, draft?: { index?: AXControls }): boolean {
   if (!pressesEnter(action) && action.kind !== "click" && action.kind !== "double_click") return false;
   if (/发送|回复|提交(?:表单|订单)|支付|删除|发布|\b(?:send|reply|pay|delete|publish)\b/iu.test(intent)) return false;
   const search = /搜索|检索|查询|\b(?:search|query)\b/iu;
   if (!pressesEnter(action)) return search.test(intent);
-  const field = focusedField(tree ?? "")?.identity ?? "";
+  let field = focusedField(tree ?? "")?.identity ?? "";
+  if (draft && action.kind === "type" && action.point) {
+    const control = controlsAt(draft.index, action.point).find(c => editableRole.test(c.role));
+    const location = "@(" + action.point.x + "," + action.point.y + ")";
+    field = control ? control.role + " " + control.title :
+      tree?.split("\n").find(row => editableRole.test(row.trimStart()) && row.includes(location))?.trimStart() ?? "";
+  }
   return field.startsWith("AXSearchField") || /^(?:AXTextField|AXComboBox)/.test(field) && search.test(field) ||
-    !field.startsWith("AXTextArea") && search.test(intent);
+    search.test(intent) && (draft ? !field && !/AX(?:Button|Link|MenuItem) .*\[focused\]/.test(tree ?? "") : !field.startsWith("AXTextArea"));
 }
 
 export interface CuaRunOutcome extends Record<string, unknown> {
@@ -1471,6 +1486,40 @@ export class CuaRunner {
     }
     const current = this.ax.current(this.getValidLatestFrame());
     if (current && !signal.aborted) return SemanticResolver.resolve(description, current.controls)?.bounds;
+  }
+
+  public async draftControl(action: DesktopAction, signal: AbortSignal, previous?: AXControls | null, tree?: string) {
+    const point = action.kind === "drag" ? action.from :
+      action.kind === "click" || action.kind === "double_click" || action.kind === "type" || action.kind === "hold" && action.button
+        ? action.point : undefined;
+    const space = (action.kind === "hotkey" || action.kind === "hold") && action.keys?.length === 1 &&
+      /^(?:space|spacebar| )$/i.test(action.keys[0]!);
+    if (!point && !space) return;
+    const frame = this.getValidLatestFrame();
+    if (!frame) return "layout_changed";
+    let index = this.ax.current(frame);
+    if (!index && (previous !== undefined || tree || action.kind === "hold") || space && !tree) {
+      const result = await this.tryFastInspectSnapshot(frame, signal, this.postActionFrameWaitMs, true);
+      signal.throwIfAborted();
+      const latest = this.getValidLatestFrame();
+      if (!latest || !sameTaskSurface(latest, frame) || this.fence.changedSince(frame.frameId)) return "layout_changed";
+      index = this.ax.current(frame);
+      tree = result?.axSnapshot;
+    }
+    if (previous && index && (index.lineageId !== previous.lineageId || index.bundleId !== previous.bundleId ||
+        index.activeDisplayId !== previous.activeDisplayId || index.displayGeneration !== previous.displayGeneration)) return "layout_changed";
+    const rows = tree?.split("\n").filter(line => /AX(?:Button|MenuItem|Link) /.test(line) && submissionLabel.test(line));
+    if (space && rows?.some(row => row.includes("[focused]") || row.startsWith("The focused UI element is "))) return "user_restriction";
+    if (!point) return;
+    const hits = (controls?: AXControls | null) => controlsAt(controls, point).filter(({ role }) =>
+      /^(?:AXButton|AXMenuItem|AXLink)$/.test(role));
+    const current = hits(index);
+    if (current.length) return current.some(button => submissionLabel.test(button.title)) ? "user_restriction" : undefined;
+    if (rows?.some(row => row.includes("@(" + point.x + "," + point.y + ")"))) return "user_restriction";
+    // An incomplete index cannot clear a submit point still visible at its original location.
+    if (hits(previous).some(({ title, bounds }) => submissionLabel.test(title) && (!index?.controls.length ||
+        rows?.some(row => row.includes(title) && row.includes("@(" + Math.round((bounds.x1 + bounds.x2) / 2) + "," +
+          Math.round((bounds.y1 + bounds.y2) / 2) + ")"))))) return "layout_changed";
   }
 
   public notifyFrameRecorded(frame: RecordedFrame): void {
@@ -1992,6 +2041,8 @@ export class CuaRunner {
         edit = undefined;
       }
       let previousEdit = resumedEdit;
+      // null means an edit invalidated the index before its bounds were known.
+      let draftControls: AXControls | null | undefined;
       const clicks: { point: NormalizedPoint; frame: RecordedFrame; revision: number }[] = [];
       let axTree: string | undefined;
       let lastAXText = localSnapshot;
@@ -2246,6 +2297,11 @@ export class CuaRunner {
             guard?.();
             checkVisual?.();
             if (op === "begin") {
+              if (action.kind === "type" && action.point && forbidsSubmission(currentGoal())) {
+                // A positioned preview can click before the completed call is checked.
+                const hits = controlsAt(this.ax.current(basisFrame), action.point);
+                if (!hits.some(c => editableRole.test(c.role)) || hits.some(c => submissionLabel.test(c.title))) return;
+              }
               if (steeringChanged() || preview || heldFrame || isHighRiskIntent(action, intent).highRisk ||
                   !this.fence.validateDispatch(basisFrame.frameId, basisFrame.displayGeneration, action).allowed) return;
               const id = `cmd_${crypto.randomUUID()}`;
@@ -2998,18 +3054,26 @@ export class CuaRunner {
           }
 
           const firstAction = mapped.actions[0];
-          const search = firstAction && isSearchNavigation(firstAction, mapped.intent, lastAXText);
-          if (firstAction && (firstAction.kind === "click" || firstAction.kind === "double_click" ||
-              firstAction.kind === "hotkey" || firstAction.kind === "hold") && forbidsSubmission(currentGoal())) {
-            const point = "point" in firstAction && firstAction.point;
-            const button = point && (this.ax.current(basisFrame)?.controls.find(({ role, bounds }) =>
-              /^(?:AXButton|AXMenuItem|AXLink)$/.test(role) && point.x >= bounds.x1 && point.x <= bounds.x2 &&
-              point.y >= bounds.y1 && point.y <= bounds.y2)?.title ?? lastAXText?.split("\n").find(row =>
-              /AX(?:Button|MenuItem|Link) /.test(row) && row.includes(`@(${point.x},${point.y})`)));
-            if (/发送|提交|发布|发出去|\b(?:send|submit|publish)\b/iu.test(search ? String(button) : [mapped.intent, button, call.args.expected_result].join(" "))) {
-              skipped("user_restriction");
+          const draft = firstAction && forbidsSubmission(currentGoal());
+          if (draft && needsNewFrame && this.afterAction && ("point" in firstAction || firstAction.kind === "drag" || pressesEnter(firstAction))) {
+            const stale = await observeAfterAction();
+            if (stale) return stale;
+          }
+          if (draft && pressesEnter(firstAction) && !observedAX && (draftControls || lastAXText)) {
+            observeAX(await this.tryFastInspectSnapshot(basisFrame, signal, this.postActionFrameWaitMs, true, timing));
+            signal.throwIfAborted();
+          }
+          const search = firstAction && isSearchNavigation(firstAction, mapped.intent, observedAX || !draft ? lastAXText : undefined,
+            draft ? { index: this.ax.current(basisFrame) } : undefined);
+          if (draft && (firstAction.kind === "click" || firstAction.kind === "double_click" || firstAction.kind === "drag" ||
+              firstAction.kind === "type" && firstAction.point || firstAction.kind === "hotkey" || firstAction.kind === "hold")) {
+            const reason = firstAction.kind !== "type" && !search && submissionLabel.test([mapped.intent, call.args.expected_result].join(" "))
+              ? "user_restriction" : await this.draftControl(firstAction, signal, draftControls, observedAX ? lastAXText : undefined);
+            if (reason) {
+              skipped(reason);
               functionResults.push({ callId: call.id, name: call.name,
-                result: { status: "skipped", detail: "The user explicitly prohibited submission. Leave the draft unsent." } });
+                result: { status: "skipped", detail: reason === "layout_changed" ? "Recheck the current controls before clicking." :
+                  "The user explicitly prohibited submission. Leave the draft unsent." } });
               continue;
             }
           }
@@ -3380,7 +3444,13 @@ export class CuaRunner {
             const target = origin && origin.bundleId && origin.bundleId === basisFrame.frontmostBundleId &&
               (basisFrame.activeDisplayId !== undefined || (basisFrame.displays?.length ?? 0) < 2)
               ? { activeDisplayId: origin.activeDisplayId, bundleId: origin.bundleId, lineageId: origin.lineageId } : undefined;
-            if (isMutatingAction(action)) this.ax.invalidate();
+            if (isMutatingAction(action)) {
+              if (draft && action.kind !== "move") {
+                if (action.kind === "type") draftControls = this.ax.current(basisFrame) ?? null;
+                else if (draftControls !== undefined || lastAXText && submissionLabel.test(lastAXText)) draftControls = null;
+              }
+              this.ax.invalidate();
+            }
             const inputRevision = this.fence.getLatestNackRevision();
             let axRevision: number | undefined;
             let execResult: CommandResultEnvelope;

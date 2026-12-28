@@ -40,6 +40,7 @@ import {
   isDesktopActionRequest,
   isDocumentRequest,
   isFieldEntryRequest,
+  forbidsSubmission,
   isFillWithoutEnter,
   isGuidanceOnly,
   type InstantAction,
@@ -2680,10 +2681,19 @@ class GatewaySessionConnection {
 
         let userConfirmed = false;
         if (action.kind === "hold" && frame) {
-          if (pressesEnter(action) && isFillWithoutEnter(this.liveTurn?.progress?.goal ?? this.liveTurn?.goal ?? "")) {
+          const goal = this.liveTurn?.progress?.goal ?? this.liveTurn?.goal ?? "";
+          if (pressesEnter(action) && isFillWithoutEnter(goal)) {
             finalStatus = "skipped";
             finalDetail = "Not executed because the user requested no Enter.";
             break;
+          }
+          if (forbidsSubmission(goal)) {
+            const reason = await this.ensureCuaRunner().runner.draftControl(action, toolEntry.controller.signal);
+            if (reason || !isCurrent(action)) {
+              finalStatus = reason === "user_restriction" ? "skipped" : "skipped_stale";
+              finalDetail = reason;
+              break;
+            }
           }
           const risk = isHighRiskIntent(action, typeof call.args.intent === "string" ? call.args.intent : undefined);
           if (!this.managed && risk.highRisk) {

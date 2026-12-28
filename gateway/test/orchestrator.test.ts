@@ -3850,6 +3850,26 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toEqual([]);
     });
 
+    it("draftButtonBounds checks a Live mouse hold without dropping the release", async () => {
+      say("输入上海，不要发送");
+      live.callbacks!.onToolCall!([
+        { id: "hold", name: "hold", args: { point: { x: 401, y: 399 }, button: "left" } },
+        { id: "release", name: "release", args: {} },
+      ]);
+      const inspect = await client.waitFor("command.dispatch");
+      expect(inspect.action).toMatchObject({ kind: "inspect", localOnly: true });
+      client.send({ type: "command.result", commandId: inspect.commandId, status: "ok",
+        axSnapshot: 'TREE:\nAXButton "发送" @(400,400)', axControls: {
+          frameId: 1, displayGeneration: 1, activeDisplayId: 1, lineageId: "draft", bundleId: frame.frontmostBundleId,
+          controls: [{ role: "AXButton", title: "发送", enabled: true, bounds: { x1: 350, y1: 390, x2: 450, y2: 410 } }],
+        } });
+      const release = await client.waitFor("command.dispatch");
+      expect(release.action.kind).toBe("release");
+      client.send({ type: "command.result", commandId: release.commandId, status: "ok" });
+      await waitForCondition(() => live.toolResponses.length === 2);
+      expect(live.toolResponses.flat().map(r => r.response.status)).toEqual(["skipped", "ok"]);
+    });
+
     it("rejects a Live Return hold for a fill-only goal but keeps release", async () => {
       say("输入上海，不要回车");
       live.callbacks!.onToolCall!([
