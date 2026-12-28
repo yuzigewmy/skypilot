@@ -1058,6 +1058,51 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       const list = (count: number) => rows(count, 100).replaceAll("  AXCheckBox", "    AXCheckBox")
         .replace("    AXCheckBox", '  AXList "清单"\n    AXCheckBox');
 
+      it.each([
+        ["keyboard", "type", "ok"], ["click", "type", "skipped_stale"], ["pointer", "type", "missing"],
+        ["keyboard", "click", "missing"], ["click", "drag", "ok"], ["pointer", "click", "skipped_stale"],
+      ] as const)("takeoverAfterDispatch stops an ordinary %s interruption from repeating %s (%s)", async (scope, kind, ack) => {
+        const goal = kind === "type" ? "输入上海" : kind === "click" ? "点击第一项" : "把图片拖到右边";
+        const args = kind === "type" ? { text: "上海" } : { x: 500, y: 250, end_x: 840, end_y: 300 };
+        const call = () => ({ interactionId: "act", calls: [{ id: "one", name: kind, args: { ...args, done: true } }] });
+        const cua = new ScriptedCuaAdapter([call, call]);
+        await connect(cua, false);
+        startTask(goal);
+        const field = (value: string) => 'TREE:\nAXTextField "标题" value="' + value + '" [focused] @(500,250)';
+        await observe(field(""), "form");
+        const first = await client.waitFor("command.dispatch");
+        expect(first.action.kind).toBe(kind);
+        client.send({ type: "input.nack", scope, revision: 1, latestValidFrameId: 2, observedAtNtpMs: 1150 });
+        if (ack !== "missing") client.send({ type: "command.result", commandId: first.commandId, status: ack, actionCompletedAtNtpMs: 1100 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 1200, jpegBase64: "after" });
+        await client.waitFor("command.dispatch", m => m.commandId === first.commandId && m.op === "cancelled");
+        await waitForCondition(() => cua.requests.length > 1 || live.toolResponses.length === 1);
+        expect(cua.requests).toHaveLength(1);
+        const paused = await client.waitFor("session.status", m => m.task?.phase === "paused");
+        expect(paused.task?.reason).toBe("takeover");
+        if (kind === "type") {
+          say("继续");
+          await observe(field("上海"), "form", 2);
+          await client.waitFor("session.status", m => m.task?.phase === "done");
+          expect(cua.requests).toHaveLength(1);
+        }
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch" && m.op === "ready")).toEqual([]);
+      });
+
+      it("takeoverAfterDispatch does not pause an already acknowledged final click", async () => {
+        const cua = new ScriptedCuaAdapter([click(200), click(200)]);
+        await connect(cua, false);
+        startTask("点击第一项");
+        await observe('TREE:\nAXButton "第一项" @(100,200)', "form");
+        const first = await client.waitFor("command.dispatch");
+        client.send({ type: "command.result", commandId: first.commandId, status: "ok", actionCompletedAtNtpMs: 1100 });
+        client.send({ type: "input.nack", scope: "click", revision: 1, latestValidFrameId: 2, observedAtNtpMs: 1150 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 1200 });
+        const end = await client.waitFor("session.status", m => !!m.receipt);
+        expect(end.task?.phase).toBe("done");
+        expect(cua.requests).toHaveLength(1);
+      });
+
       it("promoteObservedWork checkpoints an inferred list before each click on the same run", async () => {
         await connect(new ScriptedCuaAdapter([click(300), click(400)]), false);
         startTask("勾选清单里未勾选的项目");

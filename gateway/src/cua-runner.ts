@@ -3625,8 +3625,10 @@ export class CuaRunner {
               (basisFrame.activeDisplayId !== undefined || (basisFrame.displays?.length ?? 0) < 2)
               ? { activeDisplayId: origin.activeDisplayId, bundleId: origin.bundleId, lineageId: origin.lineageId } : undefined;
             if (isMutatingAction(action)) {
-              // Keep the user in control between the command receipt and its post-action frame.
-              if (lookForList || tracking()) this.observation = abortController;
+              // After dispatch, a takeover can invalidate the receipt even if the action took effect.
+              if (lookForList || tracking() || task && !work && action.kind !== "move" && action.kind !== "hold") {
+                this.observation = abortController;
+              }
               if (draft && action.kind !== "move") {
                 if (action.kind === "type") draftControls = this.ax.current(basisFrame) ?? null;
                 else if (draftControls !== undefined || lastAXText && submissionLabel.test(lastAXText)) draftControls = null;
@@ -4347,7 +4349,7 @@ export class CuaRunner {
       };
     } finally {
       if (task?.pendingEffect && !task.completed && !signal.aborted) task.paused = "uncertain";
-      if (task && (["pointer", "keyboard", "click", "pointer_timeout", "target_changed", "unverified_target"].includes(signal.reason) ||
+      if (task && !task.completed && (["pointer", "keyboard", "click", "pointer_timeout", "target_changed", "unverified_target"].includes(signal.reason) ||
           work && ["uncertain_effect", "stale_stream", "stale_observation", "display_changed"].includes(signal.reason) ||
           signal.reason === "uncertain_effect" && task.lastEdit ||
           signal.reason === "preview_rejected" && typing.partialTypedText)) {
