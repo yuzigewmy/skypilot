@@ -10,6 +10,21 @@ import Testing
 @Suite("SkyPilotCapture — 9-Pass AXTreePruner, AXWindowInspector & ScreenStreamCapturer Tests")
 struct AXTreePrunerTests {
 
+    @Test("Only a focused editable control with an observed empty value reports an empty field")
+    func focusedEmptyField() {
+        func render(_ role: String = "AXSearchField", value: String? = "", focused: Bool = true, enabled: Bool = true) -> String {
+            let node = RawAXNode(role: role, title: "Search", value: value, isEnabled: enabled, isFocused: focused)
+            return AXTreePruner.pruneAndRender(RawAXNode(role: "AXWindow", children: [node]))
+        }
+        for role in ["AXSearchField", "AXComboBox", "AXTextField", "AXTextArea"] {
+            #expect(render(role).contains(#"value="" [focused]"#))
+        }
+        for snapshot in [render(value: nil), render(value: " "), render(focused: false), render(enabled: false),
+                         render("AXButton"), render("AXSecureTextField")] {
+            #expect(!snapshot.contains(#"value="""#))
+        }
+    }
+
     @Test("Selection is a fresh, bounded footer even when the canonical tree is unchanged")
     func selectionChangedWithUnchangedTree() {
         let tree = RawAXNode(role: "AXWindow", title: "Report")
@@ -923,7 +938,7 @@ struct AXTreePrunerTests {
         )
 
         let rendered = AXTreePruner.pruneAndRender(root)
-        #expect(rendered.contains(#"AXTextField "Search or enter website name" [focused] @(480,58)"#))
+        #expect(rendered.contains(#"AXTextField "Search or enter website name" value="" [focused] @(480,58)"#))
         #expect(rendered.contains(#"AXButton "Reload" @(695,58) (actions: press)"#))
 
         // Composite cursor test on uniform light gray 400x300 CIImage at normalized (250, 250) -> top-left quadrant

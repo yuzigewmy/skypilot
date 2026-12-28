@@ -1328,16 +1328,19 @@ function focusedField(tree: string) {
   return { identity: label + position, value };
 }
 
-function fieldAlreadyMatches(goal: string, snapshot: string): boolean {
+function requestedField(goal: string, snapshot: string) {
   const field = focusedField(snapshot);
-  if (!field?.value) return false;
-  const input = /^(?:请)?(?:帮我)?(?:在(搜索|输入|文本|地址)[框栏](?:中|里|内)?)?(?:输入|键入|填入)\s*(.+?)(?:[，,]\s*先?(?:别|不要|不用)(?:按)?(?:回车|发|发送|提交))?[。！!]?$/u.exec(goal);
-  if (!input) return false;
-  const text = input[2]!;
-  if (field.value !== (text.match(quotedText)?.[0] === text ? text.slice(1, -1) : text)) return false;
-  const target = input[1];
-  return !target || target === "输入" || target === "文本" || field.identity.includes(target) ||
-    target === "搜索" && field.identity.startsWith("AXSearchField");
+  if (field?.value === undefined || field.value === "" && snapshot.includes(" [disabled] [focused]")) return;
+  const input = /^(?:请)?(?:帮我)?(?:(?:在|往|向)(搜索|输入|文本|地址)[框栏](?:中|里|内)?)?\s*(?:输入|键入|填入)\s*(.+?)(?:[，,]\s*先?(?:别|不要|不用)(?:按)?(?:回车|发|发送|提交))?[。！!]?$/u.exec(goal);
+  const english = /^(?:please )?(?:type|enter) (.+) (?:in|into) (?:the )?(search box|search bar|address bar|text box|field)[.!]?$/iu.exec(goal);
+  const literal = input?.[2] ?? english?.[1];
+  if (!literal) return;
+  const target = input?.[1] ?? english?.[2]?.toLowerCase();
+  if (target === "搜索" || target?.startsWith("search")) {
+    if (!isSearchField(field.identity) && !(field.value && field.identity.includes("搜索"))) return;
+  } else if ((target === "地址" || target === "address bar") && !/地址|\baddress\b/iu.test(field.identity)) return;
+  const text = literal.match(quotedText)?.[0] === literal ? literal.slice(1, -1) : literal;
+  if (field.value === "" || field.value === text) return { text, identity: field.identity, matches: field.value === text };
 }
 
 function promisesAction(reply: string): boolean {
@@ -2067,6 +2070,30 @@ export class CuaRunner {
         }
       }
       const initialAxSnapshot = initialInspect?.axSnapshot;
+      const checkedField = params.afterFrameId !== undefined && initialAxSnapshot
+        ? requestedField(userGoal, initialAxSnapshot) : undefined;
+      const fieldLineage = checkedField && this.ax.current(basisFrame)?.lineageId;
+      let fieldFrame = basisFrame.frameId;
+      const fieldSatisfied = (): CuaRunOutcome => {
+        if (task) task.completed = true;
+        const summary = "输入框内容已符合要求";
+        return { status: "ok", summary, receipt: { kind: "info", text: summary }, evidence: "goal", stepsExecuted, skippedStaleCount };
+      };
+      const recheckField = async () => {
+        const frame = this.getValidLatestFrame();
+        if (!frame || !sameTaskSurface(frame, basisFrame)) return finish();
+        this.observation = abortController;
+        const result = await this.tryFastInspectSnapshot(frame, signal, this.postActionFrameWaitMs, true, timing);
+        signal.throwIfAborted();
+        this.observation = undefined;
+        const field = requestedField(userGoal, result?.axSnapshot ?? "");
+        const latest = this.getValidLatestFrame();
+        if (!field || field.identity !== checkedField?.identity || this.ax.current(frame)?.lineageId !== fieldLineage ||
+            !latest || !sameTaskSurface(latest, frame) || this.fence.changedSince(frame.frameId)) return finish();
+        fieldFrame = frame.frameId;
+        if (field.matches) return fieldSatisfied();
+        if (checkedField.matches) return finish();
+      };
       if (original?.lineageId && !relocate && work?.pending?.kind !== "create" &&
           this.ax.current(basisFrame)?.lineageId !== original.lineageId) {
         return pause("请切回原来的窗口后继续");
@@ -2414,6 +2441,7 @@ export class CuaRunner {
             }
           },
           onToolPreview: ({ op, action, intent }) => {
+            if (correctingEmptyTurn && checkedField) return;
             if (params.restarting || reference === "selection" || inspecting || task?.pendingEffect || previousEdit && action.kind === "type" || signal.aborted || !this.callbacks.updatePreview || expired() || (attempt && !recovery!.current(attempt))) return;
             // Only a ready command checks requiredBundleId on the client.
             if (action.kind === "type" && (work || resuming || tracking() && focusedField(lastAXText ?? "")?.identity?.startsWith("AXTextArea") ||
@@ -2469,7 +2497,7 @@ export class CuaRunner {
         attachMemory(input);
         duringDecision.length = 0;
         leftTarget = false;
-        if (work || request.verifyGoal || correctingEmptyTurn) this.frameListeners.add(rememberChange);
+        if (work || request.verifyGoal || correctingEmptyTurn || checkedField) this.frameListeners.add(rememberChange);
         const pending = this.adapter.nextTurn(input);
         const timed = (attempt && recovery ? recovery.wait(pending) : pending).finally(() => {
           this.frameListeners.delete(rememberChange);
@@ -2544,9 +2572,10 @@ export class CuaRunner {
       };
       const canCorrectInitialTurn = () => {
         const latest = this.getValidLatestFrame();
-        return stepIdx === 0 && !routine && !resuming && !preview && params.afterFrameId === undefined &&
+        return stepIdx === 0 && !routine && !resuming && !preview &&
+          (params.afterFrameId === undefined || !!checkedField && !leftTarget) &&
           !work?.pending && !task?.pendingEffect && !task?.lastCommand && !task?.submitted && !task?.completed &&
-          !!latest && sameTaskSurface(latest, basisFrame) && isDesktopActionRequest(currentGoal()) &&
+          !!latest && sameTaskSurface(latest, basisFrame) && isDesktopActionRequest(checkedField ? userGoal : currentGoal()) &&
           applicationReceipt(openGoal(), latest, initialAxSnapshot).kind !== "success";
       };
       const initialRequest: CuaTurnRequest = {
@@ -2612,11 +2641,12 @@ export class CuaRunner {
           }
           // Only recover the initial decision, never a report after a tool or a resumed effect.
           if (canCorrectInitialTurn()) {
-            if (initialAxSnapshot && fieldAlreadyMatches(currentGoal(), initialAxSnapshot)) {
-              if (task) task.completed = true;
-              const summary = "输入框内容已符合要求";
-              return { status: "ok", summary, receipt: { kind: "info", text: summary }, evidence: "goal", stepsExecuted, skippedStaleCount };
+            if (checkedField && this.fence.changedSince(fieldFrame)) {
+              const outcome = await recheckField();
+              if (outcome) return outcome;
             }
+            const field = checkedField ?? (initialAxSnapshot ? requestedField(currentGoal(), initialAxSnapshot) : undefined);
+            if (field?.matches) return fieldSatisfied();
             // A tool-less legacy response with no text may simply close a standalone observation.
             const reply = turn.outputText?.trim();
             if (stepIdx + 1 < maxSteps() && (reply === undefined ? task : promisesAction(reply))) {
@@ -2637,6 +2667,8 @@ export class CuaRunner {
           return await finishAction(turn.outputText);
         }
 
+        const fieldCorrection = correctingEmptyTurn && checkedField;
+        if (fieldCorrection && (turn.calls.length !== 1 || !["type", "type_text_at"].includes(turn.calls[0]!.name.trim()))) return finish();
         const functionResults: CuaFunctionResult[] = [];
         memoryReads.clear();
         const turnBasis = basisFrame;
@@ -3207,6 +3239,13 @@ export class CuaRunner {
           }
 
           const firstAction = mapped.actions[0];
+          if (fieldCorrection) {
+            if (firstAction?.kind !== "type" || firstAction.text !== fieldCorrection.text ||
+                firstAction.point && !fieldCorrection.identity.endsWith("@(" + firstAction.point.x + "," + firstAction.point.y + ")")) return finish();
+            // The field is already focused and empty. A correction must not click, clear or submit.
+            delete firstAction.point;
+            firstAction.clearFirst = firstAction.pressEnter = false;
+          }
           if (task?.scope?.keys && !task.checklist && firstAction?.kind === "click" && lastAXText) {
             const point = firstAction.point;
             const control = controlsAt(listControls, point).find(c => c.role === "AXCheckBox");
@@ -3520,6 +3559,10 @@ export class CuaRunner {
               }
             }
 
+            if (fieldCorrection && this.fence.changedSince(fieldFrame)) {
+              const outcome = await recheckField();
+              if (outcome) return outcome;
+            }
             // A screenshot can precede a delayed paint. A confirmation can outlive its target.
             if ((positioned && checkLayout) || (visual && userConfirmedCall)) {
               if (positioned && visualAction && !changedLayout()) {
@@ -3931,6 +3974,7 @@ export class CuaRunner {
         if (refused || sawStaleThisTurn || requiredNextDisplayGeneration !== undefined || !allCallsSucceeded || steeringChanged()) {
           await releaseHeldInputs();
         }
+        if (fieldCorrection) return await finishAction();
 
         if (onlyMemoryCallsThisTurn) {
           consecutiveMemoryOnlyTurns += 1;

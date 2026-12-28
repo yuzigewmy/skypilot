@@ -738,6 +738,111 @@ it.each(["promise", "empty", "twice", "question", "already open", "already fille
   if (mode === "cancelled") expect(outcome.status).toBe("cancelled_by_user");
 });
 
+it.each(["empty", "promise", "twice", "filled", "partial", "other", "absent", "ambiguous", "disabled", "wrong field",
+  "missing", "English", "back", "wrong text", "other point", "enter", "batch", "invalid", "center"])(
+  "emptyExecutionTurn checks a missed field on the fresh observation (%s)", async mode => {
+    const fence = new CausalFrameFence();
+    const fresh = { ...frame, frameId: 2, captureNtpMs: 2, frontmostBundleId: "maps" };
+    fence.recordFrame(fresh);
+    const goal = mode === "English" ? "Type Shanghai into the search box." : "在搜索框输入“上海”";
+    const instruction = "Check the current field first. User request: " + goal;
+    const text = mode === "English" ? "Shanghai" : "上海";
+    const value = mode === "filled" ? text : mode === "partial" ? "上" : mode === "other" ? "北京" : "";
+    const role = mode === "wrong field" ? 'AXTextField "地址"' : 'AXSearchField "搜索"';
+    const field = role + (mode === "absent" ? "" : ' value="' + value + '"') +
+      (mode === "disabled" ? " [disabled]" : "") + " [focused] @(400,310)";
+    const axSnapshot = "TREE:\n" + field + (mode === "ambiguous" ? "\n" + field : "");
+    const actions: DesktopAction[] = [];
+    const requests: CuaTurnRequest[] = [];
+    const runner = new CuaRunner({
+      fence, autoInspectOnStart: true, postActionFrameWaitMs: 0,
+      adapter: { modelName: "fixture", async nextTurn(request) {
+        requests.push(request);
+        if (requests.length === 1 || mode === "twice") {
+          if (mode === "back") {
+            for (const next of [{ ...fresh, frameId: 3, frontmostBundleId: "other" }, { ...fresh, frameId: 4 }]) {
+              fence.recordFrame(next);
+              runner.notifyFrameRecorded(next);
+            }
+          }
+          const outputText = mode === "promise" ? "我来处理。" : mode === "missing" ? "请先选择窗口。" : "";
+          return { interactionId: "first", calls: [], outputText };
+        }
+        const write = { id: "field", name: "type", args: {
+          text: mode === "wrong text" ? "北京" : text, ...(mode === "other point" && { x: 2, y: 3 }),
+          ...(mode === "invalid" && { x: 2 }), ...(mode === "center" && { x: 400, y: 310, clear_before_typing: true }),
+          press_enter: mode === "enter", done: mode !== "enter",
+        } };
+        return { interactionId: "next", calls: mode === "batch" ? [write, click] : [write] };
+      } },
+      callbacks: {
+        dispatchConfirmAndAwaitDecision: vi.fn(),
+        async dispatchAndAwaitResult({ action }) {
+          if (action.kind === "inspect") return { ...result, axSnapshot };
+          actions.push(action);
+          return result;
+        },
+      },
+    });
+    const outcome = await runner.run({ goal: instruction, progress: { goal }, afterFrameId: 1, maxSteps: 3 });
+    const fill = ["empty", "promise", "English", "enter", "center"].includes(mode);
+    const retry = fill || ["twice", "wrong text", "other point", "batch", "invalid"].includes(mode);
+    expect(requests).toHaveLength(retry ? 2 : 1);
+    if (retry) {
+      expect(requests[1]?.goal).toBe(instruction);
+      expect(requests[1]?.promptMetadata).toContain(field);
+      expect(requests[1]?.screenshot).toEqual(requests[0]?.screenshot);
+    }
+    expect(actions).toEqual(fill ? [expect.objectContaining({ kind: "type", text, pressEnter: false })] : []);
+    if (mode === "center") expect(actions[0]).toEqual({ kind: "type", text, pressEnter: false, clearFirst: false });
+    expect(outcome.evidence).toBe(mode === "filled" ? "goal" : undefined);
+    if (mode === "filled") expect(outcome.summary).toContain("已符合");
+    if (mode === "twice") expect(outcome.executed).toBe(false);
+  },
+);
+
+it.each(["same", "window", "focus", "partial", "filled", "first filled", "first partial"])(
+  "emptyExecutionTurn rechecks a missed field that changed during the decision (%s)", async mode => {
+    const fence = new CausalFrameFence();
+    const fresh = { ...frame, frameId: 2, activeDisplayId: 1, frontmostBundleId: "maps" };
+    fence.recordFrame(fresh);
+    const goal = "在搜索框输入上海";
+    let requests = 0;
+    const reads: number[] = [];
+    const writes: string[] = [];
+    const runner = new CuaRunner({
+      fence, autoInspectOnStart: true, postActionFrameWaitMs: 0,
+      adapter: { modelName: "fixture", async nextTurn() {
+        if (++requests === (mode.startsWith("first") ? 1 : 2)) {
+          const updated = { ...fresh, frameId: 3, changedRect: { x1: 300, y1: 270, x2: 500, y2: 350 } };
+          fence.recordFrame(updated);
+          runner.notifyFrameRecorded(updated);
+        }
+        const write = { name: "type", id: "edit", args: { text: "上海", done: true } };
+        return { interactionId: "field", outputText: "", calls: requests === 1 ? [] : [write] };
+      } },
+      callbacks: {
+        dispatchConfirmAndAwaitDecision: vi.fn(),
+        async dispatchAndAwaitResult({ action, basisFrame }) {
+          if (action.kind !== "inspect") { writes.push(action.kind); return result; }
+          const id = basisFrame.frameId;
+          reads.push(id);
+          const value = id === 2 ? "" : mode.endsWith("filled") ? "上海" : mode.endsWith("partial") ? "上" : "";
+          const field = id === 3 && mode === "focus" ? 'AXTextField "电话"' : 'AXSearchField "搜索"';
+          return { ...result, axSnapshot: 'TREE:\n' + field + ' value="' + value + '" [focused] @(400,310)',
+            axControls: { frameId: id, activeDisplayId: 1, displayGeneration: 1, controls: [], bundleId: "maps",
+              lineageId: id === 3 && mode === "window" ? "other" : "original" } };
+        },
+      },
+    });
+    const outcome = await runner.run({ goal: "Check the current field. " + goal, progress: { goal }, afterFrameId: 1 });
+    expect(reads).toEqual([2, 3]);
+    expect(writes).toEqual(mode === "same" ? ["type"] : []);
+    expect(requests).toBe(mode.startsWith("first") ? 1 : 2);
+    expect(outcome.evidence).toBe(mode.endsWith("filled") ? "goal" : undefined);
+  },
+);
+
 it.each(["same", "app", "back", "display", "preview", "preview back", "confirmation", "confirmed"])(
   "emptyExecutionTurn keeps the correction on its original surface (%s)", async mode => {
     const fence = new CausalFrameFence();
@@ -812,6 +917,19 @@ it.each([
   } });
   await runner.run({ goal: "在搜索框输入上海" });
   expect(nextTurn).toHaveBeenCalledTimes(retry ? 2 : 1);
+});
+
+it.each(['AXTextArea "搜索"', 'AXSearchField "搜索"'])("emptyExecutionTurn accepts a matching read-only field (%s)", async role => {
+  const fence = new CausalFrameFence();
+  fence.recordFrame(frame);
+  const nextTurn = vi.fn(async () => ({ interactionId: "answer", calls: [], outputText: "" }));
+  const disabled = role.startsWith("AXSearchField") ? " [disabled]" : "";
+  const runner = new CuaRunner({ fence, autoInspectOnStart: true, adapter: { modelName: "test", nextTurn }, callbacks: {
+    dispatchAndAwaitResult: async () => ({ ...result, axSnapshot: 'TREE:\n' + role + ' value="上海"' + disabled + " [focused]" }),
+    dispatchConfirmAndAwaitDecision: vi.fn(),
+  } });
+  expect((await runner.run({ goal: "在搜索框输入上海" })).evidence).toBe("goal");
+  expect(nextTurn).toHaveBeenCalledOnce();
 });
 
 it.each([

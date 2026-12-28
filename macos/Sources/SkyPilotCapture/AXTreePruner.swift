@@ -588,6 +588,9 @@ public enum AXTreePruner {
 
             if let cleanedValue, cleanedValue != cleanedTitle {
                 parts.append("value=\"\(cleanedValue)\"")
+            } else if node.isFocused, node.isEnabled, node.value == "",
+                      ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(node.role) {
+                parts.append(#"value="""#)
             }
 
             if cleanedTitle == nil, cleanedValue == nil, let cleanedId = cleanText(node.identifier) {
