@@ -7,8 +7,9 @@ struct LauncherPresentation {
 
     enum Microphone { case off, connecting, listening }
     enum Notice {
-        case none, connecting, warning, microphoneFailure, unsent, sendFailure
+        case none, connecting, connectingLive, warning, microphoneFailure, unsent, sendFailure
 
+        var isConnecting: Bool { self == .connecting || self == .connectingLive }
         var isDeliveryFailure: Bool { self == .unsent || self == .sendFailure }
         var isWarning: Bool { self == .warning || self == .microphoneFailure || isDeliveryFailure }
     }
@@ -104,8 +105,10 @@ struct LauncherPresentation {
             title = state.stage.map { $0.title + "…" } ?? label("正在处理…", "Working…")
             visible = now - startedAt >= titleDelay
             symbol = nil
-        } else if state.notice == .connecting {
-            title = slow ? label("仍在连接", "Still connecting") : state.statusText
+        } else if state.notice.isConnecting {
+            let waiting = state.notice == .connectingLive
+                ? label("仍在等待实时模型", "Still waiting for Live") : label("仍在连接", "Still connecting")
+            title = slow ? waiting : state.statusText
             visible = inEditor || slow
             symbol = nil
         } else if state.receivingSpeech && state.microphone == .listening {

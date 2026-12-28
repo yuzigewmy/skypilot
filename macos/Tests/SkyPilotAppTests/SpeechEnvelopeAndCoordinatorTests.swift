@@ -1159,6 +1159,62 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(h.executor.executedActions.isEmpty)
     }
 
+    @Test("practiceWithoutReset distinguishes gateway, Live and on-demand CUA without sending a practice turn")
+    @MainActor
+    func practiceWithoutResetLaunchStage() async throws {
+        let h = makeHarness()
+        let panel = h.coordinator.launcherPanel
+        var now = Duration.zero
+        panel.presentationTime = { now }
+        try await h.coordinator.startSession()
+        #expect(!h.coordinator.isConnected)
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("网关已连接，等待实时模型", "Gateway connected · Waiting for Live"))
+        now = .seconds(3)
+        panel.setGlassForm(.orb)
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("仍在等待实时模型", "Still waiting for Live"))
+        let guide = h.coordinator.permissionGuide
+        guide.requestPractice(screen: true, accessibility: true)
+        let skip = guide.practice.skip
+        #expect(skip.sendAction(skip.action, to: skip.target))
+        #expect(h.transport.sentEnvelopes.count == 1)
+        #expect(!h.coordinator.isMicrophoneActive && h.executor.executedActions.isEmpty)
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "ready", modelLive: "live-one", modelCua: "cua-one"))
+        try await Task.sleep(for: .milliseconds(25))
+        let connected = LauncherPresentation.label("网关已连接 · 实时会话已建立", "Gateway connected · Live session established")
+        #expect(h.coordinator.isConnected)
+        #expect(panel.replyTextView.string.contains(connected))
+        #expect(panel.replyTextView.string.contains(LauncherPresentation.label("执行模型按需调用", "CUA runs on demand")))
+        #expect(panel.replyTextView.string.contains("live-one") && panel.replyTextView.string.contains("cua-one"))
+        #expect(h.transport.sentEnvelopes.count == 1)
+        guide.requestPractice(screen: true, accessibility: true)
+        h.coordinator.submitTextPrompt("查看当前页面")
+        #expect(!guide.practice.isVisible)
+        #expect(await h.transport.waitForSentCount(2).last?.submittedText == "查看当前页面")
+        await h.coordinator.stopSession()
+        #expect(!panel.replyTextView.string.contains(connected))
+    }
+
+    @Test("practiceWithoutReset keeps a failed Live connection distinct from a gateway failure")
+    @MainActor
+    func practiceWithoutResetLiveFailure() async throws {
+        let transport = MockWebSocketTransport()
+        let coordinator = SessionCoordinator(
+            companion: (URL(string: "ws://127.0.0.1:40001/v1/session")!, "fixture"),
+            transportFactory: { transport }, voiceEngine: MockVoiceAudioController(),
+            actionExecutor: MockDesktopActionExecutor(), screenCapturer: MockScreenCapturer(), installHardwareEventTap: false
+        )
+        try await coordinator.startSession()
+        transport.simulateServerEnvelope(.sessionError(code: "LIVE_CONNECT_FAILED", message: "fixture detail"))
+        transport.simulateUnexpectedDisconnect()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(!coordinator.isConnected)
+        #expect(coordinator.launcherPanel.statusLabel.stringValue == LauncherPresentation.label(
+            "实时模型连接失败，请在 AGH 测试连接", "Live connection failed. Test it in AGH."
+        ))
+        #expect(transport.sentEnvelopes.count == 1)
+        await coordinator.shutdown()
+    }
+
     @Test("Session handshake, frame forwarding, voice playback, and voice.interrupted flush")
     @MainActor
     func handshakeFrameForwardingAndVoiceInterruption() async throws {

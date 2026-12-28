@@ -53,6 +53,9 @@ struct PermissionGuideState {
 final class PermissionGuideController {
     let accessory = SystemSettingsAccessoryWindow()
     let arrow = PermissionGuideArrowWindow()
+    let practice = PracticePanel()
+    private let userDefaults: UserDefaults
+    private let practicePendingKey = "SkyPilot.practicePending"
     var onWindowsChanged: (() -> Void)?
     var onAccessibilityGranted: (() -> Void)?
     var onRestart: (() -> Void)?
@@ -67,7 +70,9 @@ final class PermissionGuideController {
     exec /usr/bin/open -g -a "$APP_BUNDLE" --args --after-tcc-restart
     """#
 
-    init() {
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        practice.onDismiss = { [weak self] in self?.dismissPractice() }
         accessory.onDismiss = { [weak self] in
             self?.state.dismiss()
             self?.apply(.dismiss)
@@ -76,6 +81,33 @@ final class PermissionGuideController {
 
     func request() {
         observePermissions(requested: true)
+    }
+
+    func requestPractice(screen: Bool = CGPreflightScreenCaptureAccess(), accessibility: Bool = AXIsProcessTrusted()) {
+        guard screen && accessibility else {
+            userDefaults.set(true, forKey: practicePendingKey)
+            observePermissions(screen: screen, accessibility: accessibility, requested: true)
+            return
+        }
+        userDefaults.set(false, forKey: practicePendingKey)
+        practice.begin()
+        onWindowsChanged?()
+    }
+
+    func dismissPractice() {
+        guard practice.isVisible else { return }
+        practice.orderOut(nil)
+        onWindowsChanged?()
+    }
+
+    func offerPractice(after action: PermissionGuideState.Action?, screen: Bool, accessibility: Bool) {
+        // Only a new permission guide opts into the offer, including across a recording restart.
+        if case .guide = action, userDefaults.object(forKey: practicePendingKey) == nil {
+            userDefaults.set(true, forKey: practicePendingKey)
+        }
+        if action != .restart, screen, accessibility, userDefaults.bool(forKey: practicePendingKey) {
+            requestPractice(screen: screen, accessibility: accessibility)
+        }
     }
 
     func observePermissions(
@@ -87,6 +119,7 @@ final class PermissionGuideController {
             ? state.request(screen: screen, accessibility: accessibility, screenFirst: companion)
             : state.observe(screen: screen, accessibility: accessibility)
         apply(action)
+        offerPractice(after: action, screen: screen, accessibility: accessibility)
         if action == nil && state.pending == nil {
             if screen && accessibility {
                 timer?.invalidate()
@@ -191,6 +224,7 @@ final class PermissionGuideController {
     func shutdown() {
         timer?.invalidate()
         hideWindows()
+        dismissPractice()
     }
 
     private static func isSettings(_ identifier: String?) -> Bool {
@@ -231,6 +265,82 @@ final class PermissionGuideController {
         let arrow = CGRect(x: pointsRight ? card.maxX : card.minX - gap, y: card.midY - 20, width: gap, height: 40)
         return (card, arrow, pointsRight)
     }
+}
+
+@MainActor
+final class PracticePanel: NSPanel {
+    let heading = NSTextField(labelWithString: "")
+    let instruction = NSTextField(wrappingLabelWithString: "")
+    let primary = NSButton()
+    let alternate = NSButton()
+    let skip = NSButton()
+    var onDismiss: (() -> Void)?
+
+    init() {
+        let frame = CGRect(x: 0, y: 0, width: 344, height: 164)
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        configureGuidePanel()
+        let glass = ProgressiveGlassView(frame: frame, cornerRadius: 19, forceFallbackVisualEffect: true)
+        contentView = glass
+        heading.font = .systemFont(ofSize: 15, weight: .semibold)
+        heading.frame = CGRect(x: 18, y: 122, width: 238, height: 24)
+        instruction.font = .systemFont(ofSize: 13)
+        instruction.frame = CGRect(x: 18, y: 55, width: 308, height: 62)
+        skip.title = LauncherPresentation.label("跳过", "Skip")
+        skip.frame = CGRect(x: 256, y: 120, width: 72, height: 28)
+        skip.isBordered = false
+        primary.frame = CGRect(x: 14, y: 12, width: 156, height: 34)
+        alternate.frame = CGRect(x: 174, y: 12, width: 156, height: 34)
+        for button in [primary, alternate, skip] {
+            button.target = self
+            button.bezelStyle = .rounded
+            glass.contentView.addSubview(button)
+        }
+        glass.contentView.addSubview(heading)
+        glass.contentView.addSubview(instruction)
+        skip.action = #selector(dismissPractice)
+    }
+
+    func begin() {
+        heading.stringValue = LauncherPresentation.label("1/3  查看屏幕", "1/3  Look at the screen")
+        instruction.stringValue = LauncherPresentation.label(
+            "想知道「屏幕上有什么？」\n点下方按钮查看本地示例，随时可以跳过。",
+            "Try asking “What’s on screen?” Click below for a local example. You can skip at any time."
+        )
+        primary.title = LauncherPresentation.label("查看示例", "View example")
+        primary.action = #selector(showShapes)
+        alternate.isHidden = true
+        if let screen = NSScreen.main?.visibleFrame {
+            setFrameOrigin(CGPoint(x: screen.maxX - frame.width - 20, y: screen.minY + 20))
+        }
+        orderFrontRegardless()
+    }
+
+    @objc private func showShapes() {
+        heading.stringValue = LauncherPresentation.label("2/3  指给 SkyPilot 看", "2/3  Point to something")
+        instruction.stringValue = LauncherPresentation.label(
+            "把指针停在目标上，就能问「这里是什么？」\n现在点一个图形试试。",
+            "Point to an item as you ask “What’s here?” In this example, click either shape to try it."
+        )
+        primary.title = LauncherPresentation.label("●  圆形", "●  Circle")
+        alternate.title = LauncherPresentation.label("▲  三角形", "▲  Triangle")
+        primary.action = #selector(chooseShape)
+        alternate.action = #selector(chooseShape)
+        alternate.isHidden = false
+    }
+
+    @objc private func chooseShape(_ sender: NSButton) {
+        heading.stringValue = LauncherPresentation.label("3/3  停止任务", "3/3  Stop a task")
+        instruction.stringValue = sender.title + "\n" + LauncherPresentation.label(
+            "按下停止结束模拟。实际工作时也可以连按两次 Esc 打断。",
+            "Press Stop to end this example. During a real task, you can also press Esc twice."
+        )
+        alternate.isHidden = true
+        primary.title = LauncherPresentation.label("■  停止", "■  Stop")
+        primary.action = #selector(dismissPractice)
+    }
+
+    @objc private func dismissPractice() { onDismiss?() }
 }
 
 @MainActor

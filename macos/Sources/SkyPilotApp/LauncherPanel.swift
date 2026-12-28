@@ -457,6 +457,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     private var unsentDraft: String?
     private var shelvedDraft: String?
     private var sessionModels: String?
+    private var modelSessionActive = false
     private var hasDrawerContent: Bool { pendingHeight > 0 || !transcriptEntries.isEmpty || sessionModels != nil || notice.isDeliveryFailure }
     private var promptHistory: [String] = []
     private var promptHistoryCursor: Int?
@@ -1202,6 +1203,13 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
     func updateSessionModels(live: String, cua: String) {
         sessionModels = "Live  " + live + "  ·  CUA  " + cua
+        modelSessionActive = true
+        rebuildReplyAttributedText()
+    }
+
+    func endModelSession() {
+        guard modelSessionActive else { return }
+        modelSessionActive = false
         rebuildReplyAttributedText()
     }
 
@@ -1390,7 +1398,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     private func updateWaitTimer() {
-        let waiting = activity.notice == .connecting || activity.taskView?.phase == .thinking
+        let waiting = activity.notice.isConnecting || activity.taskView?.phase == .thinking
         guard waiting != (activity.waitStartedAt != nil) else { return }
         slowWaitTask?.cancel()
         activity.waitStartedAt = waiting ? presentationTime() : nil
@@ -2229,8 +2237,12 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         }
 
         if sessionModels != nil || notice.isDeliveryFailure {
-            let details = [notice.isDeliveryFailure ? activity.statusText : nil, sessionModels,
-                           LauncherPresentation.label("在 AGH 中调整模型", "Change models in AGH")].compactMap { $0 }
+            let stage = modelSessionActive
+                ? LauncherPresentation.label("网关已连接 · 实时会话已建立", "Gateway connected · Live session established")
+                : LauncherPresentation.label("上次会话", "Previous session")
+            let details = [notice.isDeliveryFailure ? activity.statusText : nil, sessionModels == nil ? nil : stage, sessionModels,
+                           LauncherPresentation.label("执行模型按需调用，可在 AGH 测试或调整模型",
+                                                      "CUA runs on demand. Test or change models in AGH.")].compactMap { $0 }
             result.append(NSAttributedString(string: (result.length > 0 ? "\n\n" : "") + details.joined(separator: "\n"),
                 attributes: [.font: userLabelFont, .foregroundColor: Self.mutedUserPromptColor, .paragraphStyle: userParagraph]))
         }

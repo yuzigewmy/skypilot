@@ -100,6 +100,10 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         if showLauncher { sessionCoordinator.showLauncher() }
         if showLauncher || (companion != nil && CGPreflightScreenCaptureAccess() && !AXIsProcessTrusted()) {
             sessionCoordinator.permissionGuide.request()
+        } else if isWarmRestart {
+            sessionCoordinator.permissionGuide.offerPractice(
+                after: nil, screen: CGPreflightScreenCaptureAccess(), accessibility: AXIsProcessTrusted()
+            )
         }
 
         if companion != nil || ProcessInfo.processInfo.environment["SKYPILOT_AUTO_CONNECT"] != "0" {
@@ -331,6 +335,13 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         permissionsItem.target = self
         menu.addItem(permissionsItem)
 
+        let practice = NSMenuItem(
+            title: LauncherPresentation.label("入门练习…", "Practice using SkyPilot…"),
+            action: #selector(handlePractice), keyEquivalent: ""
+        )
+        practice.target = self
+        menu.addItem(practice)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
@@ -483,6 +494,10 @@ final class SkyPilotAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func handleRequestPermissions() {
         coordinator?.permissionGuide.request()
+    }
+
+    @objc private func handlePractice() {
+        coordinator?.permissionGuide.requestPractice()
     }
 
     static func showsLauncherOnStartup(arguments: [String]) -> Bool {

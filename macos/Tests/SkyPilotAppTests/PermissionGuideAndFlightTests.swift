@@ -132,6 +132,62 @@ struct PermissionGuideAndFlightTests {
         #expect(restarts == 1)
     }
 
+    @Test("practiceWithoutReset follows a grant across restart, can be skipped and reopens locally")
+    func practiceWithoutReset() throws {
+        let suite = "skypilot.practice.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("kept", forKey: "model")
+        defaults.set("fixture", forKey: "key")
+        let first = PermissionGuideController(userDefaults: defaults)
+        defer { first.shutdown() }
+        first.offerPractice(after: .guide(.screenRecording), screen: false, accessibility: false)
+        first.offerPractice(after: .restart, screen: true, accessibility: true)
+        #expect(!first.practice.isVisible)
+
+        let guide = PermissionGuideController(userDefaults: defaults)
+        defer { guide.shutdown() }
+        let card = guide.practice
+        guide.offerPractice(after: .guide(.accessibility), screen: true, accessibility: false)
+        #expect(!card.isVisible)
+        guide.observePermissions(screen: true, accessibility: true)
+        #expect(card.isVisible && !card.canBecomeKey)
+        #expect(card.heading.stringValue.contains("1/3"))
+        func click(_ button: NSButton) { _ = button.sendAction(button.action, to: button.target) }
+        click(card.skip)
+        #expect(!card.isVisible)
+        guide.observePermissions(screen: true, accessibility: true, requested: true)
+        #expect(!card.isVisible)
+        let before = defaults.persistentDomain(forName: suite) as NSDictionary?
+        for triangle in [false, true] {
+            guide.requestPractice(screen: true, accessibility: true)
+            #expect(card.isVisible && card.heading.stringValue.contains("1/3"))
+            click(card.primary)
+            #expect(card.heading.stringValue.contains("2/3") && !card.alternate.isHidden)
+            click(triangle ? card.alternate : card.primary)
+            #expect(card.heading.stringValue.contains("3/3") && card.alternate.isHidden)
+            #expect(card.instruction.stringValue.contains(triangle ? "▲" : "●"))
+            click(card.primary)
+            #expect(!card.isVisible)
+        }
+        #expect(defaults.persistentDomain(forName: suite) as NSDictionary? == before)
+        #expect(defaults.string(forKey: "model") == "kept" && defaults.string(forKey: "key") == "fixture")
+    }
+
+    @Test("practiceWithoutReset leaves existing authorized users alone and offers a menu entry")
+    func practiceWithoutResetExisting() async throws {
+        let suite = "skypilot.existing.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let coordinator = SessionCoordinator(voiceEngine: MockVoiceAudioController(), userDefaults: defaults, installHardwareEventTap: false)
+        let guide = coordinator.permissionGuide
+        guide.observePermissions(screen: true, accessibility: true, requested: true)
+        #expect(!guide.practice.isVisible)
+        let menu = SkyPilotAppDelegate().buildStatusMenu(for: coordinator)
+        #expect(menu.item(withTitle: LauncherPresentation.label("入门练习…", "Practice using SkyPilot…")) != nil)
+        await coordinator.shutdown()
+    }
+
     @Test("Standalone gateway selection remains available")
     func standaloneEndpoint() async {
         let coordinator = SessionCoordinator(voiceEngine: MockVoiceAudioController(), installHardwareEventTap: false)
@@ -159,7 +215,7 @@ struct PermissionGuideAndFlightTests {
         let arrow = coordinator.permissionGuide.arrow
         let overlay = coordinator.composerFlight.overlay
         let ids = coordinator.currentExcludedWindowIDs()
-        for panel in [card, arrow, overlay] as [NSPanel] {
+        for panel in [card, arrow, overlay, coordinator.permissionGuide.practice] as [NSPanel] {
             #expect(panel.styleMask.contains(.nonactivatingPanel))
             #expect(panel.sharingType == .none)
             #expect(!panel.canBecomeKey)

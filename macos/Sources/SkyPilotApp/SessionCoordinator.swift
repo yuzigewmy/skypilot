@@ -669,7 +669,7 @@ public final class SessionCoordinator: ObservableObject {
         self.desktopGeometry = resolvedGeometry
         self.currentDisplayGeometry = resolvedGeometry
         self.launcherPanel = launcherPanel ?? LauncherPanel(allowScreenRecording: initialVisibleInRecordings)
-        self.permissionGuide = PermissionGuideController()
+        self.permissionGuide = PermissionGuideController(userDefaults: userDefaults)
         self.composerFlight = ComposerFlightController(
             launcher: self.launcherPanel,
             allowScreenRecording: initialVisibleInRecordings
@@ -1012,7 +1012,9 @@ public final class SessionCoordinator: ObservableObject {
             guard revision == scopeRevision else { throw CancellationError() }
             if self.lastSessionErrorMessage == nil && !self.isConnected {
                 self.statusMessage = "Connecting…"
-                self.launcherPanel.updateStatusText("Connecting…", notice: .connecting)
+                self.launcherPanel.updateStatusText(
+                    LauncherPresentation.label("网关已连接，等待实时模型", "Gateway connected · Waiting for Live"), notice: .connectingLive
+                )
             }
         } catch {
             if revision == scopeRevision { await closeSession(cancelPending: false) }
@@ -1195,6 +1197,7 @@ public final class SessionCoordinator: ObservableObject {
         taskView = nil
         pendingTasks = []
         launcherPanel.updatePendingTasks([])
+        launcherPanel.endModelSession()
         sessionFeatures = []
         retiredRunId = nil
         awaitingTaskReceipt = false
@@ -1308,6 +1311,7 @@ public final class SessionCoordinator: ObservableObject {
             launcherPanel.showInputLimit()
             return
         }
+        permissionGuide.dismissPractice()
         clearReceiptTarget()
         userReference = editorReference
         editorReference = nil
@@ -1705,7 +1709,7 @@ public final class SessionCoordinator: ObservableObject {
         var visibleIDs = Set<CGWindowID>()
 
         for panel in [launcherPanel, cursorPanel, annotationOverlay, permissionGuide.accessory,
-                      permissionGuide.arrow, composerFlight.overlay] as [NSPanel] {
+                      permissionGuide.arrow, permissionGuide.practice, composerFlight.overlay] as [NSPanel] {
             if panel.windowNumber > 0 {
                 let wid = CGWindowID(panel.windowNumber)
                 ids.insert(wid)
@@ -1988,6 +1992,7 @@ public final class SessionCoordinator: ObservableObject {
         cancelAllInFlightCommandTasks(keepVisibleReceipt: scope == .pointer)
 
         if scope == .escape {
+            permissionGuide.dismissPractice()
             cancelPendingAnnotations()
             if interactionStatus == .inProgress || activeTaskDescription != nil || taskView?.phase == .paused {
                 retireStoppedRun()
@@ -2125,6 +2130,7 @@ public final class SessionCoordinator: ObservableObject {
             // Live idle or a partial receipt does not retire a running desktop task.
             let running = taskView?.isActive == true
             let status: InteractionStatus = running ? .inProgress : liveStatus
+            if status == .inProgress { permissionGuide.dismissPractice() }
             let activeTask = description ?? (running && !newRun ? activeTaskDescription : nil)
             let changedTask = activeTask != nil && activeTask != activeTaskDescription
             if newRun || task?.phase == .stopped || (task == nil && changedTask) { cancelPendingAnnotations() }
@@ -2184,9 +2190,14 @@ public final class SessionCoordinator: ObservableObject {
                 actionExecutor.emergencyReleaseAllHeldInputs()
                 cancelAllInFlightCommandTasks()
             }
-            let formatted = code == "MISSING_API_KEY" && localGateway?.ownsBundledSession(at: gatewayURL) == true
-                ? "Set API key in ~/Library/Application Support/SkyPilot/gateway.env"
-                : "Error [\(code)]: \(message)"
+            let formatted: String
+            if isCompanion && code == "LIVE_CONNECT_FAILED" {
+                formatted = LauncherPresentation.label("实时模型连接失败，请在 AGH 测试连接", "Live connection failed. Test it in AGH.")
+            } else if code == "MISSING_API_KEY" && localGateway?.ownsBundledSession(at: gatewayURL) == true {
+                formatted = "Set API key in ~/Library/Application Support/SkyPilot/gateway.env"
+            } else {
+                formatted = "Error [\(code)]: \(message)"
+            }
             lastSessionErrorMessage = formatted
             statusMessage = formatted
             launcherPanel.updateStatusText(formatted, notice: .warning)
