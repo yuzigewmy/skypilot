@@ -26,7 +26,7 @@ import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
 import { executionStepLimit, requiresGoalVerification } from "./goal-progress.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
-import { ExecutionTiming, type CommandTiming, type RouteKind } from "./execution-timing.js";
+import { ExecutionTiming, operationOutcome, type CommandTiming, type RouteKind } from "./execution-timing.js";
 import {
   InstantRouter,
   classifyTaskInterjection,
@@ -96,6 +96,7 @@ interface GatewaySessionModels {
 export interface GatewayServerOptions {
   onOperation?: (event: {
     requestId?: number; runId?: number; round?: number;
+    taskId?: number; basisFrameId?: number; dispatchFrameId?: number; evidence?: string;
     activeMs?: number; requests?: number; retries?: number;
     stage: string; turn: number; source?: string; tool?: string; action?: string;
     status?: string; reason?: string; step?: number; target?: string; bodyFocused?: boolean;
@@ -494,10 +495,10 @@ function executionStatus({ status, receipt, executed }: { status: string; receip
   return executed === false ? "not_executed" : status;
 }
 
-async function desktopToolResponse(pending: Promise<InstantResult & { executed?: boolean }>, turn?: LiveTurn) {
+async function desktopToolResponse(pending: Promise<InstantResult & Pick<CuaRunOutcome, "executed" | "evidence">>, turn?: LiveTurn) {
   const result = await (turn?.waitNotice ? Promise.race([pending, turn.waitNotice]) : pending);
   if (!result) return { status: "waiting" };
-  const { receipt, searchStopped, executed, ...response } = result;
+  const { receipt, searchStopped, executed, evidence, ...response } = result;
   return { ...response, status: executionStatus({ status: response.status, receipt, executed }) };
 }
 
@@ -986,6 +987,7 @@ class GatewaySessionConnection {
       (this.activeAutomationPromise && this.automationTurn !== this.inputTurn && !this.liveTurn?.result));
     if (this.fieldRequest && !this.fieldRequest.check) {
       if (completedWithoutTools && available) {
+        this.onOperation?.({ stage: "route", turn: this.inputTurn, reason: "live_missed" });
         this.trackActionRequest();
         void this.checkMissedFieldRequest(this.fieldRequest);
         return true;
@@ -999,6 +1001,7 @@ class GatewaySessionConnection {
           this.onOperation?.({ stage: "task.input", turn: this.inputTurn, status: "clarify" });
           this.finishAutomation({ kind: "info", text: "请说明要操作的对象和希望得到的结果" });
         } else {
+          this.onOperation?.({ stage: "route", turn: this.inputTurn, reason: "live_missed" });
           void this.checkMissedActionRequest(this.actionRequest);
         }
         return true;
@@ -1091,6 +1094,7 @@ class GatewaySessionConnection {
       progress.goal = params.goal;
       turn.joinedInput = inputTurn;
     }
+    if (source !== "live" && !turn.result) this.onOperation?.({ stage: "route", turn: inputTurn, ...run, reason: "fallback_started" });
     this.onOperation?.({
       stage: "automation.start", turn: inputTurn, ...run, source, status: progress.work ? "document" : "ordinary",
       reason: route?.basis ?? (turn.result ? "resume" : "none"),
@@ -1113,6 +1117,7 @@ class GatewaySessionConnection {
             [...this.activeToolCalls.values()].some(entry => entry.desktopTask === turn && !entry.cancelledByServer))) return false;
         if (phase === "waiting") {
           turn.waitState = "waiting";
+          this.onOperation?.({ stage: "effect", turn: inputTurn, ...run, reason: "waiting" });
           if (this.inputTurn === inputTurn) turn.joinedInput = inputTurn;
           acknowledgeWait?.();
         } else {
@@ -1164,6 +1169,14 @@ class GatewaySessionConnection {
         stage: "automation.result", turn: inputTurn, ...run, step: outcome.stepsExecuted, status, reason: outcome.reason,
         activeMs: Math.round(progress.activeMs ?? 0), requests: progress.requests ?? 0, retries: progress.retries ?? 0,
       });
+      if (this.onOperation) {
+        const terminal = operationOutcome(outcome, progress);
+        if (terminal.evidence || terminal.status === "uncertain" || progress.lastCommand || progress.pendingEffect) {
+          this.onOperation({ stage: "effect", turn: inputTurn, ...run, status: terminal.evidence ? "verified" : "unconfirmed",
+            evidence: terminal.evidence ?? "command" });
+        }
+        this.onOperation({ stage: "terminal", turn: inputTurn, ...run, ...terminal });
+      }
       if (this.liveTurn === turn && !params.signal?.aborted) {
         receipt = desktopReceipt(outcome, progress);
         if (this.managed && !receipt && !progress.lastCommand && outcome.status === "ok" && outcome.summary) {
@@ -1526,6 +1539,8 @@ class GatewaySessionConnection {
     next.reference = incoming ?? (kind && { kind });
     this.trackFieldRequest(text);
     this.trackActionRequest(action ? undefined : text);
+    this.onOperation?.({ stage: "route", turn: this.inputTurn,
+      reason: action ? "shortcut" : this.actionRequest || this.fieldRequest ? "live" : isGuidanceOnly(text) ? "answer_only" : "undecided" });
     if (!action) return false;
     // Local text shortcuts skip Live.sendText, which normally retires the prior response.
     if (!speech) this.supervisor.cancelActiveToolCalls();
@@ -1679,7 +1694,7 @@ class GatewaySessionConnection {
     return false;
   }
 
-  private sendEnvelope(envelope: ServerEnvelope): void {
+  private sendEnvelope(envelope: ServerEnvelope): boolean {
     if (envelope.type !== "voice.audio") {
       if (envelope.type === "command.dispatch") {
         this.pushTrace({
@@ -1705,7 +1720,7 @@ class GatewaySessionConnection {
       }
     }
     if (!this.isActive(envelope.type === "command.dispatch") || this.ws.readyState !== WebSocket.OPEN) {
-      return;
+      return false;
     }
     try {
       this.ws.send(JSON.stringify(envelope));
@@ -1714,8 +1729,10 @@ class GatewaySessionConnection {
         pending?.onTiming?.(!pending.preview ? "dispatch" : envelope.op === "begin" ? "previewBegin"
           : envelope.op === "delta" ? "previewDelta" : "previewReady");
       }
+      return true;
     } catch {
       // Ignore send races on closing socket.
+      return false;
     }
   }
 
@@ -1831,6 +1848,9 @@ class GatewaySessionConnection {
         this.fence.recordFrame(frame);
         for (const check of this.liveFrameChecks) check();
         if (previous && frame.displayGeneration !== previous.displayGeneration) {
+          if (this.activeAutomationPromise) this.onOperation?.({
+            stage: "effect", turn: this.automationTurn, runId: this.liveTurn?.runId, reason: "target_changed",
+          });
           this.invalidateStalePendingDispatches({ isEscapeNack: false });
         }
         this.cuaRunner?.notifyFrameRecorded(frame);
@@ -2375,11 +2395,13 @@ class GatewaySessionConnection {
         return;
       }
       const route = call.name === "run_desktop_automation" ? documentRoute(instruction, call) : undefined;
+      const priorResult = this.liveTurn?.result;
       const instant = this.matchLiveTool(call, toolEntry.controller.signal, !!route, toolEntry.timing);
       if (instant) {
         const turn = this.liveTurn;
         // The uncertain-submission guard returns a fresh promise for the same pending decision.
         const owner = turn && (instant === turn.result || turn.progress?.paused === "uncertain") ? turn : undefined;
+        if (owner && owner.result === priorResult) this.onOperation?.({ stage: "route", turn: inputTurn, runId: owner.runId, reason: "joined" });
         if (owner && instant === this.activeAutomationPromise) joinDesktopTask(owner);
         const replayed = owner?.repliedInput === inputTurn;
         const response = await desktopToolResponse(instant, owner);
@@ -2852,10 +2874,9 @@ class GatewaySessionConnection {
       });
 
       params.signal?.addEventListener("abort", onAbort, { once: true });
-      this.onOperation?.({ stage: "command.dispatch", turn, ...run, action: params.action.kind });
       params.onDispatched?.(commandId);
 
-      this.sendEnvelope({
+      const sent = this.sendEnvelope({
         type: "command.dispatch",
         commandId,
         basisFrameId: params.basisFrameId,
@@ -2868,6 +2889,8 @@ class GatewaySessionConnection {
         ...(params.userConfirmed ? { userConfirmed: true } : {}),
         action: params.action,
       });
+      if (sent) this.onOperation?.({ stage: "command.dispatch", turn, ...run, action: params.action.kind,
+        basisFrameId: params.basisFrameId, dispatchFrameId: this.fence.latestFrame()?.frameId });
     });
     this.onOperation?.({ stage: "command.result", turn, ...run, action: params.action.kind, status: result.status });
     if (reference && this.currentReference() !== reference) return { type: "command.result", commandId, status: "skipped_stale" };

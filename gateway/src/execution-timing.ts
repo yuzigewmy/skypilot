@@ -1,4 +1,16 @@
 import type { CommandResultStatus } from "./protocol.js";
+import type { CuaRunOutcome, DesktopTaskProgress } from "./cua-runner.js";
+
+// A successful command acknowledges input delivery. Only a readback closes the goal.
+export function operationOutcome(result: CuaRunOutcome, task: DesktopTaskProgress) {
+  if (task.paused === "uncertain" || task.pendingEffect) return { status: "uncertain", reason: "uncertain" };
+  if (task.paused) return { status: "paused", reason: task.paused };
+  if (result.status !== "ok") return { status: result.status, reason: result.reason ?? result.status };
+  if (result.evidence) return { status: "success", reason: "completed", evidence: result.evidence };
+  return result.executed === false || !task.lastCommand && !result.stepsExecuted
+    ? { status: "not_executed", reason: "no_action" }
+    : { status: "uncertain", reason: "uncertain" };
+}
 
 export type RouteKind = "manual" | "reuse" | "gemini" | "live";
 export type ModelStage = "firstDelta" | "candidate" | "streamEnd";

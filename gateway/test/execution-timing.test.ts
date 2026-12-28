@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { CuaRunner, type CuaModelAdapter } from "../src/cua-runner.js";
-import { ExecutionTiming, TimingCollector, type TimingSample } from "../src/execution-timing.js";
+import { ExecutionTiming, operationOutcome, TimingCollector, type TimingSample } from "../src/execution-timing.js";
 import { CausalFrameFence } from "../src/frame-fence.js";
 import type { LiveAdapterCallbacks, LiveToolResponseItem } from "../src/live-session.js";
 import { Gpt62SolCuaAdapter } from "../src/openai-cua.js";
@@ -15,6 +15,21 @@ const frame = { frameId: 1, captureNtpMs: 100, displayGeneration: 1,
 const click = { id: secret, name: "click", args: { x: 100, y: 200, intent: secret, done: true } };
 
 afterEach(() => { vi.restoreAllMocks(); });
+
+it("keeps empty, pending and prior verified results distinct in terminal traces", () => {
+  const result = { status: "ok", summary: secret, stepsExecuted: 0, skippedStaleCount: 0 } as const;
+  expect(operationOutcome(result, { goal: secret })).toEqual({ status: "not_executed", reason: "no_action" });
+  const prior = { goal: secret, lastVerified: secret, lastCommand: secret };
+  expect(operationOutcome({ ...result, stepsExecuted: 1, receipt: { kind: "info", text: "已移动指针" } }, { goal: secret }))
+    .toMatchObject({ status: "uncertain" });
+  expect(operationOutcome({ ...result, stepsExecuted: 2, receipt: { kind: "success", text: "已点击" } },
+    { ...prior, completed: true, openedApp: secret })).toMatchObject({ status: "uncertain" });
+  expect(operationOutcome({ ...result, stepsExecuted: 1, receipt: { kind: "success", text: secret }, evidence: "application" },
+    { goal: secret, openedApp: secret, lastCommand: secret })).toMatchObject({ status: "success", evidence: "application" });
+  expect(operationOutcome(result, { ...prior, paused: "stalled" })).toEqual({ status: "paused", reason: "stalled" });
+  expect(operationOutcome(result, { ...prior, pendingEffect: { commandId: secret, frameId: 1 } }))
+    .toEqual({ status: "uncertain", reason: "uncertain" });
+});
 
 it("measuresCandidateAndAcceptanceSeparately", async () => {
   let now = 0;

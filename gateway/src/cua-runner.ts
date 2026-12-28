@@ -1344,6 +1344,7 @@ function isSearchNavigation(action: DesktopAction, intent = "", tree?: string): 
 
 export interface CuaRunOutcome extends Record<string, unknown> {
   executed?: boolean;
+  evidence?: "application" | "goal" | "document";
   status: "ok" | "skipped_stale" | "blocked_safety" | "cancelled_by_user" | "error";
   reason?: "post_action_frame_timeout";
   summary: string;
@@ -1863,7 +1864,8 @@ export class CuaRunner {
           const receipt = workReceipt(work);
           task.completed = receipt.kind !== "paused";
           if (!task.completed) task.paused = task.submitted ? "uncertain" : "document_check";
-          return { status: "ok", summary: receipt.text, receipt, ...counts };
+          return { status: "ok", summary: receipt.text, receipt, ...counts,
+            ...(receipt.kind === "success" && { evidence: "document" as const }) };
         }
         if (task && tracking()) {
           const verified = task.completed === true && !steeringChanged();
@@ -1874,20 +1876,22 @@ export class CuaRunner {
             return { status: "ok", summary, receipt: { kind: "paused", text: summary }, ...counts };
           }
           const summary = task.lastVerified!;
-          return { status: "ok", summary, receipt: { kind: "success", text: summary }, ...counts };
+          return { status: "ok", summary, receipt: { kind: "success", text: summary }, evidence: "goal", ...counts };
         }
         if (task) task.completed = !!task.lastCommand;
-        if (openedApp && progress === openedApp.receipt) progress = openedReceipt(openedApp.name);
+        const opening = openedApp && progress === openedApp.receipt ? openedReceipt(openedApp.name) : undefined;
+        if (opening) progress = opening;
         if (!progress && params.afterFrameId === undefined && isDesktopActionRequest(currentGoal())) {
           const receipt = applicationReceipt(openGoal(), this.getValidLatestFrame(), initialAxSnapshot);
-          if (receipt.kind === "success") return { status: "ok", summary: receipt.text, receipt, ...counts };
+          if (receipt.kind === "success") return { status: "ok", summary: receipt.text, receipt, evidence: "application", ...counts };
           // A completed model turn can be a no-op, including an already populated field.
           const summary = "未执行桌面操作";
           return { status: "ok", executed: false, summary, receipt: { kind: "info", text: summary }, ...counts };
         }
         const summary = progress && reportActionOnly ? progress.text : reply ?? progress?.text ??
           (guiActionsExecuted ? "桌面操作已结束" : "未执行桌面操作");
-        return { status: "ok", summary, ...(progress && { receipt: progress }), ...counts };
+        return { status: "ok", summary, ...(progress && { receipt: progress }), ...counts,
+          ...(opening?.kind === "success" && { evidence: "application" as const }) };
       };
 
       checkVisual?.();

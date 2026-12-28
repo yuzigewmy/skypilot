@@ -711,6 +711,7 @@ describe("application evidence and Spotlight", () => {
     await vi.runAllTimersAsync();
     expect(await outcome).toMatchObject({ status: "ok", stepsExecuted: 1,
       receipt: visible ? { kind: "success", text: "地图已打开" } : { kind: "info", text: "已请求打开地图" } });
+    expect((await outcome).evidence).toBe(visible ? "application" : undefined);
     expect(launch).toHaveBeenCalledExactlyOnceWith("Maps");
     expect(dispatchAndAwaitResult).toHaveBeenCalledOnce();
   });
@@ -4473,6 +4474,20 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         await once(client.ws, "pong");
       }
 
+      it("records joined only when reusing an existing Live open", async () => {
+        await browserFrame();
+        const call = open({ appName: "Maps" });
+        live.callbacks!.onToolCall!([call]);
+        const command = await client.waitFor("command.dispatch");
+        const joined = () => operations.filter(e => "reason" in e && e.reason === "joined");
+        expect(joined()).toHaveLength(0);
+        live.callbacks!.onToolCall!([{ ...call, id: "echo" }]);
+        client.send({ type: "command.result", commandId: command.commandId, status: "ok" });
+        await waitForCondition(() => live.toolResponses.flat().length === 2);
+        expect(joined()).toHaveLength(1);
+        expect(macOpen.launchMacApplication).toHaveBeenCalledOnce();
+      });
+
       it.each(["typed", "Live", "CUA"])("knownAppOpensDirectly (%s)", async source => {
         await browserFrame();
         const call = open({ appName: "地图", done: true });
@@ -5114,7 +5129,55 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       ]);
     });
 
-    it("records only diagnostic stages for a recovered action, never content", async () => {
+    it("traceSingleInput links the verified outcome to its input and source frames", async () => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100)).mockResolvedValueOnce(verified("仓库 PR 列表"));
+      const goal = "打开仓库并找到 PR";
+      say(goal);
+      run("list", goal);
+      const click = await client.waitFor("command.dispatch");
+      client.send({ type: "command.result", commandId: click.commandId, status: "ok" });
+      resultFrame(2, "PULL_REQUESTS");
+      await oneReceipt();
+      const stages = ["input", "route", "automation.start", "model.request", "command.dispatch", "command.result", "effect", "terminal"];
+      const trace = operations.filter(e => "stage" in e && stages.includes(String(e.stage)));
+      expect(trace).toMatchObject([
+        { stage: "input" }, { stage: "route", reason: "live" }, { stage: "automation.start" },
+        { stage: "model.request", round: 1 }, { stage: "command.dispatch", basisFrameId: 1, dispatchFrameId: 1 },
+        { stage: "command.result", status: "ok" }, { stage: "model.request", round: 2 },
+        { stage: "effect", evidence: "goal", status: "verified" },
+        { stage: "terminal", status: "success", reason: "completed" },
+      ]);
+      for (const event of trace) expect(event).toMatchObject({ turn: 1, requestId: 1 });
+      for (const event of trace.slice(2)) expect(event).toMatchObject({ runId: 1 });
+      expect(JSON.stringify(operations)).not.toMatch(/仓库|PULL_REQUESTS/);
+    });
+
+    it("traceSingleInput records answer_only for guidance without dispatching", async () => {
+      say("怎么导出这个文件为 PDF");
+      live.callbacks!.onInteractionStatus!("IDLE", true);
+      await flush();
+      expect(operations).toContainEqual(expect.objectContaining({ stage: "route", reason: "answer_only", requestId: 1 }));
+      expect(operations).not.toContainEqual(expect.objectContaining({ stage: "command.dispatch" }));
+    });
+
+    it("does not count a dispatch rejected by the closing transport", async () => {
+      vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
+      const send = WebSocket.prototype.send;
+      let rejected = false;
+      vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data) {
+        if (String(data).includes('"command.dispatch"')) {
+          rejected = true;
+          throw new Error("Socket closing");
+        }
+        send.call(this, data, {});
+      });
+      say("点击第一项");
+      run("closing", "点击第一项");
+      await waitForCondition(() => rejected);
+      expect(operations).not.toContainEqual(expect.objectContaining({ stage: "command.dispatch" }));
+    });
+
+    it("traceSingleInput records only diagnostic stages for a recovered action, never content", async () => {
       vi.spyOn(cua, "nextTurn").mockResolvedValueOnce(hit(100));
       live.callbacks!.onInterrupted!();
       say("点第一个 PR private-title");
@@ -5125,14 +5188,19 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await oneReceipt();
       expect(operations).toMatchObject([
         { stage: "session", turn: 0 }, { stage: "input", source: "speech", turn: 1 },
-        { stage: "transcript", source: "user" }, { stage: "transcript", source: "assistant" },
-        { stage: "live.idle", status: "no_tools" }, { stage: "automation.start", source: "action_check" },
+        { stage: "transcript", source: "user" }, { stage: "route", reason: "live" }, { stage: "transcript", source: "assistant" },
+        { stage: "live.idle", status: "no_tools" }, { stage: "route", reason: "live_missed" },
+        { stage: "route", reason: "fallback_started" }, { stage: "automation.start", source: "action_check" },
         { stage: "model.request", turn: 1 }, { stage: "model.tool", turn: 1, tool: "click" },
         { stage: "command.dispatch", action: "click" },
         { stage: "command.result", action: "click", status: "ok" },
         { stage: "automation.result", status: "ok", step: 1, turn: 1 },
+        { stage: "effect", status: "unconfirmed", evidence: "command" },
+        { stage: "terminal", status: "uncertain", reason: "uncertain" },
       ]);
-      expect(JSON.stringify(operations)).not.toMatch(/private|instant|2000|frame|jpegBase64/i);
+      expect(JSON.stringify(operations, (key, value) =>
+        ["basisFrameId", "dispatchFrameId"].includes(key) && typeof value === "number" ? undefined : value))
+        .not.toMatch(/private|instant|2000|frame|jpegBase64/i);
     });
 
     it("records the cause of a cancellation and hides unrecognized tool names", async () => {

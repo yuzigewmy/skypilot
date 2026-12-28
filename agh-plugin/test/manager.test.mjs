@@ -241,7 +241,7 @@ test('queries, unsupported platforms, missing models and unauthorized requests c
   assert.deepEqual(empty.gateways, [])
 })
 
-test('operation logs preserve event order and only include local diagnostic fields', async t => {
+test('tracePrivacy preserves event order and only includes local diagnostic fields', async t => {
   const { call, gateways, stateDirectory } = await fixture(t)
   await call('launch')
   const { onOperation } = gateways[0].opts
@@ -252,14 +252,18 @@ test('operation logs preserve event order and only include local diagnostic fiel
     { stage: 'model.tool', turn: 1, tool: 'work_step', action: 'read' },
     { stage: 'tool.skipped', turn: 1, reason: 'write_not_ready' },
     { stage: 'document.error', turn: 1, reason: 'model_invalid_json' },
+    { stage: 'command.dispatch', turn: 1, taskId: 7, basisFrameId: 40, dispatchFrameId: 41 },
+    { stage: 'effect', turn: 1, taskId: 7, evidence: 'goal', status: 'verified' },
     { stage: 'automation.result', turn: 1, activeMs: 2450, requests: 4, retries: 1 },
     { stage: 'result', turn: 1, step: 1, action: 'click', status: 'cancelled_by_user', reason: 'superseded' },
   ]
-  for (const event of events) onOperation({ ...event, text: 'private', args: { apiKey: 'secret' }, jpegBase64: 'screen' })
+  const privateFields = { text: 'private', name: 'synthetic-person', windowTitle: 'private-title', apiKey: 'secret', jpegBase64: 'screen' }
+  for (const event of events) onOperation({ ...event, ...privateFields, args: privateFields })
   await call('stop')
   const path = join(stateDirectory, 'operations.jsonl')
   assert.equal(statSync(path).mode & 0o777, 0o600)
   const rows = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(Object.values(privateFields).filter(value => JSON.stringify(rows).includes(value)), [])
   assert.deepEqual(rows.map(({ at, sequence, ...event }, index) => {
     assert.equal(sequence, index + 1)
     assert.ok(Number.isFinite(Date.parse(at)))
