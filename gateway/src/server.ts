@@ -2429,6 +2429,19 @@ class GatewaySessionConnection {
         this.handleTaskControl(msg);
         break;
 
+      case "memory.control": {
+        if (!this.managed || !this.isActive(true)) break;
+        try {
+          let deleted = 0;
+          if (msg.action === "clearCompleted") deleted = this.taskStore.clearCompletedHistory();
+          if (msg.action === "deleteNote" && msg.path) deleted = this.taskStore.deleteSharedNote(msg.path);
+          this.sendEnvelope({ type: "memory.result", deleted, notes: this.taskStore.sharedNotePaths() });
+        } catch {
+          this.sendEnvelope({ type: "session.error", code: "MEMORY_CONTROL_FAILED", message: "Check local memory again." });
+        }
+        break;
+      }
+
       case "input.text": {
         this.beginInput("text", msg.inputId);
         this.speechInvalidated = true;
@@ -2910,7 +2923,7 @@ class GatewaySessionConnection {
         sessionId: msg.sessionId,
         modelLive: this.supervisor.modelName,
         modelCua: cuaAdapter.modelName,
-        features: this.managed ? ["task-control", "task-list"] : ["task-control"],
+        features: this.managed ? ["task-control", "task-list", "memory-control"] : ["task-control"],
       });
       if (this.managed) {
         const paused = this.taskStore.pausedCheckpoints();

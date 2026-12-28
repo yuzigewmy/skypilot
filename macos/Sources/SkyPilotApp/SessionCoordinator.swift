@@ -1197,6 +1197,7 @@ public final class SessionCoordinator: ObservableObject {
         taskView = nil
         pendingTasks = []
         launcherPanel.updatePendingTasks([])
+        launcherPanel.onMemoryControl = nil
         launcherPanel.endModelSession()
         sessionFeatures = []
         retiredRunId = nil
@@ -2053,6 +2054,13 @@ public final class SessionCoordinator: ObservableObject {
         case let .sessionReady(_, modelLive, modelCua, features):
             launcherPanel.updateSessionModels(live: modelLive, cua: modelCua)
             sessionFeatures = features ?? []
+            if sessionFeatures.contains("memory-control") {
+                launcherPanel.onMemoryControl = { [weak self] control in
+                    self?.sendOutboundAsync(.memoryControl(control))
+                }
+            } else {
+                launcherPanel.onMemoryControl = nil
+            }
             let wasConnected = isConnected
             lastSessionErrorMessage = nil
             isConnected = true
@@ -2067,6 +2075,9 @@ public final class SessionCoordinator: ObservableObject {
                 if !launcherPanel.notice.isDeliveryFailure { launcherPanel.updateStatusText(statusMessage) }
             }
             updateSystemOnlyAudioDrainLoopState()
+
+        case let .memoryResult(deleted, notes):
+            launcherPanel.receiveMemory(deleted: deleted, notes: notes)
 
         case let .voiceAudio(pcm24Base64, playbackId):
             if let pcmData = Data(base64Encoded: pcm24Base64), !pcmData.isEmpty {
@@ -2177,6 +2188,10 @@ public final class SessionCoordinator: ObservableObject {
             }
 
         case let .sessionError(code, message, inputId):
+            if code == "MEMORY_CONTROL_FAILED" {
+                launcherPanel.receiveMemory(deleted: nil)
+                return
+            }
             if code == "LIVE_TEXT_SEND_FAILED" {
                 guard let pendingText, pendingText.writing, pendingText.prompt.revision == startupRevision,
                       inputId == nil || pendingText.prompt.id == inputId else { return }
@@ -3694,6 +3709,10 @@ public final class SessionCoordinator: ObservableObject {
                 do {
                     try await transport.send(next)
                 } catch {
+                    if case .memoryControl = next, revision == self.scopeRevision, !Task.isCancelled {
+                        self.launcherPanel.receiveMemory(deleted: nil)
+                        continue
+                    }
                     guard let prompt, revision == self.scopeRevision, !Task.isCancelled,
                           prompt.id == self.pendingText?.prompt.id, prompt.revision == self.startupRevision else { continue }
                     self.statusMessage = "Send failed: \(error.localizedDescription)"

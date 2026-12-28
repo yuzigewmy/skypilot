@@ -564,6 +564,31 @@ struct SpeechEnvelopeFFTTests {
 
 @Suite("BlossomOrbView & LauncherPanel")
 struct BlossomOrbAndLauncherTests {
+    @Test("keepUnfinished separates reply cleanup, typed history and the current editor draft")
+    @MainActor
+    func keepUnfinishedTypedHistory() throws {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        let menu = try #require(panel.orbView.menu)
+        let clearHistory = try #require(menu.item(withTitle: LauncherPresentation.label("清除键入历史", "Clear typed history")))
+        let clearReplies = try #require(menu.item(withTitle: "清空回复内容"))
+        #expect(clearHistory.isHidden)
+        panel.setPromptText("旧输入")
+        panel.submitCurrentPrompt()
+        panel.setPromptText("新草稿")
+        panel.recordTranscript(role: .assistant, text: "旧回复", isFinal: true)
+        menu.performActionForItem(at: menu.index(of: clearReplies))
+        #expect(panel.transcriptEntries.isEmpty && panel.promptText == "新草稿")
+        #expect(!clearHistory.isHidden)
+        #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveUp(_:)), modifierFlags: [.option]))
+        #expect(panel.promptText == "旧输入")
+        panel.recordTranscript(role: .assistant, text: "保留回复", isFinal: true)
+        menu.performActionForItem(at: menu.index(of: clearHistory))
+        #expect(panel.promptText == "新草稿")
+        #expect(clearHistory.isHidden && panel.replyTextView.string.contains("保留回复"))
+        #expect(!panel.promptTextView.handleCommand(selector: #selector(NSResponder.moveUp(_:)), modifierFlags: [.option]))
+    }
+
     @Test("While the display link owns the layer, a burst of render requests cannot block the main actor")
     @MainActor
     func orbDrawableBackpressure() {
@@ -1157,6 +1182,74 @@ struct SessionCoordinatorClosedLoopTests {
         click("retry")
         #expect(await h.transport.waitForSentCount(5).last?.commandResultValue?.status == .skippedStale)
         #expect(h.executor.executedActions.isEmpty)
+    }
+
+    @Test("keepUnfinished requires the capability, separate confirmation and never turns a deletion into a prompt")
+    @MainActor
+    func keepUnfinishedMemoryDrawer() async throws {
+        let h = makeHarness()
+        let panel = h.coordinator.launcherPanel
+        let menu = try #require(panel.orbView.menu)
+        let manage = try #require(menu.item(withTitle: LauncherPresentation.label("管理本机记忆…", "Manage local memory…")))
+        let path = "preferences/" + String(repeating: "一个很长的偏好名", count: 14) + "layout.md"
+        func buttons() -> [NSButton] {
+            panel.replyScrollView.documentView?.subviews.compactMap { $0 as? NSButton } ?? []
+        }
+        func press(_ name: String) throws {
+            let button = try #require(buttons().first { $0.title == name })
+            #expect(button.sendAction(button.action, to: button.target))
+        }
+        try await h.coordinator.startSession()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "old", modelLive: "live", modelCua: "cua"))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(manage.isHidden)
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "new", modelLive: "live", modelCua: "cua", features: ["memory-control"]))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(!manage.isHidden)
+        #expect(h.transport.sentEnvelopes.count == 1)
+        panel.recordTranscript(role: .assistant, text: "保留这条回复", isFinal: true)
+        panel.setPromptText("草稿")
+        menu.performActionForItem(at: menu.index(of: manage))
+        #expect(await h.transport.waitForSentCount(2).last == .memoryControl(.init(action: .list)))
+        h.transport.simulateServerEnvelope(.memoryResult(deleted: 0, notes: [path, "memory.md"]))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(panel.glassForm == .expanded && !panel.replyScrollView.isHidden)
+        #expect(panel.dismissReplyButton.isHidden && panel.copyReplyButton.isHidden)
+        let delete = try #require(buttons().first { $0.toolTip?.contains(path) == true })
+        #expect(delete.sendAction(delete.action, to: delete.target))
+        #expect(h.transport.sentEnvelopes.count == 2)
+        let field = try #require(panel.replyScrollView.documentView?.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == path })
+        let needed = try #require(field.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: field.bounds.width, height: 800)))
+        #expect(field.frame.height >= needed.height)
+        try press(LauncherPresentation.label("确认删除", "Delete note"))
+        #expect(await h.transport.waitForSentCount(3).last == .memoryControl(.init(action: .deleteNote, path: path)))
+        panel.setGlassForm(.collapsed)
+        menu.performActionForItem(at: menu.index(of: manage))
+        #expect(buttons().map(\.title) == [LauncherPresentation.label("返回回复", "Back to replies")])
+        h.transport.simulateServerEnvelope(.memoryResult(deleted: 1, notes: ["memory.md"]))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(!buttons().contains { $0.toolTip?.contains(path) == true })
+        try press(LauncherPresentation.label("清理已结束任务", "Clear ended tasks"))
+        #expect(h.transport.sentEnvelopes.count == 3)
+        try press(LauncherPresentation.label("确认清理", "Confirm cleanup"))
+        #expect(await h.transport.waitForSentCount(4).last == .memoryControl(.init(action: .clearCompleted)))
+        h.transport.simulateServerEnvelope(.sessionError(code: "MEMORY_CONTROL_FAILED", message: "private detail"))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(h.coordinator.lastSessionErrorMessage == nil && h.coordinator.isConnected)
+        try press(LauncherPresentation.label("返回回复", "Back to replies"))
+        #expect(panel.replyScrollView.documentView === panel.replyTextView)
+        #expect(panel.replyTextView.string.contains("保留这条回复") && panel.promptText == "草稿")
+        #expect(h.transport.sentEnvelopes.count == 4)
+        menu.performActionForItem(at: menu.index(of: manage))
+        #expect(await h.transport.waitForSentCount(5).last == .memoryControl(.init(action: .list)))
+        panel.setGlassForm(.orb)
+        h.transport.simulateServerEnvelope(.memoryResult(deleted: 0, notes: [path]))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(panel.glassForm == .orb && panel.replyScrollView.documentView === panel.replyTextView)
+        menu.performActionForItem(at: menu.index(of: manage))
+        #expect(await h.transport.waitForSentCount(6).last == .memoryControl(.init(action: .list)))
+        await h.coordinator.stopSession()
+        #expect(manage.isHidden && panel.replyScrollView.documentView === panel.replyTextView)
     }
 
     @Test("practiceWithoutReset distinguishes gateway, Live and on-demand CUA without sending a practice turn")

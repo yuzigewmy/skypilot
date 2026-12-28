@@ -338,6 +338,20 @@ public struct TaskControl: Codable, Sendable, Equatable {
     }
 }
 
+public struct MemoryControl: Codable, Sendable, Equatable {
+    public enum Action: String, Codable, Sendable {
+        case list, clearCompleted, deleteNote
+    }
+
+    public let action: Action
+    public let path: String?
+
+    public init(action: Action, path: String? = nil) {
+        self.action = action
+        self.path = path
+    }
+}
+
 public struct TaskReceipt: Codable, Sendable, Equatable {
     public enum Kind: String, Codable, Sendable {
         case success, info, paused, error
@@ -1224,6 +1238,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
     case mediaFramePayload(MediaFramePayload)
     case inputText(text: String, inputId: UUID? = nil)
     case taskControl(TaskControl)
+    case memoryControl(MemoryControl)
     case inputNack(
         revision: Int,
         scope: InterruptionScope,
@@ -1334,6 +1349,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case mediaFrame = "media.frame"
         case inputText = "input.text"
         case taskControl = "task.control"
+        case memoryControl = "memory.control"
         case inputNack = "input.nack"
         case commandResult = "command.result"
         case confirmDecision = "confirm.decision"
@@ -1496,6 +1512,9 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case .taskControl:
             self = .taskControl(try TaskControl(from: decoder))
 
+        case .memoryControl:
+            self = .memoryControl(try MemoryControl(from: decoder))
+
         case .inputText:
             let text = try container.decode(String.self, forKey: .text)
             guard !text.isEmpty, text.utf16.count <= 8_192 else {
@@ -1629,6 +1648,10 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
 
         case let .taskControl(control):
             try container.encode(MessageType.taskControl, forKey: .type)
+            try control.encode(to: encoder)
+
+        case let .memoryControl(control):
+            try container.encode(MessageType.memoryControl, forKey: .type)
             try control.encode(to: encoder)
 
         case let .inputText(text, inputId):
@@ -1781,6 +1804,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
     case voiceTranscript(role: TranscriptRole, text: String, `final`: Bool)
     case voiceInterrupted
     case sessionStatus(interactionStatus: InteractionStatus, activeTask: String? = nil, receipt: TaskReceipt? = nil, task: TaskView? = nil, pendingTasks: [PendingTask]? = nil, inputId: UUID? = nil)
+    case memoryResult(deleted: Int, notes: [String])
     case commandDispatch(CommandDispatchPayload)
     case applicationOpened(appName: String? = nil, urlScheme: String? = nil)
     case sessionError(code: String, message: String, inputId: UUID? = nil)
@@ -1791,6 +1815,7 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case voiceTranscript = "voice.transcript"
         case voiceInterrupted = "voice.interrupted"
         case sessionStatus = "session.status"
+        case memoryResult = "memory.result"
         case commandDispatch = "command.dispatch"
         case applicationOpened = "application.opened"
         case sessionError = "session.error"
@@ -1804,6 +1829,8 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
         case features
         case task
         case pendingTasks
+        case deleted
+        case notes
         case pcm24Base64
         case playbackId
         case role
@@ -1861,6 +1888,10 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
 
         case .voiceInterrupted:
             self = .voiceInterrupted
+
+        case .memoryResult:
+            self = .memoryResult(deleted: try container.decode(Int.self, forKey: .deleted),
+                                 notes: try container.decode([String].self, forKey: .notes))
 
         case .sessionStatus:
             self = .sessionStatus(
@@ -1927,6 +1958,11 @@ public enum ServerEnvelope: Codable, Sendable, Equatable {
 
         case .voiceInterrupted:
             try container.encode(MessageType.voiceInterrupted, forKey: .type)
+
+        case let .memoryResult(deleted, notes):
+            try container.encode(MessageType.memoryResult, forKey: .type)
+            try container.encode(deleted, forKey: .deleted)
+            try container.encode(notes, forKey: .notes)
 
         case let .sessionStatus(interactionStatus, activeTask, receipt, task, pendingTasks, inputId):
             try container.encode(MessageType.sessionStatus, forKey: .type)

@@ -850,6 +850,9 @@ export class TaskCheckpointStore {
   private readonly db: DatabaseSync;
   private closed = false;
   private inTransaction = false;
+  private cleanups = 0;
+
+  public get cleanupRevision(): number { return this.cleanups; }
 
   public constructor(options: TaskCheckpointStoreOptions = {}) {
     this.dbPath = resolveTaskStoreDbPath(options.dbPath, options.env, {
@@ -1189,6 +1192,27 @@ export class TaskCheckpointStore {
       "ORDER BY updated_at_ms DESC, tasks.id DESC"
     ).all();
     return rows.map(row => this.readCheckpoint(Number(row.id))!);
+  }
+
+  public clearCompletedHistory(): number {
+    const deleted = this.runInTransaction(() => {
+      const ended = this.db.prepare(
+        "WITH RECURSIVE kept(id) AS (" +
+        " SELECT id FROM tasks WHERE status IN ('active','paused')" +
+        " UNION SELECT json_extract(payload,'$.afterTaskId') FROM task_progress JOIN kept ON task_id=kept.id" +
+        " WHERE json_extract(payload,'$.afterTaskId') IS NOT NULL" +
+        ") SELECT id FROM tasks WHERE status IN ('finished','dismissed') AND id NOT IN (SELECT id FROM kept)"
+      ).all();
+      if (!ended.length) return 0;
+      const ids = JSON.stringify(ended.map(row => row.id));
+      this.db.prepare("DELETE FROM history_entries WHERE task_id IN (SELECT value FROM json_each(?))").run(ids);
+      this.db.prepare("DELETE FROM note_files WHERE task_id IN (SELECT value FROM json_each(?))").run(ids);
+      this.db.prepare("DELETE FROM tasks WHERE id IN (SELECT value FROM json_each(?))").run(ids);
+      this.bumpGenerationInTx();
+      return ended.length;
+    });
+    if (deleted) this.cleanups++;
+    return deleted;
   }
 
   public saveCheckpoint(value: Checkpoint): void {
@@ -1915,6 +1939,33 @@ export class TaskCheckpointStore {
     return ranked.slice(0, limit);
   }
 
+  public sharedNotePaths(): string[] {
+    return this.db.prepare(
+      "SELECT path FROM note_files WHERE task_id=0 AND (touched=1 OR contents!='') ORDER BY path"
+    ).all().map(row => String(row.path));
+  }
+
+  public deleteSharedNote(path: string): number {
+    const deleted = this.runInTransaction(() => {
+      if (!this.sharedNotePaths().includes(path)) return 0;
+      const target = parseVfsPath(path);
+      if (target.kind !== "permanent") return 0;
+      this.deleteFileInTx(target.taskId, target.storedPath);
+      this.bumpGenerationInTx();
+      return 1;
+    });
+    if (deleted) this.cleanups++;
+    return deleted;
+  }
+
+  private deleteFileInTx(taskId: number, storedPath: string): void {
+    if (taskId === 0 && storedPath === "preferences.md") {
+      this.upsertFileInTx({ taskId, storedPath, contents: "", touched: 0 });
+    } else {
+      this.db.prepare("DELETE FROM note_files WHERE task_id = ? AND path = ?").run(taskId, storedPath);
+    }
+  }
+
   public patch(patchText: string, owner?: number | null): VfsPatchResult {
     const operations = parseVfsPatchOperations(patchText);
     for (const op of operations) requireTaskPath(op.rawPath, owner);
@@ -1977,18 +2028,7 @@ export class TaskCheckpointStore {
             throw new Error(`File not found: ${op.rawPath}`);
           }
 
-          if (target.taskId === 0 && target.storedPath === "preferences.md") {
-            this.upsertFileInTx({
-              taskId: 0,
-              storedPath: "preferences.md",
-              contents: "",
-              touched: 0,
-            });
-          } else {
-            this.db
-              .prepare("DELETE FROM note_files WHERE task_id = ? AND path = ?")
-              .run(target.taskId, target.storedPath);
-          }
+          this.deleteFileInTx(target.taskId, target.storedPath);
           deleted.push(target.canonicalPath);
         }
       }

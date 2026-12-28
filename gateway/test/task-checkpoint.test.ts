@@ -105,6 +105,71 @@ describe("task checkpoints", () => {
     expect(saved.goal).toMatchObject({ total: 2, scope: "reselect" });
   });
 
+  it("keepUnfinished preserves active and paused work, transitive queue dependencies and shared notes on reopen", () => {
+    store = new TaskCheckpointStore({ dbPath });
+    const work = projectCheckpoint({ goal: "整理一批文件" }, "organize");
+    const done = store.startTask(work);
+    store.write("notes.md", "completedmarker");
+    store.transitionTask({ action: "finish", taskId: done.taskId }, { ...done, revision: 2 });
+    const dismissed = store.manageTask({ action: "activate", title: "旧任务" }).task.id;
+    store.write("notes.md", "dismissedmarker");
+    store.manageTask({ action: "dismiss" });
+    const first = store.startTask(work);
+    store.write("notes.md", "dependencymarker");
+    store.transitionTask({ action: "finish", taskId: first.taskId }, { ...first, revision: 2 });
+    const second = store.createQueuedTask("第二项", { ...work, afterTaskId: first.taskId });
+    store.manageTask({ action: "finish", taskId: second });
+    const queued = store.createQueuedTask("第三项", { ...work, afterTaskId: second, queueOrder: 1 });
+    const paused = store.startTask(work);
+    store.write("notes.md", "pausedmarker");
+    const active = store.startTask(work);
+    store.write("notes.md", "activemarker");
+    store.write("preferences.md", "sharedmarker");
+    const history = store.listHistoryEntries().filter(entry => ![done.taskId, dismissed].includes(entry.taskId));
+    const before = store.getGeneration();
+    expect(store.clearCompletedHistory()).toBe(2);
+    expect(store.clearCompletedHistory()).toBe(0);
+    expect(store.getGeneration()).toBe(before + 1);
+    store.close();
+    store = new TaskCheckpointStore({ dbPath });
+    expect(store.getTask(done.taskId)).toBeNull();
+    expect(store.readCheckpoint(done.taskId)).toBeNull();
+    expect(store.getTask(dismissed)).toBeNull();
+    expect(store.listHistoryEntries()).toEqual(history);
+    expect(store.getActiveTask()?.id).toBe(active.taskId);
+    expect(store.readCheckpoint(active.taskId)).toEqual(active);
+    expect(store.readCheckpoint(paused.taskId)).toEqual(paused);
+    expect(store.readCheckpoint(queued)).toMatchObject({ afterTaskId: second, queueOrder: 1 });
+    for (const marker of ["completedmarker", "dismissedmarker"]) {
+      expect(store.search({ query: marker })).toEqual([]);
+      expect(store.buildBootstrapMemoryContext()).not.toContain(marker);
+    }
+    expect(store.read("task" + first.taskId + "/notes.md").contents).toBe("dependencymarker");
+    expect(store.read("task" + paused.taskId + "/notes.md").contents).toBe("pausedmarker");
+    expect(store.read("notes.md").contents).toBe("activemarker");
+    expect(store.read("preferences.md").contents).toBe("sharedmarker");
+    store.manageTask({ action: "dismiss", taskId: queued });
+    expect(store.clearCompletedHistory()).toBe(3);
+    expect(store.search({ query: "dependencymarker" })).toEqual([]);
+    expect(store.listTasks().map(task => task.id).sort()).toEqual([paused.taskId, active.taskId]);
+  });
+
+  it("keepUnfinished rolls back history, search and task deletion together", () => {
+    store = new TaskCheckpointStore({ dbPath });
+    const task = store.startTask(projectCheckpoint({ goal: "勾选前三项" }, "other"));
+    store.write("notes.md", "atomicmarker");
+    store.manageTask({ action: "finish" });
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TRIGGER busy BEFORE DELETE ON tasks BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    db.close();
+    const before = store.getGeneration();
+    expect(() => store.clearCompletedHistory()).toThrow("busy");
+    expect(store.getGeneration()).toBe(before);
+    expect(store.readCheckpoint(task.taskId)).toEqual(task);
+    expect(store.listHistoryEntries(task.taskId)).toHaveLength(2);
+    expect(store.search({ query: "atomicmarker" })).toHaveLength(1);
+  });
+
   it("queues a dependent without activating it, changing the current run or adding its history", () => {
     store = new TaskCheckpointStore({ dbPath });
     const first = store.startTask(projectCheckpoint({ goal: "整理一批文件" }, "organize"));

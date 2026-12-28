@@ -469,6 +469,25 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     private let showInRecordingItem = NSMenuItem(title: "录屏可见（演示录制）", action: #selector(handleToggleScreenRecordingVisibilityMenu), keyEquivalent: "")
     private let foldOrbMenuItem = NSMenuItem(title: "折叠为迷你悬浮球", action: #selector(handleToggleOrbModeMenu), keyEquivalent: "m")
     private let clearReplyMenuItem = NSMenuItem(title: "清空回复内容", action: #selector(handleDismissReplyClicked), keyEquivalent: "")
+    private let clearHistoryItem = NSMenuItem(title: LauncherPresentation.label("清除键入历史", "Clear typed history"),
+                                              action: #selector(clearTypedHistory), keyEquivalent: "")
+    private let memoryItem = NSMenuItem(title: LauncherPresentation.label("管理本机记忆…", "Manage local memory…"),
+                                        action: #selector(openMemory), keyEquivalent: "")
+    private let memoryRows = TaskListView()
+    private var managingMemory: Bool { replyScrollView.documentView === memoryRows }
+    private var replyOrigin = CGPoint.zero
+    private var memoryNotes: [String] = []
+    private var memoryRequest: MemoryControl.Action?
+    private var memoryReview: MemoryControl?
+    var onMemoryControl: (@MainActor (MemoryControl) -> Void)? {
+        didSet {
+            memoryItem.isHidden = onMemoryControl == nil
+            if onMemoryControl == nil {
+                memoryRequest = nil
+                closeMemory()
+            }
+        }
+    }
     var onSetSingleAppMode: (@MainActor (Bool) -> Void)?
     var onPromptFocus: (@MainActor () -> Void)?
     var onToggleScreenRecordingVisibility: (@MainActor () -> Void)?
@@ -804,6 +823,11 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         clearReplyMenuItem.target = self
         clearReplyMenuItem.isHidden = true
         menu.addItem(clearReplyMenuItem)
+        for item in [clearHistoryItem, memoryItem] {
+            item.target = self
+            item.isHidden = true
+            menu.addItem(item)
+        }
 
         menu.delegate = self
         layoutContainer.menu = menu
@@ -988,6 +1012,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     public func setGlassForm(_ targetForm: LauncherGlassForm, focusEditor: Bool = false) {
+        if targetForm != .expanded { closeMemory() }
         let resolvedTarget: LauncherGlassForm
         switch targetForm {
         case .orb:
@@ -1129,6 +1154,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
 
         if promptHistory.last != draft {
             promptHistory.append(draft)
+            clearHistoryItem.isHidden = false
             if promptHistory.count > Self.maxPromptHistoryEntries {
                 promptHistory.removeFirst(promptHistory.count - Self.maxPromptHistoryEntries)
             }
@@ -1285,6 +1311,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     public func clearTranscript() {
+        closeMemory()
         clearTaskReceipt()
         discardPartialSpeech()
         transcriptEntries.removeAll()
@@ -1606,6 +1633,135 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
         clearTranscript()
     }
 
+    @objc private func clearTypedHistory() {
+        if promptHistoryCursor != nil && !promptTextView.hasMarkedText() { setPromptText(stashedLiveDraft) }
+        promptHistory.removeAll()
+        promptHistoryCursor = nil
+        stashedLiveDraft = ""
+        clearHistoryItem.isHidden = true
+    }
+
+    @objc private func openMemory() {
+        guard onMemoryControl != nil else { return }
+        if !managingMemory {
+            replyOrigin = replyScrollView.contentView.bounds.origin
+            replyScrollView.documentView = memoryRows
+        }
+        if memoryRequest == nil { requestMemory(.init(action: .list)) }
+        else { renderMemory() }
+        setGlassForm(.expanded)
+    }
+
+    @objc private func closeMemory() {
+        guard managingMemory else { return }
+        memoryRows.subviews.forEach { $0.removeFromSuperview() }
+        memoryNotes.removeAll()
+        memoryReview = nil
+        replyScrollView.documentView = replyTextView
+        refreshPresentation()
+        replyScrollView.contentView.scroll(to: replyOrigin)
+    }
+
+    private func requestMemory(_ control: MemoryControl) {
+        if memoryRequest != nil { return }
+        memoryRequest = control.action
+        memoryReview = nil
+        renderMemory()
+        onMemoryControl?(control)
+    }
+
+    func receiveMemory(deleted: Int?, notes: [String] = []) {
+        guard let action = memoryRequest else { return }
+        memoryRequest = nil
+        guard managingMemory else { return }
+        memoryNotes = notes
+        guard let deleted else {
+            renderMemory(message: LauncherPresentation.label("结果未确认，请重新打开核对", "Reopen to check the result."), failed: true)
+            return
+        }
+        let result = action == .clearCompleted
+            ? LauncherPresentation.label("已清理 \(deleted) 个已结束任务", deleted == 1 ? "Cleared 1 ended task" : "Cleared \(deleted) ended tasks")
+            : LauncherPresentation.label("已删除 \(deleted) 条笔记", deleted == 1 ? "Deleted 1 note" : "Deleted \(deleted) notes")
+        renderMemory(message: action == .list ? nil : result)
+    }
+
+    @objc private func reviewMemory(_ sender: NSButton) {
+        memoryReview = sender.tag == 0 ? .init(action: .clearCompleted) : .init(action: .deleteNote, path: memoryNotes[sender.tag - 1])
+        renderMemory()
+    }
+
+    @objc private func confirmMemory() {
+        if let memoryReview { requestMemory(memoryReview) }
+    }
+
+    @objc private func cancelMemoryReview() {
+        memoryReview = nil
+        renderMemory()
+    }
+
+    private func renderMemory(message: String? = nil, failed: Bool = false) {
+        memoryRows.subviews.forEach { $0.removeFromSuperview() }
+        let width = Self.minimumPanelSize.width - 40
+        memoryRows.frame.size.width = width
+        var y: CGFloat = 0
+        func label(_ text: String, reserved: CGFloat = 0, wrap: NSLineBreakMode = .byTruncatingMiddle) {
+            let field = NSTextField(wrappingLabelWithString: text)
+            field.font = .systemFont(ofSize: 12)
+            field.toolTip = text
+            field.lineBreakMode = wrap
+            field.preferredMaxLayoutWidth = width - reserved
+            let height = wrap == .byTruncatingMiddle ? 28 : ceil(field.intrinsicContentSize.height) + 12
+            field.frame = CGRect(x: 0, y: y + 6, width: width - reserved, height: height - 6)
+            field.autoresizingMask = [.width]
+            memoryRows.addSubview(field)
+            y += height
+        }
+        func button(_ title: String, _ action: Selector, right: Bool = false, tag: Int = 0, hint: String? = nil) {
+            let button = FirstMouseButton(title: title, target: self, action: action)
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.tag = tag
+            button.toolTip = hint
+            button.setAccessibilityLabel(hint ?? title)
+            button.sizeToFit()
+            button.frame.origin = CGPoint(x: right ? width - button.frame.width : 0, y: y + 1)
+            if right { button.autoresizingMask = [.minXMargin] }
+            memoryRows.addSubview(button)
+        }
+        button(LauncherPresentation.label("返回回复", "Back to replies"), #selector(closeMemory), right: true)
+        label(LauncherPresentation.label("本机记忆 · 当前 AGH 档案", "Local memory · This AGH profile"), reserved: 112)
+        if let message { label(message) }
+        if memoryRequest != nil {
+            label(LauncherPresentation.label("正在读取本机记录…", "Checking local records…"))
+        } else if let memoryReview {
+            if let path = memoryReview.path {
+                label(LauncherPresentation.label("仅删除这条共享笔记", "Delete only this shared note"))
+                label(path, wrap: .byCharWrapping)
+                button(LauncherPresentation.label("确认删除", "Delete note"), #selector(confirmMemory))
+            } else {
+                label(LauncherPresentation.label(
+                    "删除已完成和已移除任务的历史及专属笔记。保留未完成任务、依赖和共享笔记。",
+                    "Remove ended tasks, their history and task notes. Keep unfinished work, dependencies and shared notes."
+                ), wrap: .byWordWrapping)
+                button(LauncherPresentation.label("确认清理", "Confirm cleanup"), #selector(confirmMemory))
+            }
+            button(LauncherPresentation.label("取消", "Cancel"), #selector(cancelMemoryReview), right: true)
+            y += 28
+        } else if !failed {
+            button(LauncherPresentation.label("清理已结束任务", "Clear ended tasks"), #selector(reviewMemory))
+            y += 28
+            label(LauncherPresentation.label("共享笔记", "Shared notes") + " · \(memoryNotes.count)")
+            for (index, path) in memoryNotes.enumerated() {
+                let title = LauncherPresentation.label("删除", "Delete")
+                button(title, #selector(reviewMemory), right: true, tag: index + 1, hint: title + " " + path)
+                label(path, reserved: 80)
+            }
+        }
+        memoryRows.frame.size.height = y
+        refreshPresentation()
+        replyScrollView.contentView.scroll(to: .zero)
+    }
+
     @objc private func handleMicrophoneButtonClicked() {
         onToggleMicrophone?()
     }
@@ -1746,6 +1902,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
     }
 
     private func measuredReplyNaturalHeight(forWidth width: CGFloat) -> CGFloat {
+        if managingMemory { return memoryRows.frame.height }
         let safeWidth = max(80.0, width)
         guard hasDrawerContent,
               let container = replyTextView.textContainer,
@@ -1977,11 +2134,11 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             let toolbarY = expandsUp ? 10 : dividerY + 4
             let utilSize: CGFloat = 28.0
             let dismissX = round(w - 12.0 - utilSize)
-            dismissReplyButton.isHidden = false
+            dismissReplyButton.isHidden = managingMemory
             dismissReplyButton.frame = NSRect(x: dismissX, y: toolbarY, width: utilSize, height: utilSize)
 
             var headerRightEdge = dismissX - 6.0
-            if !latestAssistantReply.isEmpty {
+            if !managingMemory && !latestAssistantReply.isEmpty {
                 let copyX = round(dismissX - 6.0 - utilSize)
                 copyReplyButton.isHidden = false
                 copyReplyButton.frame = NSRect(x: copyX, y: toolbarY, width: utilSize, height: utilSize)
@@ -2006,6 +2163,10 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             replyScrollView.frame = NSRect(x: 14.0, y: replyY, width: replyWidth, height: replyViewportH)
 
             let docWidth = max(80.0, replyScrollView.contentSize.width)
+            if managingMemory {
+                memoryRows.frame.size.width = docWidth
+                return
+            }
             replyTextView.textContainer?.containerSize = NSSize(width: docWidth, height: .greatestFiniteMagnitude)
             replyTextView.frame = NSRect(
                 x: 0,
@@ -2252,6 +2413,7 @@ public final class LauncherPanel: NSPanel, NSTextViewDelegate, NSMenuDelegate {
             replyTextView.setSelectedRange(selection)
         }
         refreshPresentation()
+        if managingMemory { return }
         let clip = replyScrollView.contentView
         let bottom = max(0, replyTextView.frame.height - clip.bounds.height)
         clip.scroll(to: wasPinnedNearBottom ? NSPoint(x: 0, y: bottom) : clipBounds.origin)

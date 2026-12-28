@@ -739,6 +739,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   private supportsReasoningEffort = true;
 
   private readonly sessionHistories = new Map<string, ChatMessage[]>();
+  private readonly withoutMemory = new WeakMap<ChatMessage, ChatMessage>();
 
   public constructor(options: Gpt62SolCuaAdapterOptions = {}) {
     this.infer = options.infer;
@@ -783,20 +784,31 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       throw new Error("OPENAI_API_KEY environment variable is not set.");
     }
 
-    const history = this.buildNextHistory(request);
-    const crops = request.functionResults?.filter(fr => fr.reticle).length ?? 0;
-    const outboundMessages = pruneHistoricalImages(
-      history,
-      Math.max(this.maxImagesInContext, 1 + crops),
-    );
-
     const tools = request.workContext ? DOCUMENT_TOOLS : request.verifyGoal ? GOAL_TOOLS : OPENAI_CUA_TOOLS;
-    // Only the current request needs this snapshot, not every cached turn of the conversation.
-    const messages: ChatMessage[] = request.workContext
-      ? [...outboundMessages, { role: "user", content: request.workContext }]
-      : outboundMessages;
+    let history: ChatMessage[] = [];
+    const messages = (): ChatMessage[] => {
+      history = this.buildNextHistory(request);
+      const user = history.at(-1);
+      const length = request.memorySuffixLength;
+      if (length && user?.role === "user") {
+        // The first text part ends with the injected notes. Keep the goal, observations and images.
+        const content = typeof user.content === "string" ? user.content.slice(0, -length)
+          : user.content.map((part, i) => i === 0 && part.type === "text" ? { ...part, text: part.text.slice(0, -length) } : part);
+        this.withoutMemory.set(user, { role: "user", content });
+      }
+      const crops = request.functionResults?.filter(fr => fr.reticle).length ?? 0;
+      const outboundMessages = pruneHistoricalImages(
+        history,
+        Math.max(this.maxImagesInContext, 1 + crops),
+      );
+
+      // Only the current request needs this snapshot, not every cached turn of the conversation.
+      return request.workContext
+        ? [...outboundMessages, { role: "user", content: request.workContext }]
+        : outboundMessages;
+    };
     const responseJson = this.infer
-      ? await this.infer(messages, request, tools)
+      ? await this.infer(messages(), request, tools)
       : await this.invokeChatCompletions(messages, request, tools);
 
     const choices = Array.isArray(responseJson.choices)
@@ -892,6 +904,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     let prior = request.previousInteractionId
       ? this.sessionHistories.get(request.previousInteractionId)
       : undefined;
+    if (request.clearPriorMemory) prior = prior?.map(message => this.withoutMemory.get(message) ?? message);
 
     if (request.regroundAfterPointer && request.functionResults?.length) {
       const last = prior?.at(-1);
@@ -905,7 +918,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         ...prior.slice(2).filter(message => message.role !== "user").map(message => {
           if (message.role !== "tool") return message;
           const { axSnapshot, ...result } = JSON.parse(message.content);
-          return { ...message, content: JSON.stringify(result) };
+          return axSnapshot === undefined ? message : { ...message, content: JSON.stringify(result) };
         })];
     }
 
@@ -917,12 +930,16 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
         if (fr.screenshot) {
           latestScreenshot = fr.screenshot;
         }
-        updated.push({
+        const tool: ChatMessage = {
           role: "tool",
           tool_call_id: fr.callId,
           content: JSON.stringify(fr.result),
           ...(this.infer && fr.isError ? { isError: true } : {}),
-        });
+        };
+        if (fr.name === "vfs_memory" && ("contents" in fr.result || "matches" in fr.result || "files" in fr.result)) {
+          this.withoutMemory.set(tool, { ...tool, content: JSON.stringify({ status: "changed" }) });
+        }
+        updated.push(tool);
       }
 
       if (latestScreenshot) {
@@ -1003,7 +1020,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
   }
 
   private async invokeChatCompletions(
-    messages: ChatMessage[],
+    messages: () => ChatMessage[],
     request: CuaTurnRequest,
     tools: OpenAiToolDefinition[],
   ): Promise<Record<string, unknown>> {
@@ -1013,7 +1030,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
     ): Promise<Response> => {
       const payload: Record<string, unknown> = {
         model: this.modelName,
-        messages,
+        messages: messages(),
         tools,
         tool_choice: "auto",
         stream: true,
@@ -1049,7 +1066,7 @@ export class Gpt62SolCuaAdapter implements CuaModelAdapter {
       bodyText.toLowerCase().includes("reasoning_effort")
     ) {
       this.supportsReasoningEffort = false;
-      request.onRetry?.();
+      request.onRetry?.(request);
       response = await sendOnce(false);
       bodyText = response.ok ? "" : await response.text();
     }

@@ -141,6 +141,38 @@ describe("Milestone 1: SQLite WAL TaskCheckpointStore & VFS Memory", () => {
     }
   });
 
+  it("keepUnfinished lists only shared note paths and removes exactly one canonical path from search and bootstrap", () => {
+    const dbPath = makeTempDbPath();
+    const store = trackStore(new TaskCheckpointStore({ dbPath }));
+    expect(store.sharedNotePaths()).toEqual([]);
+    const task = store.manageTask({ action: "activate", title: "当前" }).task;
+    store.write("notes.md", "localmarker");
+    store.write("preferences.md", "seedmarker");
+    store.write("preferences/layout.md", "layoutmarker");
+    store.write("memory.md", "remainmarker");
+    expect(store.sharedNotePaths()).toEqual(["memory.md", "preferences.md", "preferences/layout.md"]);
+    const before = store.getGeneration();
+    for (const path of ["notes.md", "task1/notes.md", "preferences/../notes.md", "/memory.md",
+      "preferences/layout.md\n*** Delete File: memory.md", " memory.md", "preferences/missing.md"]) {
+      expect(store.deleteSharedNote(path)).toBe(0);
+    }
+    expect(store.getGeneration()).toBe(before);
+    expect(store.deleteSharedNote("preferences/layout.md")).toBe(1);
+    expect(store.deleteSharedNote("preferences.md")).toBe(1);
+    expect(store.deleteSharedNote("preferences.md")).toBe(0);
+    expect(store.getGeneration()).toBe(before + 2);
+    expect(store.getActiveTask()).toEqual(task);
+    expect(store.read("notes.md").contents).toBe("localmarker");
+    const reopened = trackStore(new TaskCheckpointStore({ dbPath }));
+    expect(reopened.sharedNotePaths()).toEqual(["memory.md"]);
+    expect(reopened.read("preferences.md")).toMatchObject({ touched: false, contents: "" });
+    expect(reopened.buildBootstrapMemoryContext()).toContain("remainmarker");
+    for (const query of ["layoutmarker", "seedmarker"]) {
+      expect(reopened.buildBootstrapMemoryContext()).not.toContain(query);
+      expect(reopened.search({ query })).toEqual([]);
+    }
+  });
+
   it("keeps document progress out of an existing active task and its notes", async () => {
     const store = trackStore(new TaskCheckpointStore({ dbPath: ":memory:" }));
     store.manageTask({ action: "activate", title: "Existing task" });

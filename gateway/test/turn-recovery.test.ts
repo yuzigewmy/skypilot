@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  CuaRunner, type ConfirmDecisionOutcome, type CuaFunctionCall, type CuaModelAdapter,
+  CuaRunner, Gemini4HydrogenCuaAdapter, type ConfirmDecisionOutcome, type CuaFunctionCall, type CuaModelAdapter,
   type CuaTurnRequest, type CuaTurnResponse, type DesktopTaskProgress, type DispatchActionCallbacks,
 } from "../src/cua-runner.js";
 import { createDocumentWork, recordWorkStep, verifyDocumentAction } from "../src/document-work.js";
@@ -10,6 +10,7 @@ import type { TimingSample } from "../src/execution-timing.js";
 import { launchMacApplication, launchMacUrl } from "../src/macos-open.js";
 import type { CommandResultEnvelope, InputNackEnvelope } from "../src/protocol.js";
 import { TaskCheckpointStore } from "../src/task-store.js";
+import { Gpt62SolCuaAdapter } from "../src/openai-cua.js";
 
 vi.mock("../src/macos-open.js", async importOriginal => ({
   ...await importOriginal<typeof import("../src/macos-open.js")>(),
@@ -41,6 +42,7 @@ function deferred<T>() {
 }
 
 function desktop(options: {
+  adapter?: CuaModelAdapter;
   routeKind?: CuaModelAdapter["routeKind"];
   stream?: boolean;
   enabled?: boolean;
@@ -60,7 +62,7 @@ function desktop(options: {
     fence, autoInspectOnStart: true, freshFrameTimeoutMs: options.freshFrameTimeoutMs,
     postActionFrameWaitMs: 5, execution: { recoverPointer: options.enabled ?? true, timing: options.timing },
     taskStore: options.taskStore,
-    adapter: {
+    adapter: options.adapter ?? {
       modelName: "test", routeKind: options.routeKind ?? "manual",
       nextTurn(request) {
         const next = { ...request, ...deferred<CuaTurnResponse>() };
@@ -797,6 +799,198 @@ it("discards a pending decision when the final goal changes and keeps a single a
   expect((await result).receipt?.kind).toBe("success");
   expect(d.writes).toEqual([[10, 350]]);
   expect(d.turns).toHaveLength(2);
+});
+
+it.each(["pointer", "empty"])("keepUnfinished never injects a deleted shared note again on a %s retry", async mode => {
+  const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+  try {
+    taskStore.write("memory.md", "removedmarker");
+    const d = desktop({ taskStore });
+    const result = d.runner.run({ goal: "点击蓝色按钮", signal: d.controller.signal, maxSteps: 2, allowPointerRecovery: true });
+    await tick();
+    const initial = d.turns[0]!;
+    expect(initial.promptMetadata).toContain("removedmarker");
+    taskStore.deleteSharedNote("memory.md");
+    if (mode === "pointer") {
+      d.nack();
+      d.show();
+      initial.resolve(reply(click(200)));
+      await tick(600);
+    } else {
+      initial.resolve({ ...reply(), outputText: "我来点击蓝色按钮。" });
+      await tick();
+    }
+    const fresh = d.turns[1]!;
+    fresh.resolve(reply(click(800)));
+    expect(await result).toMatchObject({ status: "ok", stepsExecuted: 1 });
+    expect(fresh.promptMetadata).not.toContain("removedmarker");
+    expect(d.writes).toEqual([[mode === "pointer" ? 11 : 10, 800]]);
+  } finally {
+    taskStore.close();
+  }
+});
+
+it.each(["read", "search", "list"])("keepUnfinished refreshes a %s result across local cleanup and pointer retry", async action => {
+  const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+  const path = "preferences/removedmarker.md";
+  try {
+    for (const phase of ["inspect", "pointer", "unchanged"]) {
+      taskStore.write(path, "removedbody");
+      const inspection = deferred<CommandResultEnvelope>();
+      let calls = 0;
+      const d = desktop({ taskStore, callbacks: { dispatchAndAwaitResult: async ({ action, basisFrame }) =>
+        action.kind === "inspect" && ++calls === 2 ? inspection.promise : receipt({ axControls: ax(basisFrame) }) } });
+      const result = d.start(3);
+      await tick();
+      const args = action === "read" ? { action, path } : action === "search" ? { action, query: "removedbody" } : { action };
+      d.turns[0]!.resolve(reply(call("vfs_memory", args), call("inspect_active_window", { x: 200, y: 300 })));
+      await tick();
+      expect(calls).toBe(2);
+      if (phase === "inspect") taskStore.deleteSharedNote(path);
+      inspection.resolve(receipt({ axControls: ax(frame), axSnapshot: "TREE: example" }));
+      await tick();
+      const previous = d.turns[1]!;
+      if (phase !== "inspect") {
+        expect(JSON.stringify(previous.functionResults)).toContain("removedmarker");
+        if (phase === "pointer") taskStore.deleteSharedNote(path);
+        d.nack();
+        d.show();
+        previous.resolve(reply(click(210)));
+        await tick(600);
+      }
+      const current = d.turns.at(-1)!;
+      current.resolve(reply(click(810)));
+      expect((await result).status).toBe("ok");
+      expect(current.functionResults?.map(fr => fr.callId)).toEqual(["vfs_memory", "inspect_active_window"]);
+      expect(current.functionResults?.[1]!.result.status).toBe("ok");
+      if (phase === "unchanged") expect(JSON.stringify(current.functionResults)).toContain("removedmarker");
+      else expect(JSON.stringify(current)).not.toMatch(/removedmarker|removedbody/);
+    }
+  } finally {
+    taskStore.close();
+  }
+});
+
+it.each(["read", "search", "list"])("keepUnfinished keeps a fresh %s after a write in the same batch", async action => {
+  const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+  try {
+    const d = desktop({ taskStore });
+    const result = d.start();
+    await tick();
+    const args = action === "read" ? { action, path: "memory.md" } : action === "search" ? { action, query: "currentmarker" } : { action };
+    d.turns[0]!.resolve(reply(
+      { ...call("vfs_memory", { action: "write", path: "memory.md", contents: "currentmarker" }), id: "write" },
+      { ...call("vfs_memory", args), id: "read" }));
+    await tick();
+    const current = d.turns[1]!;
+    current.resolve(reply(click(800)));
+    await result;
+    expect(current.functionResults?.map(fr => fr.result.status)).toEqual(["ok", "ok"]);
+    expect(JSON.stringify(current.functionResults?.[1])).toContain("memory.md");
+  } finally {
+    taskStore.close();
+  }
+});
+
+it.each(["initial", "read", "search", "after pointer", "untouched"])("keepUnfinished respects cleanup in outgoing model history (%s)", async action => {
+  const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+  const path = "preferences/test.md";
+  try {
+    taskStore.write(path, "needle:removedbody");
+    taskStore.write("memory.md", "retainedmarker");
+    const payloads: string[] = [];
+    const pointer = action === "after pointer" || action === "untouched";
+    const pending = deferred<void>();
+    const adapter = new Gpt62SolCuaAdapter({ infer: async (messages, request) => {
+      request.onStreamStart?.();
+      payloads.push(JSON.stringify(messages));
+      const index = payloads.length;
+      const tools = (name: string, args: Record<string, unknown>) => ({ choices: [{ message: {
+        tool_calls: [{ id: "id" + index, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+      } }] });
+      if (action !== "initial" && index === 1) return tools("vfs_memory", action === "search" ? { action, query: "needle" } : { action: "read", path });
+      if (pointer && index === 2) return tools("inspect_active_window", { x: 200, y: 300 });
+      if (pointer && index === 3) {
+        await pending.promise;
+        return tools("click", { x: 100, y: 300, done: true });
+      }
+      if (index === (pointer ? 4 : action === "initial" ? 1 : 2)) {
+        if (action !== "untouched") taskStore.deleteSharedNote(path);
+        return tools("inspect_active_window", { x: 200, y: 300 });
+      }
+      return tools("click", { x: 800, y: 300, done: true });
+    } });
+    const d = desktop({ taskStore, adapter });
+    const done = d.start(6);
+    if (pointer) {
+      await tick();
+      expect(payloads).toHaveLength(3);
+      d.nack();
+      d.show();
+      pending.resolve();
+    }
+    await tick(1200);
+    expect((await done).status).toBe("ok");
+    expect(d.writes).toEqual([[pointer ? 11 : 10, 800]]);
+    expect(payloads).toHaveLength(pointer ? 5 : action === "initial" ? 2 : 3);
+    expect(payloads[0]).toContain("removedbody");
+    const current = payloads.at(-1)!;
+    expect(current.includes("removedbody")).toBe(action === "untouched");
+    expect(current).toContain("retainedmarker");
+    expect(current).toContain("Find the map");
+    expect(current).toContain('"name":"inspect_active_window"');
+    expect(current).toContain('"tool_call_id":"id1"');
+  } finally {
+    taskStore.close();
+  }
+});
+
+it.each(["openai", "gemini"])("keepUnfinished refreshes only cleaned notes on the existing %s parameter retry", async provider => {
+  for (const phase of ["initial", "search", "no cleanup"]) {
+    const taskStore = new TaskCheckpointStore({ dbPath: ":memory:" });
+    try {
+      taskStore.write("preferences/test.md", "needle:removedbody");
+      taskStore.write("memory.md", "retainedmarker");
+      const payloads: string[] = [];
+      const rejected = phase === "initial" ? 1 : 2;
+      const respond = (input: unknown) => {
+        payloads.push(JSON.stringify(input));
+        if (payloads.length === rejected && phase !== "no cleanup") taskStore.deleteSharedNote("preferences/test.md");
+        return payloads.length < rejected ? call("vfs_memory", { action: "search", query: "needle" }) : click(800);
+      };
+      const adapter = provider === "gemini"
+        ? new Gemini4HydrogenCuaAdapter({ client: { interactions: {
+          async create(body: { input: unknown }) {
+            const { id, name, args } = respond(body.input);
+            if (payloads.length === rejected) throw new Error("Invalid environment");
+            return { id, steps: [{ type: "function_call", id, name, arguments: args }] };
+          },
+        } } as never })
+        : new Gpt62SolCuaAdapter({ modelName: "test", apiKey: "fixture", baseUrl: "https://test.invalid",
+          async fetchImpl(_, init) {
+            const { id, name, args } = respond(JSON.parse(String(init?.body)).messages);
+            if (payloads.length === rejected) return new Response("reasoning_effort", { status: 400 });
+            return Response.json({ choices: [{ message: { tool_calls: [
+              { id, type: "function", function: { name, arguments: JSON.stringify(args) } },
+            ] } }] });
+          },
+        });
+      const d = desktop({ taskStore, adapter });
+      const done = d.start(4);
+      await tick(1200);
+      expect((await done).status).toBe("ok");
+      expect(d.writes).toEqual([[10, 800]]);
+      expect(payloads).toHaveLength(rejected + 1);
+      expect(payloads[rejected - 1]).toContain("removedbody");
+      if (phase === "no cleanup") expect(payloads[rejected]).toBe(payloads[rejected - 1]);
+      else {
+        expect(payloads[rejected]).not.toContain("removedbody");
+        expect(payloads[rejected]).toContain("retainedmarker");
+      }
+    } finally {
+      taskStore.close();
+    }
+  }
 });
 
 it("pointerReplansOnceFromNewPicture", async () => {

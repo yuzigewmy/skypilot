@@ -71,6 +71,9 @@ export interface CuaFunctionResult {
 export interface CuaTurnRequest {
   goal?: string;
   regroundAfterPointer?: { goal: string };
+  // Local cache metadata for adapters which replay earlier messages.
+  memorySuffixLength?: number;
+  clearPriorMemory?: boolean;
   awaitStreamDrain?: boolean;
   promptMetadata?: string;
   workContext?: string;
@@ -80,7 +83,7 @@ export interface CuaTurnRequest {
   functionResults?: CuaFunctionResult[];
   abortSignal?: AbortSignal;
   onStreamStart?: () => void;
-  onRetry?: () => void;
+  onRetry?: (input: CuaTurnRequest) => void;
   onFirstCandidate?: (call: CuaFunctionCall) => void;
   onTiming?: (stage: ModelStage, ordinal?: number) => void;
   onToolPreview?: (preview: ToolPreview) => void;
@@ -204,7 +207,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
       : request.verifyGoal ? [...GEMINI_CUA_MEMORY_TOOLS, { type: "function", ...GOAL_STEP_TOOL }] : GEMINI_CUA_MEMORY_TOOLS;
     if (request.workContext || request.verifyGoal) contextTools.push({ type: "function", ...EVENT_WAIT_TOOL });
     const instruction = this.systemInstruction ?? DEFAULT_CUA_SYSTEM_INSTRUCTION(request.workContext);
-    const input = this.buildInput(request.workContext
+    const input = () => this.buildInput(request.workContext
       ? { ...request, promptMetadata: [request.promptMetadata, request.workContext].filter(Boolean).join("\n") }
       : request);
     const reqOptions = request.abortSignal ? { signal: request.abortSignal } : undefined;
@@ -218,7 +221,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
           ...(request.previousInteractionId
             ? { previous_interaction_id: request.previousInteractionId }
             : {}),
-          input,
+          input: input(),
           tools: [
             {
               type: "computer_use",
@@ -237,7 +240,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
     } catch (error) {
       // Graceful fallback to "browser" environment if the caller's API tier restricts "desktop".
       if (this.environment === "desktop" && isUnsupportedEnvironmentError(error)) {
-        request.onRetry?.();
+        request.onRetry?.(request);
         this.environment = "browser";
         interaction = await this.ai.interactions.create(
           {
@@ -246,7 +249,7 @@ export class Gemini4HydrogenCuaAdapter implements CuaModelAdapter {
             ...(request.previousInteractionId
               ? { previous_interaction_id: request.previousInteractionId }
               : {}),
-            input,
+            input: input(),
             tools: [
               {
                 type: "computer_use",
@@ -2164,11 +2167,11 @@ export class CuaRunner {
         return frame;
       };
 
-      let lastInjectedMemoryGeneration = this.taskStore
-        ? this.taskStore.getGeneration()
-        : -1;
+      let lastInjectedMemoryGeneration: number | undefined;
+      let cleanupRevision = this.taskStore?.cleanupRevision;
+      const memoryReads = new Map<string, number>();
       let taskOwner = params.taskOwner;
-      const bootstrapMemory = !routine && this.taskStore?.buildBootstrapMemoryContext(taskOwner);
+      let correctingEmptyTurn = false;
 
       let context: Parameters<typeof formatSkydivePromptMetadata>[0];
       const metadataForTurn = (state: typeof context) => {
@@ -2325,19 +2328,40 @@ export class CuaRunner {
           request.verifyGoal = tracking();
         }
         if (request.regroundAfterPointer) retry();
+        const prompt = appliedSteering ? `User clarification for this task: ${appliedSteering}\n${request.promptMetadata ?? ""}` : request.promptMetadata;
+        const attachMemory = (input: CuaTurnRequest) => {
+          if (routine || !this.taskStore) return;
+          const generation = this.taskStore.getGeneration();
+          if (generation !== lastInjectedMemoryGeneration || request.regroundAfterPointer || correctingEmptyTurn) {
+            lastInjectedMemoryGeneration = generation;
+            const memory = this.taskStore.buildBootstrapMemoryContext(taskOwner);
+            input.promptMetadata = memory ? [prompt, memory].join("\n") : prompt;
+            input.memorySuffixLength = memory ? memory.length + 1 : undefined;
+          }
+          if (cleanupRevision === this.taskStore.cleanupRevision) return;
+          cleanupRevision = this.taskStore.cleanupRevision;
+          request.clearPriorMemory = input.clearPriorMemory = true;
+          // A cleanup may finish during another tool in this batch or a model retry.
+          for (const fr of input.functionResults ?? []) {
+            if (memoryReads.has(fr.callId) && memoryReads.get(fr.callId) !== cleanupRevision) {
+              fr.result = { status: "changed", detail: "Local memory changed. Use the current notes." };
+            }
+          }
+        };
         if (task) {
           task.requests = (task.requests ?? 0) + 1;
           task.rounds = (task.rounds ?? 0) + 1;
         }
         params.onModelRequest?.();
         const startedAt = performance.now();
-        const pending = this.adapter.nextTurn({
+        const input: CuaTurnRequest = {
           ...request,
-          onRetry: () => {
+          promptMetadata: prompt,
+          onRetry: attempt => {
             if (task) task.requests = (task.requests ?? 0) + 1;
             retry();
+            if (cleanupRevision !== this.taskStore?.cleanupRevision) attachMemory(attempt);
           },
-          ...(appliedSteering && { promptMetadata: `User clarification for this task: ${appliedSteering}\n${request.promptMetadata ?? ""}` }),
           ...(attempt && { abortSignal: attempt.signal, awaitStreamDrain: true }),
           ...(timing && { onTiming: timing.beginAttempt() }),
           ...(prepare && { onFirstCandidate: (call: CuaFunctionCall) => {
@@ -2419,7 +2443,9 @@ export class CuaRunner {
               this.callbacks.updatePreview(preview.id, "delta", action);
             }
           },
-        });
+        };
+        attachMemory(input);
+        const pending = this.adapter.nextTurn(input);
         duringDecision.length = 0;
         leftTarget = false;
         if (work || request.verifyGoal) this.frameListeners.add(rememberChange);
@@ -2467,7 +2493,6 @@ export class CuaRunner {
               regroundAfterPointer: { goal: currentGoal() },
               promptMetadata: formatSkydivePromptMetadata({
                 ...context, frame: basisFrame, initialAxSnapshot: undefined, userPoint: undefined, sawStaleInterruption: true,
-                memoryContext: context.memoryContext ?? (bootstrapMemory || undefined),
               }),
               ...(request.screenshot && { screenshot }),
               ...(request.functionResults && { functionResults: request.functionResults.map(({ reticle, result, ...fr }) => {
@@ -2505,7 +2530,6 @@ export class CuaRunner {
           initialAxSnapshot,
           partialTypedText: routine || work ? undefined : prefix ?? takePartialTypedText(task?.goal),
           sawStaleInterruption: !!resuming,
-          ...(bootstrapMemory ? { memoryContext: bootstrapMemory } : {}),
         }),
         screenshot: {
           dataBase64: basisFrame.jpegBase64,
@@ -2514,7 +2538,6 @@ export class CuaRunner {
         abortSignal: signal,
       };
       let turn = await nextTurn({ ...initialRequest });
-      let correctingEmptyTurn = false;
 
       for (; stepIdx < maxSteps(); stepIdx += 1) {
         if (signal.aborted) {
@@ -2589,6 +2612,7 @@ export class CuaRunner {
 
         correctingEmptyTurn = false;
         const functionResults: CuaFunctionResult[] = [];
+        memoryReads.clear();
         const turnBasis = basisFrame;
         let keyboardBasis = turnBasis;
         let beforeAX = lastAXText;
@@ -2837,8 +2861,9 @@ export class CuaRunner {
               continue;
             }
             try {
-              if (recovery && (call.name === "manage_task" ||
-                  !["list", "read", "search"].includes(String(call.args.action).trim().toLowerCase()))) {
+              if (call.name === "vfs_memory" && ["list", "read", "search"].includes(String(call.args.action).trim().toLowerCase())) {
+                memoryReads.set(call.id, this.taskStore.cleanupRevision);
+              } else if (recovery) {
                 recovery.checkActive();
                 recovery.dispatchedWrite();
               }
@@ -4249,15 +4274,6 @@ export class CuaRunner {
           fr.screenshot = screenshotPayload;
         }
 
-        let refreshedMemoryContext: string | undefined;
-        if (this.taskStore) {
-          const currentMemGen = this.taskStore.getGeneration();
-          if (currentMemGen !== lastInjectedMemoryGeneration) {
-            lastInjectedMemoryGeneration = currentMemGen;
-            refreshedMemoryContext = this.taskStore.buildBootstrapMemoryContext(taskOwner);
-          }
-        }
-
         if (heldFrame && heldFrame.displayGeneration !== basisFrame.displayGeneration) {
           await releaseHeldInputs();
         }
@@ -4275,9 +4291,6 @@ export class CuaRunner {
             partialTypedText: routine || work ? undefined : prefix ?? takePartialTypedText(),
             ...(consecutiveMemoryOnlyTurns >= 2
               ? { memoryLoopNudge: true }
-              : {}),
-            ...(refreshedMemoryContext
-              ? { memoryContext: refreshedMemoryContext }
               : {}),
           }),
           functionResults,

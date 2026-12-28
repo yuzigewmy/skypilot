@@ -180,7 +180,7 @@ it("round trips optional document checks and readback evidence without document 
 it("statusRoundTrip preserves legacy and versioned task messages on both clients", () => {
   const messages = JSON.parse(readFileSync(new URL("./fixtures/task-status.json", import.meta.url), "utf8"));
   for (const message of messages) {
-    const schema = message.type === "task.control" ? ClientEnvelopeSchema : ServerEnvelopeSchema;
+    const schema = message.type.endsWith(".control") ? ClientEnvelopeSchema : ServerEnvelopeSchema;
     expect(schema.parse(message)).toEqual(message);
   }
 });

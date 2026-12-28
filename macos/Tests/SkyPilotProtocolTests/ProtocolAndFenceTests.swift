@@ -548,7 +548,7 @@ struct ProtocolAndFenceTests {
         let messages = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: root)) as? [NSDictionary])
         for message in messages {
             let data = try JSONSerialization.data(withJSONObject: message)
-            let encoded = if message["type"] as? String == "task.control" {
+            let encoded = if (message["type"] as? String)?.hasSuffix(".control") == true {
                 try encoder.encode(decoder.decode(ClientEnvelope.self, from: data))
             } else {
                 try encoder.encode(decoder.decode(ServerEnvelope.self, from: data))

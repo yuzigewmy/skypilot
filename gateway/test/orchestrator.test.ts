@@ -1011,9 +1011,10 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         });
         client = await WsTestClient.connect("ws://127.0.0.1:" + await gateway.ready + "/v1/session", headers);
         client.ws.send(JSON.stringify({ ...start, singleWindow }));
-        await client.waitFor("session.ready");
+        const ready = await client.waitFor("session.ready");
         client.send(frame);
         await waitForCondition(() => live.videoFrames.length === 1);
+        return ready;
       };
       const disconnect = async () => {
         await client.close();
@@ -1110,6 +1111,62 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           await observe(list(3), "list", latest + 1);
           await client.waitFor("session.status", m => m.task?.phase === "done" && m.task.verified === 2);
         });
+
+      it("keepUnfinished sends only paths and counts to the managed client while an inspection and its queue stay live", async () => {
+        const cua = new ScriptedCuaAdapter([]);
+        const seed = new TaskCheckpointStore({ dbPath });
+        seed.write("memory.md", "privatebootstrap");
+        seed.manageTask({ action: "activate", title: "oldmarker" });
+        seed.write("notes.md", "oldmarker");
+        seed.manageTask({ action: "finish" });
+        seed.close();
+        const ready = await connect(cua, false);
+        expect(ready.features).toContain("memory-control");
+        expect(JSON.stringify([LIVE_COPILOT_TOOLS, OPENAI_CUA_TOOLS])).not.toMatch(/memory\.control|clearCompleted|deleteNote/);
+        expect(live.connectCalls[0]!.memoryContext).toContain("privatebootstrap");
+        startTask("勾选前两项");
+        const a = (await client.waitFor("session.status", m => m.task?.phase === "accepted")).task!;
+        say("做完这个再做勾选前三项");
+        const queued = (await pendingList(1))[0]!;
+        store.write("notes.md", "privateactive");
+        const before = store.readCheckpoint(a.taskId!);
+        for (const [action, path, deleted] of [
+          ["list", undefined, 0], ["clearCompleted", undefined, 1], ["deleteNote", "task2/notes.md", 0],
+          ["deleteNote", "memory.md", 1],
+        ] as const) {
+          client.send({ type: "memory.control", action, path });
+          expect(await client.waitFor("memory.result")).toEqual({
+            type: "memory.result", deleted, notes: path === "memory.md" ? [] : ["memory.md"],
+          });
+        }
+        expect(live.connectCalls[0]!.getMemoryContext!()).not.toContain("privatebootstrap");
+        expect(store.getActiveTask()?.id).toBe(a.taskId);
+        expect(store.readCheckpoint(a.taskId!)).toEqual(before);
+        expect(store.readCheckpoint(queued.taskId)?.afterTaskId).toBe(a.taskId);
+        expect(store.read("notes.md").contents).toBe("privateactive");
+        expect(store.search({ query: "oldmarker" })).toEqual([]);
+        expect(cua.requests).toHaveLength(0);
+        expect(JSON.stringify(operations)).not.toMatch(/oldmarker|privatebootstrap|privateactive|memory\.md/);
+        await observe(rows(2, 100), "list");
+        await client.waitFor("session.status", m => m.task?.runId === a.runId && m.task.phase === "done");
+        await observe(rows(3, 100), "list");
+        await client.waitFor("session.status", m => m.task?.taskId === queued.taskId && m.task.phase === "done");
+      });
+
+      it("keepUnfinished reports a failed cleanup without cancelling a task or exposing the database error", async () => {
+        await connect(new ScriptedCuaAdapter([]), false);
+        store.manageTask({ action: "activate", title: "ended" });
+        store.manageTask({ action: "finish" });
+        startTask("勾选前两项");
+        const a = (await client.waitFor("session.status", m => m.task?.phase === "accepted")).task!;
+        vi.spyOn(store, "clearCompletedHistory").mockImplementation(() => { throw new Error("private-db"); });
+        client.send({ type: "memory.control", action: "clearCompleted" });
+        const error = await client.waitFor("session.error");
+        expect(error.code).toBe("MEMORY_CONTROL_FAILED");
+        expect(error.message).not.toContain("private-db");
+        await observe(rows(2, 100), "list");
+        await client.waitFor("session.status", m => m.task?.runId === a.runId && m.task.phase === "done");
+      });
 
       it.each(["success", "failure", "stop", "restart"])("queueAfterSuccess preserves the owner and history until %s", async mode => {
         const cua = new ScriptedCuaAdapter([click(300)]);
@@ -2758,6 +2815,38 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       await expect(WsTestClient.connect(url, headers)).rejects.toThrow("503");
       snapshot.mockImplementationOnce(() => { throw new Error("unavailable"); });
       await expect(WsTestClient.connect(url, headers)).rejects.toThrow("503");
+    });
+
+    it.each(["standalone", "revoked"])("keepUnfinished limits cleanup to a current managed connection (%s)", async mode => {
+      const store = new TaskCheckpointStore({ dbPath: ":memory:" });
+      const live = new MockLiveAdapter();
+      let current = true;
+      const managed = mode === "standalone" ? undefined : {
+        token, assertActive() {}, assertCurrent() { if (!current) throw new Error("revoked"); },
+      };
+      try {
+        store.write("memory.md", "shared");
+        gateway = createGatewayServer({ ...options, managed, taskStore: store, liveFactory: () => live });
+        const client = await WsTestClient.connect("ws://127.0.0.1:" + await gateway.ready + "/v1/session", managed && headers);
+        client.send(start);
+        const ready = await client.waitFor("session.ready");
+        expect(ready.features?.includes("memory-control")).toBe(!!managed);
+        current = false;
+        const closed = once(client.ws, "close");
+        client.send({ type: "memory.control", action: "deleteNote", path: "memory.md" });
+        if (!managed) {
+          client.send({ type: "media.audio", pcm16Base64: "AAAA", sampleRate: 16000 });
+          await waitForCondition(() => live.audioInputs.length === 1);
+          await client.close();
+        }
+        await closed;
+        expect(client.drainReceived().some(m => m.type === "memory.result")).toBe(false);
+        expect(store.read("memory.md").contents).toBe("shared");
+      } finally {
+        await gateway?.close();
+        gateway = null;
+        store.close();
+      }
     });
 
     it("checks the activation on media without re-reading the release for each audio packet", async () => {

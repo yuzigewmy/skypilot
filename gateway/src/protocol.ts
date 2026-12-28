@@ -498,6 +498,18 @@ export const TaskControlSchema = z.object({
 });
 export type TaskControl = z.infer<typeof TaskControlSchema>;
 
+const MemoryControlSchema = z.object({
+  type: z.literal("memory.control"),
+  action: z.enum(["list", "clearCompleted", "deleteNote"]),
+  path: z.string().min(1).optional(),
+}).strict();
+
+const MemoryResultSchema = z.object({
+  type: z.literal("memory.result"),
+  deleted: taskNumber,
+  notes: z.array(z.string()),
+}).strict();
+
 export const ClientEnvelopeSchema = z.discriminatedUnion("type", [
   SessionStartEnvelopeSchema,
   MediaAudioEnvelopeSchema,
@@ -506,6 +518,7 @@ export const ClientEnvelopeSchema = z.discriminatedUnion("type", [
   MediaFrameEnvelopeSchema,
   InputTextEnvelopeSchema,
   TaskControlSchema,
+  MemoryControlSchema,
   InputNackEnvelopeSchema,
   CommandResultEnvelopeSchema,
   ConfirmDecisionEnvelopeSchema,
@@ -517,7 +530,7 @@ export const SessionReadyEnvelopeSchema = z.object({
   sessionId: z.string().min(1),
   modelLive: z.string().min(1),
   modelCua: z.string().min(1),
-  features: z.array(z.enum(["task-control", "task-list"])).optional(),
+  features: z.array(z.enum(["task-control", "task-list", "memory-control"])).optional(),
 });
 export type SessionReadyEnvelope = z.infer<typeof SessionReadyEnvelopeSchema>;
 
@@ -595,6 +608,7 @@ export const ServerEnvelopeSchema = z.union([
   VoiceTranscriptEnvelopeSchema,
   VoiceInterruptedEnvelopeSchema,
   SessionStatusEnvelopeSchema,
+  MemoryResultSchema,
   ApplicationOpenedEnvelopeSchema,
   CommandDispatchSchema,
   SessionErrorEnvelopeSchema,
