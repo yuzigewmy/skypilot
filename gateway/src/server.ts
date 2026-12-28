@@ -34,6 +34,7 @@ import {
   extractTargetLabelHint,
   correction,
   isAbortOrCorrectionSpeech,
+  isPauseRequest,
   isBareContinuation,
   isContinuationSpeech,
   isDesktopActionRequest,
@@ -1469,7 +1470,7 @@ class GatewaySessionConnection {
     const resume = isBareContinuation(text);
     if (!resume && turn?.result && (turn.result === this.activeAutomationPromise || turn.controller || turn.progress?.paused)) {
       const progress = turn.progress;
-      if (progress && /^(?:暂停(?:一下)?|pause)[。！!.]?$/iu.test(text.trim())) {
+      if (progress && isPauseRequest(text)) {
         this.pendingContinuationSteering = undefined;
         turn.joinedInput = this.inputTurn;
         if (turn.result === this.activeAutomationPromise) {

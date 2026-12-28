@@ -111,6 +111,11 @@ describe("InstantRouter", () => {
     ["打开文档，编辑标题，不要保存", "act"], ["在输入框里键入上海，不要点击提交", "act"],
     ["Open the draft but do not send it.", "act"], ["总结原文并写入新文档，不要保存", "act"],
     ["请圈出保存按钮", "annotate"], ["不对，换一个", "steer"], ["在浏览器里", "steer"],
+    ["暂停一下", "pause"], ["暂停。", "pause"], ["Pause!", "pause"], ["停止", "stop"],
+    ["输入“暂停一下”", "act"], ["输入「停一下」", "act"],
+    ["输入‘暂停一下’", "act"], ["输入'暂停一下'", "act"], ["输入『停一下』", "act"],
+    ["请暂停一下", "pause"], ["先暂停一下", "pause"], ["请先暂停。", "pause"],
+    ["暂停一下会怎样？", "answer"], ["不要暂停一下", "answer"],
     ["停一下", "stop"], ["帮我处理一下", "clarify"], ["帮我弄一下这个", "clarify"],
   ] as const)("routes a distinct input intent: %s", (text, expected) => {
     expect(resolveInputDisposition(text)).toBe(expected);

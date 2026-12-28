@@ -34,7 +34,7 @@ export function isFieldEntryRequest(raw: string): boolean {
     /^(?:please )?(?:type|enter) [\w\p{L}][\w\p{L} .-]* (?:in|into) (?:the )?[\w\p{L} .-]*(?:field|text box|search box|search bar|address bar)[.!]?$/iu.test(text);
 }
 
-const quotedText = /[“「"][^”」"]*[”」"]/gu;
+const quotedText = /“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?<![a-zA-Z0-9])'[^']*'(?![a-zA-Z0-9])/gu;
 
 export function forbidsSubmission(text: string): boolean {
   const instruction = text.replace(/(点击?|按下?)\s*[“「"](提交|发送|发布)[”」"]/gu, "$1$2").replace(quotedText, "内容");
@@ -48,11 +48,15 @@ export function isFillWithoutEnter(text: string, search = false): boolean {
 
 export const correction = /^(?:(?:不对|不是这个|改成|换一?个|wrong one)\s*[，,。！!\s]+\S|算了[，,。！!\s]+(?:换成|改成)\s*(\S.*))/iu;
 
+export function isPauseRequest(raw: string): boolean {
+  return /^(?:请?先?暂停(?:一下)?|(?:please\s+)?pause)[。！!.]?$/iu.test(raw.trim());
+}
+
 export function isAbortOrCorrectionSpeech(raw: string): boolean {
   const text = raw.trim().replace(quotedText, "内容");
   if (!text) return false;
   return /^(?:停|停下|(?:请)?停止(?:当前)?(?:操作|任务)?|停一?下|别动|别点|别操作|不要了?|不对|不是这个|算了|取消|等一?下|等等|慢着|重来|换一?个|改成)(?:[，,。！!\s]|$)/u.test(text) ||
-    /(?:先别点|不要点了|点错了|停一?下|马上停止)/u.test(text) ||
+    /(?:先别点|不要点了|点错了|(?<!暂)停一?下|马上停止)/u.test(text) ||
     /^(?:stop|halt|wait|hold on|cancel|abort|never mind|no,? don'?t|wrong one)\b/iu.test(text);
 }
 
@@ -115,10 +119,11 @@ const delegation = /^(?:(?:能不能|可不可以|能|可以)?(?:帮我|替我|�
 const restriction = /不要|别|不用|无需|禁止|勿|不能|不允许|不需要|没有|\b(?:do not|don['’]?t|never)\b/iu;
 const inlineCorrection = /[，,。；;！!]\s*(?:不对|不是这个|改成|换一?个|wrong one)[，,。；;！!\s]+/iu;
 
-type InputDisposition = "answer" | "act" | "annotate" | "steer" | "stop" | "clarify";
+type InputDisposition = "answer" | "act" | "annotate" | "steer" | "pause" | "stop" | "clarify";
 
 function classifyInput(raw: string): InputDisposition | "guidance" {
   const text = raw.trim();
+  if (isPauseRequest(text)) return "pause";
   if (isAbortOrCorrectionSpeech(text)) return correction.test(text) ? "steer" : "stop";
   if (isBareContinuation(text)) return "steer";
 

@@ -2485,6 +2485,26 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
         expect(receipts()).toEqual([{ kind: "success", text: "已点击" }]);
       });
 
+      it.each(["暂停一下", "暂停", "停止", "停一下"].flatMap(text =>
+        ["speech", "text"].map(source => ({ text, source }))))("pauseVariants $source $text then continue", async ({ text, source }) => {
+        const model = await start();
+        if (source === "speech") {
+          say(text, false);
+          say(text);
+        } else client.send({ type: "input.text", text });
+        await flush();
+        changed();
+        await vi.advanceTimersByTimeAsync(2000);
+        await flush();
+        const resumable = text.startsWith("暂停");
+        expect(receipts()).toMatchObject([resumable ? { kind: "paused" } : { kind: "info", text: "已停止" }]);
+        expect(model).toHaveBeenCalledOnce();
+        say("继续");
+        await flush();
+        expect(model).toHaveBeenCalledTimes(resumable ? 2 : 1);
+        if (resumable) say("停止");
+      });
+
       it("pauses a waiting task until explicit continuation, keeping an unread clarification", async () => {
         const model = await start();
         say("暂停");

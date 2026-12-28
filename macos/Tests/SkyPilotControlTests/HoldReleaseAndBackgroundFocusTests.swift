@@ -427,6 +427,21 @@ struct HoldReleaseAndBackgroundFocusTests {
         }
     }
 
+    @Test("Stopping a held drag drains the mouse and modifiers before a late release")
+    func holdReleased() async throws {
+        let recorder = Recorder()
+        let executor = recorder.executor()
+        try await executor.execute(.hold(point: point, button: .left, keys: ["Shift"]), in: display) { _, _, _ in }
+        try await executor.execute(.move(point: .init(x: 730, y: 640)), in: display) { _, _, _ in }
+        #expect(executor.hasHeldInputs)
+        executor.emergencyReleaseAllHeldInputs()
+        #expect(!executor.hasHeldInputs)
+        #expect(recorder.deliveries.suffix(2).map(\.type) == [.leftMouseUp, .flagsChanged])
+        let count = recorder.deliveries.count
+        try await executor.execute(.release, in: display) { _, _, _ in }
+        #expect(recorder.deliveries.count == count)
+    }
+
     @Test("Mouse holds drag on move with held modifiers and reject a repeated down, confirm or symbolic hotkey")
     func heldDrag() async throws {
         let recorder = Recorder()
