@@ -659,6 +659,7 @@ class GatewaySessionConnection {
             intent,
             userConfirmed,
             requiredBundleId,
+            targetMode,
             documentCheck,
             onDispatched,
             signal,
@@ -675,6 +676,7 @@ class GatewaySessionConnection {
               intent,
               userConfirmed,
               requiredBundleId,
+              targetMode,
               documentCheck,
               onDispatched,
               signal,
@@ -2773,6 +2775,7 @@ class GatewaySessionConnection {
     intent?: string;
     userConfirmed?: boolean;
     requiredBundleId?: string;
+    targetMode?: CommandDispatch["targetMode"];
     documentCheck?: CommandDispatch["documentCheck"];
     onDispatched?: (commandId: string) => void;
     signal?: AbortSignal;
@@ -2901,6 +2904,7 @@ class GatewaySessionConnection {
         displayGeneration: params.displayGeneration,
         op: params.preview ? "begin" : "ready",
         requiredBundleId: params.requiredBundleId,
+        targetMode: params.targetMode,
         documentCheck: params.documentCheck,
         ...(params.intent ? { intent: params.intent } : {}),
         ...(params.userConfirmed ? { userConfirmed: true } : {}),

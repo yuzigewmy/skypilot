@@ -17,6 +17,15 @@ struct ProtocolAndFenceTests {
 
     // MARK: - ClientEnvelope Wire Tests
 
+    @Test("Document navigation retains its dispatch mode and current bundle on the wire")
+    func returnToSourceWire() throws {
+        let input = Data(#"{"type":"command.dispatch","commandId":"return","basisFrameId":1,"basisCaptureNtpMs":10,"displayGeneration":1,"op":"ready","requiredBundleId":"test.app","targetMode":"documentNavigation","action":{"kind":"hotkey","keys":["Command","Tab"]}}"#.utf8)
+        let data = try encoder.encode(decoder.decode(ServerEnvelope.self, from: input))
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["targetMode"] as? String == "documentNavigation")
+        #expect(json["requiredBundleId"] as? String == "test.app")
+    }
+
     @Test("Routine clicks bind to their app while ordinary clicks omit the bundle")
     func routineClickWire() throws {
         for bundle in [nil, "test.editor"] as [String?] {

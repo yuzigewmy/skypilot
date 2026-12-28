@@ -539,6 +539,7 @@ export const CommandDispatchSchema = z.object({
   intent: z.string().optional(),
   userConfirmed: z.boolean().optional(),
   requiredBundleId: z.string().min(1).optional(),
+  targetMode: z.enum(["focused", "documentNavigation"]).optional(),
   documentCheck: z.object({
     expectedRef: z.string().min(1).optional(),
     writeCommandId: z.string().min(1).optional(),

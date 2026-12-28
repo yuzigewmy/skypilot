@@ -171,11 +171,19 @@ export function recordWorkStep(work: DocumentWork, step: WorkStep, observation: 
   };
 }
 
+function documentChord(keys: string[]): string {
+  return keys.join("+").toLowerCase().replace(/command|meta|⌘/g, "cmd").replace("control", "ctrl");
+}
+
+export function documentWindowShortcut(keys: string[]): boolean {
+  return /^(?:(?:cmd|ctrl)\+(?:shift\+)?(?:tab|\x60)|cmd\+o|switchapp|nextwindow)$/.test(documentChord(keys));
+}
+
 // Keep navigation available. Only the checked type action may edit the body.
 export function documentShortcut(keys: string[], creating: boolean): boolean {
-  const chord = keys.join("+").toLowerCase().replace(/command|meta|⌘/g, "cmd").replace("control", "ctrl");
+  const chord = documentChord(keys);
   if (creating) return chord === "cmd+n";
-  return /^(?:escape|esc|(?:arrow)?(?:up|down|left|right)|pageup|pagedown|home|end|(?:cmd|ctrl)\+(?:shift\+)?(?:tab|\x60)|cmd\+(?:o|up|down|left|right)|switchapp|nextwindow)$/.test(chord);
+  return documentWindowShortcut(keys) || /^(?:escape|esc|(?:arrow)?(?:up|down|left|right)|pageup|pagedown|home|end|cmd\+(?:up|down|left|right))$/.test(chord);
 }
 
 export function canWriteDocument(work: DocumentWork, text: string, target: WorkObservation): boolean {

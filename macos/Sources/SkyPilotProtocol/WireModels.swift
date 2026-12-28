@@ -240,6 +240,11 @@ public enum DispatchOperation: String, Codable, Sendable, Equatable, Hashable {
     case cancelled
 }
 
+public enum CommandTargetMode: String, Codable, Sendable, Equatable {
+    case focused
+    case documentNavigation
+}
+
 public enum InteractionStatus: String, Codable, Sendable, Equatable, Hashable {
     case inProgress = "IN_PROGRESS"
     case idle = "IDLE"
@@ -1575,6 +1580,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
     public let intent: String?
     public let userConfirmed: Bool?
     public let requiredBundleId: String?
+    public let targetMode: CommandTargetMode?
     public let documentCheck: DocumentCheck?
     public let action: DesktopAction
 
@@ -1587,6 +1593,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         intent: String? = nil,
         userConfirmed: Bool? = nil,
         requiredBundleId: String? = nil,
+        targetMode: CommandTargetMode? = nil,
         documentCheck: DocumentCheck? = nil,
         action: DesktopAction
     ) {
@@ -1598,6 +1605,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.intent = intent
         self.userConfirmed = userConfirmed
         self.requiredBundleId = requiredBundleId
+        self.targetMode = targetMode
         self.documentCheck = documentCheck
         self.action = action
     }
@@ -1611,6 +1619,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         case intent
         case userConfirmed
         case requiredBundleId
+        case targetMode
         case documentCheck
         case action
     }
@@ -1642,6 +1651,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         self.intent = try container.decodeIfPresent(String.self, forKey: .intent)
         self.userConfirmed = try container.decodeIfPresent(Bool.self, forKey: .userConfirmed)
         self.requiredBundleId = try container.decodeIfPresent(String.self, forKey: .requiredBundleId)
+        self.targetMode = try container.decodeIfPresent(CommandTargetMode.self, forKey: .targetMode)
         self.documentCheck = try container.decodeIfPresent(DocumentCheck.self, forKey: .documentCheck)
         self.action = try DesktopAction(from: container.superDecoder(forKey: .action), dispatch: op)
     }
@@ -1656,6 +1666,7 @@ public struct CommandDispatchPayload: Codable, Sendable, Equatable {
         try container.encodeIfPresent(intent, forKey: .intent)
         try container.encodeIfPresent(userConfirmed, forKey: .userConfirmed)
         try container.encodeIfPresent(requiredBundleId, forKey: .requiredBundleId)
+        try container.encodeIfPresent(targetMode, forKey: .targetMode)
         try container.encodeIfPresent(documentCheck, forKey: .documentCheck)
         try container.encode(action, forKey: .action)
     }

@@ -448,7 +448,7 @@ public final class SessionCoordinator: ObservableObject {
     private var scopeChange: Task<Void, Never>?
     private var restartAfterScopeChange = false
     private var targetExitObserver: NSObjectProtocol?
-    private typealias RoutineTarget = (bundle: String, pid: pid_t?)
+    private typealias RoutineTarget = (bundle: String, pid: pid_t?, navigation: Bool)
     private var activeRoutinePID: pid_t?
     private let desktopGeometry: DisplayGeometry
     var currentSingleApp: @MainActor () -> SingleAppTarget? = SingleAppTarget.current
@@ -2453,8 +2453,9 @@ public final class SessionCoordinator: ObservableObject {
                 resolvedTargetAction = unprojected
             }
 
-            let routine = payload.requiredBundleId.map { (bundle: $0, pid: foregroundPID()) }
-            guard permitsInput(resolvedTargetAction, in: currentDisplayGeometry, routine: routine) else {
+            let navigation = payload.targetMode == .documentNavigation
+            let routine = payload.requiredBundleId.map { (bundle: $0, pid: foregroundPID(), navigation: navigation) }
+            guard !navigation || routine != nil, permitsInput(resolvedTargetAction, in: currentDisplayGeometry, routine: routine) else {
                 sendOutboundAsync(.commandResult(commandId: payload.commandId, status: .blockedSafety))
                 return
             }
@@ -2948,6 +2949,12 @@ public final class SessionCoordinator: ObservableObject {
         guard action.kind != .authorizeOpen, validScope(for: display),
               let pid = foregroundPID(), captureScope == .desktop || captureScope.target?.pid == pid,
               routine == nil || (routine?.pid == pid && routine?.bundle == frontmostBundleId()) else { return false }
+        if routine?.navigation == true {
+            guard captureScope == .desktop, !launcherPanel.isKeyWindow, case let .hotkey(keys, nil) = action else { return false }
+            let chord = keys.joined(separator: "+").lowercased()
+                .replacing(/command|meta|⌘/, with: "cmd").replacingOccurrences(of: "control", with: "ctrl")
+            return chord.wholeMatch(of: /(?:cmd|ctrl)\+(?:shift\+)?(?:tab|\u{60})|cmd\+o|switchapp|nextwindow/) != nil
+        }
         switch action {
         case let .hotkey(keys, _),
              let .hold(_, _, keys) where !keys.isEmpty:
@@ -3025,8 +3032,10 @@ public final class SessionCoordinator: ObservableObject {
             return
         }
         launcherPanel.updateTaskAction(action.kind, commandId: commandId)
-        if let routine { activeRoutinePID = routine.pid }
-        defer { if routine != nil { activeRoutinePID = nil } }
+        // Navigation must start in the checked app, but the system shortcut intentionally leaves it.
+        let pinned = routine?.navigation == true ? nil : routine
+        if let pinned { activeRoutinePID = pinned.pid }
+        defer { if pinned != nil { activeRoutinePID = nil } }
         var actionCompletedAtNtpMs: Int64?
         let status: CommandResultStatus
         let detail: String?
@@ -3038,7 +3047,7 @@ public final class SessionCoordinator: ObservableObject {
                 if action.kind != .release && action.kind != .wait {
                     ensureCursorPanelVisible()
                 }
-                let target = scopedInputTarget ?? routine?.pid.map { (pid: $0, windowID: nil) }
+                let target = scopedInputTarget ?? pinned?.pid.map { (pid: $0, windowID: nil) }
                 var document: (pid: pid_t, fieldID: Int)?
                 if let documentCheck, case let .type(text, _, _, _) = action {
                     guard let pid = foregroundPID(), let ref = documentCheck.expectedRef,
@@ -3050,6 +3059,7 @@ public final class SessionCoordinator: ObservableObject {
                     documentWrite = current.offset.map { (commandId, lastRecordedFrameId, (ref, $0, text)) }
                 }
                 let focus = try checkKeyboardFocus(action, basis: basisFrameId)
+                    ?? (routine?.navigation == true ? routine?.pid.map { ($0, nil, nil) } : nil)
                 try await DesktopActionExecutor.$keyboardFocus.withValue(focus) {
                  try await DesktopActionExecutor.$requiredDocument.withValue(document) {
                   try await DesktopActionExecutor.$verifiedFieldID.withValue(readback) {

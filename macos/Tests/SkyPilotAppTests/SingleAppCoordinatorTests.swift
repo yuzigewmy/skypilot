@@ -88,12 +88,14 @@ struct SingleAppCoordinatorTests {
     }
 
     private func dispatch(
-        _ action: DesktopAction, requiredBundleId: String? = nil, check: DocumentCheck? = nil, basis: Int = 1
+        _ action: DesktopAction, requiredBundleId: String? = nil, mode: CommandTargetMode? = nil,
+        check: DocumentCheck? = nil, basis: Int = 1
     ) async -> CommandResultStatus? {
         let count = transport.sentEnvelopes.count
         transport.simulateServerEnvelope(.commandDispatch(CommandDispatchPayload(
             commandId: "action-\(count)", basisFrameId: basis, basisCaptureNtpMs: 10,
-            displayGeneration: 1, op: .ready, userConfirmed: true, requiredBundleId: requiredBundleId, documentCheck: check, action: action
+            displayGeneration: 1, op: .ready, userConfirmed: true, requiredBundleId: requiredBundleId,
+            targetMode: mode, documentCheck: check, action: action
         )))
         return await transport.waitForSentCount(count + 1).last?.commandResultValue?.status
     }
@@ -354,6 +356,49 @@ struct SingleAppCoordinatorTests {
         _ = await transport.waitForSentCount(2)
         #expect(await dispatch(.type(text: "new", clearFirst: true)) == .skippedStale)
         #expect(keys.withLock { $0 } == [0]) // A in Command+A
+        await c.shutdown()
+    }
+
+    @Test("Document navigation checks the source app before switching, without broadening routine or single-window keys")
+    func returnToSource() async throws {
+        let c = makeCoordinator()
+        try await c.startSession()
+        screen.emit?(frame(1, .desktop, desktop))
+        _ = await transport.waitForSentCount(2)
+        func navigate(_ keys: [String]) async -> CommandResultStatus? {
+            await dispatch(.hotkey(keys: keys), requiredBundleId: "test.app", mode: .documentNavigation)
+        }
+        let back = ["Command", "Tab"]
+        #expect(await navigate(back) == .blockedSafety)
+        c.frontmostBundleId = { "test.app" }
+        #expect(await dispatch(.hotkey(keys: back), requiredBundleId: "test.app") == .blockedSafety)
+        #expect(await dispatch(.hotkey(keys: back), mode: .documentNavigation) == .blockedSafety)
+        for keys in [["Command", "V"], ["Cmd+Q"], ["NextWindow", "Delete"]] {
+            #expect(await navigate(keys) == .blockedSafety)
+        }
+        #expect(executor.executedActions.isEmpty)
+        executor.onExecute = { [target] in
+            #expect(DesktopActionExecutor.requiredTarget == nil)
+            #expect(DesktopActionExecutor.keyboardFocus?.pid == target.pid)
+        }
+        for keys in [["SwitchApp"], ["NextWindow"], ["Cmd+Shift+\u{60}"], ["Control", "Tab"]] {
+            #expect(await navigate(keys) == .ok)
+        }
+        let started = OSAllocatedUnfairLock(initialState: false)
+        executor.onExecute = { started.withLock { $0 = true } }
+        executor.artificialDelayMs = 80
+        let switching = Task { await navigate(back) }
+        try await waitUntil { started.withLock { $0 } }
+        c.applicationActivated(pid: 900)
+        #expect(await switching.value == .ok)
+        c.setSingleAppMode(true)
+        try await waitUntil { screen.started.count == 2 }
+        let count = transport.sentEnvelopes.count
+        screen.emit?(frame(1, .singleApp(target), crop))
+        _ = await transport.waitForSentCount(count + 1)
+        #expect(await navigate(back) == .blockedSafety)
+        #expect(await navigate(["NextWindow"]) == .blockedSafety)
+        #expect(executor.executedActions.count == 5)
         await c.shutdown()
     }
 

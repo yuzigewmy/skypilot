@@ -29,6 +29,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   const bundleId = () => tab === "source" ? apps.source : apps.destination;
   let insert: { id: string; ref: string; text: string; offset: number } | undefined;
   const expectedRefs: (string | undefined)[] = [];
+  const navigation: { bundle?: string; mode?: string }[] = [];
   const pendingAtDispatch: boolean[] = [];
   let frameId = 0;
   let script: (CuaFunctionCall | CuaFunctionCall[])[] = [];
@@ -57,7 +58,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
     },
     callbacks: {
       updatePreview,
-      async dispatchAndAwaitResult({ action, documentCheck, onDispatched, onUncertainEffect }) {
+      async dispatchAndAwaitResult({ action, requiredBundleId, targetMode, documentCheck, onDispatched, onUncertainEffect }) {
         actions.push(action);
         const result = { type: "command.result", status: "ok", commandId: String(actions.length) } as const;
         onDispatched?.(result.commandId);
@@ -82,6 +83,10 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
         if (action.kind === "double_click") {
           tab = "source";
           afterOpen?.();
+        }
+        if (action.kind === "hotkey" && !action.keys.includes("N")) {
+          navigation.push({ bundle: requiredBundleId, mode: targetMode });
+          if (targetMode === "documentNavigation" && requiredBundleId === bundleId()) tab = "source";
         }
         if (action.kind === "hotkey" && action.keys.includes("N")) {
           if (fault === "timeout") {
@@ -128,7 +133,7 @@ function desktop(fault?: Fault, afterOpen?: () => void, pointerAt?: number) {
   capture();
   return {
     progress, requests, onOperation, actions, documents, apps, expectedRefs, pendingAtDispatch, capture, updatePreview,
-    visual,
+    visual, navigation,
     onRequest(run: (request: CuaTurnRequest) => void, at = requests.length + 1) { whileThinking = { at, run }; },
     switchTab(next: keyof typeof documents = "B") { tab = next; capture(); },
     run(plan: (CuaFunctionCall | CuaFunctionCall[])[], maxSteps?: number) {
@@ -353,6 +358,23 @@ it("keeps ordinary input available after explicitly moving from a created docume
   await d.run([create, write(first), toSource, write(second)], 4);
   expect(d.expectedRefs).toEqual(["A", undefined]);
 });
+
+it.each([["Command", "Tab"], ["NextWindow"], ["Control", "Shift", "Tab"]].map(keys => ({ keys })))(
+  "returnToSource checks the current window and rebinds the destination after $keys", async ({ keys }) => {
+    const d = workDesktop();
+    if (keys[0] !== "NextWindow") d.apps.source = "demo.reader";
+    const back = { id: "return", name: "hotkey", args: { keys } };
+    const plan = [...prepare, append(first), back, [readItem("B", second), toTarget], append(second)];
+    await d.run(plan, plan.length);
+    expect(d.navigation).toEqual([{ bundle: "demo.editor", mode: "documentNavigation" }]);
+    const reads = d.requests.filter(r => r.functionResults?.[0]?.callId === "return");
+    expect(reads.map(r => r.functionResults![0]!.screenshot?.dataBase64)).toEqual([Buffer.from("source/" + notes).toString("base64")]);
+    expect(d.documents.source).toBe(notes);
+    expect(d.documents.A).toBe(first + second);
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    expect(d.progress.work?.verified.map(v => v.item)).toEqual(["A", "B"]);
+  },
+);
 
 describe("ordinary operation log", () => {
   it("reports rejected tools and the step limit without leaking arguments or tool names", async () => {

@@ -4,6 +4,14 @@ import { OPENAI_CUA_TOOLS, CUA_INPUT_TOOLS } from "../src/openai-cua.js";
 import { DesktopActionSchema, getActionFenceCategory, CommandDispatchSchema, CommandResultEnvelopeSchema, ServerEnvelopeSchema } from "../src/protocol.js";
 import { LIVE_COPILOT_TOOLS, mapLiveToolCallToDesktopActions } from "../src/tools.js";
 
+it("round-trips document navigation without changing the source bundle", () => {
+  const dispatch = { type: "command.dispatch", commandId: "return", basisFrameId: 1, basisCaptureNtpMs: 10,
+    displayGeneration: 1, op: "ready", requiredBundleId: "test.app", targetMode: "documentNavigation",
+    action: { kind: "hotkey", keys: ["Command", "Tab"] } };
+  expect(CommandDispatchSchema.parse(dispatch)).toEqual(dispatch);
+  expect(CommandDispatchSchema.safeParse({ ...dispatch, targetMode: "unrestricted" }).success).toBe(false);
+});
+
 const point = { x: 200, y: 200 };
 const points = [point, { x: 400, y: 350 }];
 const rect = { x1: 100, y1: 200, x2: 700, y2: 800 };

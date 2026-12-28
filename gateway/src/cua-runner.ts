@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   type DocumentWork, type WorkObservation, WorkStepSchema, recordWorkStep, workContext, nextWorkStep,
-  canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentProgress,
+  canWriteDocument, verifyDocumentAction, recheckDocumentWrite, workReceipt, documentShortcut, documentWindowShortcut, documentProgress,
 } from "./document-work.js";
 import {
   applyGoalScope, canFinishGoal, citedGoalResult, effectKey, goalContext, newGoalResults, readSelection, recheckSelection, requiresGoalVerification, taskWaitMs, verifyGoalStep, verifyVisibleEffect, visibleAXTitle, type GoalObservation,
@@ -1232,6 +1232,7 @@ export interface DispatchActionCallbacks {
     intent?: string;
     userConfirmed?: boolean;
     requiredBundleId?: string;
+    targetMode?: CommandDispatch["targetMode"];
     documentCheck?: CommandDispatch["documentCheck"];
     onDispatched?: (commandId: string) => void;
     signal: AbortSignal;
@@ -3420,6 +3421,8 @@ export class CuaRunner {
                 }),
                 intent: mapped.intent,
                 requiredBundleId: routine?.bundleId ?? requiredBundleId,
+                ...(documentBundle && !routine && action.kind === "hotkey" && documentWindowShortcut(action.keys) &&
+                  { targetMode: "documentNavigation" as const }),
                 ...(userConfirmedCall ? { userConfirmed: true } : {}),
                 signal,
               });
