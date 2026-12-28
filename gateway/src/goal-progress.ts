@@ -94,7 +94,7 @@ export function goalContext(task: DesktopTaskProgress, includeGoal: boolean): st
 }
 
 // Only count independent controls whose state changed, never the number of issued clicks.
-function selectionStates(snapshot: string): Map<string, boolean> {
+export function selectionStates(snapshot: string): Map<string, boolean> {
   const states = new Map<string, boolean>();
   for (const [row, label] of snapshot.matchAll(/^ *((?:AXCheckBox|AXRow|AXCell|AXRadioButton) "[^"\n]+")[^\n]*/gm)) {
     const center = row.match(/@\(\d+,\d+\)/)?.[0] ?? "";
@@ -107,7 +107,7 @@ function selectionCount(goal: string): number | undefined {
   return /勾选|点选|选中|选择|选项|\b(?:select|check|options?)\b/iu.test(goal) ? requestedItems(goal) : undefined;
 }
 
-function selectionId(task: DesktopTaskProgress, key: string): string {
+export function selectionId(task: DesktopTaskProgress, key: string): string {
   return (task.target?.lineageId ?? task.target?.bundleId ?? "") + ":" + key;
 }
 
@@ -150,6 +150,13 @@ export function applyGoalScope(task: DesktopTaskProgress, input: string, snapsho
   return updateSelection(task, total) && !task.pendingEffect;
 }
 
+export function outsideSelectionScope(task: DesktopTaskProgress, snapshot: string, action: DesktopAction): boolean {
+  if (!task.scope?.keys || action.kind !== "click") return false;
+  const point = "@(" + action.point.x + "," + action.point.y + ")";
+  const match = [...selectionStates(snapshot).keys()].find(key => key.startsWith("AXCheckBox ") && key.endsWith(point));
+  return !!match && !task.scope.keys.includes(selectionId(task, match));
+}
+
 export function readSelection(task: DesktopTaskProgress, before: string, after: string): boolean | undefined {
   const quantity = selectionCount(task.goal);
   if (!quantity) return;
@@ -169,7 +176,7 @@ export function readSelection(task: DesktopTaskProgress, before: string, after: 
   return updateSelection(task, total);
 }
 
-function updateSelection(task: DesktopTaskProgress, total: number): boolean {
+export function updateSelection(task: DesktopTaskProgress, total: number): boolean {
   const items = task.verifiedItems ?? new Set<string>();
   task.lastVerified = `已选中 ${items.size}/${total} 项`;
   if (items.size !== total) {

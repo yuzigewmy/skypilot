@@ -138,7 +138,8 @@ struct ProtocolAndFenceTests {
                     sessionId: "sess_01",
                     display: display,
                     customInstructions: "Guide smoothly",
-                    voiceName: "Aoede"
+                    voiceName: "Aoede",
+                    singleWindow: true
                 ),
                 "session.start"
             ),

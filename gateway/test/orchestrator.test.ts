@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import WebSocket from "ws";
@@ -981,6 +985,447 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       liveFactory: () => new MockLiveAdapter(),
       cuaFactory: () => new ScriptedCuaAdapter([]),
     };
+
+    describe("persistent task progress", () => {
+      let dir: string;
+      let dbPath: string;
+      let store: TaskCheckpointStore;
+      let live: MockLiveAdapter;
+      let client: WsTestClient;
+      let operations: object[];
+      const frame = { type: "media.frame", frameId: 1, captureNtpMs: 1000, displayGeneration: 1,
+        widthPx: 1440, heightPx: 900, jpegBase64: "private-screenshot", frontmostBundleId: "test.list" } as const;
+      const rows = (count: number, x: number, label = "one") => 'TREE:\nAXWindow "private-window"\n' +
+        [label, "two", "three"].map((name, i) => '  AXCheckBox "' + name + '" value="' +
+          Number(i < count) + '" @(' + x + ',' + (200 + i * 100) + ')').join("\n");
+      const click = (y: number, x = 100) => () => ({
+        interactionId: "hit" + y, calls: [{ id: "hit", name: "click", args: { x, y, done: true } }],
+      });
+      const connect = async (cua: ScriptedCuaAdapter, singleWindow?: boolean) => {
+        store = new TaskCheckpointStore({ dbPath });
+        live = new MockLiveAdapter();
+        operations = [];
+        gateway = createGatewayServer({
+          ...options, taskStore: store, liveFactory: () => live, cuaFactory: () => cua,
+          onOperation: event => operations.push(event),
+        });
+        client = await WsTestClient.connect("ws://127.0.0.1:" + await gateway.ready + "/v1/session", headers);
+        client.ws.send(JSON.stringify({ ...start, singleWindow }));
+        await client.waitFor("session.ready");
+        client.send(frame);
+        await waitForCondition(() => live.videoFrames.length === 1);
+      };
+      const disconnect = async () => {
+        await client.close();
+        await gateway!.close();
+        gateway = null;
+        store.close();
+      };
+      const startTask = (goal: string) => {
+        live.callbacks!.onTranscript!({ role: "user", text: goal, final: true });
+        live.callbacks!.onToolCall!([{ id: "do", name: "run_desktop_automation", args: { goal } }]);
+      };
+      const observe = async (axSnapshot: string, lineageId: string, frameId = 1) => {
+        const inspect = await client.waitFor("command.dispatch");
+        expect(inspect).toMatchObject({ basisFrameId: frameId, action: { kind: "inspect" } });
+        client.send({ type: "command.result", commandId: inspect.commandId, status: "ok", axSnapshot,
+          axControls: { frameId, activeDisplayId: 1, displayGeneration: 1, bundleId: frame.frontmostBundleId, lineageId, controls: [] } });
+        return inspect;
+      };
+      const acknowledge = async (commandId: string) => {
+        client.send({ type: "command.result", status: "ok", commandId, actionCompletedAtNtpMs: 1100 });
+        client.send({ ...frame, frameId: 2, captureNtpMs: 1200, jpegBase64: "new-screen" });
+      };
+      beforeEach(() => {
+        dir = mkdtempSync(join(tmpdir(), "skypilot-restart-"));
+        dbPath = join(dir, "tasks.sqlite");
+      });
+      afterEach(async () => {
+        if (gateway) await disconnect();
+        vi.restoreAllMocks();
+        rmSync(dir, { force: true, recursive: true });
+      });
+
+      it.each(["pending", "applied", "other rows", "other scope", "legacy", "repeat", "middle_click", "triple_click", "open_application_or_url"])(
+        "resumeWithNewReference inspects after an explicit request and reconciles the remaining items (%s)", async mode => {
+          await connect(new ScriptedCuaAdapter([click(200), click(300)]), false);
+          startTask("勾选前两项");
+          await observe(rows(0, 100), "old-lineage");
+          const first = await client.waitFor("command.dispatch");
+          expect(first.action.kind).toBe("click");
+          const id = store.getActiveTask()?.id;
+          expect(id).toBeDefined();
+          const before = store.readCheckpoint(id!)!;
+          expect(before).toMatchObject({ verified: [], next: "item:1", pending: { effect: "select", object: "item:1" } });
+          await acknowledge(first.commandId);
+          await client.waitFor("session.status", m => m.task?.phase === "checking");
+          expect(store.readCheckpoint(id!)).toEqual(before);
+          await observe(rows(1, 100), "old-lineage", 2);
+          const second = await client.waitFor("command.dispatch");
+          expect(second.action.kind).toBe("click");
+          const cut = store.readCheckpoint(id!)!;
+          expect(cut).toMatchObject({ taskId: id, goal: { operation: "select_first", total: 2 }, verified: ["item:1"],
+            pending: { effect: "select", object: "item:2" }, budget: { rounds: 2 } });
+          expect(JSON.stringify([cut, operations, store.listTasks(), store.listHistoryEntries()])).not.toMatch(/old-lineage|private-|勾选前两项|AXCheckBox/);
+          const copy = join(dir, "crash.sqlite");
+          const db = new DatabaseSync(dbPath);
+          db.prepare("VACUUM INTO ?").run(copy);
+          db.close();
+          await disconnect();
+          dbPath = copy;
+          const unexpected = ["middle_click", "triple_click", "open_application_or_url"].includes(mode);
+          const open = vi.spyOn(CuaRunner.prototype, "openApplicationOrUrl").mockResolvedValue({ status: "skipped_stale" });
+          const cua = new ScriptedCuaAdapter([unexpected ? () => ({ interactionId: "changed", calls: [
+            { id: "bad", name: mode, args: { x: 400, y: 300, appName: "FixtureApp" } },
+          ] }) : click(mode === "repeat" ? 200 : 300, 400), click(200, 400)]);
+          await connect(cua, mode === "legacy" ? undefined : mode === "other scope");
+          const paused = await client.waitFor("session.status", m => m.task?.phase === "paused");
+          expect(paused.task).toMatchObject({ taskId: id, verified: 1, total: 2 });
+          expect(store.getActiveTask()).toBeNull();
+          expect(store.getTask(id!)?.status).toBe("paused");
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+          expect(cua.requests).toHaveLength(0);
+          client.send({ type: "task.control", action: "resume", taskId: id, runId: paused.task!.runId });
+          const inspect = await observe(rows(mode === "applied" ? 2 : 1, 400, mode === "other rows" ? "different" : "one"), "new-lineage");
+          expect(inspect.action).toMatchObject({ localOnly: true });
+          expect(inspect.commandId).not.toBe(second.commandId);
+          if (mode === "pending") {
+            const next = await client.waitFor("command.dispatch");
+            expect(next.action).toMatchObject({ kind: "click", point: { x: 400, y: 300 } });
+            expect(store.readCheckpoint(id!)?.budget.rounds).toBe(3);
+            await acknowledge(next.commandId);
+            await observe(rows(2, 400), "new-lineage", 2);
+          }
+          const complete = mode === "pending" || mode === "applied";
+          const status = await client.waitFor("session.status", m => m.task?.phase === (complete ? "done" : "paused"));
+          expect(status.task).toMatchObject({ taskId: id, verified: complete ? 2 : 1 });
+          expect(status.task!.runId).toBeGreaterThan(paused.task!.runId);
+          expect(open).not.toHaveBeenCalled();
+          expect(store.getTask(id!)?.status).toBe(complete ? "finished" : "paused");
+          const saved = store.readCheckpoint(id!)!;
+          expect(saved.verified).toEqual(complete ? ["item:1", "item:2"] : ["item:1"]);
+          if (complete) expect(saved.pending).toBeUndefined();
+          else if (mode !== "repeat" && !unexpected) expect(saved.pending).toEqual(cut.pending);
+          expect(cua.requests).toHaveLength(mode === "pending" || mode === "repeat" || unexpected ? 1 : 0);
+          if (mode === "repeat") {
+            client.send({ type: "task.control", action: "resume", taskId: id, runId: status.task!.runId });
+            await observe(rows(1, 400), "new-lineage");
+            const retry = await client.waitFor("session.status", m => m.task?.phase === "paused");
+            expect(retry.task?.verified).toBe(1);
+          }
+          expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+        });
+
+      it.each(["submit", "move", "document"])("crashAtEffectBoundary reopens all four database cuts for %s", async mode => {
+        const secret = "private-content-42";
+        const work = (op: string, fields = {}) => ({ id: op, name: "work_step", args: { op, ...fields } });
+        const send = mode === "submit";
+        const doc = mode === "document";
+        const goal = doc ? "打开资料，新建一份文档，写入行动项" : send ? "发送消息，然后核对结果" : "把图片拖动归类";
+        const tree = 'TREE:\nAXWindow "private-window"\n  AXButton "发送"';
+        const cua = new ScriptedCuaAdapter(doc ? [
+          () => ({ interactionId: "create", calls: [
+            work("source", { location: secret, items: ["A"], pageComplete: true, endEvidence: secret }),
+            work("read", { item: "A", location: secret, facts: secret }), work("create"),
+            { id: "new", name: "hotkey", args: { keys: ["Command", "N"] } },
+          ] }),
+          () => ({ interactionId: "write", calls: [{ id: "append", name: "type", args: { text: secret, press_enter: false } }] }),
+        ] : [
+          () => ({ interactionId: "effect", calls: [send
+            ? { id: "send", name: "type", args: { text: secret, press_enter: true, intent: "发送消息" } }
+            : { id: "move", name: "drag_and_drop", args: { start_x: 100, start_y: 200, end_x: 200, end_y: 400 } }] }),
+          () => ({ interactionId: "verify", calls: [{ id: "verify", name: "goal_step",
+            args: { complete: true, evidence: send ? secret : "归类完成" } }] }),
+        ]);
+        await connect(cua, false);
+        const copies = new Map<string, string>();
+        const snapshot = (effect: string, cut: string) => {
+          const name = effect + "-" + cut;
+          const copy = join(dir, name + ".sqlite");
+          const db = new DatabaseSync(dbPath);
+          db.prepare("VACUUM INTO ?").run(copy);
+          db.close();
+          copies.set(name, copy);
+        };
+        const save = store.saveCheckpoint.bind(store);
+        vi.spyOn(store, "saveCheckpoint").mockImplementation(value => {
+          const previous = store.readCheckpoint(value.taskId);
+          save(value);
+          if (!previous?.pending && value.pending) snapshot(value.pending.effect, "before");
+          if (previous?.pending && !value.pending) snapshot(previous.pending.effect, "verified");
+        });
+        live.callbacks!.onTranscript!({ role: "user", text: goal, final: true });
+        live.callbacks!.onToolCall!([{ id: "do", name: "run_desktop_automation", args: { goal,
+          ...doc && { deliverable: { source: secret, destination: "private-target" } } } }]);
+        await observe(tree, "private-old");
+        const answerDocument = async (ref: string, written = false) => {
+          const command = await client.waitFor("command.dispatch");
+          expect(command.documentCheck).toBeDefined();
+          if (written) expect(command.documentCheck?.writeCommandId).toBeDefined();
+          client.send({ type: "command.result", commandId: command.commandId, status: "ok",
+            document: { ref, empty: !written && ref === "private-new", bodyFocused: ref === "private-new",
+              writeMatch: written ? "full" : undefined } });
+        };
+        if (doc) await answerDocument("private-source");
+        const effects = doc ? ["create", "write"] : [mode];
+        for (const [i, effect] of effects.entries()) {
+          const mutation = await client.waitFor("command.dispatch");
+          expect(mutation.action.kind).toBe(effect === "create" ? "hotkey" : effect === "move" ? "drag" : "type");
+          expect(store.readCheckpoint(1)?.pending?.effect).toBe(effect);
+          snapshot(effect, "sent");
+          const time = 1200 + i * 200;
+          client.send({ type: "command.result", commandId: mutation.commandId, status: "ok", actionCompletedAtNtpMs: time });
+          await client.waitFor("session.status", m => m.task?.phase === "checking");
+          snapshot(effect, "ack");
+          client.send({ ...frame, frameId: i + 2, captureNtpMs: time + 30, jpegBase64: "screen" + i });
+          if (doc) await answerDocument("private-new", i > 0);
+          else await observe(tree + '\n  AXStaticText "' + (send ? secret : "归类完成") + '"', "private-old", 2);
+        }
+        const terminal = await client.waitFor("session.status", m => !!m.receipt);
+        expect(terminal.task?.phase).toBe("done");
+        expect(store.getTask(1)?.status).toBe("finished");
+        expect(store.readCheckpoint(1)?.pending).toBeUndefined();
+        expect(copies.size).toBe(effects.length * 4);
+        expect(JSON.stringify([store.readCheckpoint(1), store.listHistoryEntries(), operations])).not.toContain("private-");
+        await disconnect();
+        let automaticActionsOnBoot = 0;
+        let duplicateWrites = 0;
+        for (const [name, copy] of copies) {
+          dbPath = copy;
+          const trap = new ScriptedCuaAdapter([click(200)]);
+          await connect(trap, false);
+          const paused = await client.waitFor("session.status", m => m.task?.phase === "paused");
+          automaticActionsOnBoot += client.drainReceived().filter(m => m.type === "command.dispatch").length;
+          const saved = store.readCheckpoint(1)!;
+          const [effect, cut] = name.split("-");
+          expect(saved.pending?.effect).toBe(cut === "verified" ? undefined : effect);
+          if (cut === "verified" && effect !== "create") expect(saved.verified).toHaveLength(1);
+          expect(JSON.stringify(saved)).not.toContain("private-");
+          client.send({ type: "task.control", action: "resume", taskId: 1, runId: paused.task!.runId });
+          await observe(tree, "different-ref");
+          const result = await client.waitFor("session.status", m => m.task?.phase === "paused");
+          expect(result.receipt?.text).toMatch(/指定|待核实/);
+          expect(store.readCheckpoint(1)?.pending).toEqual(saved.pending);
+          duplicateWrites += client.drainReceived().filter(m => m.type === "command.dispatch").length;
+          expect(trap.requests).toHaveLength(0);
+          await disconnect();
+        }
+        expect({ automaticActionsOnBoot, duplicateWrites }).toEqual({ automaticActionsOnBoot: 0, duplicateWrites: 0 });
+      });
+
+      it.each(["before", "begin", "ready"])("stores a streaming write once from its first possible effect (%s)", async mode => {
+        const text = "private-preview";
+        const cua = new ScriptedCuaAdapter([async req => {
+          const action = { kind: "type", text: "", clearFirst: false, pressEnter: false } as const;
+          if (mode !== "before") req.onToolPreview?.({ op: "begin", action, intent: "输入" });
+          if (mode === "ready") {
+            for (const part of ["private-", "preview"]) req.onToolPreview?.({ op: "delta", action: { ...action, text: part } });
+            return { interactionId: "type", calls: [{ id: "type", name: "type", args: {
+              text, press_enter: false, clear_before_typing: false, intent: "输入", safety_decision: { decision: "allow" },
+            } }] };
+          }
+          await new Promise<void>(resolve => req.abortSignal!.addEventListener("abort", () => resolve(), { once: true }));
+          return { interactionId: "interrupted", calls: [] };
+        }]);
+        await connect(cua, false);
+        startTask("输入草稿，然后整理文件");
+        await observe('TREE:\nAXTextField "正文" [focused]', "field");
+        await waitForCondition(() => cua.requests.length === 1);
+        if (mode !== "before") {
+          const begin = await client.waitFor("command.dispatch");
+          expect(begin.op).toBe("begin");
+          const initial = store.readCheckpoint(1)!;
+          expect(initial.pending?.effect).toBe("write");
+          if (mode === "ready") {
+            const delta = await client.waitFor("command.dispatch", c => c.op === "delta");
+            const ready = await client.waitFor("command.dispatch", c => c.op === "ready");
+            expect([delta.commandId, ready.commandId]).toEqual([begin.commandId, begin.commandId]);
+            expect(store.readCheckpoint(1)).toEqual(initial);
+          }
+        }
+        client.send({ type: "task.control", action: "pause", runId: 1 });
+        if (mode !== "before") {
+          const cancel = await client.waitFor("command.dispatch", c => c.op === "cancelled");
+          client.send({ type: "command.result", commandId: cancel.commandId, status: "cancelled_by_user", partialTypedText: text });
+        }
+        await client.waitFor("session.status", m => m.task?.phase === "paused");
+        expect(store.readCheckpoint(1)?.pending?.effect).toBe(mode === "before" ? undefined : "write");
+        expect(JSON.stringify([store.readCheckpoint(1), operations])).not.toContain(text);
+      });
+
+      it("keeps the last committed pending effect when persisting the readback fails", async () => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        startTask("勾选前两项");
+        await observe(rows(0, 100), "lineage");
+        const first = await client.waitFor("command.dispatch");
+        const db = new DatabaseSync(dbPath);
+        db.exec("CREATE TRIGGER reject_verified BEFORE INSERT ON task_progress WHEN json_extract(NEW.payload, '$.pending') IS NULL " +
+          "BEGIN SELECT RAISE(ABORT, 'private-io-error'); END");
+        db.close();
+        await acknowledge(first.commandId);
+        await observe(rows(1, 100), "lineage", 2);
+        const paused = await client.waitFor("session.status", m => !!m.receipt);
+        expect(paused.task).toMatchObject({ phase: "paused", verified: 0 });
+        expect(store.getTask(1)?.status).toBe("paused");
+        expect(store.readCheckpoint(1)).toMatchObject({ verified: [], pending: { effect: "select", object: "item:1" } });
+        expect(operations.filter(e => "stage" in e && e.stage === "command.dispatch" && "action" in e && e.action === "click")).toHaveLength(1);
+      });
+
+      it("does not archive a one-click command or an ordinary question", async () => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        startTask("点击第一项");
+        await observe(rows(0, 100), "current");
+        const first = await client.waitFor("command.dispatch");
+        await acknowledge(first.commandId);
+        await client.waitFor("session.status", m => !!m.receipt);
+        client.send({ type: "input.text", text: "这是什么？" });
+        await waitForCondition(() => live.textInputs.length === 1);
+        expect(store.listTasks()).toEqual([]);
+        expect(store.listHistoryEntries()).toEqual([]);
+      });
+
+      it.each(["order", "wrong result", "wrong click", "moved"])("ties each checked item to the latest checklist (%s)", async mode => {
+        const cua = new ScriptedCuaAdapter([click(200), click(mode === "wrong click" ? 400 : 300, mode === "moved" ? 500 : 100)]);
+        await connect(cua, false);
+        startTask("勾选前两项");
+        await observe(rows(0, 100), "list");
+        const first = await client.waitFor("command.dispatch");
+        await acknowledge(first.commandId);
+        const after = mode === "order" ? rows(1, 100).replace("three", "other") :
+          mode === "wrong result" ? rows(0, 100).replace('"three" value="0"', '"three" value="1"') :
+          rows(1, mode === "moved" ? 500 : 100);
+        await observe(after, "list", 2);
+        if (mode === "moved") {
+          const second = await client.waitFor("command.dispatch");
+          expect(second.action).toMatchObject({ kind: "click", point: { x: 500, y: 300 } });
+          client.send({ type: "command.result", status: "ok", commandId: second.commandId, actionCompletedAtNtpMs: 1400 });
+          client.send({ ...frame, frameId: 3, captureNtpMs: 1500 });
+          await observe(rows(2, 500), "list", 3);
+        }
+        const status = await client.waitFor("session.status", m => !!m.receipt);
+        const saved = store.readCheckpoint(1)!;
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+        if (mode === "moved") {
+          expect(saved.verified).toEqual(["item:1", "item:2"]);
+          expect(status.task?.phase).toBe("done");
+        } else {
+          expect(status.task?.phase).toBe("paused");
+          if (mode === "wrong click") expect(saved.verified).toEqual(["item:1"]);
+          else expect(saved.pending).toMatchObject({ effect: "select", object: "item:1" });
+        }
+      });
+
+      it.each(["create", "save"])("attaches %s to the task activated by this same input before dispatch", async effect => {
+        const creating = effect === "create";
+        const goal = creating ? "新建文件，然后输入内容" : "保存文档，然后关闭窗口";
+        const call = creating ? { id: "create", name: "click", args: { x: 100, y: 200, intent: "点击新建文件" } }
+          : { id: "save", name: "hotkey", args: { keys: ["Command", "S"] } };
+        await connect(new ScriptedCuaAdapter([() => ({ interactionId: "first", calls: [call] })]), false);
+        live.callbacks!.onTranscript!({ role: "user", text: goal, final: true });
+        live.callbacks!.onToolCall!([
+          { id: "activate", name: "manage_task", args: { action: "activate", title: "桌面任务" } },
+          { id: "run", name: "run_desktop_automation", args: { goal } },
+        ]);
+        await observe('TREE:\nAXButton "新建文件" @(100,200)', "front");
+        const action = await client.waitFor("command.dispatch");
+        expect(action.action.kind).toBe(creating ? "click" : "hotkey");
+        expect(store.listTasks()).toHaveLength(1);
+        expect(store.listHistoryEntries()).toHaveLength(1);
+        expect(store.readCheckpoint(1)?.pending?.effect).toBe(effect);
+      });
+
+      it("settles Live, the task view and history together when a finish transaction fails", async () => {
+        await connect(new ScriptedCuaAdapter([click(300)]), false);
+        const db = new DatabaseSync(dbPath);
+        db.exec("CREATE TRIGGER reject_finish BEFORE UPDATE ON tasks WHEN NEW.status='finished' " +
+          "BEGIN SELECT RAISE(ABORT, 'private-io-error'); END");
+        db.close();
+        startTask("勾选前两项");
+        await observe(rows(1, 100), "list");
+        const last = await client.waitFor("command.dispatch");
+        await acknowledge(last.commandId);
+        await observe(rows(2, 100), "list", 2);
+        const receipt = await client.waitFor("session.status", m => !!m.receipt);
+        expect(receipt.task).toMatchObject({ phase: "paused", reason: "offline" });
+        await waitForCondition(() => live.toolResponses.length > 0);
+        expect(live.toolResponses[0]![0]!.response.status).not.toBe("ok");
+        expect(operations).not.toContainEqual(expect.objectContaining({ stage: "terminal", status: "success" }));
+        expect(store.getTask(1)?.status).toBe("paused");
+        expect(store.listHistoryEntries().map(entry => entry.action)).toEqual(["activate", "pause"]);
+        expect(store.readCheckpoint(1)?.verified).toEqual(["item:1", "item:2"]);
+      });
+
+      it("allows an explicit retry when a rejected checkpoint prevented the submit from leaving the gateway", async () => {
+        const send = () => ({ interactionId: "message", calls: [
+          { id: "send", name: "type", args: { press_enter: true, intent: "发送消息", text: "你好" } },
+        ] });
+        await connect(new ScriptedCuaAdapter([send, send]), false);
+        const db = new DatabaseSync(dbPath);
+        db.exec("CREATE TRIGGER reject_send BEFORE INSERT ON task_progress WHEN json_extract(NEW.payload, '$.pending') IS NOT NULL " +
+          "BEGIN SELECT RAISE(ABORT, 'private-io-error'); END");
+        const tree = 'TREE:\nAXWindow "会话"\n  AXButton "发送"';
+        startTask("发送消息，然后核对结果");
+        await observe(tree, "room");
+        const paused = await client.waitFor("session.status", m => m.task?.phase === "paused");
+        db.exec("DROP TRIGGER reject_send");
+        db.close();
+        expect(store.readCheckpoint(1)?.pending).toBeUndefined();
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+        client.send({ type: "task.control", action: "resume", runId: paused.task!.runId });
+        await observe(tree, "room");
+        const sent = await client.waitFor("command.dispatch");
+        expect(sent.action).toMatchObject({ kind: "type", text: "你好" });
+        expect(store.readCheckpoint(1)?.pending?.effect).toBe("submit");
+      });
+
+      it("keeps the normal correction path after a missed first click on an unchanged list", async () => {
+        const cua = new ScriptedCuaAdapter([click(200), click(200, 500)]);
+        await connect(cua, false);
+        startTask("勾选前两项");
+        await observe(rows(0, 100), "current");
+        const first = await client.waitFor("command.dispatch");
+        await acknowledge(first.commandId);
+        await observe(rows(0, 500), "current", 2);
+        const corrected = await client.waitFor("command.dispatch");
+        expect(corrected.action).toMatchObject({ kind: "click", point: { x: 500, y: 200 } });
+        expect(store.readCheckpoint(1)).toMatchObject({ verified: [], pending: { effect: "select", object: "item:1" } });
+      });
+
+      it("keeps an amended scope through a second pause and does not reapply the original first rows", async () => {
+        const empty = () => ({ interactionId: "ask", calls: [], outputText: "请明确选项" });
+        const cua = new ScriptedCuaAdapter([empty, empty, click(200)]);
+        await connect(cua, false);
+        startTask("勾选前两项");
+        for (let runId = 1; runId <= 3; runId++) {
+          await observe(rows(0, 100), "current");
+          const paused = await client.waitFor("session.status", m => m.task?.phase === "paused");
+          expect(paused.task?.runId).toBe(runId);
+          if (runId === 1) client.send({ type: "input.text", text: "只选最后两项" });
+          if (runId === 2) expect(store.readCheckpoint(1)?.goal.scope).toBe("reselect");
+          if (runId < 3) client.send({ type: "task.control", action: "resume", runId });
+        }
+        expect(cua.requests.at(-1)?.promptMetadata).toContain("Updated scope: 只选最后两项");
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+        expect(store.readCheckpoint(1)?.goal.scope).toBe("reselect");
+      });
+
+      it("does not send or log a write when its checkpoint cannot commit", async () => {
+        await connect(new ScriptedCuaAdapter([click(200)]), false);
+        const db = new DatabaseSync(dbPath);
+        db.exec("CREATE TRIGGER reject_pending BEFORE INSERT ON task_progress WHEN json_extract(NEW.payload, '$.pending') IS NOT NULL " +
+          "BEGIN SELECT RAISE(ABORT, 'private-io-error'); END");
+        db.close();
+        startTask("勾选前两项");
+        await observe(rows(0, 100), "old-lineage");
+        const result = await client.waitFor("session.status", m => !!m.receipt);
+        expect(result.task?.phase).toBe("paused");
+        expect(JSON.stringify([operations, result])).not.toMatch(/private-/);
+        expect(operations).not.toContainEqual(expect.objectContaining({ stage: "command.dispatch", action: "click" }));
+        expect(client.drainReceived().filter(m => m.type === "command.dispatch")).toHaveLength(0);
+        expect(store.listTasks().map(t => t.status)).toEqual(["paused"]);
+        expect(store.readCheckpoint(1)?.pending).toBeUndefined();
+      });
+    });
 
     it("requires an ephemeral loopback listener, a 32-byte credential and explicit model factories", () => {
       for (const override of [

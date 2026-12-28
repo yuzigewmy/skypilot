@@ -368,6 +368,7 @@ export const SessionStartEnvelopeSchema = z.object({
   display: DisplayGeometrySchema,
   customInstructions: z.string().optional(),
   voiceName: z.string().optional(),
+  singleWindow: z.boolean().optional(),
 });
 export type SessionStartEnvelope = z.infer<typeof SessionStartEnvelopeSchema>;
 

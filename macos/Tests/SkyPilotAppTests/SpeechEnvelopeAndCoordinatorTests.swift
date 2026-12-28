@@ -1173,12 +1173,13 @@ struct SessionCoordinatorClosedLoopTests {
 
         let initialSent = await h.transport.waitForSentCount(1)
         #expect(initialSent.count == 1)
-        guard case let .sessionStart(sessionId, display, _, _) = initialSent[0] else {
+        guard case let .sessionStart(sessionId, display, _, _, singleWindow) = initialSent[0] else {
             Issue.record("Expected session.start as first client envelope")
             return
         }
         #expect(!sessionId.isEmpty)
         #expect(display == Self.sampleDisplay)
+        #expect(singleWindow == false)
 
         // Emit a captured screen frame -> forwarded as media.frame.
         let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xD9])
@@ -3303,7 +3304,7 @@ struct SessionCoordinatorClosedLoopTests {
         // 3. Connect session and verify capturer receives systemAudioEnabled == true
         try await coordinator.startSession()
         let startEnvelopes = await transport.waitForSentCount(1)
-        guard case let .sessionStart(sessionId, _, _, _) = startEnvelopes[0] else {
+        guard case let .sessionStart(sessionId, _, _, _, _) = startEnvelopes[0] else {
             Issue.record("Expected session.start")
             return
         }
@@ -3483,7 +3484,7 @@ struct SessionCoordinatorClosedLoopTests {
 
         try await coordinator.startSession()
         let initialSent = await transport.waitForSentCount(1)
-        guard case let .sessionStart(sessionId, _, _, _) = initialSent[0] else {
+        guard case let .sessionStart(sessionId, _, _, _, _) = initialSent[0] else {
             Issue.record("Expected session.start")
             return
         }

@@ -1004,7 +1004,8 @@ public final class SessionCoordinator: ObservableObject {
                     sessionId: sessionId,
                     display: currentDisplayGeometry,
                     customInstructions: customInstructions,
-                    voiceName: voiceName
+                    voiceName: voiceName,
+                    singleWindow: captureScope.target != nil
                 )
             )
             guard revision == scopeRevision else { throw CancellationError() }

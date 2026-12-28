@@ -24,7 +24,8 @@ import {
 import { createDocumentWork, reviseDocumentWork } from "./document-work.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
-import { executionStepLimit, planRequest, requestedItems, requiresGoalVerification, type RequestPlan } from "./goal-progress.js";
+import { executionStepLimit, planRequest, taskWaitMs, requiresGoalVerification, type RequestPlan } from "./goal-progress.js";
+import { checkpointEffect, checkpointTitle, progressCounts, projectCheckpoint, type Checkpoint } from "./task-checkpoint.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, operationOutcome, type CommandTiming, type RouteKind } from "./execution-timing.js";
 import {
@@ -85,6 +86,7 @@ import {
 } from "./protocol.js";
 import {
   TaskCheckpointStore,
+  type ManageTaskAction,
   executeManageTaskToolCall,
   executeVfsMemoryToolCall,
 } from "./task-store.js";
@@ -459,6 +461,10 @@ type LiveTurn = {
   controller?: AbortController;
   openedApp?: string;
   progress?: DesktopTaskProgress;
+  checkpoint?: Checkpoint;
+  checkpointStatus?: "active" | "paused" | "ended";
+  checkpointFailed?: boolean;
+  restarting?: boolean;
   earlyReceipt?: TaskReceipt;
   finishOpen?: (receipt?: TaskReceipt) => void;
   toolQuestionId?: string;
@@ -477,18 +483,15 @@ function taskActivity(goal: string): TaskView["activity"] {
 
 function taskSnapshot(turn: LiveTurn, runId: number, phase: TaskView["phase"], reason?: TaskView["reason"]): TaskView {
   const progress = turn.progress;
-  const work = progress?.work;
-  const items = progress?.verifiedItems;
-  const verified = work ? work.verified.length : progress?.scope?.keys?.filter(key => items?.has(key)).length ?? items?.size;
-  const total = work ? work.scope.selectedIds
-    ? new Set([...work.scope.selectedIds, ...work.verified.map(v => v.item)]).size
-    : work.scope.endEvidence ? work.scope.items.length : undefined
-    : progress?.scope?.total ?? requestedItems(turn.goal.replace(quotedText, ""));
+  const taskId = turn.checkpoint?.taskId;
+  const saved = turn.restarting || turn.checkpointFailed ? turn.checkpoint : undefined;
+  const { verified, total } = saved ? { verified: saved.verified.length, total: saved.goal.total }
+    : progressCounts(progress ?? { goal: turn.goal });
   const previous = turn.view?.runId === runId ? turn.view : undefined;
-  const activity = work ? "edit" : previous?.activity ?? taskActivity(turn.goal);
-  if (previous?.phase === phase && previous.reason === reason && previous.activity === activity &&
+  const activity = progress?.work ? "edit" : saved?.activity ?? previous?.activity ?? taskActivity(turn.goal);
+  if (previous?.phase === phase && previous.taskId === taskId && previous.reason === reason && previous.activity === activity &&
       previous.verified === verified && previous.total === total) return previous;
-  return turn.view = { runId, revision: (previous?.revision ?? 0) + 1, phase, activity, verified, total, reason };
+  return turn.view = { runId, taskId, revision: (previous?.revision ?? 0) + 1, phase, activity, verified, total, reason };
 }
 
 const ambiguousStepLimit = /(?:(?:最多|至多|不超过)\s*(?:执行|操作|进行)?\s*[\d一二两三四五六七八九十]+|\b(?:at most|no more than|up to)\s+\d+)\s*[。.!！]?$/iu;
@@ -573,7 +576,8 @@ class GatewaySessionConnection {
   private inputTurn = 0;
   private inputId?: string;
   private runSequence = 0;
-  private readonly executionContext = new AsyncLocalStorage<{ requestId: number; runId: number; round: number }>();
+  private singleWindow?: boolean;
+  private readonly executionContext = new AsyncLocalStorage<{ requestId: number; runId: number; round: number; taskId?: number }>();
   private speechPending = false;
   private inputPlan?: RequestPlan;
   private pendingAnswer?: { text: string; late?: boolean };
@@ -581,6 +585,7 @@ class GatewaySessionConnection {
   private automationTurn = 0;
   private inspectedTurn?: number;
   private readonly completedAuxiliary = new Set<string>();
+  private inputTaskId?: number;
   private speechInvalidated = false;
   private interruptedTurn?: Pick<LiveTurn, "key" | "goal" | "toolFirst">;
   private liveInputHeld = false;
@@ -754,6 +759,7 @@ class GatewaySessionConnection {
       return;
     }
     this.closed = true;
+    if (this.liveTurn) this.checkpointTurn(this.liveTurn, "pause");
     for (const check of this.liveFrameChecks) check();
     this.firstFrameWait?.abort();
     this.liveTurn?.controller?.abort();
@@ -803,6 +809,7 @@ class GatewaySessionConnection {
     this.inputTurn++;
     this.inputId = inputId;
     this.completedAuxiliary.clear();
+    this.inputTaskId = undefined;
     if (!this.pendingAnswer?.late || source === "text") this.pendingAnswer = undefined;
     this.inputPlan = undefined;
     this.speechPending = source === "speech";
@@ -882,8 +889,63 @@ class GatewaySessionConnection {
     return url?.[1] ?? goal.toLowerCase();
   }
 
+  private checkpointTurn(turn: LiveTurn, change: ManageTaskAction | "verified" | "waiting" | DesktopAction, intent?: string): boolean {
+    const task = turn.progress;
+    if (!this.managed || !task || turn.checkpointStatus === "ended") return true;
+    const saved = turn.checkpoint;
+    const effect = typeof change === "object" ? checkpointEffect(task, change, intent) : undefined;
+    if (typeof change === "object" && !effect) return true;
+    if (!saved && !(change === "activate" && (task.work || requiresGoalVerification(task.goal, task.openedUrl || task.openedApp)) ||
+        change === "waiting" || effect && (task.work || task.pendingEffect?.submission || requiresGoalVerification(task.goal)))) return true;
+    if (turn.checkpointStatus === "paused" && change === "pause") return true;
+
+    const value = (turn.restarting || turn.checkpointFailed) && saved && change !== "verified" ? { ...saved }
+      : projectCheckpoint(task, task.work ? "edit" : taskActivity(task.goal));
+    if (saved && !task.work && !task.verifiedItems) {
+      value.verified = saved.verified;
+      if (change === "verified" && saved.pending) value.verified = [...value.verified, "effect:" + (value.verified.length + 1)];
+    }
+    if (change !== "verified") value.pending = effect ?? saved?.pending;
+    if (change === "waiting") value.wait = { object: value.next ?? "target", condition: "external", timeoutMs: taskWaitMs(task.goal) };
+    else if (turn.waitState === "waiting") value.wait = saved?.wait;
+    try {
+      if (!saved) {
+        turn.checkpoint = this.taskStore.startTask(value, turn.inputTurn === this.inputTurn ? this.inputTaskId : undefined);
+        turn.checkpointStatus = "active";
+      } else {
+        const next = { ...value, taskId: saved.taskId, revision: saved.revision + 1 };
+        if (change === "pause" || change === "dismiss" || change === "finish" || change === "activate") {
+          this.taskStore.transitionTask({ action: change, taskId: saved.taskId }, next);
+          turn.checkpointStatus = change === "pause" ? "paused" : change === "activate" ? "active" : "ended";
+        } else this.taskStore.saveCheckpoint(next);
+        turn.checkpoint = next;
+      }
+      if (change === "verified") turn.restarting = false;
+      return true;
+    } catch {
+      turn.checkpointFailed = true;
+      this.onOperation?.({ stage: "checkpoint", turn: turn.inputTurn, runId: turn.runId, taskId: saved?.taskId, status: "error" });
+      return false;
+    }
+  }
+
+  private showPausedCheckpoint(value: Checkpoint): void {
+    const goal = value.goal.operation === "select_first" ? "勾选前" + value.goal.total + "项" : checkpointTitle(value);
+    const { rounds, activeMs, limit } = value.budget;
+    const runId = ++this.runSequence;
+    const turn: LiveTurn = this.liveTurn = {
+      goal, key: this.turnKey(goal), inputTurn: this.inputTurn, toolFirst: false, runId,
+      checkpoint: value, checkpointStatus: "paused", restarting: true,
+      progress: { goal, rounds, activeMs, stepLimit: limit, paused: "takeover" },
+      result: Promise.resolve({ status: "ok" }),
+    };
+    this.sendEnvelope({ type: "session.status", interactionStatus: this.lastLiveStatus,
+      task: taskSnapshot(turn, runId, "paused", value.pending ? "uncertain" : "offline") });
+  }
+
   private clearTurn(stopped = false, continuing?: LiveTurn): void {
     const turn = this.liveTurn;
+    if (turn) this.checkpointTurn(turn, stopped ? "dismiss" : "pause");
     if (stopped && (this.activeAutomationToken || this.liveTurn?.controller || this.liveTurn?.progress?.paused ||
         this.earlyClauseTurn || this.liveInputHeld)) {
       this.finishAutomation({ kind: "info", text: "已停止" },
@@ -1134,7 +1196,7 @@ class GatewaySessionConnection {
     this.pushTrace({ kind: "automation.start", callId, source: params.afterFrameId === undefined ? "live" : "field_check" });
     const turn = this.liveTurn ?? this.newTurn(params.goal, this.turnKey(params.goal));
     turn.waitState = undefined;
-    const run = { requestId: inputTurn, runId: ++this.runSequence, round: 0 };
+    const run = { requestId: inputTurn, runId: ++this.runSequence, round: 0, taskId: turn.checkpoint?.taskId };
     turn.runId = run.runId;
     if (source !== "live") turn.recoveredInput = inputTurn;
     let receipt: TaskReceipt | undefined;
@@ -1143,14 +1205,31 @@ class GatewaySessionConnection {
       progress.stepLimit = this.inputPlan?.intent === "act" ? this.inputPlan.stepLimit : executionStepLimit(turn.goal);
       if (progress.stepLimit !== undefined) turn.joinedInput = inputTurn;
     }
-    if (source === "action_check" && !progress.work) route = documentRoute(params.goal);
+    if (source === "action_check" && !progress.work && !turn.restarting) route = documentRoute(params.goal);
     if (route) {
       progress.work = createDocumentWork(route.delivery);
       if (turn.toolFirst) progress.work.awaitingInput = true;
       progress.goal = params.goal;
       turn.joinedInput = inputTurn;
     }
+    if (progress.paused && !progress.steering && turn.checkpoint?.goal.operation === "select_first" &&
+        turn.checkpoint.goal.scope !== "reselect") turn.restarting = true;
+    turn.checkpointFailed = false;
+    const started = this.checkpointTurn(turn, "activate");
+    run.taskId = turn.checkpoint?.taskId;
     const finish = this.beginAutomation(turn.goal, run.runId);
+    const storageFailure = (prior?: CuaRunOutcome): CuaRunOutcome => {
+      const summary = "无法保存进度，已暂停";
+      progress.paused = turn.checkpoint?.pending?.effect === "submit" ? "uncertain" : "takeover";
+      return { status: "error", summary, receipt: { kind: "paused", text: summary },
+        stepsExecuted: prior?.stepsExecuted ?? 0, skippedStaleCount: prior?.skippedStaleCount ?? 0 };
+    };
+    if (!started) {
+      const result = storageFailure();
+      turn.result = Promise.resolve(result);
+      finish(result.receipt, "paused", "offline");
+      return result;
+    }
     let phase: TaskView["phase"] = "failed";
     let reason: TaskView["reason"];
     if (source !== "live" && !turn.result) this.onOperation?.({ stage: "route", turn: inputTurn, ...run, reason: "fallback_started" });
@@ -1167,6 +1246,11 @@ class GatewaySessionConnection {
     };
     if (this.supervisor.supportsTaskWait) armWait();
     const execute = (maxSteps = params.maxSteps) => this.executionContext.run(run, () => this.ensureCuaRunner().runner.run({
+      checkpoint: turn.checkpoint, restarting: turn.restarting, singleWindow: this.singleWindow,
+      onVerified: () => {
+        if (this.closed || this.liveTurn !== turn || turn.runId !== run.runId) return;
+        if (!this.checkpointTurn(turn, "verified")) this.cuaRunner?.abortActive("tool_cancelled");
+      },
       onTaskWait: phase => {
         if (turn.waitState === "disconnected") {
           this.activeToolCalls.delete(callId);
@@ -1176,6 +1260,7 @@ class GatewaySessionConnection {
             [...this.activeToolCalls.values()].some(entry => entry.desktopTask === turn && !entry.cancelledByServer))) return false;
         if (phase === "waiting") {
           turn.waitState = "waiting";
+          if (!this.checkpointTurn(turn, "waiting")) return false;
           this.taskProgress(turn, run.runId, "waiting", "external");
           this.onOperation?.({ stage: "effect", turn: inputTurn, ...run, reason: "waiting" });
           if (this.inputTurn === inputTurn) turn.joinedInput = inputTurn;
@@ -1199,6 +1284,7 @@ class GatewaySessionConnection {
       referenceIsCurrent: () => this.currentReference() === reference,
     }, timing));
     const taskPromise = execute().then(async (outcome): Promise<CuaRunOutcome> => {
+      if (turn.checkpointFailed) return storageFailure(outcome);
       if (turn.pausing && this.liveTurn === turn) {
         reason = "user";
         const summary = progress.paused === "uncertain" ? unverifiedAction : "已暂停";
@@ -1219,6 +1305,28 @@ class GatewaySessionConnection {
       if (progress.paused !== "takeover") return outcome;
       const receipt = outcome.receipt ?? { kind: "paused", text: "已暂停" };
       return { ...outcome, status: "ok", receipt, summary: receipt.text };
+    }).then(outcome => {
+      if (this.closed || this.liveTurn !== turn || turn.runId !== run.runId) return outcome;
+      if (!params.signal?.aborted) {
+        receipt = desktopReceipt(outcome, progress);
+        phase = progress.paused || receipt?.kind === "paused" ? "paused" :
+          outcome.status === "cancelled_by_user" ? "stopped" :
+          outcome.status === "ok" && receipt?.kind !== "error" &&
+            (progress.completed || outcome.evidence || receipt?.kind === "success") ? "done" : "failed";
+        if (progress.paused === "uncertain") reason = "uncertain";
+        else if (progress.paused === "waiting") reason = "external";
+        else reason ??= progress.paused;
+      }
+      const finished = phase === "done" && !turn.checkpoint?.pending;
+      if (!this.checkpointTurn(turn, finished ? "finish" : "pause")) {
+        if (finished) this.checkpointTurn(turn, "pause");
+        outcome = storageFailure(outcome);
+        receipt = outcome.receipt;
+        phase = "paused";
+      }
+      if (turn.checkpointFailed) reason = "offline";
+      else if (turn.restarting) reason = turn.checkpoint?.pending ? "uncertain" : "missing_target";
+      return outcome;
     });
     turn.result = this.activeAutomationPromise = taskPromise;
     turn.resumeDependent?.(true);
@@ -1239,14 +1347,6 @@ class GatewaySessionConnection {
         this.onOperation({ stage: "terminal", turn: inputTurn, ...run, ...terminal });
       }
       if (this.liveTurn === turn && !params.signal?.aborted) {
-        receipt = desktopReceipt(outcome, progress);
-        phase = progress.paused || receipt?.kind === "paused" ? "paused" :
-          outcome.status === "cancelled_by_user" ? "stopped" :
-          outcome.status === "ok" && receipt?.kind !== "error" &&
-            (progress.completed || outcome.evidence || receipt?.kind === "success") ? "done" : "failed";
-        if (progress.paused === "uncertain") reason = "uncertain";
-        else if (progress.paused === "waiting") reason = "external";
-        else reason ??= progress.paused;
         if (this.managed && !receipt && !progress.lastCommand && outcome.status === "ok" && outcome.summary) {
           this.sendEnvelope({ type: "voice.transcript", role: "assistant", final: true, text: outcome.summary });
         }
@@ -2448,6 +2548,7 @@ class GatewaySessionConnection {
       }
 
       this.started = true;
+      this.singleWindow = msg.singleWindow;
       this.onOperation?.({ stage: "session", turn: this.inputTurn });
       this.sendEnvelope({
         type: "session.ready",
@@ -2456,6 +2557,10 @@ class GatewaySessionConnection {
         modelCua: cuaAdapter.modelName,
         features: ["task-control"],
       });
+      if (this.managed) {
+        const paused = this.taskStore.pausedCheckpoints();
+        if (paused.length === 1) this.showPausedCheckpoint(paused[0]!);
+      }
     } catch (error) {
       this.reportUpstreamError("LIVE_CONNECT_FAILED", error);
       try {
@@ -2658,8 +2763,10 @@ class GatewaySessionConnection {
               ? executeVfsMemoryToolCall(this.taskStore, call.args)
               : executeManageTaskToolCall(this.taskStore, call.args);
           if (response.status === "ok") {
-            if (call.name === "manage_task") this.completedAuxiliary.add(String(call.args.action));
-            else if (["write", "append", "patch"].includes(String(call.args.action)) &&
+            if (call.name === "manage_task") {
+              this.completedAuxiliary.add(String(call.args.action));
+              this.inputTaskId = call.args.action === "activate" ? (response.task as { id: number }).id : undefined;
+            } else if (["write", "append", "patch"].includes(String(call.args.action)) &&
                      /^preferences[./]/.test(String(call.args.path))) this.completedAuxiliary.add("preferences");
             if (this.actionRequest && !this.actionRequest.check && this.auxiliarySatisfied(this.actionRequest.text)) this.trackActionRequest();
           }
@@ -2909,7 +3016,26 @@ class GatewaySessionConnection {
     // Native cancellation also releases held input. Drop only a speculative read's local waiter.
     const discardLocal = params.discardLocal && params.action.kind === "inspect" && params.action.localOnly;
     const turn = this.inputTurn;
-    const run = { ...this.executionContext.getStore() };
+    const owner = this.executionContext.getStore();
+    const task = pending?.progress;
+    const lastEdit = task?.lastEdit;
+    const documentEffect = task?.work?.pending;
+    params.onDispatched?.(commandId);
+    if (owner && pending?.runId === owner.runId && task && isMutatingAction(params.action) && params.action.kind !== "move") {
+      if (!this.checkpointTurn(pending, params.action, params.intent)) {
+        // The command never left this process. Undo only this dispatch's provisional bindings.
+        if (task.pendingEffect?.commandId === commandId) {
+          task.pendingEffect = undefined;
+          task.submitted = false;
+        }
+        if (task.work) task.work.pending = documentEffect;
+        task.lastEdit = lastEdit;
+        this.cuaRunner?.abortActive("tool_cancelled");
+        return { type: "command.result", commandId, status: "error" };
+      }
+      owner.taskId = pending.checkpoint?.taskId;
+    }
+    const run = { ...owner };
     const result = await new Promise<CommandResultEnvelope>((resolve) => {
       const cleanupAbort = (): void => {
         params.signal?.removeEventListener("abort", onAbort);
@@ -2998,7 +3124,6 @@ class GatewaySessionConnection {
       });
 
       params.signal?.addEventListener("abort", onAbort, { once: true });
-      params.onDispatched?.(commandId);
 
       const sent = this.sendEnvelope({
         type: "command.dispatch",
@@ -3158,6 +3283,12 @@ export function createGatewayServer(
       env: managed ? {} : undefined,
       ephemeralPort: opts.port === 0,
     });
+
+  if (managed) {
+    const active = taskStore.getActiveTask();
+    const saved = active && taskStore.readCheckpoint(active.id);
+    if (saved) taskStore.transitionTask({ action: "pause", taskId: saved.taskId }, { ...saved, revision: saved.revision + 1 });
+  }
 
   const usesDefaultLiveAdapter = !managed && opts.liveFactory === undefined;
 

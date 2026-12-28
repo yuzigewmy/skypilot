@@ -1184,7 +1184,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         sessionId: String,
         display: DisplayGeometry,
         customInstructions: String? = nil,
-        voiceName: String? = nil
+        voiceName: String? = nil,
+        singleWindow: Bool? = nil
     )
     case mediaAudio(pcm16Base64: String, sampleRate: Int = 16_000)
     case mediaAudioEnd
@@ -1321,6 +1322,7 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         case display
         case customInstructions
         case voiceName
+        case singleWindow
         case pcm16Base64
         case playbackId
         case sampleRate
@@ -1392,7 +1394,8 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
                 sessionId: sessionId,
                 display: display,
                 customInstructions: try container.decodeIfPresent(String.self, forKey: .customInstructions),
-                voiceName: try container.decodeIfPresent(String.self, forKey: .voiceName)
+                voiceName: try container.decodeIfPresent(String.self, forKey: .voiceName),
+                singleWindow: try container.decodeIfPresent(Bool.self, forKey: .singleWindow)
             )
 
         case .mediaAudio:
@@ -1553,12 +1556,13 @@ public enum ClientEnvelope: Codable, Sendable, Equatable {
         var container = encoder.container(keyedBy: CodingKeys.self)
 
         switch self {
-        case let .sessionStart(sessionId, display, customInstructions, voiceName):
+        case let .sessionStart(sessionId, display, customInstructions, voiceName, singleWindow):
             try container.encode(MessageType.sessionStart, forKey: .type)
             try container.encode(sessionId, forKey: .sessionId)
             try container.encode(display, forKey: .display)
             try container.encodeIfPresent(customInstructions, forKey: .customInstructions)
             try container.encodeIfPresent(voiceName, forKey: .voiceName)
+            try container.encodeIfPresent(singleWindow, forKey: .singleWindow)
 
         case let .mediaAudio(pcm16Base64, sampleRate):
             try container.encode(MessageType.mediaAudio, forKey: .type)

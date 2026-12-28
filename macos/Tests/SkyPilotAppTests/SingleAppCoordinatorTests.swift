@@ -118,11 +118,12 @@ struct SingleAppCoordinatorTests {
         #expect(c.launcherPanel.statusLabel.stringValue.hasPrefix("🔒"))
         #expect(!screen.capturesAudio)
         #expect(!c.screenAudioMixer.isEnabled)
-        guard case let .sessionStart(_, display, _, _) = transport.sentEnvelopes.last else {
+        guard case let .sessionStart(_, display, _, _, singleWindow) = transport.sentEnvelopes.last else {
             Issue.record("Expected a clean session")
             return
         }
         #expect(display == crop)
+        #expect(singleWindow == true)
         lateDesktopFrame(frame(3, .desktop, desktop))
         screen.emit?(frame(5, .desktop, desktop))
         screen.emit?(frame(4, .singleApp(target), desktop))

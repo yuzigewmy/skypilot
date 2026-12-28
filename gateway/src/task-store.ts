@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { checkpointTitle, type Checkpoint, type InitialCheckpoint } from "./task-checkpoint.js";
 
 export const VFS_INVALID_PATH_MESSAGE =
   "Use a VFS path such as notes.md or task1/notes.md.";
@@ -900,6 +901,12 @@ export class TaskCheckpointStore {
         updated_at_ms INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS task_progress (
+        task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        payload TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS routines (
         name TEXT PRIMARY KEY,
         steps TEXT NOT NULL
@@ -1168,6 +1175,48 @@ export class TaskCheckpointStore {
       title,
       summary: null,
       nowMs,
+    });
+  }
+
+  public readCheckpoint(taskId: number): Checkpoint | null {
+    const row = this.db.prepare("SELECT revision, payload FROM task_progress WHERE task_id = ?").get(taskId);
+    return row ? { ...JSON.parse(String(row.payload)), taskId, revision: Number(row.revision) } : null;
+  }
+
+  public pausedCheckpoints(): Checkpoint[] {
+    const rows = this.db.prepare(
+      "SELECT tasks.id FROM tasks JOIN task_progress ON tasks.id = task_id WHERE status='paused' " +
+      "ORDER BY updated_at_ms DESC, tasks.id DESC"
+    ).all();
+    return rows.map(row => this.readCheckpoint(Number(row.id))!);
+  }
+
+  public saveCheckpoint(value: Checkpoint): void {
+    const { taskId, revision, ...payload } = value;
+    const result = this.db.prepare(
+      "INSERT INTO task_progress(task_id, revision, payload) VALUES (?, ?, ?) " +
+      "ON CONFLICT(task_id) DO UPDATE SET revision=excluded.revision, payload=excluded.payload " +
+      "WHERE task_progress.revision = excluded.revision - 1"
+    ).run(taskId, revision, JSON.stringify(payload));
+    if (!result.changes) throw new Error("Task progress revision conflict.");
+  }
+
+  public startTask(value: InitialCheckpoint, activatedId?: number): Checkpoint {
+    return this.runInTransaction(() => {
+      const taskId = activatedId && this.getActiveTask()?.id === activatedId && !this.readCheckpoint(activatedId)
+        ? activatedId : this.manageTask({ action: "activate", title: checkpointTitle(value) }).task.id;
+      const checkpoint = { ...value, taskId };
+      this.saveCheckpoint(checkpoint);
+      return checkpoint;
+    });
+  }
+
+  public transitionTask(change: ManageTaskInput, value: Checkpoint): ManageTaskResult {
+    return this.runInTransaction(() => {
+      if (change.taskId !== value.taskId) throw new Error("Task progress belongs to a different task.");
+      const result = this.manageTask(change);
+      this.saveCheckpoint(value);
+      return result;
     });
   }
 
