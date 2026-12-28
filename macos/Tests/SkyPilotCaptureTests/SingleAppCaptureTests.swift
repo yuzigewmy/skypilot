@@ -39,6 +39,8 @@ struct SingleAppCaptureTests {
         let start = try #require(SingleAppTarget.processStartTime(pid))
         let target = SingleAppTarget(pid: pid, startTime: start, windowID: CGWindowID(ids[1]), bundleIdentifier: nil)
         let capture = ScreenStreamCapturer()
+        let channels = OSAllocatedUnfairLock(initialState: [[Bool]]())
+        capture.setSharingHandler { screen, audio in channels.withLock { $0.append([screen, audio]) } }
         let samples = OSAllocatedUnfairLock(initialState: [CapturedScreenFrame]())
         let lost = OSAllocatedUnfairLock(initialState: false)
         capture.setCaptureScope(.singleApp(target)) { lost.withLock { $0 = true } }
@@ -59,6 +61,8 @@ struct SingleAppCaptureTests {
         try await waitFor { samples.withLock { $0.last?.geometry.widthPoints == 184 } }
         try input.fileHandleForWriting.write(contentsOf: Data([2]))
         try await waitFor { lost.withLock { $0 } }
+        #expect(channels.withLock { $0.first } == [true, false])
+        #expect(channels.withLock { $0.last } == [false, false])
         #expect(await capture.captureNow() == nil)
         await capture.stop()
         let frames = samples.withLock { $0 }

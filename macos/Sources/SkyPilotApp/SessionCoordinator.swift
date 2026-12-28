@@ -69,6 +69,7 @@ public protocol ScreenCapturing: AnyObject, Sendable {
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?)
     func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?)
     func setSystemAudioEnabled(_ enabled: Bool) async
+    func setSharingHandler(_ handler: @escaping @Sendable (Bool, Bool) -> Void)
     func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame?
     func invalidatePendingFrames() -> Int
     func captureNow() async -> CapturedScreenFrame?
@@ -82,6 +83,7 @@ public extension ScreenCapturing {
     func updateModelCursorNormalizedPosition(_ point: NormalizedPoint?) {}
     func setAudioSampleBufferHandler(_ handler: (@Sendable (CMSampleBuffer) -> Void)?) {}
     func setSystemAudioEnabled(_ enabled: Bool) async {}
+    func setSharingHandler(_ handler: @escaping @Sendable (Bool, Bool) -> Void) {}
     func switchActiveDisplay(displayID: UInt32, isPeeking: Bool) async -> CapturedScreenFrame? {
         await captureNow()
     }
@@ -357,6 +359,7 @@ public final class SessionCoordinator: ObservableObject {
 
     private enum CoordinatorEvent: Sendable {
         case capturedFrame(CapturedScreenFrame)
+        case sharing(screen: Bool, systemAudio: Bool)
         case humanInterruption(InterruptionScope, observedAtNtpMs: Int64)
         case textPrompt(String, revision: Int)
         case serverEnvelope(ServerEnvelope)
@@ -868,6 +871,9 @@ public final class SessionCoordinator: ObservableObject {
 
         let (stream, continuation) = AsyncStream<CoordinatorEvent>.makeStream()
         self.eventContinuation = continuation
+        screenCapturer.setSharingHandler { screen, systemAudio in
+            continuation.yield(.sharing(screen: screen, systemAudio: systemAudio))
+        }
         self.isSessionActive = true
 
         self.eventLoopTask = Task { @MainActor [weak self] in
@@ -1060,6 +1066,7 @@ public final class SessionCoordinator: ObservableObject {
         cancelEventLoop: Bool
     ) async {
         isSessionActive = false
+        launcherPanel.updateSharing(screen: false, systemAudio: false)
         canvasWindows.closeAll()
         clearUserReference()
         cancelAllInFlightCommandTasks()
@@ -1190,7 +1197,10 @@ public final class SessionCoordinator: ObservableObject {
 
     public func sendTaskControl(_ control: TaskControl) {
         guard isConnected else { return }
-        if sessionFeatures.contains("task-control") {
+        if sessionFeatures.contains("task-control"), control.runId != nil || control.taskId != nil {
+            if control.action == .pause, control.runId == taskView?.runId {
+                actionExecutor.emergencyReleaseAllHeldInputs()
+            }
             sendOutboundAsync(.taskControl(control))
         } else if control.action == .resume {
             sendOutboundAsync(.inputText(text: "继续"))
@@ -1325,10 +1335,10 @@ public final class SessionCoordinator: ObservableObject {
                     if self.voiceEngine.isEchoSuppressionActive {
                         self.screenAudioMixer.flush()
                         if !self.voiceEngine.isHardwareEchoCancellationActive {
-                            self.launcherPanel.orbView.speechLevel = 0.0
+                            self.launcherPanel.updateMicrophoneLevel(0.0)
                             return
                         }
-                        self.launcherPanel.orbView.speechLevel = level
+                        self.launcherPanel.updateMicrophoneLevel(level)
                         if self.isSessionActive, !pcm16Data.isEmpty {
                             self.sendOutboundAsync(
                                 .mediaAudio(
@@ -1343,12 +1353,7 @@ public final class SessionCoordinator: ObservableObject {
                     let mixedPCM = pcm16Data.isEmpty
                         ? Data()
                         : self.screenAudioMixer.mixMicrophonePCM16(pcm16Data)
-                    var displayLevel = level
-                    if self.isSystemAudioEnabled, !mixedPCM.isEmpty, mixedPCM != pcm16Data {
-                        var mixFFT = SpeechEnvelopeFFT()
-                        displayLevel = max(level, mixFFT.processPCM16(mixedPCM))
-                    }
-                    self.launcherPanel.orbView.speechLevel = displayLevel
+                    self.launcherPanel.updateMicrophoneLevel(level)
                     if self.isSessionActive, !mixedPCM.isEmpty {
                         self.sendOutboundAsync(
                             .mediaAudio(
@@ -1550,6 +1555,13 @@ public final class SessionCoordinator: ObservableObject {
         }
     }
 
+    private func retireStoppedRun() {
+        if let taskView { retiredRunId = taskView.runId }
+        taskView = nil
+        activeTaskDescription = nil
+        interactionStatus = .idle
+    }
+
     public func emergencyStop() {
         startupStop.withLock { $0 += 1 }
         if pendingMicrophoneStart != nil {
@@ -1557,12 +1569,7 @@ public final class SessionCoordinator: ObservableObject {
             launcherPanel.updateMicrophoneState(isActive: false)
         }
         awaitingTaskReceipt = false
-        if let taskView {
-            retiredRunId = taskView.runId
-            self.taskView = nil
-            activeTaskDescription = nil
-            interactionStatus = .idle
-        }
+        retireStoppedRun()
         launcherPanel.clearTaskReceipt()
         lastInterruptionScopeLock.withLock { $0 = .escape }
         actionExecutor.emergencyReleaseAllHeldInputs()
@@ -1715,6 +1722,9 @@ public final class SessionCoordinator: ObservableObject {
         case let .capturedFrame(frame):
             await handleCapturedFrame(frame)
 
+        case let .sharing(screen, systemAudio):
+            launcherPanel.updateSharing(screen: screen, systemAudio: systemAudio)
+
         case let .humanInterruption(scope, observedAtNtpMs):
             await handleHumanInterruption(scope: scope, observedAtNtpMs: observedAtNtpMs)
 
@@ -1863,6 +1873,10 @@ public final class SessionCoordinator: ObservableObject {
         cancelAllInFlightCommandTasks(keepVisibleReceipt: scope == .pointer)
 
         if scope == .escape {
+            if interactionStatus == .inProgress || activeTaskDescription != nil || taskView?.phase == .paused {
+                retireStoppedRun()
+                launcherPanel.showStopped()
+            }
             awaitingTaskReceipt = false
             clearUserReference()
             let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -1992,7 +2006,7 @@ public final class SessionCoordinator: ObservableObject {
             interactionStatus = status
             if !running, let receipt, receipt.kind != .paused { documentWrite = nil }
             activeTaskDescription = activeTask
-            launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt)
+            launcherPanel.updateActivityStatus(status: status, activeTask: activeTask, receipt: receipt, taskView: taskView)
             if !running && activeTask == nil {
                 if awaitingTaskReceipt, let receipt, receipt.text != "已停止" { presentReceipt(receipt) }
                 awaitingTaskReceipt = false
@@ -3549,6 +3563,10 @@ public final class SessionCoordinator: ObservableObject {
         }
         launcherPanel.onToggleMicrophone = { [weak self] in
             self?.toggleMicrophone()
+        }
+        launcherPanel.onTaskControl = { [weak self] in self?.sendTaskControl($0) }
+        launcherPanel.onEndSharing = { [weak self] in
+            Task { await self?.stopSession() }
         }
         launcherPanel.onEmergencyStop = { [weak self] in
             self?.emergencyStop()

@@ -1,5 +1,6 @@
 import AppKit
 import Testing
+import SkyPilotProtocol
 @testable import SkyPilotApp
 
 @Suite("Manual launcher placement", .serialized)
@@ -44,6 +45,52 @@ struct LauncherPlacementTests {
         try send(.leftMouseDown, to: view, at: center(panel), time: 1)
         try send(.leftMouseDragged, to: view, at: target, time: 1.04)
         try send(.leftMouseUp, to: view, at: target, time: 1.15)
+    }
+
+    @Test func progressAndControlsStayReachableAfterOppositeDrops() throws {
+        let panel = makePanel()
+        defer { panel.close() }
+        panel.reduceMotion = { true }
+        panel.recordTranscript(role: .assistant, text: "说明", isFinal: true)
+        panel.updateSharing(screen: true, systemAudio: true)
+        panel.updateMicrophoneState(isActive: true)
+        panel.updateActivityStatus(status: .inProgress, activeTask: "私人正文",
+            taskView: .init(runId: 2, revision: 1, phase: .waiting, activity: .edit, verified: 3, total: 8, reason: .external))
+        var pauses: [TaskControl] = []
+        panel.onTaskControl = { pauses.append($0) }
+        for x in [1158, 40] {
+            panel.setGlassForm(.orb)
+            try drag(panel, to: CGPoint(x: x, y: 99))
+            let home = CGPoint(x: x > 600 ? 1171 : 29, y: 99)
+            #expect(center(panel) == home)
+            for form in [LauncherGlassForm.orb, .collapsed, .expanded] {
+                panel.setGlassForm(form)
+                #expect(center(panel) == home)
+                #expect(Self.main.visibleFrame.contains(panel.frame))
+                let parent = try #require(panel.orbView.superview)
+                for button in [panel.sharingButton, panel.stopButton, panel.microphoneButton, panel.resultButton] where !button.isHidden {
+                    let point = parent.convert(NSPoint(x: button.frame.midX, y: button.frame.midY), to: parent.superview)
+                    #expect(parent.hitTest(point) === button)
+                    #expect(button.accessibilityLabel()?.isEmpty == false)
+                    #expect(!button.frame.contains(NSPoint(x: panel.orbView.frame.midX, y: panel.orbView.frame.midY)))
+                    if !panel.detailLabel.isHidden { #expect(!panel.detailLabel.frame.intersects(button.frame)) }
+                }
+                if form == .orb {
+                    #expect(panel.statusLabel.lineBreakMode == .byTruncatingMiddle)
+                    #expect(panel.orbView.reduceMotion)
+                    continue
+                }
+                #expect(!panel.detailLabel.isHidden && !panel.resultButton.isHidden)
+                #expect(!panel.detailLabel.frame.intersects(panel.promptScrollView.frame))
+                if form == .expanded { #expect(!panel.detailLabel.frame.intersects(panel.replyScrollView.frame)) }
+                panel.makeFirstResponder(panel.promptTextView)
+                #expect(panel.promptTextView.handleCommand(selector: #selector(NSResponder.insertTab(_:))))
+                #expect(panel.firstResponder === panel.resultButton)
+                panel.resultButton.performClick(nil)
+                #expect(panel.promptText.isEmpty)
+            }
+        }
+        #expect(pauses == Array(repeating: .init(action: .pause, runId: 2), count: 4))
     }
 
     @Test func rightEdgeExpandsInward() throws {

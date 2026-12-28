@@ -7,6 +7,150 @@ import SkyPilotProtocol
 @Suite("Launcher presentation", .serialized)
 @MainActor
 struct LauncherPresentationTests {
+    @Test("orbStateTable separates desktop activity, voice, media and receipts", arguments: [179, 180, 2999, 3000])
+    func orbStateTable(_ ms: Int) {
+        var state = LauncherPresentation.State()
+        state.form = .orb
+        state.startedAt = .zero
+        state.waitStartedAt = .zero
+        state.task = "不要显示语音原文"
+        state.taskView = .init(runId: 1, revision: 1, phase: .thinking, activity: .search, reason: .model)
+        func display() -> LauncherPresentation { .resolve(state: state, now: .milliseconds(ms)) }
+        #expect(display().showsStop)
+        #expect(display().showsTitle == (ms >= 180))
+        #expect(display().title == (ms < 3000 ? LauncherPresentation.label("正在分析", "Thinking")
+            : LauncherPresentation.label("仍在等待模型", "Still waiting for the model")))
+        state.taskView = .init(runId: 1, revision: 2, phase: .acting, activity: .organize, verified: 3)
+        #expect(display().title == LauncherPresentation.label("已处理 3 项", "3 processed"))
+        state.taskView = .init(runId: 1, revision: 3, phase: .checking, activity: .organize, verified: 3, total: 8)
+        #expect(display().title == LauncherPresentation.label("整理 3/8", "Organize 3/8"))
+        state.taskView = .init(runId: 1, revision: 4, phase: .waiting, activity: .organize, verified: 3, total: 8, reason: .external)
+        state.receipt = .init(kind: .info, text: "已点击")
+        #expect(display().showsTitle && display().showsStop && display().result == nil)
+        #expect(display().title == LauncherPresentation.label("等待结果 3/8", "Waiting 3/8"))
+        #expect(display().detail?.contains("模型") == false)
+        state.screenSharing = true
+        state.systemAudioSharing = true
+        #expect(display().sharing?.contains(LauncherPresentation.label("正在共享系统声音", "Sharing system audio")) == true)
+        #expect(!display().showsMicrophone)
+        state.notice = .warning
+        state.statusText = "连接失败"
+        #expect(display().title == "连接失败" && display().isWarning)
+        state.notice = .none
+        state.startedAt = nil
+        state.task = nil
+        state.taskView = .init(runId: 1, revision: 5, phase: .done, activity: .organize, verified: 8, total: 8)
+        state.receipt = .init(kind: .success, text: "已整理 8 项")
+        #expect(display().result == state.receipt && display().showsTitle && !display().showsStop)
+        #expect(display().title.contains("8"))
+    }
+
+    @Test("A microphone waveform and a scoped progress title never expose the speech transcript")
+    func progressTitleAndWaveform() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        var time = Duration.zero
+        panel.presentationTime = { time }
+        panel.setGlassForm(.orb)
+        let secret = "私密原话"
+        panel.recordTranscript(role: .user, text: secret, isFinal: true)
+        panel.updateActivityStatus(status: .inProgress, activeTask: secret,
+            taskView: .init(runId: 2, revision: 1, phase: .accepted, activity: .edit))
+        time = .milliseconds(180)
+        panel.updateActivityStatus(status: .inProgress, activeTask: secret,
+            taskView: .init(runId: 2, revision: 2, phase: .acting, activity: .edit))
+        #expect(panel.statusLabel.stringValue == LauncherPresentation.label("正在填写", "Filling in"))
+        for field in [panel.statusLabel, panel.detailLabel] {
+            #expect(![field.stringValue, field.accessibilityLabel(), field.toolTip].compactMap { $0 }.joined().contains(secret))
+        }
+        panel.updateSharing(screen: true, systemAudio: true)
+        panel.orbView.speechLevel = 0.7
+        #expect(panel.microphoneButton.isHidden)
+        panel.updateMicrophoneState(isActive: true)
+        panel.updateMicrophoneLevel(0.7)
+        #expect(!panel.microphoneButton.isHidden && !panel.stopButton.isHidden)
+        #expect(!panel.sharingButton.isHidden && panel.frame.width == 216)
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .info, text: "已填写，尚未提交"),
+            taskView: .init(runId: 2, revision: 3, phase: .done, activity: .edit))
+        #expect(panel.statusLabel.stringValue == "已填写，尚未提交")
+        #expect(panel.transcriptEntries.allSatisfy { !$0.text.contains(secret) })
+    }
+
+    @Test("Paused work survives a refinement and clearing history, then retires on a new task")
+    func pausedProgressOutlivesHistory() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        var controls: [TaskControl] = []
+        panel.onTaskControl = { controls.append($0) }
+        panel.setGlassForm(.orb)
+        panel.recordUserPrompt("整理文件")
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: .init(kind: .paused, text: "已暂停"),
+            taskView: .init(runId: 9, revision: 4, phase: .paused, activity: .organize, verified: 2, total: 8, reason: .user))
+        panel.recordTranscript(role: .user, text: "只做第三项", isFinal: true)
+        #expect(!panel.resultButton.isHidden)
+        panel.clearTranscript()
+        #expect(!panel.resultButton.isHidden && panel.statusLabel.stringValue.contains("2/8"))
+        panel.resultButton.performClick(nil)
+        #expect(controls == [.init(action: .resume, runId: 9)])
+        panel.updateActivityStatus(status: .idle, activeTask: nil,
+            taskView: .init(runId: 9, revision: 5, phase: .stopped, activity: .organize))
+        #expect(panel.resultButton.isHidden)
+        panel.updateActivityStatus(status: .inProgress, activeTask: "打开日历")
+        #expect(panel.statusLabel.isHidden && !panel.stopButton.isHidden)
+    }
+
+    @Test("Single-window idle titles and tooltips never quote prompts or assistant promises")
+    func singleWindowTitlePrivacy() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.updateSingleAppMode(true)
+        panel.recordUserPrompt("私密内容")
+        #expect(!panel.statusLabel.stringValue.contains("私密"))
+        #expect(panel.statusLabel.toolTip?.contains("私密") == false)
+        panel.recordTranscript(role: .assistant, text: "好的，我来处理私密内容", isFinal: true)
+        panel.setGlassForm(.collapsed)
+        #expect(!panel.statusLabel.stringValue.contains("私密"))
+        #expect(panel.statusLabel.toolTip?.contains("私密") == false)
+        #expect(panel.replyTextView.string.contains("好的，我来处理私密内容"))
+    }
+
+    @Test("A partial receipt cannot become a result, and idle never drops an uncertain submission")
+    func scopedReceiptsAndIdle() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.setPromptText("下一条")
+        panel.updateActivityStatus(status: .inProgress, activeTask: "A", receipt: .init(kind: .info, text: "已点击"),
+            taskView: .init(runId: 1, revision: 1, phase: .checking, activity: .edit))
+        panel.updateActivityStatus(status: .idle, activeTask: nil,
+            taskView: .init(runId: 1, revision: 2, phase: .stopped, activity: .edit))
+        #expect(panel.resultButton.isHidden && panel.transcriptEntries.isEmpty)
+        let uncertain = TaskView(runId: 2, revision: 3, phase: .paused, activity: .submit, reason: .uncertain)
+        let receipt = TaskReceipt(kind: .info, text: "请先确认上一步是否已提交")
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: receipt, taskView: uncertain)
+        panel.updateActivityStatus(status: .idle, activeTask: nil, taskView: uncertain)
+        #expect(panel.statusLabel.stringValue == receipt.text)
+        #expect(!panel.resultButton.isHidden)
+        #expect(panel.glassForm == .collapsed && panel.promptText == "下一条")
+        #expect(panel.resultButton.accessibilityLabel() == LauncherPresentation.label("关闭任务结果", "Dismiss task result"))
+    }
+
+    @Test("A failed submission reports the retained draft and offers dismissal only")
+    func submissionFailureIsNotResume() {
+        let panel = LauncherPanel()
+        defer { panel.close() }
+        panel.setGlassForm(.orb)
+        var controls: [TaskControl] = []
+        panel.onTaskControl = { controls.append($0) }
+        let receipt = TaskReceipt(kind: .error, text: "发送失败，草稿已保留")
+        let task = TaskView(runId: 5, revision: 6, phase: .paused, activity: .submit, reason: .uncertain)
+        panel.updateActivityStatus(status: .idle, activeTask: nil, receipt: receipt, taskView: task)
+        #expect(panel.statusLabel.stringValue == receipt.text)
+        #expect(panel.resultButton.accessibilityLabel() == LauncherPresentation.label("关闭任务结果", "Dismiss task result"))
+        panel.resultButton.performClick(nil)
+        panel.updateActivityStatus(status: .idle, activeTask: nil, taskView: task)
+        #expect(controls.isEmpty && panel.resultButton.isHidden)
+    }
+
     @Test("Stop is immediately available, independently of the microphone, before any title")
     func stopIsAvailableBeforeTitle() {
         let panel = LauncherPanel()

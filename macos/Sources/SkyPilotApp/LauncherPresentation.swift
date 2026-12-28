@@ -17,6 +17,11 @@ struct LauncherPresentation {
         var microphone: Microphone = .off
         var startedAt: Duration?
         var task: String?
+        var taskView: TaskView?
+        var waitStartedAt: Duration?
+        var screenSharing = false
+        var systemAudioSharing = false
+        var receivingSpeech = false
         var stage: (commandId: String, title: String)?
         var receipt: TaskReceipt?
         var notice: Notice = .none
@@ -27,6 +32,8 @@ struct LauncherPresentation {
     }
 
     let title: String
+    let detail: String?
+    let sharing: String?
     let showsTitle: Bool
     let showsStop: Bool
     let showsMicrophone: Bool
@@ -42,9 +49,18 @@ struct LauncherPresentation {
 
     static func resolve(state: State, now: Duration) -> Self {
         let inEditor = state.form != .orb
-        let working = state.startedAt != nil
+        let task = state.taskView
+        let active = task?.isActive == true
+        let working = state.startedAt != nil || active
+        let slow = state.waitStartedAt.map { now - $0 >= .seconds(3) } == true
         let notice = state.draftTooLong || state.notice.isWarning
-        let result = (state.confirming || notice || state.task != nil) ? nil : state.receipt
+        let paused = task?.phase == .paused && task?.reason != .uncertain
+        let receipt = state.receipt ?? (paused ? TaskReceipt(kind: .paused, text: label("已暂停", "Paused")) : nil)
+        let result = (state.confirming || notice || active || state.task != nil) ? nil : receipt
+        var detail: String?
+        let sharing = [state.screenSharing ? label("正在共享屏幕", "Sharing screen") : nil,
+                       state.systemAudioSharing ? label("正在共享系统声音", "Sharing system audio") : nil]
+            .compactMap { $0 }.joined(separator: " · ")
         let title: String
         let visible: Bool
         let symbol: String?
@@ -56,8 +72,19 @@ struct LauncherPresentation {
             title = state.draftTooLong ? label("内容过长，请缩短后再发", "Shorten your request to send it") : state.statusText
             visible = true
             symbol = "exclamationmark.triangle.fill"
+        } else if let task, active {
+            let text = progress(task, slow: slow)
+            title = text.title
+            detail = state.receipt?.text ?? text.detail
+            visible = task.phase == .waiting || state.startedAt.map { now - $0 >= titleDelay } == true
+            symbol = nil
         } else if let result {
-            title = result.text
+            if let task, task.phase == .paused, result.kind == .paused {
+                title = label("已暂停", "Paused") + count(task)
+                detail = task.reason == .user ? label("可继续当前任务", "Ready to resume") : result.text
+            } else {
+                title = result.text
+            }
             visible = true
             switch result.kind {
             case .success: symbol = "checkmark.circle.fill"
@@ -69,13 +96,27 @@ struct LauncherPresentation {
             title = state.stage.map { $0.title + "…" } ?? label("正在处理…", "Working…")
             visible = now - startedAt >= titleDelay
             symbol = nil
+        } else if state.notice == .connecting {
+            title = slow ? label("仍在连接", "Still connecting") : state.statusText
+            visible = inEditor || slow
+            symbol = nil
+        } else if state.receivingSpeech && state.microphone == .listening {
+            title = label("听取中", "Listening")
+            visible = true
+            symbol = nil
+        } else if state.systemAudioSharing && inEditor {
+            title = label("正在共享系统声音", "Sharing system audio")
+            visible = true
+            symbol = nil
         } else {
-            title = state.statusText
-            visible = inEditor && (state.singleApp || state.notice == .connecting)
+            title = state.singleApp ? label("限定单个窗口", "Single window") : state.statusText
+            visible = inEditor && state.singleApp
             symbol = nil
         }
         return Self(
             title: (state.singleApp ? "🔒 " : "") + title,
+            detail: detail,
+            sharing: sharing.isEmpty ? nil : sharing,
             showsTitle: visible,
             showsStop: inEditor || working || state.confirming,
             showsMicrophone: inEditor || state.microphone != .off,
@@ -83,6 +124,46 @@ struct LauncherPresentation {
             result: result,
             symbol: symbol
         )
+    }
+
+    private static func count(_ task: TaskView) -> String {
+        guard let n = task.verified else { return "" }
+        if let total = task.total { return " \(n)/\(total)" }
+        return label(" 已处理 \(n) 项", " \(n) processed")
+    }
+
+    private static func progress(_ task: TaskView, slow: Bool) -> (title: String, detail: String) {
+        let countText = count(task)
+        switch task.phase {
+        case .accepted:
+            return (label("已收到", "Received"), label("正在确定操作对象", "Finding the target"))
+        case .waiting:
+            return (label("等待结果", "Waiting") + countText, task.reason == .loading
+                ? label("等待页面加载", "Waiting for the page to load") : label("等待目标变化", "Waiting for a change on screen"))
+        case .thinking where slow:
+            return (label("仍在等待模型", "Still waiting for the model") + countText, label("等待模型响应", "Waiting for a model response"))
+        case .thinking where task.verified == nil:
+            return (label("正在分析", "Thinking"), label("等待模型响应", "Waiting for a model response"))
+        default: break
+        }
+        let name: String
+        let action: String
+        switch task.activity {
+        case .open: (name, action) = (label("打开", "Open"), label("正在打开", "Opening"))
+        case .search: (name, action) = (label("搜索", "Search"), label("正在搜索", "Searching"))
+        case .edit: (name, action) = (label("填写", "Edit"), label("正在填写", "Filling in"))
+        case .organize: (name, action) = (label("整理", "Organize"), label("正在整理", "Organizing"))
+        case .read: (name, action) = (label("读取", "Read"), label("正在读取", "Reading"))
+        case .submit: (name, action) = (label("提交", "Submit"), label("正在提交", "Submitting"))
+        case .other: (name, action) = (label("处理", "Process"), label("正在处理", "Working"))
+        }
+        let checking = label("正在核对结果", "Checking the result")
+        if let n = task.verified {
+            let title = task.total == nil ? label("已处理 \(n) 项", "\(n) processed") : name + countText
+            let next = task.phase == .checking || task.total == n ? checking : label("正在处理第 \(n + 1) 项", "Working on item \(n + 1)")
+            return (title, next)
+        }
+        return task.phase == .checking ? (checking, name) : (action, checking)
     }
 
     private static let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true

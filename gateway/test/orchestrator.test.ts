@@ -2424,6 +2424,9 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
           { task: { runId: 1, revision: 2, phase: "thinking" } },
           { task: { runId: 1, revision: 3, phase: "waiting", reason: "external" } },
         ]);
+        live.callbacks!.onInteractionStatus!("IDLE", false);
+        await flush();
+        expect(statuses()).toMatchObject([{ activeTask: goal, task: initial.at(-1)!.task }]);
         const control = async (action: string, runId: number) => {
           client.ws.send(JSON.stringify({ type: "task.control", action, runId }));
           await flush();
@@ -2806,6 +2809,22 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
     const original = "把会议纪要的第 1、3 项写入新文档，不保存";
     const observeRun = () => vi.spyOn(CuaRunner.prototype, "run").mockResolvedValue({
       status: "ok", stepsExecuted: 0, skippedStaleCount: 0, summary: "",
+    });
+
+    it("keeps a confirmed submission failure visible without offering resume", async () => {
+      const summary = "发送失败，草稿已保留";
+      const goal = "发送消息";
+      vi.spyOn(CuaRunner.prototype, "run").mockImplementationOnce(async params => {
+        params.progress!.paused = "uncertain";
+        return { status: "skipped_stale", reason: "submission_failed", summary, receipt: { kind: "paused", text: summary },
+          stepsExecuted: 1, skippedStaleCount: 0 };
+      });
+      say(goal);
+      run("job", goal);
+      expect(await oneReceipt()).toMatchObject({
+        task: { phase: "paused", reason: "uncertain" },
+        receipt: { kind: "error", text: summary },
+      });
     });
 
     it("statusRoundTrip excludes checked items outside the new selection", async () => {
@@ -7542,6 +7561,8 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       (m) => m.action.kind === "click" && m.op === "ready",
     );
 
+    // The acting update follows the command in its own WebSocket frame.
+    const oldActing = await client.waitFor("session.status", m => m.activeTask === "Old Goal" && m.task?.phase === "acting");
     // Immediately launch a newer run_desktop_automation while run_old is still mid-flight!
     client.drainReceived();
     liveAdapter.callbacks?.onToolCall?.([
@@ -7572,6 +7593,7 @@ describe("Task 2: Gateway Server, Co-Pilot Tools, CUA Frame Fence & Lifecycle", 
       .filter((m): m is Extract<ServerEnvelope, { type: "session.status" }> => m.type === "session.status");
     for (const st of interimStatuses) {
       expect(st.activeTask).toBe("New Goal");
+      expect(st.task!.runId).toBeGreaterThan(oldActing.task!.runId);
     }
 
     client.send({

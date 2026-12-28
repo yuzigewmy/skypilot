@@ -541,7 +541,8 @@ function openReceipt(result: InstantResult): TaskReceipt {
 }
 
 function desktopReceipt(outcome: CuaRunOutcome, progress: DesktopTaskProgress): TaskReceipt | undefined {
-  if (progress.paused === "uncertain") return outcome.reason === "submission_failed" ? outcome.receipt : { kind: "info", text: unverifiedAction };
+  if (progress.paused === "uncertain") return outcome.reason === "submission_failed"
+    ? { kind: "error", text: outcome.summary } : { kind: "info", text: unverifiedAction };
   if (progress.paused) return outcome.receipt ?? { kind: "paused", text: "已暂停" };
   if (outcome.receipt?.kind === "paused") return { kind: "error", text: outcome.receipt.text };
   if (outcome.receipt) return outcome.receipt;
@@ -2374,7 +2375,7 @@ class GatewaySessionConnection {
                   ? "IN_PROGRESS"
                   : interactionStatus,
               ...(this.activeAutomationGoal
-                ? { activeTask: this.activeAutomationGoal }
+                ? { activeTask: this.activeAutomationGoal, task: this.liveTurn?.view }
                 : {}),
             });
           },

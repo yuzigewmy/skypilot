@@ -250,6 +250,18 @@ final class MockDesktopActionExecutor: DesktopActionExecuting, @unchecked Sendab
 final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
     private let lock = NSLock()
     var beforeStart: (@Sendable () async -> Void)?
+    var videoOnly = false
+    private var requestsAudio = false
+    private var sharing: (@Sendable (Bool, Bool) -> Void)?
+    func setSharingHandler(_ handler: @escaping @Sendable (Bool, Bool) -> Void) {
+        lock.withLock { sharing = handler }
+    }
+    func setSystemAudioEnabled(_ enabled: Bool) async {
+        lock.withLock {
+            requestsAudio = enabled
+            if _isStarted { sharing?(true, enabled && !videoOnly) }
+        }
+    }
     private var _isStarted = false
     private var _excludedWindowIDs: Set<CGWindowID> = []
     private var _excludedHistory: [Set<CGWindowID>] = []
@@ -292,6 +304,7 @@ final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
             _excludedWindowIDs = excludedWindowIDs
             _excludedHistory.append(excludedWindowIDs)
             frameHandler = onFrame
+            sharing?(true, requestsAudio && !videoOnly)
         }
     }
 
@@ -312,6 +325,7 @@ final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
         lock.withLock {
             _isStarted = false
             frameHandler = nil
+            sharing?(false, false)
         }
     }
 
@@ -2734,7 +2748,11 @@ struct SessionCoordinatorClosedLoopTests {
         h.transport.simulateServerEnvelope(.voiceTranscript(role: .assistant, text: "   ", final: true))
         try await Task.sleep(for: .milliseconds(25), clock: .continuous)
         #expect(h.coordinator.latestTranscript == "Click the blue Share button")
-        #expect(h.coordinator.launcherPanel.statusLabel.stringValue == "SkyPilot: Click the blue Share button")
+        let launcher = h.coordinator.launcherPanel
+        #expect(launcher.latestAssistantReply == "Click the blue Share button")
+        #expect(launcher.replyTextView.string.contains("Click the blue Share button"))
+        #expect(!launcher.statusLabel.stringValue.contains("Click the blue Share button"))
+        #expect(launcher.statusLabel.toolTip?.contains("Click the blue Share button") != true)
 
         // Item 5: begin -> delta -> cancelled with id == nil uses commandId and removes cancelled annotation.
         h.transport.simulateServerEnvelope(
@@ -3999,6 +4017,140 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(h.coordinator.latestTranscript == "最终答案")
         h.coordinator.submitTextPrompt("键入的文字")
         #expect(panel.transcriptEntries.last?.text == "键入的文字")
+        await h.coordinator.shutdown()
+    }
+
+    @Test("markedTextAndLateReceipt preserves the editor and routes only the scoped button action")
+    @MainActor
+    func markedTextAndLateReceipt() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "one", modelLive: "live", modelCua: "cua", features: ["task-control"]))
+        let panel = h.coordinator.launcherPanel
+        panel.recordTranscript(role: .assistant, text: "先前答复", isFinal: true)
+        panel.toggleReplyDrawer()
+        try await Task.sleep(for: .milliseconds(30))
+        panel.makeFirstResponder(panel.promptTextView)
+        panel.promptTextView.setMarkedText("zheng", selectedRange: NSRange(location: 5, length: 0),
+                                           replacementRange: NSRange(location: NSNotFound, length: 0))
+        let marked = panel.promptTextView.markedRange()
+        let form = panel.glassForm
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(panel.promptTextView.markedRange() == marked && panel.promptTextView.hasMarkedText())
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, activeTask: "语音原文和私密内容",
+            task: .init(runId: 2, revision: 2, phase: .waiting, activity: .organize, verified: 3, total: 8, reason: .external)))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, receipt: .init(kind: .error, text: "旧错误"),
+            task: .init(runId: 1, revision: 5, phase: .failed, activity: .search)))
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(panel.promptTextView.markedRange() == marked && panel.promptTextView.hasMarkedText())
+        panel.submitCurrentPrompt()
+        #expect(panel.promptTextView.markedRange() == marked)
+        #expect(panel.promptText == "zheng" && panel.glassForm == form)
+        #expect(!panel.statusLabel.isHidden)
+        #expect(panel.statusLabel.stringValue.contains("3/8"))
+        #expect(!panel.statusLabel.stringValue.contains("私密"))
+        #expect(!panel.transcriptEntries.contains { $0.text.contains("旧错误") })
+        #expect(panel.resultButton.accessibilityLabel() == LauncherPresentation.label("暂停当前任务", "Pause current task"))
+        panel.resultButton.performClick(nil)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle, receipt: .init(kind: .paused, text: "已暂停"),
+            task: .init(runId: 2, revision: 3, phase: .paused, activity: .organize, verified: 3, total: 8, reason: .user)))
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(panel.resultButton.accessibilityLabel() == LauncherPresentation.label("继续当前任务", "Resume current task"))
+        panel.resultButton.performClick(nil)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(panel.promptTextView.hasMarkedText() && panel.promptTextView.markedRange() == marked)
+        #expect(panel.promptText == "zheng" && panel.glassForm == form)
+        #expect(Array(h.transport.sentEnvelopes.dropFirst()) == [
+            .taskControl(.init(action: .pause, runId: 2)), .taskControl(.init(action: .resume, runId: 2))
+        ])
+        panel.promptTextView.unmarkText()
+        await h.coordinator.stopSession()
+    }
+
+    @Test("Video-only fallback, reconfiguration and stream loss reflect the applied media channels")
+    @MainActor
+    func appliedSharingChannels() async throws {
+        let h = makeHarness()
+        h.capturer.videoOnly = true
+        h.coordinator.setSystemAudioEnabled(true)
+        try await h.coordinator.startSession()
+        let button = h.coordinator.launcherPanel.sharingButton
+        let audio = LauncherPresentation.label("正在共享系统声音", "Sharing system audio")
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(!button.isHidden && button.toolTip?.contains(audio) == false)
+        h.capturer.videoOnly = false
+        h.coordinator.setSystemAudioEnabled(false)
+        h.coordinator.setSystemAudioEnabled(true)
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(!button.isHidden && button.toolTip?.contains(audio) == true)
+        await h.capturer.stop()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(button.isHidden)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("An escape in another app does not turn a completed receipt into a stopped task")
+    @MainActor
+    func escapeAfterDone() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        let panel = h.coordinator.launcherPanel
+        panel.setGlassForm(.orb)
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "one", modelLive: "live", modelCua: "cua"))
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .idle,
+            receipt: .init(kind: .success, text: "已打开"),
+            task: .init(runId: 4, revision: 4, phase: .done, activity: .open)))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(panel.statusLabel.stringValue == "已打开")
+        _ = h.inputMonitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode)
+        _ = await h.transport.waitForSentCount(2)
+        #expect(panel.statusLabel.stringValue == "已打开")
+        #expect(h.coordinator.taskView?.phase == .done)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("stopMediaScope distinguishes emergency stop, double escape and end sharing",
+          arguments: ["task", "escape", "sharing", "legacyTask", "legacyEscape"])
+    @MainActor
+    func stopMediaScope(_ mode: String) async throws {
+        let h = makeHarness()
+        h.coordinator.setSystemAudioEnabled(true)
+        try await h.coordinator.startSession()
+        h.transport.simulateServerEnvelope(.sessionReady(sessionId: "one", modelLive: "live", modelCua: "cua"))
+        try h.coordinator.startMicrophoneCapture()
+        let panel = h.coordinator.launcherPanel
+        panel.setGlassForm(.orb)
+        h.transport.simulateServerEnvelope(.sessionStatus(interactionStatus: .inProgress, activeTask: "私密输入",
+            task: mode.hasPrefix("legacy") ? nil : .init(runId: 1, revision: 1, phase: .acting, activity: .edit)))
+        try await Task.sleep(for: .milliseconds(30))
+        let sharing = panel.orbView.superview!.subviews.compactMap { $0 as? NSButton }.first {
+            $0.accessibilityLabel()?.contains(LauncherPresentation.label("正在共享系统声音", "Sharing system audio")) == true
+        }
+        #expect(sharing?.isHidden == false)
+        if mode == "sharing" {
+            sharing?.performClick(nil)
+        } else if mode == "escape" || mode == "legacyEscape" {
+            for _ in 0..<2 { _ = h.inputMonitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode) }
+        } else {
+            #expect(panel.stopButton.sendAction(panel.stopButton.action, to: panel.stopButton.target))
+            #expect(h.executor.emergencyReleaseCount == 1)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        let before = h.transport.sentEnvelopes.count
+        h.voice.simulateCapturedChunk(Data(repeating: 0x2A, count: 3_200), level: 0.64)
+        h.capturer.emitFrame(.init(frameId: 10, captureNtpMs: 100, displayGeneration: 1, geometry: Self.sampleDisplay,
+                                   widthPx: 10, heightPx: 10, jpegData: Data([1])))
+        try await Task.sleep(for: .milliseconds(660))
+        let media = h.transport.sentEnvelopes.dropFirst(before)
+        let keep = mode != "sharing"
+        #expect(media.filter { if case .mediaAudio = $0 { true } else { false } }.count == (keep ? 1 : 0))
+        #expect(media.compactMap { $0.mediaFrameValue }.count == (keep ? 1 : 0))
+        #expect(h.voice.isCapturing == keep && h.capturer.isStarted == keep && h.transport.isConnected == keep)
+        #expect(sharing?.isHidden == !keep)
+        #expect(panel.isMicrophoneActive == keep)
+        #expect(h.coordinator.taskView == nil)
+        #expect(h.coordinator.activeTaskDescription == nil && h.coordinator.interactionStatus == .idle)
+        #expect(panel.stopButton.isHidden)
         await h.coordinator.shutdown()
     }
 

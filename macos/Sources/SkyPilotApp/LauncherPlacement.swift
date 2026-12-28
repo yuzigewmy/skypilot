@@ -48,7 +48,8 @@ struct LauncherPlacement: Equatable {
         return CGPoint(x: x, y: min(range.maxY, max(range.minY, center.y)))
     }
 
-    static func frame(for form: LauncherGlassForm, size: CGSize, orbCenter: CGPoint, visibleFrame: CGRect) -> CGRect {
+    static func frame(for form: LauncherGlassForm, size: CGSize, orbCenter: CGPoint, visibleFrame: CGRect,
+                      detailHeight: CGFloat = 0) -> CGRect {
         let safe = visibleFrame.insetBy(dx: 3, dy: 4)
         let w = min(size.width, safe.width)
         var h = min(size.height, safe.height)
@@ -59,7 +60,7 @@ struct LauncherPlacement: Equatable {
         if form == .expanded {
             let room = top + (up ? safe.maxY - orbCenter.y : orbCenter.y - safe.minY)
             // Keep the 68 pt drawer chrome, a 22 pt prompt and a 24 pt reply viewport.
-            h = min(h, max(114, floor(room)))
+            h = min(h, max(114 + detailHeight, floor(room)))
         }
         let y = orbCenter.y - (up ? top : h - top)
         return CGRect(x: round(min(safe.maxX - w, max(safe.minX, x))),

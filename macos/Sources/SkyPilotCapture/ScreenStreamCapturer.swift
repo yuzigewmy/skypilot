@@ -172,6 +172,8 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
         var systemAudioEnabled: Bool = false
         var systemAudioRevision: UInt64 = 0
         var audioOutputAttached: Bool = false
+        var capturesSystemAudio = false
+        var onSharing: (@Sendable (Bool, Bool) -> Void)?
         var onAudioSampleBuffer: (@Sendable (CMSampleBuffer) -> Void)?
 
         var configRevision: UInt64 = 0
@@ -473,6 +475,9 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
             guard state.activeStreamGeneration == streamGeneration, state.stream === startedStream else {
                 return (false, nil, nil)
             }
+            if state.appliedConfigRevision == 0 {
+                state.capturesSystemAudio = startedStream === built.stream && built.capturesAudio
+            }
             let excludedSync: (UInt64, Set<CGWindowID>)? =
                 scope == .desktop && state.excludedRevision != capturedExcludedRevision
                 ? (state.excludedRevision, state.excludedWindowIDs)
@@ -503,6 +508,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
             await pendingConfigTask.value
         }
 
+        publishSharing()
         startRefreshLoop(expectedGeneration: streamGeneration, target: scope.target)
     }
 
@@ -579,6 +585,17 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
         stateLock.withLockUnchecked { state in
             state.compositeModelCursor = enabled
         }
+    }
+
+    public func setSharingHandler(_ handler: @escaping @Sendable (Bool, Bool) -> Void) {
+        stateLock.withLockUnchecked { $0.onSharing = handler }
+    }
+
+    private func publishSharing() {
+        let (handler, screen, audio) = stateLock.withLockUnchecked {
+            ($0.onSharing, $0.stream != nil, $0.capturesSystemAudio && $0.systemAudioEnabled)
+        }
+        handler?(screen, audio)
     }
 
     public func setAudioSampleBufferHandler(
@@ -754,7 +771,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
                 fps: snapshot.fps,
                 capturesSystemAudio: effectiveCapturesAudio
             )
-            try? await snapshot.stream.updateConfiguration(updatedConfig)
+            let applied = (try? await snapshot.stream.updateConfiguration(updatedConfig)) != nil
 
             let shouldContinue = stateLock.withLockUnchecked { state -> Bool in
                 guard state.activeStreamGeneration == expectedGeneration,
@@ -762,10 +779,12 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
                 else {
                     return false
                 }
+                if applied { state.capturesSystemAudio = effectiveCapturesAudio }
                 state.appliedConfigRevision = max(state.appliedConfigRevision, snapshot.revision)
                 return state.configRevision > state.appliedConfigRevision
             }
             if !shouldContinue {
+                publishSharing()
                 return
             }
         }
@@ -1159,6 +1178,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
         state.stream = nil
         state.outputHandler = nil
         state.audioOutputAttached = false
+        state.capturesSystemAudio = false
         state.configRevision = 0
         state.appliedConfigRevision = 0
         state.configUpdateChainTask = nil
@@ -1184,6 +1204,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
             Self.revokeStream(&state)
             return state.stopTask
         }
+        publishSharing()
         await task?.value
     }
 
@@ -1235,6 +1256,7 @@ public final class ScreenStreamCapturer: NSObject, SingleAppCapturing, @unchecke
             state.scope = .awaitingSelection
             return state.onInvalidated
         }
+        publishSharing()
         invalidated?()
     }
 

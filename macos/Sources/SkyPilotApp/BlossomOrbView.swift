@@ -251,6 +251,7 @@ public final class BlossomOrbView: NSView {
     }
 
     public var interactionStatus: InteractionStatus = .idle
+    var reduceMotion = false
     var isTaskPaused = false {
         didSet { if isTaskPaused != oldValue { syncDisplayLinkLifecycle() } }
     }
@@ -431,9 +432,9 @@ public final class BlossomOrbView: NSView {
     ) {
         guard let pipelineState else { return }
         var uniforms = BlossomOrbUniforms(
-            time: Float(max(0.0, time)),
-            speechLevel: speechLevel,
-            workingAmount: smoothedWorkingAmount,
+            time: reduceMotion ? 0 : Float(max(0.0, time)),
+            speechLevel: reduceMotion ? 0 : speechLevel,
+            workingAmount: reduceMotion ? (interactionStatus == .inProgress ? 1 : 0) : smoothedWorkingAmount,
             resolution: SIMD2<Float>(
                 Float(viewport?.width ?? Double(image.width)),
                 Float(viewport?.height ?? Double(image.height))
