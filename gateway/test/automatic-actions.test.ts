@@ -76,3 +76,45 @@ it("stolenFocus keeps an in-batch screenshot from retargeting the model's keyboa
   await d.run(1);
   expect(d.actions.map(action => action.basisFrame.frameId)).toEqual([1]);
 });
+
+it.each([
+  [true, false], [false, true], [false, false],
+])("replaceMultilineField keeps normal input out of document append checks (clear=%s, enter=%s)", async (clear, enter) => {
+  let value = "旧内容", reads = 0;
+  const d = replay({ goal: enter ? "填写所有留言并按回车发送" : "修改所有留言并检查格式" }, {
+    view: () => ({ app: "editor", window: "compose", labels: [value] }),
+    tree: () => 'TREE:\nAXTextArea "留言" value="' + value + '" [focused] @(400,400)',
+    document: () => { reads++; return { ref: "comment", bodyFocused: true }; },
+    decide: () => [call("type", { text: "新内容", clear_before_typing: clear, press_enter: enter })],
+    apply(action) {
+      if (action.kind === "type") value = (action.clearFirst ? "" : value) + action.text;
+    },
+  });
+  await d.run(1);
+  expect(d.actions).toHaveLength(1);
+  expect(d.actions[0]!.action).toMatchObject({ kind: "type", clearFirst: clear, pressEnter: enter });
+  expect(d.actions[0]!.documentCheck).toBeUndefined();
+  expect(reads).toBe(clear || enter ? 0 : 1);
+  expect(value).toBe(clear ? "新内容" : "旧内容新内容");
+});
+
+it.each(['AXTextField "搜索"', 'AXTextArea "评论"'])("allows an explicit switch from a document body to %s", async role => {
+  let round = 0, search = false, query = "", body = "";
+  const d = replay({ goal: "新建文档输入第一项，再搜索第二项" }, {
+    view: () => ({ app: "editor", window: "one", labels: [body, query] }),
+    tree: () => 'TREE:\n' + (search ? role + ' value="' + query : 'AXTextArea "正文" value="' + body) + '" [focused] @(400,400)',
+    document: () => ({ ref: "A", bodyFocused: !search }),
+    decide: () => [[call("hotkey", { keys: ["Command", "N"] })], [call("type", { text: "一" })],
+      [call("click", { x: 400, y: 400 })], [call("type", { text: "二", clear_before_typing: true })]][round++] ?? [],
+    apply(action) {
+      if (action.kind === "click") search = true;
+      if (action.kind === "type") {
+        if (search) query += action.text;
+        else body += action.text;
+      }
+    },
+  });
+  await d.run(4);
+  expect([body, query]).toEqual(["一", "二"]);
+  expect(d.actions.filter(c => c.action.kind === "type").map(c => c.documentCheck?.expectedRef)).toEqual(["A", undefined]);
+});

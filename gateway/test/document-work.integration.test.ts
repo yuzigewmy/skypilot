@@ -305,6 +305,55 @@ const append = (text: string) => ({ id: "append", name: "type",
 const toSource = { id: "sourceTab", name: "click", args: { x: 200, y: 80 } };
 const toTarget = { id: "targetTab", name: "click", args: { x: 700, y: 80 } };
 
+it.each(["click", "batch", "scroll", "pause", "between"])("retains a created body through %s before appending", async mode => {
+  const d = desktop();
+  d.progress.goal = "输入第一项，然后输入第二项";
+  const scroll = { id: "s", name: "scroll", args: { x: 300, y: 400, delta_y: -100 } };
+  if (mode === "pause") {
+    await d.run([open, create], 2);
+    await d.run([write(first)], 1);
+  } else if (mode === "batch") await d.run([open, create, [toTarget, write(first)]], 3);
+  else if (mode === "between") await d.run([open, create, write(first), toTarget, write(second)], 5);
+  else await d.run([open, create, mode === "scroll" ? scroll : toTarget, write(first)], 4);
+  if (mode === "between") {
+    expect(d.expectedRefs).toEqual(["A", "A"]);
+    return;
+  }
+  d.documents.B = first;
+  d.switchTab("B");
+  await d.run([write(second)], 1);
+  expect(d.documents.B).toBe(first);
+  expect(d.documents.A).toBe(first);
+  expect(d.expectedRefs).toEqual(["A"]);
+});
+
+it("does not authorize a positioned write from the identity of another focused document field", async () => {
+  const d = desktop();
+  await d.run([open, create, write(first), { ...write(second), args: { text: second, x: 100, y: 100 } }], 4);
+  expect(d.expectedRefs).toEqual(["A"]);
+  expect(d.documents.A).toBe(first);
+});
+
+it("retains the readback identity of an existing editor across a same-title tab switch", async () => {
+  const d = desktop();
+  d.progress.goal = "输入第一项，然后输入第二项";
+  d.switchTab("A");
+  await d.run([write(first)], 1);
+  d.documents.B = first;
+  d.switchTab("B");
+  await d.run([write(second)], 1);
+  expect(d.documents.B).toBe(first);
+  expect(d.expectedRefs).toEqual([undefined]);
+});
+
+it("keeps ordinary input available after explicitly moving from a created document into another app", async () => {
+  const d = desktop();
+  d.apps.source = "demo.search";
+  d.progress.goal = "新建文档输入第一项，再去搜索窗口输入第二项";
+  await d.run([create, write(first), toSource, write(second)], 4);
+  expect(d.expectedRefs).toEqual(["A", undefined]);
+});
+
 describe("ordinary operation log", () => {
   it("reports rejected tools and the step limit without leaking arguments or tool names", async () => {
     const d = desktop();

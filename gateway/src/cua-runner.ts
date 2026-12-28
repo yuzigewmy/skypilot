@@ -1395,6 +1395,7 @@ export interface DesktopTaskProgress {
   confirmedCommands?: string[];
   scrollDeltaY?: number;
   submitted?: boolean;
+  createdBody?: { bundleId?: string; field?: string; ref?: string };
   lastEdit?: { text: string; field?: string; ref?: string; expected: string; point?: NormalizedPoint; frameId: number;
     target?: DesktopTaskProgress["target"] };
   pendingEffect?: { commandId: string; frameId: number; expected?: string; recipient?: string; target?: DesktopTaskProgress["target"] };
@@ -3051,8 +3052,9 @@ export class CuaRunner {
               }
               return pause("检测到相同输入，未重复写入");
             }
+            const appending = action.kind === "type" && !action.point && !action.clearFirst && !action.pressEnter && !action.text.includes("\t");
             if (work && isMutatingAction(action)) {
-              const invalidOptions = action.kind === "type" && (action.point || action.clearFirst || action.pressEnter || action.text.includes("\t"));
+              const invalidOptions = action.kind === "type" && !appending;
               const invalidInput = action.kind === "type" && (invalidOptions || !document || !canWriteDocument(work, action.text, document));
               if (invalidInput || action.kind === "hold" ||
                   creating && !work.pending && action.kind !== "hotkey" ||
@@ -3297,11 +3299,21 @@ export class CuaRunner {
             if (resuming && creating && this.fence.latestFrame()?.frameId !== basisFrame.frameId &&
                 (await readDocument())?.ref !== creating) return pause("请切回原来的资料后继续");
             const field = action.kind === "type" && !work ? focusedField(lastAXText ?? "") : undefined;
-            const body = action.kind === "type" && !action.point && tracking() && field?.identity?.startsWith("AXTextArea")
+            const area = field?.identity?.startsWith("AXTextArea");
+            const created = area && task?.createdBody?.bundleId === basisFrame.frontmostBundleId &&
+              (!task?.createdBody?.field || task.createdBody.field === field?.identity)
+              ? task?.createdBody : undefined;
+            const priorRef = task?.lastEdit?.ref ?? created?.ref;
+            // A local identity read protects resume across identical tabs. Only a bound body requires append semantics.
+            const body = area && tracking() && action.kind === "type" && !action.point && (appending || priorRef)
               ? await readDocument() : undefined;
-            const expectedRef = work?.destination.ref ?? (body?.bodyFocused ? body.ref : undefined);
-            if (action.kind === "type" && task?.lastEdit?.ref && task.lastEdit.ref !== expectedRef) {
+            const expectedRef = work?.destination.ref ?? (body?.bodyFocused || !appending ? body?.ref : undefined);
+            if (action.kind === "type" && priorRef && priorRef !== expectedRef) {
               return pause("请切回原文档后继续");
+            }
+            if (created && body?.bodyFocused) {
+              created.field = field?.identity;
+              created.ref = body.ref;
             }
             const addressed = /(?:向|给)([^，,。；;\s]{1,24}?)发送/u;
             const recipient = task && !work && (action.kind === "click" || pressesEnter(action))
@@ -3394,7 +3406,7 @@ export class CuaRunner {
                 ...(writing && (uncertain || recovery?.guardsWrites) && { onUncertainEffect: uncertain ?? recovery!.uncertain }),
                 basisFrame: keyboard ? keyboardBasis : matched ? resolvedFrame! : positioned ? turnBasis : basisFrame,
                 action: dispatchAction,
-                ...(expectedRef && action.kind === "type" && { documentCheck: { expectedRef } }),
+                ...(expectedRef && appending && (work || created || priorRef) && { documentCheck: { expectedRef } }),
                 ...(pendingEffect && { onDispatched: pendingEffect }),
                 ...(fieldEdit && { onDispatched: () => { task!.lastEdit = fieldEdit; } }),
                 ...(work && (action.kind === "type" || creating &&
@@ -3560,6 +3572,9 @@ export class CuaRunner {
                   `${summarizeExecutedAction(action, mapped.intent)} [ok]`,
                 );
                 if (task && isMutatingAction(action) && !["move", "hold", "release"].includes(action.kind)) {
+                  if (action.kind === "hotkey" && documentShortcut(action.keys, true) && tracking()) {
+                    task.createdBody = { bundleId: basisFrame.frontmostBundleId };
+                  }
                   rememberCommand(recentConfirmedCommands.at(-1)!);
                   if (action.kind === "scroll" && !action.deltaX) task.scrollDeltaY = action.deltaY;
                 }
