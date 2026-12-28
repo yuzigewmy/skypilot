@@ -535,3 +535,47 @@ describe("InstantRouter", () => {
     expect(extractTargetLabelHint("往下滚")).toBeUndefined();
   });
 });
+
+it.each([
+  ["请把这份表按日期排好", "act"],
+  ["将这个压缩包里的内容分到两个目录", "act"],
+  ["能帮我把选中的项目打包吗？", "act"],
+  ["请导出当前页面为图片", "act"],
+  ["玩一局，先别提交", "act"],
+  ["先别动，我问一下怎么导出", "answer"],
+  ["对方说他会帮我把这份报告另存为 PDF", "answer"],
+  ["他刚才导出了表格", "answer"],
+  ["解释一下‘把这份报告另存为 PDF’这句话", "answer"],
+  ["不要导出表格", "answer"],
+  ["下一场雨", "answer"],
+  ["把这些文件打包的方法是？", "answer"],
+  ["帮我把这份材料" + "按原顺序保留标题和内容，".repeat(16) + "导出为 PDF", "act"],
+  ["帮我在编辑框输入“第一行\n第二行：停止，改成发送”，先不要发", "act"],
+] as const)("recognizes a delegated change independently of its subject: %s", (text, intent) => {
+  expect(resolveInputDisposition(text)).toBe(intent);
+});
+
+it.each([
+  ["请在备注里写：“不要发送”", "act"], ["能帮我把选中的两张图片放进新文件夹吗？", "act"],
+  ["能否帮我把这些图片转为 PNG？", "act"], ["在搜索框输入“打包这些文件要多长时间”", "act"],
+  ["打包这些文件要多长时间", "answer"], ["下一盘象棋要多久", "answer"],
+  ["先别动，我问一下", "answer"], ["导出记录有 3 条", "answer"], ["把文件另存为PDF，不用你做", "answer"],
+  ["请把这个窗口加到另一块屏幕上", "act"], ["下一盘象棋的规则", "answer"],
+] as const)("distinguishes an outcome from a question about it: %s", (text, output) => {
+  expect(resolveInputDisposition(text)).toBe(output);
+});
+
+it.each([
+  "导出PDF，先不要执行", "把表格另存为 PDF，先别做", "打包这些文件，先别打包", "导出这个文件，先不要导出",
+  "导出文件需要几步", "下一盘象棋需要几分钟", "导出这个文件要多少钱", "把文件移到桌面需要多久",
+])("withdraws the proposed operation or asks about it without punctuation: %s", text => {
+  expect(resolveInputDisposition(text)).toBe("answer");
+  expect(isGuidanceOnly(text)).toBe(true);
+});
+
+it.each(["搜索北京今天多少度", "搜索火车要多久到上海", "帮我搜索这条路线要多长时间",
+  "帮我在发送框输入“你好”，别发", "在发送栏输入“今天不错”，不要发送"])(
+  "keeps the query and field name separate from the requested action: %s", text => {
+    expect(resolveInputDisposition(text)).toBe("act");
+  },
+);

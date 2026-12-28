@@ -24,7 +24,7 @@ import {
 import { createDocumentWork, reviseDocumentWork } from "./document-work.js";
 import { SemanticResolver } from "./ax-resolver.js";
 import { CausalFrameFence, type RecordedFrame } from "./frame-fence.js";
-import { executionStepLimit, requiresGoalVerification } from "./goal-progress.js";
+import { executionStepLimit, planRequest, requiresGoalVerification, type RequestPlan } from "./goal-progress.js";
 import type { ExecutionPolicy } from "./execution-policy.js";
 import { ExecutionTiming, operationOutcome, type CommandTiming, type RouteKind } from "./execution-timing.js";
 import {
@@ -42,7 +42,6 @@ import {
   isFieldEntryRequest,
   isFillWithoutEnter,
   isGuidanceOnly,
-  resolveInputDisposition,
   type InstantAction,
 } from "./instant-router.js";
 import { parseRoutineCommand } from "./saved-routines.js";
@@ -542,6 +541,7 @@ class GatewaySessionConnection {
   private runSequence = 0;
   private readonly executionContext = new AsyncLocalStorage<{ requestId: number; runId: number; round: number }>();
   private speechPending = false;
+  private inputPlan?: RequestPlan;
   private pendingAnswer?: { text: string; late?: boolean };
   private takeoverTurn?: number;
   private automationTurn = 0;
@@ -767,6 +767,7 @@ class GatewaySessionConnection {
     this.inputTurn++;
     this.completedAuxiliary.clear();
     if (!this.pendingAnswer?.late || source === "text") this.pendingAnswer = undefined;
+    this.inputPlan = undefined;
     this.speechPending = source === "speech";
     this.onOperation?.({ stage: "input", turn: this.inputTurn, source });
   }
@@ -970,7 +971,7 @@ class GatewaySessionConnection {
 
   private trackActionRequest(text?: string): void {
     if (!text || !this.pendingContinuationSteering) this.actionRequest?.check?.abort("superseded");
-    const disposition = text && !isFieldEntryRequest(text) && resolveInputDisposition(text);
+    const disposition = text && !isFieldEntryRequest(text) && (this.inputPlan ??= planRequest(text)).intent;
     this.actionRequest = text && (disposition === "act" || disposition === "clarify") && !this.auxiliarySatisfied(text)
       ? { text, clarify: disposition === "clarify" } : undefined;
   }
@@ -1085,7 +1086,7 @@ class GatewaySessionConnection {
     let receipt: TaskReceipt | undefined;
     const progress: DesktopTaskProgress = turn.progress ??= { goal: turn.goal };
     if (!turn.result && !turn.toolFirst) {
-      progress.stepLimit = executionStepLimit(turn.goal);
+      progress.stepLimit = this.inputPlan?.intent === "act" ? this.inputPlan.stepLimit : executionStepLimit(turn.goal);
       if (progress.stepLimit !== undefined) turn.joinedInput = inputTurn;
     }
     if (source === "action_check" && !progress.work) route = documentRoute(params.goal);
@@ -1430,7 +1431,8 @@ class GatewaySessionConnection {
           this.applyFinalStepLimit(turn, text);
           if (previous !== text) this.cuaRunner?.interruptWait();
         }
-        if ((!progress || progress.completed && !progress.work) && (previous !== text || turn === this.earlyClauseTurn) &&
+        if ((!progress || progress.completed && !progress.work) &&
+            (turn === this.earlyClauseTurn || previous !== text && turn.leadingKey !== this.turnKey(text)) &&
             isDesktopActionRequest(text) && requiresGoalVerification(text)) {
           if (turn.controller) this.earlyClauseTurn = turn;
           void this.checkMissedActionRequest({ text }, turn);
@@ -1450,9 +1452,10 @@ class GatewaySessionConnection {
       if (!replacement?.[1] || this.liveTurn) return !replacement;
       text = replacement[1];
     }
+    this.inputPlan = planRequest(text);
     const action = this.routeInstant(text);
     const key = this.turnKey(text, action);
-    if (ambiguousStepLimit.test(text) && isDesktopActionRequest(text)) {
+    if (ambiguousStepLimit.test(text) && this.inputPlan.intent === "act") {
       const next = this.newTurn(text, key);
       this.trackFieldRequest();
       this.trackActionRequest();
@@ -2210,8 +2213,8 @@ class GatewaySessionConnection {
                 if (pending?.runId && pending === this.liveTurn && !pending.toolFirst) {
                   this.onOperation?.({ stage: "task.input", turn: this.inputTurn, runId: pending.runId, status: "transcript" });
                 }
-                if (this.pendingAnswer?.late) this.finishLiveAnswer();
-                if (completedWithoutTools || waitingEcho || readOnly) this.checkMissedRequest(true);
+                if ((completedWithoutTools || waitingEcho || readOnly) && this.checkMissedRequest(true)) this.pendingAnswer = undefined;
+                else if (this.pendingAnswer?.late) this.finishLiveAnswer();
               }
             }
           },
@@ -2257,11 +2260,16 @@ class GatewaySessionConnection {
               });
               if (auxiliaryOnly || toolQuestionId || answer === "discard") this.pendingAnswer = undefined;
               else if (answer === "late" && this.pendingAnswer) this.pendingAnswer.late = true;
-              else this.finishLiveAnswer();
               // Qwen announces its tool batch before dispatch, including echoes after a recovered action settled.
-              if (answer === "discard" && this.liveTurn?.recoveredInput === this.inputTurn) this.liveTurn.joinedInput = this.inputTurn;
+              const turn = this.liveTurn;
+              if (answer === "discard" && turn && (turn.recoveredInput === this.inputTurn ||
+                  turn.inputTurn === this.inputTurn && turn.runId)) turn.joinedInput = this.inputTurn;
               if (auxiliaryOnly) this.inspectedTurn = this.inputTurn;
-              else if (this.checkMissedRequest(completedWithoutTools)) return;
+              else if (this.checkMissedRequest(completedWithoutTools)) {
+                this.pendingAnswer = undefined;
+                return;
+              }
+              if (answer !== "late" && this.pendingAnswer) this.finishLiveAnswer();
               if (early && this.pendingContinuationSteering === early) {
                 if (toolQuestionId) early.toolQuestionId = toolQuestionId;
                 // Qwen emits IDLE immediately before dispatching this response's tool calls.
@@ -2300,6 +2308,8 @@ class GatewaySessionConnection {
                   this.liveTurn?.result && typeof call.args.goal === "string" && this.turnKey(call.args.goal) !== this.liveTurn.key) {
                 this.earlyClauseTurn = this.pendingContinuationSteering = this.liveTurn;
               }
+              if (call.name === "run_desktop_automation" && this.liveTurn?.runId &&
+                  calls.slice(0, index).some(other => other.name === call.name)) this.liveTurn.joinedInput = this.inputTurn;
               const entry: ActiveToolCallEntry = {
                 inputTurn: this.inputTurn,
                 timing: this.startTiming("liveTool", call.name === "run_desktop_automation"
@@ -2387,11 +2397,13 @@ class GatewaySessionConnection {
       const instruction = this.currentInstruction() ?? (this.pendingContinuationSteering && this.actionRequest?.text);
       const readingReference = this.speechPending && this.interimReference?.kind === "selection" &&
         !this.interimReference.ended && call.name === "run_desktop_automation";
-      if (instruction && !readingReference && isGuidanceOnly(instruction) &&
+      const intent = this.inputPlan?.intent;
+      const control = intent === "pause" || intent === "clarify" || (intent === "steer" && !this.liveTurn);
+      if ((call.awaitingTranscript || control || instruction && !readingReference && isGuidanceOnly(instruction)) &&
           (call.name === "open_application_or_url" || call.name === "hold" || call.name === "run_desktop_automation")) {
         // The tool did no desktop work. A final transcript can still add a positive instruction.
         if (this.speechPending) this.inspectedTurn = inputTurn;
-        this.onOperation?.({ stage: "live.tool.skipped", turn: inputTurn, reason: "guidance" });
+        this.onOperation?.({ stage: "live.tool.skipped", turn: inputTurn, reason: call.awaitingTranscript ? "no_action" : "guidance" });
         await this.supervisor.sendToolResponse([{ id: call.id, name: call.name, response: { status: "not_executed" } }]);
         return;
       }
@@ -2487,19 +2499,23 @@ class GatewaySessionConnection {
         const document = prior ? documentRoute(finalInstruction, call) : route;
         const original = !this.speechPending ? finalInstruction : undefined;
         const key = this.turnKey(goal);
-        if (prior || turn?.key !== key || turn.result) {
+        if (original && turn && !prior && !turn.result) {
+          // A paraphrase does not interrupt the user's own input.
+          turn.key = key;
+        } else if (prior || turn?.key !== key || turn.result) {
           // A tool can start before the last interim and final transcript of this same utterance.
           const interim = this.interimReference;
           const request = this.interimText ?? (prior && prior === this.earlyClauseTurn ? prior.goal
             : !this.liveTurn?.result ? this.liveTurn?.goal : undefined);
           turn = this.newTurn(original ?? goal, key, !original, prior);
+          if (!original && request && !turn.leadingKey) turn.leadingKey = this.turnKey(request);
           turn.reference = token;
           if (request && isFillWithoutEnter(request)) turn.progress = { ...turn.progress, goal: request };
           this.interimReference = interim;
         }
         if (!document && original && original !== goal) {
           turn.progress = { ...turn.progress, goal: original, currentStep: goal };
-          if (requiresGoalVerification(original)) turn.joinedInput = inputTurn;
+          if (this.inputPlan?.intent === "act" ? this.inputPlan.goalMode !== "single" : requiresGoalVerification(original)) turn.joinedInput = inputTurn;
         }
         // A Live limit is provisional until the user's own transcript arrives.
         if (!original) {

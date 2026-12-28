@@ -34,7 +34,7 @@ export function isFieldEntryRequest(raw: string): boolean {
     /^(?:please )?(?:type|enter) [\w\p{L}][\w\p{L} .-]* (?:in|into) (?:the )?[\w\p{L} .-]*(?:field|text box|search box|search bar|address bar)[.!]?$/iu.test(text);
 }
 
-const quotedText = /“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?<![a-zA-Z0-9])'[^']*'(?![a-zA-Z0-9])/gu;
+export const quotedText = /“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?<![a-zA-Z0-9])'[^']*'(?![a-zA-Z0-9])/gu;
 
 export function forbidsSubmission(text: string): boolean {
   const instruction = text.replace(/(点击?|按下?)\s*[“「"](提交|发送|发布)[”」"]/gu, "$1$2").replace(quotedText, "内容");
@@ -115,7 +115,7 @@ export function isDocumentRequest(raw: string): boolean {
     /写|整理|概括|汇总|复制|放进|放到|生成|\b(?:write|copy|turn|compile)\b/iu.test(text);
 }
 
-const delegation = /^(?:(?:能不能|可不可以|能|可以)?(?:帮我|替我|给我)|麻烦你?(?:帮我)?|(?:can|could|would|will) you (?:please )?(?:help me )?)/iu;
+const delegation = /^(?:(?:能不能|可不可以|能否|能|可以)?(?:帮我|替我|给我)|麻烦你?(?:帮我)?|(?:can|could|would|will) you (?:please )?(?:help me )?)/iu;
 const restriction = /不要|别|不用|无需|禁止|勿|不能|不允许|不需要|没有|\b(?:do not|don['’]?t|never)\b/iu;
 const inlineCorrection = /[，,。；;！!]\s*(?:不对|不是这个|改成|换一?个|wrong one)[，,。；;！!\s]+/iu;
 
@@ -127,7 +127,9 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
   if (isAbortOrCorrectionSpeech(text)) return correction.test(text) ? "steer" : "stop";
   if (isBareContinuation(text)) return "steer";
 
-  const unquoted = text.replace(quotedText, "内容");
+  const unquoted = text.replace(quotedText, "内容").replace(/[\r\n]+/gu, "，");
+  if (unquoted !== text && (/^内容(?:$|[，,。！!]|这)/u.test(unquoted) ||
+      /(?:说|写道|提到)[：:]\s*内容$/u.test(unquoted))) return "guidance";
   const replacement = unquoted.split(inlineCorrection).at(-1)!;
   if (replacement !== unquoted) return classifyInput(replacement) === "act" ? "act" : "guidance";
   const request = unquoted
@@ -140,22 +142,31 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
     .replace(/[。！!.?？]*$/u, "");
   const intent = (delegated || text.startsWith("请")) && /^(?:把|将).+了$/u.test(phrase)
     ? phrase.slice(0, -1).replace(/关$/u, "关闭") : phrase.replace(/[吗呢嘛]$/u, "");
+  if (/^(?:(?:如果|假如)(?!.*(?:就|请))|我(?:自己|会自己|问一下|在.+了))|^[^，,。；;]+(?:让我|(?:刚才|刚刚|已经)(?:把|将).+了)/u.test(intent)) return "guidance";
   // A later clause can withdraw the whole request before we route its positive part.
+  const withdrawal = /[，,。；;]\s*(?:但|先)?(?:别|不要|不用|无需)(?:你)?(?:真(?:的)?|实际)?([\p{Script=Han}]+?)(?:了)?$/u.exec(intent);
+  if (withdrawal) {
+    const action = intent.slice(0, withdrawal.index).trim(), denied = withdrawal[1]!;
+    if (/^(?:做|操作|执行)$/u.test(denied) || action.replace(/^(?:在|给).+?(?=写|安排|规划)/u, "").startsWith(denied) || action.endsWith(denied)) return "guidance";
+  }
   if (/^(?:点击|点一下|双击|点第).+(?:别|不要)点$/u.test(intent) ||
       /(?:别|不要)点了?\s*我(?:自己)?来(?:操作|接手|吧)?$/u.test(intent) || intent.split(/[，,。；;！!]\s*/u).some(part =>
     /^我(?:自己)?来(?:操作|接手|吧?$)/u.test(part) || isAbortOrCorrectionSpeech(part.replace(/^先/u, "")))) return "guidance";
-  if (documentGuidance.test(intent) || /(?:不要|别|不用)(?:[帮替]我)?(?:实际|做?任何)?操作/u.test(intent)) return "guidance";
+  if (documentGuidance.test(intent) || /(?:之?前[，, ]*先问我|(?:不要|别|不用)(?:[帮替]我)?(?:实际|做?任何)?操作)/u.test(intent)) return "guidance";
+  if (/(?:^|[，,。；;])\s*(?:只(?:告诉我|说|说明|解释).*(?:步骤|方法|流程)|(?:不用|不要|无需)你(?:做|操作|执行))/u.test(intent)) return "guidance";
   // A question can be the search text or the follow-up to an explicit action.
   const instruction = intent.split(/(?:然后|再|[，,。；;])\s*(?:告诉我|看看|看一下)/u, 1)[0]!
-    .replace(/^((?:继续)?(?:(?:在|往|向|用|去)[^，,。；;]*?[，,]?\s*)?(?:搜索|搜一下|查一下|查找|输入|键入|填入|填写|粘贴)\s*)(?:怎么|如何|为什么|为啥)[^，,。；;]+/u, "$1内容");
-  if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|会发生什么|什么$|还是|的方法|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(instruction)) return "guidance";
+    .replace(/^((?:继续)?(?:(?:在|往|向|用|去)[^，,。；;]*?[，,]?\s*)?(?:搜索|搜一下|查一下|查找|输入|键入|填入|填写|粘贴)\s*)(?:(?:怎么|如何|为什么|为啥)[^，,。；;]+|[^，,。；;]*(?:多少|多久|多长时间|有哪些|需要几|什么.)[^，,。；;]*)/u, "$1内容");
+  if (/怎么|如何|为什么|为啥|[是有]什么|哪[个一里]|在哪|会怎样|会不会|什么|还是|有哪些|多久|多少|多长时间|(?:需要?|要|分)几|的(?:规则|步骤|方法|流程)$|有\s*\d+\s*[条项个]$|\b(?:how to|how do i|what is|why is|where is|where to)\b/iu.test(instruction)) return "guidance";
   if (/^(?:我?(?:刚才|刚刚|已经|之前|昨天|不需要|不想)|告诉我|解释|口头回复|\b(?:explain|tell me|i (?:already|just))\b)|(?:点击|打开|输入|提交|保存)(?:了|过)|(?:失败|了|等一下|等等)$/iu.test(intent)) return "guidance";
 
   // Use the positive instruction for routing only. The executor still receives the complete request.
   let command = intent.split(restriction, 1)[0]!.replace(/[，,。；;\s]*(?:但|先)?$/u, "");
   if (isDocumentRequest(command) || isFieldEntryRequest(text)) return "act";
   if (/^只(?:做|写|整理|保留|处理|要)\s*(?:第|前|后|最后|\d)/u.test(request) && !/[，,。；;]/u.test(command)) return "steer";
-  if (text.length < 2 || text.length > 160 || /[\r\n]/.test(text)) return "answer";
+  if (text.length < 2) return "answer";
+  if (/^(?:点击|打开|按住|打包|导出|(?:现在就?)?开始一[次场轮]|(?:在.+(?:框|栏)(?:里|中|内)?)?(?:输入|键入|填入))$/u.test(command) ||
+      command === "点一下" && !isContinuationSpeech(text)) return "clarify";
   if (/^(?:介绍|总结|概括|分析|翻译|读一下|念一下|讲讲|说说|看看|看一下|推荐|(?:把|将).*(?:解释|翻译|总结|概括)|\b(?:summarize|describe|translate|read aloud|what's on)\b)/iu.test(command)) return "answer";
   if (/圈出|标出|框出|指出来|指给我看|用箭头|\b(?:circle|highlight|annotate|point out)\b/iu.test(command) ||
       /^(?:(?:清空|清除|删除|移除|擦掉)(?:(?:所有|全部|刚才|之前|当前|屏幕上)的?)*(?:批注|标注|标记)|(?:clear|remove) (?:all |the )?annotations?)$/iu.test(command)) return "annotate";
@@ -166,6 +177,11 @@ function classifyInput(raw: string): InputDisposition | "guidance" {
     command = command.replace(/^继续[，,\s]*/u, "").replace(delegation, "");
   }
 
+  // A disposal construction names the object before the requested result.
+  if (/^(?:把|将).+(?:(?:排(?:好|一下)|打包)(?:$|[，,。；;])|(?:[分移放加调归][到进]|移入|(?:另存|导出|转(?:换)?|设置?)[成为]).+|[一二两三四五六七八九十百\d.]+(?:度|倍|%|像素)$)/u.test(command) ||
+      /^(?:导出|打包|另存为)(?!过|了|的|失败|成功|按钮|方法|完成|时)\s*[\p{L}\d]/u.test(command) ||
+      /^(?:在|给)[^，,。；;]+(?:(?:安排|规划|写)[一几\d]?[个次场条份封]\S+|写[：:]\s*内容)/u.test(command) ||
+      /^(?:现在就?)?(?:开始一[轮次场]|(?:下|玩|打)一[盘局](?!.*(?:很|真|不容易|有意思)))/u.test(command)) return "act";
   // Match short spoken verbs only at the start of an instruction with a target.
   if (!/[，,。；;！？!?]|怎样|还是|什么|等一下|等等|了$/u.test(command) &&
       (/^点\s*(?:第|最后)\s*[\d一二三四五六七八九十]/u.test(command) ||

@@ -1,7 +1,20 @@
 import { expect, it } from "vitest";
 import type { DesktopTaskProgress } from "../src/cua-runner.js";
-import { verifyGoalStep } from "../src/goal-progress.js";
+import { planRequest, verifyGoalStep } from "../src/goal-progress.js";
 import { call, replay, verify } from "./fixtures/continuous-task.js";
+
+it.each([
+  ["怎么导出这个文件为 PDF", "answer", "single"],
+  ["圈出下一步按钮", "annotate", "single"],
+  ["暂停一下", "pause", "single"], ["停一下", "stop", "single"], ["继续", "steer", "single"],
+  ["帮我处理一下", "clarify", "single"], ["点击第一个结果", "act", "single"],
+  ["输入‘最多执行三轮，直到暂停’", "act", "single"],
+  ["把这张表按金额从大到小排好", "act", "verify"],
+  ["下一盘象棋，最多执行三轮", "act", "sustained", 3],
+  ["点击一盘水果", "act", "single"],
+] as const)("plans the request separately from its verification scope: %s", (text, intent, goalMode, stepLimit?: number) => {
+  expect(planRequest(text)).toEqual({ intent, goalMode, stepLimit });
+});
 
 it.each([
   ["尚未导出成功", "导出成功", false],

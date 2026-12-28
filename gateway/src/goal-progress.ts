@@ -1,7 +1,7 @@
 import type { DesktopTaskProgress } from "./cua-runner.js";
 import type { DesktopAction } from "./protocol.js";
 import type { RecordedFrame } from "./frame-fence.js";
-import { classifyTaskRefinement, extractCompletedLeadingClause } from "./instant-router.js";
+import { classifyTaskRefinement, extractCompletedLeadingClause, quotedText, resolveInputDisposition } from "./instant-router.js";
 import { canonicalApplicationName } from "./macos-open.js";
 
 const stepLimit = /(?:(?:最多|至多|(?:不要|不能|请勿|别|不)超过|限制在|上限(?:是|为)?)\s*(?:执行|运行|操作|进行|走)?|(?:只|仅)?(?:执行|运行|操作|进行))\s*(\d+|[一二两三四五六七八九十]+)\s*(?:轮|步)|\b(?:at most|no more than|up to|within|(?:a )?max(?:imum)?(?: of)?|limit(?:ed)? to|only)\s+(\d+)\s+(?:turns?|steps?|rounds?)\b/iu;
@@ -19,7 +19,7 @@ export function taskWaitMs(goal: string): number {
 }
 
 export function executionStepLimit(goal: string): number | undefined {
-  const match = goal.replace(/[“「"][^”」"]*[”」"]/gu, "").match(stepLimit);
+  const match = goal.replace(quotedText, "").match(stepLimit);
   if (match) return count(match[1] ?? match[2]!);
 }
 
@@ -48,7 +48,7 @@ export function requiresGoalVerification(goal: string, openedApp?: string | true
   if (clauses && (openedApp === true || canonicalApplicationName(clauses.firstClause.replace(/^(?:打开\s*|open\s+)/iu, "")) === openedApp)) {
     goal = clauses.remainder.replace(/^(?:然后|接着|并且?|再|and (?:then )?|then )/iu, "");
   }
-  const text = activeRequest(goal.replace(/[“「"][^”」"]*[”」"]/gu, ""))
+  const text = activeRequest(goal.replace(quotedText, ""))
     .replace(/^(?:peek|move to|hover over) [^,]+? and (?=click\b|press\b|type\b)/iu, "");
   const steps = outcomes(text);
   if (steps.length === 2 && /输入|键入|填写?|\b(?:type|enter|fill)\b/iu.test(steps[0]!) &&
@@ -56,7 +56,22 @@ export function requiresGoalVerification(goal: string, openedApp?: string | true
   if (requestedItems(text) || steps.length > 1 || /按顺序|所有|这些|全部|每[个项条页]|逐[个一项条页]|\b(?:each|every|all)\b/iu.test(text)) return true;
   if (/^(?:(?:请)?(?:帮我)?(?:点击|点一下|双击|右键)|(?:please )?(?:(?:double|right)[ -])?click\b)/iu.test(text) &&
       !/直到|\buntil\b/iu.test(text)) return false;
-  return /依次|批量|等待|直到|循环|完成|做完|分组|归类|整理|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|batch|afterwards|finish|complete|export)\b/iu.test(text);
+  return /依次|批量|等待|直到|循环|完成|做完|分组|归类|整理|排序|排好|打包|另存为|保存为|导出|(?:玩|下|打)一?[盘局场]|找到|找出|\b(?:until|batch|afterwards|finish|complete|export)\b/iu.test(text);
+}
+
+export type RequestPlan = {
+  intent: ReturnType<typeof resolveInputDisposition> | "undecided";
+  goalMode: "single" | "verify" | "sustained";
+  stepLimit?: number;
+};
+
+export function planRequest(raw: string, openedApp?: string | true): RequestPlan {
+  const intent = resolveInputDisposition(raw);
+  if (intent !== "act") return { intent, goalMode: "single" };
+  const stepLimit = executionStepLimit(raw);
+  const sustained = /直到|循环|每次|(?:下|玩|打)一[盘局]|\buntil\b/iu.test(raw.replace(quotedText, ""));
+  const goalMode = sustained ? "sustained" : requiresGoalVerification(raw, openedApp) ? "verify" : "single";
+  return { intent, goalMode, ...(stepLimit !== undefined && { stepLimit }) };
 }
 
 export function canFinishGoal(task: DesktopTaskProgress, effect: "action" | "verified" | "unknown", openedApp?: string | true): boolean {

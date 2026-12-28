@@ -924,19 +924,24 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
       case "conversation.item.input_audio_transcription.failed":
       case "conversation.item.input_audio_transcription.completed": {
         const transcript =
-          typeof msg.transcript === "string" ? msg.transcript : "";
-        if (this.speech) this.speech.final = true;
+          type.endsWith(".completed") && typeof msg.transcript === "string" ? msg.transcript : "";
+        if (this.speech) {
+          this.speech.final = true;
+          this.speech.actionable = !!transcript.trim();
+        }
         if (this.speech?.stopped === "interim") {
           if (!isAbortOrCorrectionSpeech(transcript)) return;
           this.speech.stopped = correction.test(transcript) ? undefined : true;
         }
-        if (transcript.length > 0) {
+        if (transcript.trim()) {
           callbacks.onTranscript?.({
             role: "user",
             text: transcript,
             final: true,
             ...this.speech?.lateTranscript,
           });
+        } else if (type.endsWith(".failed")) {
+          callbacks.onTranscript?.({ role: "assistant", text: "没听清，请再说一次或输入文字。", final: true, notice: true });
         }
         this.speech?.pendingDesktop?.dispatch();
         break;
@@ -1147,7 +1152,13 @@ export class QwenOmniLiveAdapter implements LiveModelAdapter {
             }
             if (speech && !speech.final && automation) speech.lateTranscript = { afterDesktopTool: true };
             if (!this.activeServerToolCallIds.size) this.toolBatchResult = "replay";
-            for (const call of calls) this.activeServerToolCallIds.add(call.id);
+            for (const call of calls) {
+              if ((speech === undefined || speech && !speech.actionable) &&
+                  (call.name === "run_desktop_automation" || call.name === "open_application_or_url" || call.name === "hold")) {
+                call.awaitingTranscript = true;
+              }
+              this.activeServerToolCallIds.add(call.id);
+            }
             callbacks.onToolCall?.(calls);
           };
           // Let an affirmative prefix start work. A new utterance during a task may still be steering.

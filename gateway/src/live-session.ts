@@ -44,6 +44,7 @@ export type LiveFrameBasis = Pick<RecordedFrame, "frameId" | "displayGeneration"
 
 export interface LiveToolCall {
   basis?: LiveFrameBasis | null;
+  awaitingTranscript?: true;
   id: string;
   name: string;
   args: Record<string, unknown>;
