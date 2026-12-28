@@ -358,6 +358,7 @@ public final class SessionCoordinator: ObservableObject {
     private enum CoordinatorEvent: Sendable {
         case capturedFrame(CapturedScreenFrame)
         case humanInterruption(InterruptionScope, observedAtNtpMs: Int64)
+        case textPrompt(String, revision: Int)
         case serverEnvelope(ServerEnvelope)
         case audioPlayed(String)
         case transportDisconnected(String?)
@@ -493,7 +494,9 @@ public final class SessionCoordinator: ObservableObject {
     private var lastSystemAudioDrainInstant: ContinuousClock.Instant?
     private var systemAudioEnvelopeFFT = SpeechEnvelopeFFT()
     private var microphoneCaptureGeneration: UInt64 = 0
-    private var pendingMicrophoneStart: UInt64?
+    private var pendingMicrophoneStart: (request: UInt64, revision: Int)?
+    private let startupStop = OSAllocatedUnfairLock(initialState: 0)
+    private var startupRevision: Int { startupStop.withLock { $0 } }
     private var eventContinuation: AsyncStream<CoordinatorEvent>.Continuation?
 
     private var outboundQueue: [(ClientEnvelope, DisplayGeometry?)] = []
@@ -871,7 +874,9 @@ public final class SessionCoordinator: ObservableObject {
         let executor = self.actionExecutor
         let voice = self.voiceEngine
         let scopeLock = self.lastInterruptionScopeLock
+        let startupStop = self.startupStop
         let interruptionCallback: @Sendable (InterruptionScope) -> Void = { scope in
+            if scope == .escape { startupStop.withLock { $0 += 1 } }
             scopeLock.withLock { $0 = scope }
             // 1. Immediate hardware release (< 2ms) before hopping actors.
             executor.emergencyReleaseAllHeldInputs()
@@ -1015,6 +1020,7 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func stopSession() async {
+        startupStop.withLock { $0 += 1 }
         restartAfterScopeChange = false
         pendingGatewaySession?.cancel()
         await scopeChange?.value
@@ -1184,11 +1190,12 @@ public final class SessionCoordinator: ObservableObject {
         editorReference = nil
         transcribingUser = false
 
+        let submission = startupRevision
         if isSessionActive && pendingGatewaySession == nil {
             clearInputFailure()
             clearTransientLiveUpstreamErrorIfNeeded()
             launcherPanel.recordUserPrompt(trimmed)
-            sendOutboundAsync(.inputText(text: trimmed))
+            eventContinuation?.yield(.textPrompt(trimmed, revision: submission))
             return
         }
 
@@ -1197,8 +1204,9 @@ public final class SessionCoordinator: ObservableObject {
             return promptForSelection()
         }
         let revision = scopeRevision
+        // Retire submissions on stop without cancelling the connection shared with the next prompt.
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, submission == self.startupRevision else { return }
             guard self.scopeRevision == revision else {
                 self.launcherPanel.restoreUnsentPrompt(trimmed)
                 return
@@ -1207,13 +1215,15 @@ public final class SessionCoordinator: ObservableObject {
                 if !self.isSessionActive || self.pendingGatewaySession != nil {
                     try await self.startSession()
                 }
+                guard submission == self.startupRevision else { return }
                 guard revision == self.scopeRevision, self.isSessionActive, self.lastSessionErrorMessage == nil else {
                     self.launcherPanel.restoreUnsentPrompt(trimmed)
                     return
                 }
                 self.launcherPanel.recordUserPrompt(trimmed)
-                self.sendOutboundAsync(.inputText(text: trimmed))
+                self.eventContinuation?.yield(.textPrompt(trimmed, revision: submission))
             } catch {
+                guard submission == self.startupRevision else { return }
                 self.launcherPanel.restoreUnsentPrompt(trimmed)
                 guard revision == self.scopeRevision, !(error is CancellationError) else { return }
                 let errText = self.lastSessionErrorMessage
@@ -1225,7 +1235,8 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func toggleMicrophone() {
-        if pendingMicrophoneStart != nil {
+        let submission = startupRevision
+        if pendingMicrophoneStart?.revision == submission {
             pendingMicrophoneStart = nil
             launcherPanel.updateMicrophoneState(isActive: false)
             return
@@ -1248,26 +1259,26 @@ public final class SessionCoordinator: ObservableObject {
         let revision = scopeRevision
         microphoneCaptureGeneration &+= 1
         let request = microphoneCaptureGeneration
-        pendingMicrophoneStart = request
+        pendingMicrophoneStart = (request, submission)
         launcherPanel.updateMicrophoneState(isActive: false, isConnecting: true)
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.pendingMicrophoneStart == request {
+                if self.pendingMicrophoneStart?.request == request {
                     self.pendingMicrophoneStart = nil
                     if !self.isMicrophoneActive { self.launcherPanel.updateMicrophoneState(isActive: false) }
                 }
             }
-            guard self.scopeRevision == revision else { return }
+            guard self.scopeRevision == revision, submission == self.startupRevision else { return }
             do {
                 if !self.isSessionActive || self.pendingGatewaySession != nil {
                     try await self.startSession()
                 }
-                guard self.pendingMicrophoneStart == request, revision == self.scopeRevision,
+                guard self.pendingMicrophoneStart?.request == request, submission == self.startupRevision, revision == self.scopeRevision,
                       self.isSessionActive, self.lastSessionErrorMessage == nil else { return }
                 try self.startMicrophoneCapture()
             } catch {
-                guard self.pendingMicrophoneStart == request, revision == self.scopeRevision,
+                guard self.pendingMicrophoneStart?.request == request, submission == self.startupRevision, revision == self.scopeRevision,
                       !(error is CancellationError) else { return }
                 self.reportInputFailure(.microphoneFailure, message: "Microphone unavailable: \(error.localizedDescription)")
             }
@@ -1521,6 +1532,11 @@ public final class SessionCoordinator: ObservableObject {
     }
 
     public func emergencyStop() {
+        startupStop.withLock { $0 += 1 }
+        if pendingMicrophoneStart != nil {
+            pendingMicrophoneStart = nil
+            launcherPanel.updateMicrophoneState(isActive: false)
+        }
         awaitingTaskReceipt = false
         launcherPanel.clearTaskReceipt()
         lastInterruptionScopeLock.withLock { $0 = .escape }
@@ -1676,6 +1692,11 @@ public final class SessionCoordinator: ObservableObject {
 
         case let .humanInterruption(scope, observedAtNtpMs):
             await handleHumanInterruption(scope: scope, observedAtNtpMs: observedAtNtpMs)
+
+        case let .textPrompt(text, revision):
+            // A prompt entered after Stop must follow its input.nack on the wire.
+            guard revision == startupRevision else { return }
+            sendOutboundAsync(.inputText(text: text))
 
         case let .serverEnvelope(envelope):
             await handleServerEnvelope(envelope)

@@ -249,6 +249,7 @@ final class MockDesktopActionExecutor: DesktopActionExecuting, @unchecked Sendab
 
 final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
     private let lock = NSLock()
+    var beforeStart: (@Sendable () async -> Void)?
     private var _isStarted = false
     private var _excludedWindowIDs: Set<CGWindowID> = []
     private var _excludedHistory: [Set<CGWindowID>] = []
@@ -285,6 +286,7 @@ final class MockScreenCapturer: ScreenCapturing, @unchecked Sendable {
         jpegQuality: Double,
         onFrame: @escaping @Sendable (CapturedScreenFrame) -> Void
     ) async throws {
+        await beforeStart?()
         lock.withLock {
             _isStarted = true
             _excludedWindowIDs = excludedWindowIDs
@@ -3379,6 +3381,55 @@ struct SessionCoordinatorClosedLoopTests {
         #expect(gen2Rate == 16_000)
         #expect(gen2Data.count == 3_200)
         #expect(gen2Data != zeroMic)
+    }
+
+    @Test("Stopping during capture startup retires earlier prompts and the pending microphone only",
+          arguments: [false, true], [false, true])
+    @MainActor
+    func stopDuringStart(_ escape: Bool, _ reopen: Bool) async throws {
+        let h = makeHarness()
+        let started = AsyncStream<Void>.makeStream()
+        let ready = AsyncStream<Void>.makeStream()
+        h.capturer.beforeStart = {
+            started.continuation.yield()
+            for await _ in ready.stream {}
+        }
+        h.coordinator.submitTextPrompt("A")
+        for await _ in started.stream { break }
+        h.coordinator.toggleMicrophone()
+        if escape {
+            _ = h.inputMonitor.recordKeyDownEvent(userData: 0, keyCode: PhysicalInputMonitor.escapeKeyCode)
+        } else {
+            h.coordinator.emergencyStop()
+        }
+        #expect(h.executor.emergencyReleaseCount == 1)
+        if reopen { h.coordinator.toggleMicrophone() }
+        h.coordinator.submitTextPrompt("B")
+        ready.continuation.finish()
+        let sent = await h.transport.waitForSentCount(3)
+        #expect(sent.contains { if case .inputNack(_, .escape, _, _) = $0 { true } else { false } })
+        #expect(sent.last == .inputText(text: "B"))
+        #expect(h.transport.sentEnvelopes.compactMap { if case let .inputText(text) = $0 { text } else { nil } } == ["B"])
+        #expect(h.voice.isCapturing == reopen)
+        #expect(h.capturer.isStarted)
+        await h.coordinator.shutdown()
+    }
+
+    @Test("A new prompt on an open session follows the stop and keeps the active microphone")
+    @MainActor
+    func stopBeforeNextPrompt() async throws {
+        let h = makeHarness()
+        try await h.coordinator.startSession()
+        try h.coordinator.startMicrophoneCapture()
+        h.coordinator.submitTextPrompt("A")
+        h.coordinator.emergencyStop()
+        h.coordinator.submitTextPrompt("B")
+        let sent = await h.transport.waitForSentCount(3)
+        #expect(sent.last == .inputText(text: "B"))
+        #expect(!sent.contains(.inputText(text: "A")))
+        #expect(sent.contains { if case .inputNack(_, .escape, _, _) = $0 { true } else { false } })
+        #expect(h.voice.isCapturing)
+        await h.coordinator.shutdown()
     }
 
     @Test("Cancelling a microphone start leaves the cold text connection available")

@@ -417,7 +417,9 @@ struct HoldReleaseAndBackgroundFocusTests {
             try await executor.execute(
                 .hold(point: point, button: .left, keys: ["Shift", "a"]), in: display
             ) { _, _, _ in }
+            #expect(executor.hasHeldInputs)
             executor.emergencyReleaseAllHeldInputs()
+            #expect(!executor.hasHeldInputs)
             executor.emergencyReleaseAllHeldInputs()
             #expect(recorder.deliveries.map(\.type) == [.flagsChanged, .keyDown, .leftMouseDown, .leftMouseUp, .keyUp, .flagsChanged])
             #expect(recorder.deliveries.suffix(2).map(\.code) == [0, 56])
